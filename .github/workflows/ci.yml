@@ -1,0 +1,25 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+      - run: python3 scripts/check_scaffold.py
+      - run: cargo fmt --all -- --check
+      - run: cargo test -p olyvo-domain -p olyvo-rclone -p olyvo-cli
+      - run: cargo clippy -p olyvo-domain -p olyvo-rclone -p olyvo-cli --all-targets -- -D warnings
+  mac-desktop:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - run: cargo check -p olyvo-desktop
