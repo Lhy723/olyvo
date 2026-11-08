@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0 — 2026-11-08 (T01 + T02: navigation and onboarding)
+
+- T01: double-click navigation, clickable breadcrumb from new `CloudPath::segments()`, keyboard navigation (↑/↓/Enter/Escape/Backspace) with a tab-stop file list, row selection highlight; 6 new domain tests (4 initial + 2 from review).
+- T02: `RcloneClient::probe()` environment detection (`RcloneStatus`/`RcloneProbe`), desktop `ConnectState` onboarding flow (rclone missing / broken / no remotes / ready) with actionable Chinese guidance and no config exposure, listing failures keep browse position with inline retry; `olyvo-cli doctor` rewritten on probe with exit-code semantics; 5 new adapter tests (3 classification + 2 temp-script Ready arms).
+- Independent code review findings fixed: accessibility regression (rows re-exposed as AX buttons with labels and click actions), listing-failure escalation (no longer masquerades as revoked credentials), keyboard navigation reachable via Tab, `segments()` empty-component handling, doctor language consistency.
+- Verified: fmt/clippy `-D warnings`/20 tests (domain 11 + rclone 9)/checks green; GUI observed for ready-state browsing, selection, double-click, breadcrumb, keyboard nav; onboarding panels pending on-screen observation. Known deferred: keyboard selection scroll-into-view and shared generation counter (T03), Finder-launch PATH for rclone (T07).
+
 ## 0.1.0 — 2026-11-08 (T00 scaffold verified on macOS)
 
 - Verified first real build with rustc/cargo 1.99.1: `scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test -p olyvo-domain -p olyvo-rclone` (9 tests), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p olyvo-desktop` all green.

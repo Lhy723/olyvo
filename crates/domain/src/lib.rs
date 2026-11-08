@@ -111,6 +111,29 @@ impl CloudPath {
             path: path.to_owned(),
         }
     }
+
+    /// Ancestor chain from the remote root down to and including this path.
+    ///
+    /// Empty components are skipped, so every returned path reparses to itself
+    /// and yields a non-empty relative label.
+    pub fn segments(&self) -> Vec<Self> {
+        let mut segments = vec![Self {
+            remote: self.remote.clone(),
+            path: String::new(),
+        }];
+        let mut path = String::new();
+        for component in self.path.split('/').filter(|part| !part.is_empty()) {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(component);
+            segments.push(Self {
+                remote: self.remote.clone(),
+                path: path.clone(),
+            });
+        }
+        segments
+    }
 }
 
 impl fmt::Display for CloudPath {
@@ -212,6 +235,94 @@ mod tests {
             "no-remote",
         ] {
             assert!(CloudPath::parse(input).is_err(), "{input:?}");
+        }
+    }
+    #[test]
+    fn segments_chain_includes_root_and_self() {
+        let path = CloudPath::parse("drive:Projects/2026/q4").unwrap();
+        let expected = vec![
+            CloudPath::parse("drive:").unwrap(),
+            CloudPath::parse("drive:Projects").unwrap(),
+            CloudPath::parse("drive:Projects/2026").unwrap(),
+            CloudPath::parse("drive:Projects/2026/q4").unwrap(),
+        ];
+        assert_eq!(path.segments(), expected);
+    }
+    #[test]
+    fn segments_of_root_is_itself() {
+        let root = CloudPath::root("drive").unwrap();
+        assert_eq!(root.segments(), vec![root.clone()]);
+    }
+    #[test]
+    fn segments_of_single_level_include_root() {
+        let path = CloudPath::parse("drive:a").unwrap();
+        assert_eq!(
+            path.segments(),
+            vec![CloudPath::root("drive").unwrap(), path.clone()]
+        );
+    }
+    #[test]
+    fn segments_skip_empty_components() {
+        let path = CloudPath::parse("drive:a//b").unwrap();
+        assert_eq!(
+            path.segments(),
+            vec![
+                CloudPath::root("drive").unwrap(),
+                CloudPath::parse("drive:a").unwrap(),
+                CloudPath::parse("drive:a/b").unwrap(),
+            ]
+        );
+    }
+    #[test]
+    fn segments_have_no_empty_labels() {
+        let path = CloudPath::parse("s3:照片//2026//q4").unwrap();
+        let segments = path.segments();
+        assert_eq!(
+            segments,
+            vec![
+                CloudPath::root("s3").unwrap(),
+                CloudPath::parse("s3:照片").unwrap(),
+                CloudPath::parse("s3:照片/2026").unwrap(),
+                CloudPath::parse("s3:照片/2026/q4").unwrap(),
+            ]
+        );
+        for segment in segments {
+            let round_tripped = CloudPath::parse(&segment.to_string()).unwrap();
+            assert_eq!(round_tripped, segment);
+            if segment.is_root() {
+                continue;
+            }
+            // Every component is a breadcrumb label; none may be blank.
+            for component in segment.relative_path().split('/') {
+                assert!(!component.is_empty(), "{segment}");
+            }
+            let label = segment
+                .relative_path()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            assert!(!label.is_empty(), "{segment}");
+        }
+    }
+    #[test]
+    fn segments_round_trip_and_stay_virtual() {
+        for input in [
+            "drive:Projects/2026/plans/q4.md",
+            "s3:照片/2026",
+            "remote:a",
+            "remote:",
+        ] {
+            let path = CloudPath::parse(input).unwrap();
+            for segment in path.segments() {
+                let round_tripped = CloudPath::parse(&segment.to_string()).unwrap();
+                assert_eq!(round_tripped, segment);
+                let relative = segment.relative_path();
+                assert!(!relative.starts_with('/'));
+                assert!(!relative.starts_with('\\'));
+                assert!(!relative.contains('\\'));
+                assert!(!relative.chars().any(char::is_control));
+                assert!(!relative.split('/').any(|part| matches!(part, "." | "..")));
+            }
         }
     }
     #[test]

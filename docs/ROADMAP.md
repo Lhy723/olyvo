@@ -13,7 +13,7 @@
 
 ## Phase 1 — First usable vertical slice
 
-- [ ] Rclone onboarding flow for existing remotes (first no OAuth automation)
+- [x] Rclone onboarding flow for existing remotes (first no OAuth automation)
 - [ ] Two-pane navigator with keyboard, drag and drop
 - [ ] Explicit copy preview with conflicts and confirmation
 - [ ] Durable copy job + cancellation / resume + verification

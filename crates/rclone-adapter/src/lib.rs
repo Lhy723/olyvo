@@ -86,6 +86,58 @@ impl RcloneClient {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RcloneStatus {
+    Ready,
+    ExecutableMissing,
+    CommandFailed(Option<i32>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcloneProbe {
+    pub status: RcloneStatus,
+    pub version: Option<String>,
+    pub remotes: Vec<String>,
+}
+
+fn status_from_error(err: RcloneError) -> RcloneStatus {
+    match err {
+        RcloneError::NotFound => RcloneStatus::ExecutableMissing,
+        RcloneError::CommandFailed(code) => RcloneStatus::CommandFailed(code),
+        RcloneError::Io(_) | RcloneError::InvalidResponse => RcloneStatus::CommandFailed(None),
+    }
+}
+
+impl RcloneClient {
+    /// Best-effort environment snapshot. Never exposes stderr or config contents.
+    pub fn probe(&self) -> RcloneProbe {
+        let version = match self.version() {
+            Ok(version) => version,
+            Err(err) => {
+                return RcloneProbe {
+                    status: status_from_error(err),
+                    version: None,
+                    remotes: Vec::new(),
+                };
+            }
+        };
+        // Remotes are only reported once both commands succeed: Ready means the
+        // environment is fully usable, not just that a binary exists.
+        match self.list_remotes() {
+            Ok(remotes) => RcloneProbe {
+                status: RcloneStatus::Ready,
+                version: Some(version),
+                remotes,
+            },
+            Err(err) => RcloneProbe {
+                status: status_from_error(err),
+                version: Some(version),
+                remotes: Vec::new(),
+            },
+        }
+    }
+}
+
 fn parse_remotes(raw: &str) -> Option<Vec<String>> {
     raw.lines()
         .map(|line| {
@@ -151,5 +203,79 @@ mod tests {
     #[test]
     fn malformed_remote_output_is_rejected() {
         assert!(parse_remotes("some text\n").is_none());
+    }
+    #[test]
+    fn probe_reports_missing_executable() {
+        let client =
+            RcloneClient::with_executable(std::path::PathBuf::from("olyvo-nonexistent-rclone"));
+        let probe = client.probe();
+        assert_eq!(probe.status, RcloneStatus::ExecutableMissing);
+        assert_eq!(probe.version, None);
+        assert!(probe.remotes.is_empty());
+    }
+    #[test]
+    fn probe_reports_command_failure() {
+        let client = RcloneClient::with_executable(std::path::PathBuf::from("/usr/bin/false"));
+        let probe = client.probe();
+        assert_eq!(probe.status, RcloneStatus::CommandFailed(Some(1)));
+        assert_eq!(probe.version, None);
+        assert!(probe.remotes.is_empty());
+    }
+    #[test]
+    fn probe_reports_version_without_valid_remotes() {
+        // `/bin/echo version` yields a version line, but `listremotes` echoes
+        // "listremotes", which is not a valid remote list: the probe keeps the
+        // version and reports CommandFailed(None) rather than Ready.
+        let client = RcloneClient::with_executable(std::path::PathBuf::from("/bin/echo"));
+        let probe = client.probe();
+        assert_eq!(probe.version.as_deref(), Some("version"));
+        assert_eq!(probe.status, RcloneStatus::CommandFailed(None));
+        assert!(probe.remotes.is_empty());
+    }
+    #[cfg(unix)]
+    fn probe_script(name: &str, body: &str) -> (RcloneClient, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_name = format!("olyvo-rclone-probe-{}-{name}", std::process::id());
+        let dir = std::env::temp_dir().join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rclone");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        (RcloneClient::with_executable(path.clone()), path)
+    }
+    #[cfg(unix)]
+    fn cleanup_script(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn probe_ready_with_remotes() {
+        let (client, script) = probe_script("ready-with-remotes", "echo 'a:'");
+        let probe = client.probe();
+        assert_eq!(probe.status, RcloneStatus::Ready);
+        assert!(probe.version.is_some());
+        assert_eq!(probe.remotes, vec!["a".to_owned()]);
+        cleanup_script(&script);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn probe_ready_with_empty_remotes() {
+        // `probe()` asks for a version first and treats empty output as
+        // InvalidResponse, so the script answers `version` and prints nothing
+        // for `listremotes`: an empty account must still probe as Ready.
+        let (client, script) = probe_script(
+            "ready-empty-remotes",
+            "if [ \"$1\" = version ]; then echo 'rclone v1.76.0'; else exit 0; fi",
+        );
+        let probe = client.probe();
+        assert_eq!(probe.status, RcloneStatus::Ready);
+        assert!(probe.version.is_some());
+        assert!(probe.remotes.is_empty());
+        cleanup_script(&script);
     }
 }
