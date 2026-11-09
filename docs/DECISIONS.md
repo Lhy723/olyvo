@@ -25,3 +25,9 @@ All future copy jobs require plan + approval + persistent job state + verificati
 Date: 2026-11-08. Status: provisional.
 
 'Olyvo' is a temporary working brand, not legally cleared. Avoid registering domains or publishing official installers without trademark and app-store collision checks.
+
+## ADR-0005: UI is built from GPUI Kit components and theme tokens
+
+Date: 2026-11-09. Status: accepted.
+
+Why: the first bootstrap UI hand-rolled lists, breadcrumbs, focus and keyboard handling with hardcoded hex colors. That duplicated behavior the Kit already ships (virtual scrolling, row selection, keyboard navigation, accessibility semantics) and diverged from its visual system. The desktop UI now composes Sidebar, DataTable, Alert, Button, Icon, Spinner and StatusBar, reads colors from `cx.theme()`, uses `SharedString` for persistent text, and routes keyboard commands through typed Actions with key bindings. Cost: the UI is coupled to Kit component APIs (pre-1.0); upgrades require reading release notes and re-verifying the surface.

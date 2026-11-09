@@ -30,6 +30,7 @@ Build the best local-first desktop client for multiple cloud storage providers: 
 ## Implementation notes
 
 - Use `gpui_kit::application().with_assets(...)`, `gpui_kit::init(cx)`, and `gpui_kit::open_window(...)` as documented by GPUI Kit 0.9.0.
+- Build UI from GPUI Kit components (Sidebar, DataTable, Alert, Button, Icon, Spinner, StatusBar, …) and read colors from `cx.theme()` tokens. No hardcoded hex colors, no hand-rolled replacements for components the Kit already provides. Persistent UI text uses `SharedString`; element IDs come from stable domain values, never mutable indices.
 - Never block the GPUI UI thread on subprocess IO. Use background tasks and generation guards.
 - `CloudPath` is a remote-relative path, not a local filesystem path.
 - Implement **copy then verify then optionally delete** for future moves, never direct remote-to-remote destructive rename by default.

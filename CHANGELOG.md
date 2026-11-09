@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0 — 2026-11-09 (UI rebuilt on GPUI Kit components)
+
+- Rewrote `apps/desktop/src/main.rs` from hand-rolled divs/hex colors into GPUI Kit components: Sidebar for remotes, DataTable for the file list (virtual scrolling, sortable columns, row selection, double-click activation, keyboard navigation), Alert + Spinner for onboarding states, StatusBar footer, Icon/Button throughout.
+- All colors now come from `cx.theme()` tokens; persistent UI text uses `SharedString`; element IDs derive from domain values (remote names, path segments).
+- Keyboard commands are typed Actions with key bindings: Enter opens the selected directory, Backspace goes up, Cmd/Ctrl-R refreshes; row activation flows through `TableEvent::DoubleClickedRow`.
+- Friendly timestamps (`2026-11-09 15:52`) instead of raw ISO strings; empty directories show 此文件夹为空.
+- Fixes found during on-screen verification: multiple `render_*` calls holding `&mut Context` (borrow conflict) resolved by inline chaining; scroll container needs a stateful id; `cx.activate(true)` added so the window actually appears when launched from a terminal/bare binary.
+- Verified on screen (macOS): Ready browsing with table columns/icons/sorting, double-click navigation, breadcrumb jumps, Enter/Backspace, empty folder, and all three onboarding panels (missing rclone, broken rclone, no remotes). fmt/clippy `-D warnings`/20 tests/scaffold check green.
+
 ## 0.1.0 — 2026-11-09 (GPUI Kit 0.9.0)
 
 - Upgraded the pinned GPUI Kit from `=0.8.1` to `=0.9.0` (GPUI snapshot 0.3.10 → 0.3.11, gpui-component/base 0.9.0). Release notes list one breaking change — public theme structs are now `#[non_exhaustive]` — which this codebase does not use; the upgrade required zero source changes.

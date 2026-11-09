@@ -1,18 +1,26 @@
-//! Olyvo's first native window. Rclone integration is intentionally read-only.
-//! This uses GPUI Kit's documented Root-hosted app bootstrap.
+//! Olyvo's native explorer window. Rclone integration is intentionally read-only.
+//! The UI is built from GPUI Kit components and theme tokens only.
 
-use gpui_kit::component::button::Button;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+    alert::Alert,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    sidebar::{Sidebar, SidebarGroup, SidebarMenuItem},
+    spinner::Spinner,
+    status_bar::StatusBar,
+    table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
 
-const BG: u32 = 0x10151d;
-const PANEL: u32 = 0x19212d;
-const LINE: u32 = 0x293344;
-const FG: u32 = 0xeaf1fa;
-const MUTED: u32 = 0x8fa2bb;
-const ACCENT: u32 = 0x3d7dd8;
-const SELECTED: u32 = 0x223047;
+const EXPLORER_CONTEXT: &str = "OlyvoExplorer";
+
+actions!(olyvo, [OpenSelected, NavigateUp, RefreshRemotes]);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectState {
@@ -23,51 +31,235 @@ enum ConnectState {
     NoRemotes,
 }
 
-struct Explorer {
-    remotes: Vec<String>,
+/// Table data source. It owns the rows and the column definitions.
+struct FileTableDelegate {
     entries: Vec<CloudEntry>,
-    current: Option<CloudPath>,
-    selected: Option<String>,
-    status: String,
+    columns: Vec<Column>,
+    /// Last applied sort, re-applied when a new listing arrives.
+    sort: Option<(usize, ColumnSort)>,
     busy: bool,
+}
+
+impl FileTableDelegate {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            columns: vec![
+                Column::new("name", "名称").width(px(320.)).sortable(),
+                Column::new("size", "大小")
+                    .width(px(120.))
+                    .text_right()
+                    .sortable(),
+                Column::new("modified", "修改时间").width(px(200.)),
+            ],
+            sort: None,
+            busy: false,
+        }
+    }
+
+    fn entry(&self, row_ix: usize) -> Option<&CloudEntry> {
+        self.entries.get(row_ix)
+    }
+
+    fn set_entries(&mut self, mut entries: Vec<CloudEntry>) {
+        if let Some((col_ix, sort)) = self.sort {
+            sort_entries(&mut entries, col_ix, sort);
+        }
+        self.entries = entries;
+    }
+
+    fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+    }
+}
+
+impl TableDelegate for FileTableDelegate {
+    fn columns_count(&self, _cx: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _cx: &App) -> usize {
+        self.entries.len()
+    }
+
+    fn column(&self, col_ix: usize, _cx: &App) -> Column {
+        let mut column = self.columns[col_ix].clone();
+        if let Some((sort_col, sort)) = self.sort
+            && sort_col == col_ix
+        {
+            column.sort = Some(sort);
+        }
+        column
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.sort = Some((col_ix, sort));
+        sort_entries(&mut self.entries, col_ix, sort);
+        cx.notify();
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let Some(entry) = self.entries.get(row_ix) else {
+            return div().into_any_element();
+        };
+
+        match col_ix {
+            0 => {
+                let (icon, color) = if entry.is_dir {
+                    (IconName::Folder, cx.theme().primary)
+                } else {
+                    (IconName::File, cx.theme().muted_foreground)
+                };
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(Icon::new(icon).small().text_color(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(entry.name.as_str())),
+                    )
+                    .into_any_element()
+            }
+            1 => div()
+                .w_full()
+                .text_right()
+                .child(
+                    entry
+                        .bytes
+                        .map(human_bytes)
+                        .unwrap_or_else(|| SharedString::from("—")),
+                )
+                .into_any_element(),
+            2 => div()
+                .w_full()
+                .truncate()
+                .child(
+                    entry
+                        .modified_at
+                        .as_deref()
+                        .map(format_modified)
+                        .unwrap_or_else(|| SharedString::from("—")),
+                )
+                .into_any_element(),
+            _ => div().into_any_element(),
+        }
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {
+        let entry = self.entries.get(row_ix)?;
+        Some(match col_ix {
+            0 => SharedString::from(entry.name.as_str()),
+            1 => entry
+                .bytes
+                .map(human_bytes)
+                .unwrap_or_else(|| SharedString::from("—")),
+            2 => entry
+                .modified_at
+                .as_deref()
+                .map(format_modified)
+                .unwrap_or_else(|| SharedString::from("—")),
+            _ => return None,
+        })
+    }
+
+    fn loading(&self, _cx: &App) -> bool {
+        self.busy
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(IconName::FolderOpen).small())
+            .child("此文件夹为空")
+    }
+}
+
+struct Explorer {
+    remotes: Vec<SharedString>,
+    status: SharedString,
+    selected: Option<SharedString>,
+    current: Option<CloudPath>,
     connect_state: ConnectState,
-    /// Path whose last listing failed; shows a retry action until navigation succeeds.
+    /// Path whose listing failed; the content area shows a retry panel.
     listing_failed: Option<CloudPath>,
+    busy: bool,
     generation: u64,
-    focus_handle: FocusHandle,
+    table: Entity<TableState<FileTableDelegate>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Explorer {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let mut app = Self {
-            remotes: vec![],
-            entries: vec![],
-            current: None,
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let table = cx.new(|cx| {
+            TableState::new(FileTableDelegate::new(), window, cx)
+                .row_selectable(true)
+                .sortable(true)
+                .cell_selectable(false)
+        });
+        let subscriptions = vec![cx.subscribe_in(
+            &table,
+            window,
+            |this, _table, event: &TableEvent, _window, cx| match event {
+                TableEvent::SelectRow(row_ix) => this.select_row(*row_ix, cx),
+                TableEvent::DoubleClickedRow(row_ix) => this.activate_row(*row_ix, cx),
+                _ => {}
+            },
+        )];
+        let mut explorer = Self {
+            remotes: Vec::new(),
+            status: SharedString::from("正在检测本地 rclone ..."),
             selected: None,
-            status: "正在检测本地 rclone ...".into(),
-            busy: false,
+            current: None,
             connect_state: ConnectState::Probing,
             listing_failed: None,
+            busy: false,
             generation: 0,
-            // The file list tracks this handle, and a tracked handle carries its
-            // own tab-stop flags — a div-level `tab_index` is ignored in that
-            // path, so the container is made a tab stop here.
-            focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
+            table,
+            _subscriptions: subscriptions,
         };
-        app.refresh_remotes(cx);
-        app
+        explorer.refresh_remotes(cx);
+        explorer
     }
 
     fn refresh_remotes(&mut self, cx: &mut Context<Self>) {
         self.busy = true;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        // While the probe runs the UI hides remote rows and the file list, so
-        // a stale view never shows; a successful probe keeps the browsing
-        // position, while any not-ready result resets it in `apply_probe`.
         self.connect_state = ConnectState::Probing;
-        self.status = "正在检测本地 rclone ...".into();
+        self.status = SharedString::from("正在检测本地 rclone ...");
+        // A running listing is superseded; stop its loading state so the next
+        // ready probe never leaves the table spinning.
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_busy(false);
+            table.refresh(cx);
+        });
         cx.notify();
+
         let work = cx.background_spawn(async move { RcloneClient::new().probe() });
         cx.spawn(async move |this, cx| {
             let probe = work.await;
@@ -76,72 +268,83 @@ impl Explorer {
                     return;
                 }
                 state.busy = false;
-                state.apply_probe(probe);
+                state.apply_probe(probe, cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn apply_probe(&mut self, probe: RcloneProbe) {
+    fn apply_probe(&mut self, probe: RcloneProbe, cx: &mut Context<Self>) {
         let RcloneProbe {
             status, remotes, ..
         } = probe;
         match status {
             RcloneStatus::Ready if !remotes.is_empty() => {
-                self.status = format!("已连接 {} 个存储位置", remotes.len());
-                let current_remote = self
+                let previous_remote = self
                     .current
                     .as_ref()
                     .map(|current| current.remote().to_owned());
-                if let Some(remote) = current_remote
-                    && !remotes.contains(&remote)
-                {
+                let current_missing =
+                    previous_remote.is_some_and(|remote| !remotes.contains(&remote));
+                if current_missing {
                     // The remote we were browsing no longer exists.
-                    self.entries.clear();
-                    self.current = None;
-                    self.selected = None;
-                    self.listing_failed = None;
+                    self.reset_browsing(cx);
                 }
-                self.remotes = remotes;
+                self.remotes = remotes.into_iter().map(SharedString::from).collect();
                 self.connect_state = ConnectState::Ready;
+                self.status = format!("已连接 {} 个存储位置", self.remotes.len()).into();
             }
             RcloneStatus::Ready => {
-                self.status = "尚未配置任何云盘".into();
-                self.reset_browsing();
+                self.status = SharedString::from("尚未配置任何云盘");
+                self.reset_browsing(cx);
                 self.connect_state = ConnectState::NoRemotes;
             }
             RcloneStatus::ExecutableMissing => {
-                self.status = "未检测到 rclone".into();
-                self.reset_browsing();
+                self.status = SharedString::from("未检测到 rclone");
+                self.reset_browsing(cx);
                 self.connect_state = ConnectState::MissingRclone;
             }
             RcloneStatus::CommandFailed(code) => {
-                self.status = "rclone 命令执行失败".into();
-                self.reset_browsing();
+                self.status = SharedString::from("rclone 命令执行失败");
+                self.reset_browsing(cx);
                 self.connect_state = ConnectState::RcloneBroken(code);
             }
         }
     }
 
-    fn reset_browsing(&mut self) {
+    fn reset_browsing(&mut self, cx: &mut Context<Self>) {
         self.remotes.clear();
-        self.entries.clear();
         self.current = None;
         self.selected = None;
         self.listing_failed = None;
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_busy(false);
+            table.delegate_mut().set_entries(Vec::new());
+            table.refresh(cx);
+            table.clear_selection(cx);
+        });
     }
 
     fn navigate(&mut self, path: CloudPath, cx: &mut Context<Self>) {
         self.current = Some(path.clone());
-        self.entries.clear();
+        // A navigation supersedes a running probe (its generation is bumped
+        // below), so the browse view must not stay behind the probe spinner.
+        self.connect_state = ConnectState::Ready;
         self.selected = None;
         self.listing_failed = None;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.busy = true;
-        self.status = format!("正在读取 {path} ...");
+        self.status = format!("正在读取 {path} ...").into();
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_busy(true);
+            table.delegate_mut().set_entries(Vec::new());
+            table.refresh(cx);
+            table.clear_selection(cx);
+        });
         cx.notify();
+
         let requested = path.clone();
         let work = cx.background_spawn(async move { RcloneClient::new().list_directory(&path) });
         cx.spawn(async move |this, cx| {
@@ -153,11 +356,17 @@ impl Explorer {
                 state.busy = false;
                 match result {
                     Ok(entries) => {
-                        state.status = format!("{} 个文件 / 文件夹", entries.len());
-                        state.entries = entries;
+                        state.selected = None;
                         state.listing_failed = None;
+                        state.status = format!("{} 个项目", entries.len()).into();
+                        state.table.update(cx, |table, cx| {
+                            table.delegate_mut().set_busy(false);
+                            table.delegate_mut().set_entries(entries);
+                            table.refresh(cx);
+                            table.clear_selection(cx);
+                        });
                     }
-                    Err(err) => state.apply_listing_error(err, &requested),
+                    Err(error) => state.apply_listing_error(error, &requested, cx),
                 }
                 cx.notify();
             });
@@ -165,18 +374,27 @@ impl Explorer {
         .detach();
     }
 
-    /// Applies a failed directory listing. Only `NotFound` leaves the browse
-    /// view, because a vanished binary is an environment problem; every other
+    /// Applies a failed listing. Only `NotFound` leaves the browse view,
+    /// because a vanished binary is an environment problem; every other
     /// failure keeps `current` and `ConnectState::Ready` so the breadcrumb,
     /// the parent action, and the retry action stay available.
-    fn apply_listing_error(&mut self, error: RcloneError, requested: &CloudPath) {
-        // The rows go away with the listing.
-        self.entries.clear();
+    fn apply_listing_error(
+        &mut self,
+        error: RcloneError,
+        requested: &CloudPath,
+        cx: &mut Context<Self>,
+    ) {
         self.selected = None;
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_busy(false);
+            table.delegate_mut().set_entries(Vec::new());
+            table.refresh(cx);
+            table.clear_selection(cx);
+        });
         match error {
             RcloneError::NotFound => {
-                self.reset_browsing();
-                self.status = "未检测到 rclone".into();
+                self.reset_browsing(cx);
+                self.status = SharedString::from("未检测到 rclone");
                 self.connect_state = ConnectState::MissingRclone;
             }
             RcloneError::CommandFailed(code) => {
@@ -185,102 +403,95 @@ impl Explorer {
                     .unwrap_or_else(|| "未知".to_owned());
                 self.status = format!(
                     "无法读取 {requested}（退出码 {code_text}）。检查网络或目录是否存在后重试，或返回上一级。"
-                );
+                )
+                .into();
                 self.listing_failed = Some(requested.clone());
             }
             RcloneError::Io(_) => {
-                self.status = "无法启动 rclone，请检查安装与文件权限后重试。".into();
+                self.status = SharedString::from("无法启动 rclone，请检查安装与文件权限后重试。");
                 self.listing_failed = Some(requested.clone());
             }
             RcloneError::InvalidResponse => {
-                let message = "rclone 返回了无法识别的数据，请确认 rclone 版本 >= 1.76.0 后重试。";
-                self.status = message.to_owned();
+                self.status = SharedString::from(
+                    "rclone 返回了无法识别的数据，请确认 rclone 版本 >= 1.76.0 后重试。",
+                );
                 self.listing_failed = Some(requested.clone());
             }
         }
     }
 
-    fn selected_index(&self) -> Option<usize> {
-        let selected = self.selected.as_deref()?;
-        self.entries.iter().position(|entry| entry.name == selected)
+    fn up_path(&self) -> Option<CloudPath> {
+        self.current
+            .as_ref()
+            .filter(|path| !path.is_root())
+            .map(CloudPath::parent)
     }
 
-    fn select_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(name) = self.entries.get(index).map(|entry| entry.name.clone()) else {
+    fn navigate_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(parent) = self.up_path() {
+            self.navigate(parent, cx);
+        }
+    }
+
+    fn select_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .table
+            .read(cx)
+            .delegate()
+            .entry(row_ix)
+            .map(|entry| SharedString::from(entry.name.as_str()))
+        else {
             return;
         };
-        self.selected = Some(name);
+        self.selected = Some(name.clone());
+        self.status = format!("已选中：{name}").into();
         cx.notify();
     }
 
-    fn activate_index(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn activate_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
         let Some((name, is_dir)) = self
-            .entries
-            .get(index)
-            .map(|entry| (entry.name.clone(), entry.is_dir))
+            .table
+            .read(cx)
+            .delegate()
+            .entry(row_ix)
+            .map(|entry| (SharedString::from(entry.name.as_str()), entry.is_dir))
         else {
             return;
         };
         self.selected = Some(name.clone());
         if !is_dir {
+            self.status = format!("已选中：{name}（下载与复制将在后续里程碑实现）").into();
             cx.notify();
             return;
         }
         let Some(path) = self
             .current
             .as_ref()
-            .and_then(|current| current.join(&name).ok())
+            .and_then(|current| current.join(name.as_str()).ok())
         else {
             return;
         };
         self.navigate(path, cx);
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.entries.is_empty() {
-            return;
-        }
-        let len = self.entries.len();
-        let next = match self.selected_index() {
-            Some(current) => (current as isize + delta).rem_euclid(len as isize) as usize,
-            None if delta > 0 => 0,
-            None => len - 1,
-        };
-        self.selected = Some(self.entries[next].name.clone());
-        cx.notify();
-    }
-
-    fn on_list_key_down(
+    fn on_action_open_selected(
         &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
+        _: &OpenSelected,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_handle.is_focused(window) {
-            return;
+        let selected = self.table.read(cx).selected_row();
+        if let Some(row_ix) = selected {
+            self.activate_row(row_ix, cx);
         }
-        match event.keystroke.key.as_str() {
-            "up" => self.move_selection(-1, cx),
-            "down" => self.move_selection(1, cx),
-            "enter" => {
-                if let Some(index) = self.selected_index() {
-                    self.activate_index(index, cx);
-                }
-            }
-            "escape" | "backspace" => {
-                let Some(parent) = self
-                    .current
-                    .as_ref()
-                    .filter(|path| !path.is_root())
-                    .map(CloudPath::parent)
-                else {
-                    return;
-                };
-                self.navigate(parent, cx);
-            }
-            _ => return,
-        }
-        cx.stop_propagation();
+    }
+
+    fn on_action_navigate_up(&mut self, _: &NavigateUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_up(cx);
+    }
+
+    fn on_action_refresh(&mut self, _: &RefreshRemotes, _: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_remotes(cx);
     }
 
     fn sidebar_hint(&self) -> &'static str {
@@ -293,353 +504,384 @@ impl Explorer {
         }
     }
 
-    fn render_probing(&self) -> Stateful<Div> {
-        centered_panel(
-            div()
-                .w(px(460.))
-                .bg(rgb(PANEL))
-                .border_1()
-                .border_color(rgb(LINE))
-                .rounded_md()
-                .p_5()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .child(div().text_color(rgb(FG)).child(self.status.clone()))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("正在加载，请稍候..."),
-                ),
-        )
-    }
-
-    fn render_missing_rclone(cx: &mut Context<Self>) -> Stateful<Div> {
-        let panel = guide_panel()
-            .child(div().text_xl().text_color(rgb(FG)).child("未检测到 rclone"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("Olyvo 通过本机安装的 rclone 访问云盘，但当前系统找不到 rclone 命令。"),
-            )
-            .child(guide_step(1, "安装 rclone（macOS 使用 Homebrew）："))
-            .child(command_chip("brew install rclone"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("其他系统请参考 https://rclone.org/install/ 选择安装方式。"),
-            )
-            .child(guide_step(2, "在终端运行以下命令，确认安装成功："))
-            .child(command_chip("rclone version"))
-            .child(guide_step(3, "安装完成后点击下方按钮重新检测。"))
-            .child(readonly_note())
-            .child(
-                Button::new("retry-missing-rclone")
-                    .label("刷新重试")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_remotes(cx);
-                    })),
-            );
-        centered_panel(panel)
-    }
-
-    fn render_rclone_broken(code: Option<i32>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let code_text = code
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "未知".to_owned());
-        let panel = guide_panel()
-            .child(
-                div()
-                    .text_xl()
-                    .text_color(rgb(FG))
-                    .child("rclone 命令执行失败"),
-            )
-            .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                "rclone 返回了非零退出状态（退出码：{code_text}）。"
-            )))
-            .child(guide_step(
-                1,
-                "可能原因：账号凭据已失效，或 rclone 配置损坏。",
-            ))
-            .child(guide_step(
-                2,
-                "请在终端运行以下命令，按提示重新授权或检查安装：",
-            ))
-            .child(command_chip("rclone config"))
-            .child(guide_step(3, "处理完成后点击下方按钮重新检测。"))
-            .child(readonly_note())
-            .child(
-                Button::new("retry-broken-rclone")
-                    .label("刷新重试")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_remotes(cx);
-                    })),
-            );
-        centered_panel(panel)
-    }
-
-    fn render_no_remotes(cx: &mut Context<Self>) -> Stateful<Div> {
-        let panel = guide_panel()
-            .child(
-                div()
-                    .text_xl()
-                    .text_color(rgb(FG))
-                    .child("尚未配置任何云盘"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("Olyvo 已检测到 rclone，但还没有可用的存储账号。"),
-            )
-            .child(guide_step(
-                1,
-                "在终端运行以下命令，按提示添加你的存储账号：",
-            ))
-            .child(command_chip("rclone config"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("支持 Google Drive、OneDrive、S3、WebDAV 等 rclone 后端。"),
-            )
-            .child(guide_step(
-                2,
-                "完成后回到 Olyvo，点击下方按钮刷新账号列表。",
-            ))
-            .child(readonly_note())
-            .child(
-                Button::new("refresh-no-remotes")
-                    .label("刷新云盘")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_remotes(cx);
-                    })),
-            );
-        centered_panel(panel)
-    }
-
-    fn render_files(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let mut breadcrumb = div()
-            .p_2()
-            .bg(rgb(PANEL))
-            .rounded_md()
-            .flex()
-            .items_center()
-            .gap_1()
-            .flex_wrap();
-        if let Some(current) = &self.current {
-            breadcrumb = breadcrumb.child(div().text_sm().text_color(rgb(MUTED)).child("当前位置"));
-            for (index, segment) in current.segments().into_iter().enumerate() {
-                if index > 0 {
-                    breadcrumb =
-                        breadcrumb.child(div().text_sm().text_color(rgb(MUTED)).child("/"));
-                }
-                let label = if index == 0 {
-                    segment.to_string()
-                } else {
-                    segment
-                        .relative_path()
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned()
-                };
-                breadcrumb = breadcrumb.child(
-                    Button::new(format!("crumb-{index}"))
-                        .label(label)
-                        .compact()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate(segment.clone(), cx);
-                        })),
-                );
-            }
-        } else {
-            breadcrumb = breadcrumb.child(div().text_color(rgb(MUTED)).child("请选择左侧云盘"));
-        }
-
-        let mut content = div()
-            .id("file-list")
-            .track_focus(&self.focus_handle)
-            .key_context("FileList")
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.on_list_key_down(event, window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_xl().text_color(rgb(FG)).child("我的文件"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child("只读预览 · 不会修改云端数据"),
-                    ),
-            )
-            .child(breadcrumb)
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(self.status.clone()),
-            );
-
-        if let Some(failed) = self.listing_failed.clone() {
-            content = content.child(Button::new("retry-listing").label("重试").on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.navigate(failed.clone(), cx);
-                }),
-            ));
-        }
-
-        if let Some(current) = &self.current
-            && !current.is_root()
-        {
-            let parent = current.parent();
-            content =
-                content.child(Button::new("up").label("← 返回上一级").on_click(
-                    cx.listener(move |this, _, _, cx| this.navigate(parent.clone(), cx)),
-                ));
-        }
-
-        if self.busy {
-            content = content.child(div().text_color(rgb(MUTED)).child("正在加载，请稍候..."));
-        }
-        for (index, item) in self.entries.iter().enumerate() {
-            let label = format!("{}  {}", if item.is_dir { "📁" } else { "📄" }, item.name);
-            let entry_selected = self.selected.as_deref() == Some(item.name.as_str());
-            let bytes = item
-                .bytes
-                .map(|v| format!("  ·  {v} bytes"))
-                .unwrap_or_default();
-            let row_label = format!("{label}{bytes}");
-            let view = cx.weak_entity();
-            content = content.child(
-                div()
-                    .id(format!("file-{index}"))
-                    .role(Role::Button)
-                    .aria_label(row_label.clone())
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        // gpui's built-in Click fallback synthesizes a click with
-                        // click_count 1, which only selects. Screen readers get the
-                        // explicit activation path so folders open.
-                        let _ = view.update(cx, |this, cx| {
-                            window.focus(&this.focus_handle, cx);
-                            this.activate_index(index, cx);
-                        });
-                    })
-                    .w_full()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if entry_selected { ACCENT } else { LINE }))
-                    .bg(rgb(if entry_selected { SELECTED } else { PANEL }))
-                    .p_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        window.focus(&this.focus_handle, cx);
-                        this.select_index(index, cx);
-                        if event.click_count() == 2 {
-                            this.activate_index(index, cx);
-                        }
-                    }))
-                    .child(row_label),
-            );
-        }
-
-        if let Some(name) = &self.selected {
-            content = content.child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child(format!("已选中：{name}（下载和复制将在后续里程碑实现）")),
-            );
-        }
-        content
-    }
-}
-
-impl Render for Explorer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut sidebar = div()
-            .w(px(258.))
-            .h_full()
-            .bg(rgb(PANEL))
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().text_xl().text_color(rgb(FG)).child("Olyvo"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("ALL YOUR CLOUDS, ONE SPACE"),
-            )
-            .child(
-                Button::new("refresh-remotes")
-                    .label("刷新云盘")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_remotes(cx);
-                    })),
-            )
-            .child(div().mt_3().text_color(rgb(MUTED)).child("存储位置"));
-
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut group = SidebarGroup::new("存储位置");
         if self.connect_state == ConnectState::Ready {
-            for (index, remote) in self.remotes.iter().enumerate() {
+            for remote in &self.remotes {
                 let name = remote.clone();
-                sidebar = sidebar.child(
-                    Button::new(format!("remote-{index}"))
-                        .label(format!("☁  {name}"))
+                let active = self
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.remote() == name.as_str());
+                group = group.child(
+                    SidebarMenuItem::new(remote.as_str())
+                        .icon(Icon::new(IconName::Cloud).small())
+                        .active(active)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Ok(path) = CloudPath::root(&name) {
+                            if let Ok(path) = CloudPath::root(name.as_str()) {
                                 this.navigate(path, cx);
                             }
                         })),
                 );
             }
         } else {
-            sidebar = sidebar.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child(self.sidebar_hint()),
-            );
+            group = group.child(SidebarMenuItem::new(self.sidebar_hint()).disable(true));
         }
 
-        let connect_state = self.connect_state.clone();
-        let content = match connect_state {
+        Sidebar::new("remotes")
+            .collapsible(false)
+            .header(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_lg().font_semibold().child("Olyvo"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.sidebar_foreground.opacity(0.7))
+                            .child("所有云盘，一个空间"),
+                    ),
+            )
+            .child(group)
+            .footer(
+                div()
+                    .text_xs()
+                    .text_color(theme.sidebar_foreground.opacity(0.7))
+                    .child("只读访问"),
+            )
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h(px(56.))
+            .flex_shrink_0()
+            .px_4()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_lg().font_semibold().child("我的文件"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("只读预览"),
+            )
+            .when(self.busy, |this| this.child(Spinner::new().small()))
+            .child(div().flex_1())
+            .when_some(self.up_path(), |this, parent| {
+                this.child(
+                    Button::new("navigate-up")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowUp)
+                        .label("上一级")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate(parent.clone(), cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("refresh-remotes")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label("刷新")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
+            )
+    }
+
+    fn render_breadcrumb(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut breadcrumb = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .flex_wrap()
+            .px_4()
+            .py_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(theme.border);
+
+        match &self.current {
+            Some(current) => {
+                for (index, segment) in current.segments().into_iter().enumerate() {
+                    if index > 0 {
+                        breadcrumb = breadcrumb.child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("/"),
+                        );
+                    }
+                    let label = if segment.is_root() {
+                        SharedString::from(segment.remote())
+                    } else {
+                        segment
+                            .relative_path()
+                            .rsplit('/')
+                            .next()
+                            .map(SharedString::from)
+                            .unwrap_or_else(|| SharedString::from(segment.relative_path()))
+                    };
+                    breadcrumb = breadcrumb.child(
+                        Button::new(segment.to_string())
+                            .ghost()
+                            .compact()
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(segment.clone(), cx);
+                            })),
+                    );
+                }
+            }
+            None => {
+                breadcrumb = breadcrumb.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("请选择左侧云盘"),
+                );
+            }
+        }
+
+        breadcrumb
+    }
+
+    fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        match self.connect_state.clone() {
+            ConnectState::Ready if self.current.is_none() => centered_panel(
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Cloud)
+                            .large()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().foreground)
+                            .child("请选择左侧云盘"),
+                    ),
+            )
+            .into_any_element(),
             ConnectState::Ready => self.render_files(cx),
-            ConnectState::Probing => self.render_probing(),
+            ConnectState::Probing => self.render_probing(cx),
             ConnectState::MissingRclone => Self::render_missing_rclone(cx),
             ConnectState::RcloneBroken(code) => Self::render_rclone_broken(code, cx),
             ConnectState::NoRemotes => Self::render_no_remotes(cx),
-        };
+        }
+    }
 
-        div()
-            .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(FG))
-            .flex()
-            .child(sidebar)
-            .child(content)
+    fn render_files(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut content = v_flex().flex_1().min_h_0().min_w_0().w_full().gap_3().p_4();
+
+        if let Some(failed) = self.listing_failed.clone() {
+            content = content.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Alert::error(
+                                "listing-error",
+                                "无法读取当前文件夹。请检查网络连接或目录是否存在，然后重试，或返回上一级。",
+                            )
+                            .title("读取失败"),
+                        ),
+                    )
+                    .child(
+                        Button::new("retry-listing")
+                            .primary()
+                            .label("重试")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(failed.clone(), cx);
+                            })),
+                    ),
+            );
+        } else {
+            let accessible_label = match &self.selected {
+                Some(name) => SharedString::from(format!("文件列表，已选中 {name}")),
+                None => SharedString::from("文件列表"),
+            };
+            content = content.child(
+                div().flex_1().min_h_0().w_full().child(
+                    DataTable::new(&self.table)
+                        .accessibility_label(accessible_label)
+                        .stripe(false)
+                        .bordered(true)
+                        .scroll_bounce(true)
+                        .small(),
+                ),
+            );
+        }
+
+        content.into_any_element()
+    }
+
+    fn render_probing(&self, cx: &mut Context<Self>) -> AnyElement {
+        centered_panel(
+            v_flex()
+                .items_center()
+                .gap_3()
+                .child(Spinner::new().large())
+                .child(
+                    div()
+                        .text_color(cx.theme().foreground)
+                        .child(self.status.clone()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("正在加载，请稍候..."),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_missing_rclone(cx: &mut Context<Self>) -> AnyElement {
+        let panel = guide_panel()
+            .child(
+                Alert::warning(
+                    "missing-rclone",
+                    "Olyvo 通过本机安装的 rclone 访问云盘，但当前系统找不到 rclone 命令。",
+                )
+                .title("未检测到 rclone"),
+            )
+            .child(guide_step(1, "安装 rclone（macOS 使用 Homebrew）：", cx))
+            .child(command_chip("brew install rclone", cx))
+            .child(guide_step(
+                2,
+                "其他系统请参考 https://rclone.org/install/ 选择安装方式。",
+                cx,
+            ))
+            .child(command_chip("rclone version", cx))
+            .child(guide_step(3, "确认安装成功后，点击下方按钮重新检测。", cx))
+            .child(readonly_note(cx))
+            .child(
+                Button::new("retry-missing-rclone")
+                    .primary()
+                    .label("刷新重试")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
+            );
+        centered_panel(panel).into_any_element()
+    }
+
+    fn render_rclone_broken(code: Option<i32>, cx: &mut Context<Self>) -> AnyElement {
+        let code_text = code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "未知".to_owned());
+        let panel = guide_panel()
+            .child(
+                Alert::error(
+                    "broken-rclone",
+                    format!("rclone 返回了非零退出状态（退出码：{code_text}）。"),
+                )
+                .title("rclone 命令执行失败"),
+            )
+            .child(guide_step(
+                1,
+                "可能原因：账号凭据已失效，或 rclone 配置已损坏。",
+                cx,
+            ))
+            .child(guide_step(
+                2,
+                "请在终端运行以下命令，按提示重新授权或检查安装：",
+                cx,
+            ))
+            .child(command_chip("rclone config", cx))
+            .child(guide_step(3, "处理完成后，点击下方按钮重新检测。", cx))
+            .child(readonly_note(cx))
+            .child(
+                Button::new("retry-broken-rclone")
+                    .primary()
+                    .label("刷新重试")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
+            );
+        centered_panel(panel).into_any_element()
+    }
+
+    fn render_no_remotes(cx: &mut Context<Self>) -> AnyElement {
+        let panel = guide_panel()
+            .child(
+                Alert::info(
+                    "no-remotes",
+                    "Olyvo 已检测到 rclone，但还没有可用的存储账号。",
+                )
+                .title("尚未配置云盘"),
+            )
+            .child(guide_step(
+                1,
+                "在终端运行 rclone config，按提示添加你的存储账号：",
+                cx,
+            ))
+            .child(command_chip("rclone config", cx))
+            .child(guide_step(
+                2,
+                "支持 Google Drive、OneDrive、S3、WebDAV 等 rclone 后端。",
+                cx,
+            ))
+            .child(guide_step(
+                3,
+                "完成后回到 Olyvo，点击下方按钮刷新账号列表。",
+                cx,
+            ))
+            .child(readonly_note(cx))
+            .child(
+                Button::new("refresh-no-remotes")
+                    .primary()
+                    .label("刷新云盘")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
+            );
+        centered_panel(panel).into_any_element()
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        StatusBar::new()
+            .left(div().min_w_0().truncate().child(self.status.clone()))
+            .right(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::Eye)
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child("只读访问"),
+            )
     }
 }
 
-fn centered_panel(panel: Div) -> Stateful<Div> {
+impl Render for Explorer {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.render_sidebar(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .key_context(EXPLORER_CONTEXT)
+                    .on_action(cx.listener(Self::on_action_open_selected))
+                    .on_action(cx.listener(Self::on_action_navigate_up))
+                    .on_action(cx.listener(Self::on_action_refresh))
+                    .child(self.render_toolbar(cx))
+                    .child(self.render_breadcrumb(cx))
+                    .child(self.render_content(cx))
+                    .child(self.render_status(cx)),
+            )
+    }
+}
+
+fn centered_panel(panel: impl IntoElement) -> Stateful<Div> {
     div()
-        .id("guide-panel")
+        .id("centered-panel")
         .flex_1()
         .h_full()
         .min_w_0()
@@ -647,66 +889,125 @@ fn centered_panel(panel: Div) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
-        .p_5()
+        .p_6()
         .child(panel)
 }
 
 fn guide_panel() -> Div {
-    div()
-        .w(px(560.))
-        .bg(rgb(PANEL))
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded_md()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_3()
+    v_flex().w(px(560.)).gap_4()
 }
 
-fn guide_step(index: u8, text: &str) -> Div {
-    div()
-        .flex()
+fn guide_step(index: u8, text: impl Into<SharedString>, cx: &App) -> Div {
+    let text: SharedString = text.into();
+    h_flex()
+        .w_full()
         .items_start()
         .gap_2()
         .child(
             div()
                 .flex_shrink_0()
                 .text_sm()
-                .text_color(rgb(ACCENT))
+                .text_color(cx.theme().primary)
                 .child(format!("{index}.")),
         )
-        .child(div().text_sm().text_color(rgb(FG)).child(text.to_owned()))
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(text),
+        )
 }
 
-fn command_chip(command: &str) -> Div {
+fn command_chip(command: &'static str, cx: &App) -> Div {
     div()
-        .bg(rgb(BG))
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded_md()
+        .w_full()
         .px_3()
         .py_2()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .font_family(cx.theme().mono_font_family.clone())
         .text_sm()
-        .text_color(rgb(FG))
-        .child(command.to_owned())
+        .child(command)
 }
 
-fn readonly_note() -> Div {
+fn readonly_note(cx: &App) -> Div {
     div()
         .text_xs()
-        .text_color(rgb(MUTED))
+        .text_color(cx.theme().muted_foreground)
         .child("Olyvo 只调用 rclone 的只读命令，不会读取或显示 rclone 配置内容。")
 }
 
+fn entry_size(entry: &CloudEntry) -> u64 {
+    entry.bytes.unwrap_or(0)
+}
+
+fn sort_entries(entries: &mut [CloudEntry], col_ix: usize, sort: ColumnSort) {
+    match (col_ix, sort) {
+        (1, ColumnSort::Ascending) => entries.sort_by(|a, b| {
+            entry_size(a)
+                .cmp(&entry_size(b))
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+        (1, ColumnSort::Descending) => entries.sort_by(|a, b| {
+            entry_size(b)
+                .cmp(&entry_size(a))
+                .then_with(|| a.name.cmp(&b.name))
+        }),
+        (0, ColumnSort::Descending) => {
+            entries.sort_by_cached_key(|entry| std::cmp::Reverse(entry.name.to_lowercase()));
+        }
+        _ => entries.sort_by_cached_key(|entry| entry.name.to_lowercase()),
+    }
+}
+
+fn human_bytes(bytes: u64) -> SharedString {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return SharedString::from(format!("{bytes} B"));
+    }
+    let mut value = bytes as f64 / 1024.;
+    let mut unit = 0;
+    while value >= 1024. && unit + 1 < UNITS.len() {
+        value /= 1024.;
+        unit += 1;
+    }
+    SharedString::from(format!("{value:.1} {}", UNITS[unit]))
+}
+
+/// `2026-11-09T15:52:48.388554290+08:00` -> `2026-11-09 15:52`
+fn format_modified(raw: &str) -> SharedString {
+    match raw.split_once('T') {
+        Some((date, rest)) => {
+            let time = rest.get(..5).unwrap_or(rest);
+            SharedString::from(format!("{date} {time}"))
+        }
+        None => SharedString::from(raw),
+    }
+}
+
 fn main() {
-    application().with_assets(assets::Assets).run(|cx| {
+    application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
+        let refresh_keystroke = if cx.platform_info().is_mac() {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        };
+        cx.bind_keys([
+            KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("backspace", NavigateUp, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(refresh_keystroke, RefreshRemotes, Some(EXPLORER_CONTEXT)),
+        ]);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1100.), px(740.)), cx)),
             ..Default::default()
         };
-        open_window(options, cx, |_, cx| cx.new(Explorer::new))
-            .expect("Failed to create Olyvo window");
+        open_window(options, cx, |window, cx| {
+            cx.new(|cx| Explorer::new(window, cx))
+        })
+        .expect("Failed to create Olyvo window");
+        cx.activate(true);
     });
 }
