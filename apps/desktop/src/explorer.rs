@@ -1,7 +1,7 @@
 //! Browsing pane: header with breadcrumb and filter, file table, listing state
 //! and status line. One window hosts two independent panes.
 
-use crate::ui::{centered_panel, format_modified, human_bytes, sort_entries};
+use crate::ui::{centered_panel, format_modified_short, human_bytes, sort_entries};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
@@ -10,7 +10,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     status_bar::StatusBar,
-    table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
+    table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState},
     v_flex,
 };
 use gpui_kit::*;
@@ -61,12 +61,12 @@ impl FileTableDelegate {
             entries: Vec::new(),
             filter: String::new(),
             columns: vec![
-                Column::new("name", "名称").width(px(320.)).sortable(),
+                Column::new("name", "名称").width(px(200.)).sortable(),
                 Column::new("size", "大小")
-                    .width(px(120.))
+                    .width(px(70.))
                     .text_right()
                     .sortable(),
-                Column::new("modified", "修改时间").width(px(200.)),
+                Column::new("modified", "修改时间").width(px(120.)),
             ],
             sort: None,
             busy: false,
@@ -75,6 +75,11 @@ impl FileTableDelegate {
 
     fn entry(&self, row_ix: usize) -> Option<&CloudEntry> {
         self.entries.get(row_ix)
+    }
+
+    /// Row index of `name` in the currently visible rows, if present.
+    pub fn visible_position_of(&self, name: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.name == name)
     }
 
     fn visible_count(&self) -> usize {
@@ -193,12 +198,14 @@ impl TableDelegate for FileTableDelegate {
             1 => div()
                 .w_full()
                 .text_right()
-                .child(
+                .child(if entry.is_dir {
+                    SharedString::from("—")
+                } else {
                     entry
                         .bytes
                         .map(human_bytes)
-                        .unwrap_or_else(|| SharedString::from("—")),
-                )
+                        .unwrap_or_else(|| SharedString::from("—"))
+                })
                 .into_any_element(),
             2 => div()
                 .w_full()
@@ -207,7 +214,7 @@ impl TableDelegate for FileTableDelegate {
                     entry
                         .modified_at
                         .as_deref()
-                        .map(format_modified)
+                        .map(format_modified_short)
                         .unwrap_or_else(|| SharedString::from("—")),
                 )
                 .into_any_element(),
@@ -219,14 +226,20 @@ impl TableDelegate for FileTableDelegate {
         let entry = self.entry(row_ix)?;
         Some(match col_ix {
             0 => SharedString::from(entry.name.as_str()),
-            1 => entry
-                .bytes
-                .map(human_bytes)
-                .unwrap_or_else(|| SharedString::from("—")),
+            1 => {
+                if entry.is_dir {
+                    SharedString::from("—")
+                } else {
+                    entry
+                        .bytes
+                        .map(human_bytes)
+                        .unwrap_or_else(|| SharedString::from("—"))
+                }
+            }
             2 => entry
                 .modified_at
                 .as_deref()
-                .map(format_modified)
+                .map(format_modified_short)
                 .unwrap_or_else(|| SharedString::from("—")),
             _ => return None,
         })
@@ -267,6 +280,8 @@ pub(crate) enum ExplorerEvent {
     RcloneMissing,
     /// The table selection changed.
     SelectionChanged,
+    /// The table selection was cleared without a new selection.
+    SelectionCleared,
     /// A navigation finished and the pane shows the requested directory.
     PathChanged,
 }
@@ -300,6 +315,9 @@ impl ExplorerPane {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤当前文件夹"));
         let focus_handle = table.read(cx).focus_handle(cx);
         let subscriptions = vec![
+            cx.observe(&table, |this, table, cx| {
+                this.reconcile_selection(&table, cx);
+            }),
             cx.subscribe_in(
                 &table,
                 window,
@@ -308,6 +326,7 @@ impl ExplorerPane {
                     TableEvent::DoubleClickedRow(row_ix) => {
                         this.activate_row(*row_ix, window, cx);
                     }
+                    TableEvent::ClearSelection => this.handle_clear_selection(cx),
                     _ => {}
                 },
             ),
@@ -397,9 +416,19 @@ impl ExplorerPane {
     }
 
     pub fn selected_entry(&self, cx: &App) -> Option<CloudEntry> {
-        let table = self.table.read(cx);
-        let row_ix = table.selected_row()?;
-        table.delegate().entry(row_ix).cloned()
+        let name = self.selected.as_ref()?;
+        let delegate = self.table.read(cx).delegate();
+        delegate
+            .all_entries
+            .iter()
+            .find(|entry| entry.name == name.as_str())
+            .or_else(|| {
+                delegate
+                    .entries
+                    .iter()
+                    .find(|entry| entry.name == name.as_str())
+            })
+            .cloned()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -565,6 +594,46 @@ impl ExplorerPane {
         self.selected = Some(name.clone());
         self.status = format!("已选中：{name}").into();
         cx.emit(ExplorerEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    /// The selected name is the source of truth, so the highlighted row must
+    /// follow it when sorting or filtering reorders the table. Runs from the
+    /// observed table notification, outside the table's own update.
+    fn reconcile_selection(
+        &mut self,
+        table: &Entity<TableState<FileTableDelegate>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self.selected.clone() else {
+            return;
+        };
+        let is_selected_row = {
+            let table = table.read(cx);
+            table
+                .selected_row()
+                .and_then(|row_ix| table.delegate().entry(row_ix))
+                .is_some_and(|entry| entry.name == name.as_str())
+        };
+        if is_selected_row {
+            return;
+        }
+        let target = table.read(cx).delegate().visible_position_of(name.as_str());
+        match target {
+            Some(row_ix) => table.update(cx, |table, cx| {
+                table.set_selection(TableSelection::Row(row_ix), cx);
+            }),
+            None => {
+                // The selected entry is filtered out: no row may stay selected.
+                self.selected = None;
+                table.update(cx, |table, cx| table.clear_selection(cx));
+            }
+        }
+    }
+
+    fn handle_clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        cx.emit(ExplorerEvent::SelectionCleared);
         cx.notify();
     }
 

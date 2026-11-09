@@ -155,6 +155,7 @@ impl Render for CopyPlanState {
             PlanState::Ready(preview) => {
                 body = body
                     .child(plan_stats(preview, cx))
+                    .child(items_section(preview, cx))
                     .when(preview.has_conflicts(), |this| {
                         this.child(
                             Alert::warning(
@@ -255,7 +256,71 @@ fn plan_stats(preview: &CopyPreview, cx: &App) -> Div {
             cx,
         ))
         .child(div().flex_1())
-        .child(stat("总大小", human_bytes(preview.total_bytes), cx))
+        .child(stat(
+            "总大小",
+            preview
+                .total_bytes
+                .map(human_bytes)
+                .unwrap_or_else(|| SharedString::from("大小未知")),
+            cx,
+        ))
+}
+
+/// Lists every selected item with its exact source path.
+fn items_section(preview: &CopyPreview, cx: &App) -> Div {
+    let mut list = v_flex().w_full().gap_1();
+    for item in &preview.items {
+        let (icon, color) = if item.is_dir {
+            (IconName::Folder, cx.theme().primary)
+        } else {
+            (IconName::File, cx.theme().muted_foreground)
+        };
+        let source_path = match preview.source.join(item.name.as_str()) {
+            Ok(path) => SharedString::from(path.to_string()),
+            Err(_) => SharedString::from(format!("{}/{}", preview.source, item.name)),
+        };
+        let mut row = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .child(Icon::new(icon).small().text_color(color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .child(source_path),
+            );
+        if !item.is_dir
+            && let Some(bytes) = item.bytes
+        {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(human_bytes(bytes)),
+            );
+        }
+        list = list.child(row);
+    }
+
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child("复制项目"),
+        )
+        .child(list)
 }
 
 fn stat(label: &'static str, value: SharedString, cx: &App) -> Div {

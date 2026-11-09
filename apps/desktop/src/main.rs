@@ -35,7 +35,7 @@ fn main() {
             KeyBinding::new(refresh_keystroke, RefreshRemotes, Some(EXPLORER_CONTEXT)),
         ]);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1100.), px(740.)), cx)),
+            window_bounds: Some(WindowBounds::centered(size(px(1440.), px(880.)), cx)),
             ..Default::default()
         };
         open_window(options, cx, |window, cx| {

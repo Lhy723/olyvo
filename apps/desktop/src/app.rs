@@ -127,6 +127,10 @@ impl OlyvoApp {
                 // Interacting with a pane's rows makes it the keyboard target.
                 self.active_pane = side;
             }
+            ExplorerEvent::SelectionCleared => {
+                // Clearing a selection must not change the active pane; the
+                // unconditional sync below refreshes the details panel.
+            }
             ExplorerEvent::PathChanged => {}
         }
         self.sync_details(cx);
@@ -173,7 +177,7 @@ impl OlyvoApp {
         let items = vec![olyvo_domain::CopyPreviewItem {
             name: entry.name.clone(),
             is_dir: entry.is_dir,
-            bytes: entry.bytes.unwrap_or(0),
+            bytes: entry.bytes,
         }];
         copy_plan::open_copy_plan(window, cx, source_path, destination, items);
     }

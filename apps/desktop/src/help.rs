@@ -7,7 +7,13 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 pub fn open_help(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _window, cx| {
+    let is_mac = cx.platform_info().is_mac();
+    let (refresh, focus_left, focus_right) = if is_mac {
+        ("Cmd-R", "Cmd-1", "Cmd-2")
+    } else {
+        ("Ctrl-R", "Ctrl-1", "Ctrl-2")
+    };
+    window.open_dialog(cx, move |dialog, _window, cx| {
         dialog
             .title("键盘快捷键")
             .w(px(440.))
@@ -18,10 +24,10 @@ pub fn open_help(window: &mut Window, cx: &mut App) {
                     .child(section_title("当前可用", cx))
                     .child(shortcut_row("打开/进入", "Enter", true, cx))
                     .child(shortcut_row("返回上一级", "Backspace", true, cx))
-                    .child(shortcut_row("刷新", "Cmd-R", true, cx))
-                    .child(shortcut_row("切换左侧窗格", "Cmd-1", true, cx))
-                    .child(shortcut_row("切换右侧窗格", "Cmd-2", true, cx))
-                    .child(shortcut_row("过滤当前文件夹", "直接输入", true, cx))
+                    .child(shortcut_row("刷新", refresh, true, cx))
+                    .child(shortcut_row("切换左侧窗格", focus_left, true, cx))
+                    .child(shortcut_row("切换右侧窗格", focus_right, true, cx))
+                    .child(shortcut_row("过滤当前文件夹", "点击过滤框输入", true, cx))
                     .child(section_title("即将支持", cx))
                     .child(shortcut_row("打开设置", "Cmd-,", false, cx)),
             )

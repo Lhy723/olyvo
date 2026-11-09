@@ -217,7 +217,8 @@ impl CopyPlan {
 pub struct CopyPreviewItem {
     pub name: String,
     pub is_dir: bool,
-    pub bytes: u64,
+    /// `None` when the size is unknown; never treated as zero bytes.
+    pub bytes: Option<u64>,
 }
 
 /// How a copy preview resolves entries that already exist at the destination.
@@ -233,7 +234,8 @@ pub struct CopyPreview {
     pub destination: CloudPath,
     pub items: Vec<CopyPreviewItem>,
     pub conflicts: Vec<String>,
-    pub total_bytes: u64,
+    /// `None` when any item is a directory or any file size is unknown.
+    pub total_bytes: Option<u64>,
     pub overwrite_policy: OverwritePolicy,
 }
 
@@ -248,6 +250,11 @@ impl CopyPreview {
         existing_destination_names: &[String],
     ) -> Result<Self, DomainError> {
         CopyPlan::new(source.clone(), destination.clone())?;
+        // A selected folder is itself a copy source: it must not contain the
+        // destination, even when the pane directory is a remote root.
+        for item in items.iter().filter(|item| item.is_dir) {
+            CopyPlan::new(source.join(item.name.as_str())?, destination.clone())?;
+        }
         let mut conflicts: Vec<String> = items
             .iter()
             .filter(|item| existing_destination_names.contains(&item.name))
@@ -255,11 +262,19 @@ impl CopyPreview {
             .collect();
         conflicts.sort_unstable();
         conflicts.dedup();
-        let total_bytes = items
-            .iter()
-            .filter(|item| !item.is_dir)
-            .map(|item| item.bytes)
-            .sum::<u64>();
+        let mut total_bytes = Some(0_u64);
+        for item in &items {
+            if item.is_dir {
+                // Recursive folder sizes are unknown until the copy actually runs.
+                total_bytes = None;
+                break;
+            }
+            let Some(bytes) = item.bytes else {
+                total_bytes = None;
+                break;
+            };
+            total_bytes = total_bytes.map(|sum| sum + bytes);
+        }
         Ok(Self {
             source,
             destination,
@@ -456,27 +471,27 @@ mod tests {
             CopyPreviewItem {
                 name: "zeta.bin".to_owned(),
                 is_dir: false,
-                bytes: 5,
+                bytes: Some(5),
             },
             CopyPreviewItem {
                 name: "notes.md".to_owned(),
                 is_dir: false,
-                bytes: 10,
+                bytes: Some(10),
             },
             CopyPreviewItem {
                 name: "App".to_owned(),
                 is_dir: true,
-                bytes: 0,
+                bytes: None,
             },
             CopyPreviewItem {
                 name: "fresh.txt".to_owned(),
                 is_dir: false,
-                bytes: 1,
+                bytes: Some(1),
             },
             CopyPreviewItem {
                 name: "notes.md".to_owned(),
                 is_dir: false,
-                bytes: 7,
+                bytes: Some(7),
             },
         ];
         let existing = vec![
@@ -510,12 +525,12 @@ mod tests {
                 CopyPreviewItem {
                     name: "Notes.md".to_owned(),
                     is_dir: false,
-                    bytes: 1,
+                    bytes: Some(1),
                 },
                 CopyPreviewItem {
                     name: "notes".to_owned(),
                     is_dir: false,
-                    bytes: 1,
+                    bytes: Some(1),
                 },
             ],
             &existing,
@@ -525,33 +540,71 @@ mod tests {
         assert!(!preview.has_conflicts());
     }
     #[test]
-    fn copy_preview_totals_only_file_bytes() {
+    fn copy_preview_total_sums_known_file_bytes() {
         let preview = build_preview(
             vec![
                 CopyPreviewItem {
                     name: "a.txt".to_owned(),
                     is_dir: false,
-                    bytes: 100,
-                },
-                CopyPreviewItem {
-                    name: "folder".to_owned(),
-                    is_dir: true,
-                    bytes: 999,
+                    bytes: Some(100),
                 },
                 CopyPreviewItem {
                     name: "b.txt".to_owned(),
                     is_dir: false,
-                    bytes: 24,
+                    bytes: Some(24),
                 },
             ],
             &[],
         )
         .unwrap();
-        assert_eq!(preview.total_bytes, 124);
+        assert_eq!(preview.total_bytes, Some(124));
         assert_eq!(preview.file_count(), 2);
-        assert_eq!(preview.folder_count(), 1);
+        assert_eq!(preview.folder_count(), 0);
         assert!(preview.conflicts.is_empty());
         assert_eq!(preview.overwrite_policy, OverwritePolicy::Skip);
+    }
+    #[test]
+    fn copy_preview_total_is_unknown_with_a_directory() {
+        let preview = build_preview(
+            vec![
+                CopyPreviewItem {
+                    name: "a.txt".to_owned(),
+                    is_dir: false,
+                    bytes: Some(100),
+                },
+                CopyPreviewItem {
+                    name: "folder".to_owned(),
+                    is_dir: true,
+                    bytes: None,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+        // A recursive folder size is unknown, never zero.
+        assert_eq!(preview.total_bytes, None);
+        assert_eq!(preview.file_count(), 1);
+        assert_eq!(preview.folder_count(), 1);
+    }
+    #[test]
+    fn copy_preview_total_is_unknown_with_a_missing_file_size() {
+        let preview = build_preview(
+            vec![
+                CopyPreviewItem {
+                    name: "a.txt".to_owned(),
+                    is_dir: false,
+                    bytes: Some(5),
+                },
+                CopyPreviewItem {
+                    name: "b.bin".to_owned(),
+                    is_dir: false,
+                    bytes: None,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(preview.total_bytes, None);
     }
     #[test]
     fn copy_preview_rejects_identical_and_recursive_destinations() {
@@ -572,12 +625,40 @@ mod tests {
         );
     }
     #[test]
+    fn copy_preview_rejects_root_folder_into_its_own_subfolder() {
+        let source = CloudPath::root("drive").unwrap();
+        let folder = CopyPreviewItem {
+            name: "docs".to_owned(),
+            is_dir: true,
+            bytes: None,
+        };
+        assert_eq!(
+            CopyPreview::new(
+                source.clone(),
+                CloudPath::parse("drive:docs/sub").unwrap(),
+                vec![folder.clone()],
+                &[],
+            )
+            .unwrap_err(),
+            DomainError::RecursiveCopy
+        );
+        assert!(
+            CopyPreview::new(
+                source,
+                CloudPath::parse("drive:other").unwrap(),
+                vec![folder],
+                &[],
+            )
+            .is_ok()
+        );
+    }
+    #[test]
     fn copy_preview_accepts_empty_item_list() {
         let preview = build_preview(Vec::new(), &[]).unwrap();
         assert!(preview.items.is_empty());
         assert!(preview.conflicts.is_empty());
         assert!(!preview.has_conflicts());
-        assert_eq!(preview.total_bytes, 0);
+        assert_eq!(preview.total_bytes, Some(0));
         assert_eq!(preview.file_count(), 0);
         assert_eq!(preview.folder_count(), 0);
         assert_eq!(preview.overwrite_policy, OverwritePolicy::Skip);

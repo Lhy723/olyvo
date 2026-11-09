@@ -111,3 +111,15 @@ pub(crate) fn format_modified(raw: &str) -> SharedString {
         None => SharedString::from(raw),
     }
 }
+
+/// `2026-11-09T15:52:48.388554290+08:00` -> `11-09 15:52` for narrow table cells.
+pub(crate) fn format_modified_short(raw: &str) -> SharedString {
+    match raw.split_once('T') {
+        Some((date, rest)) => {
+            let day = date.get(5..).unwrap_or(date);
+            let time = rest.get(..5).unwrap_or(rest);
+            SharedString::from(format!("{day} {time}"))
+        }
+        None => SharedString::from(raw),
+    }
+}

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0 — 2026-11-09 (two-pane explorer + copy plan preview, T03/T04)
+
+- Two-pane explorer: independent left/right panes with their own path, table, filter and selection; resizable split; active-pane border and click activation; sidebar opens remotes in the active pane; Enter/Backspace/Cmd-R act on the active pane; Cmd-1/Cmd-2 switch panes.
+- Per-pane live filter (case-insensitive, keeps sort order) and 10,000-entry delegate tests; details panel shows the selected entry's metadata and a 复制到另一栏 action; help dialog lists shortcuts.
+- T04 copy plan preview: domain `CopyPreview` (exact-name conflicts, counts, totals, Skip policy, same/recursive rejection, 5 tests) and a 复制计划（预览） dialog that inspects the destination via `list_directory` and shows conflicts + explicit read-only notice. No write path exists.
+- Fixed during on-screen verification: pane activation stealing focus from the filter input, details panel overflow, gpui `test` macro shadowing in unit tests.
+- Verified: fmt/clippy `-D warnings`/28 tests/scaffold green; GUI: two panes, filtering, details, copy-plan conflict warning, help, keyboard navigation, empty states.
+
 ## 0.1.0 — 2026-11-09 (settings dialog)
 
 - Added a 设置 dialog (GPUI Kit Dialog, opened from the toolbar gear): light/dark theme switching applied instantly and persisted to `~/Library/Application Support/Olyvo/settings.txt`, rclone environment summary (version, configured remote count) with a 重新检测 action, and an about/read-only policy note.

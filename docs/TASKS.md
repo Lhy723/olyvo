@@ -24,9 +24,13 @@
 
 **Acceptance:** independent pane histories, keyboard focus, list virtualization for 10k synthetic entries, sorting, item selection; no data mutations; screenshot QA.
 
+**Verification (2026-11-09, macOS 27.2.0 arm64):** implemented as `OlyvoApp` (app.rs) hosting two `ExplorerPane` entities (explorer.rs) inside a resizable split, plus a fixed details column. Each pane keeps its own path, table, filter text, selection and listing generation; the active pane is marked with a primary border and receives Enter/Backspace/Cmd-R; Cmd-1/Cmd-2 switch panes; the sidebar opens remotes in the active pane; each pane has a live case-insensitive filter that preserves the applied sort. `FileTableDelegate` tests cover filtering and name/size sorting over 10,000 synthetic entries; DataTable provides virtualized rendering. Observed on screen: independent histories (source `olyvotest:`, destination `olyvodest:`), filter typing narrowing to 1/3 items, selection driving the details panel, keyboard Enter/Backspace navigation, empty-destination placeholder. No mutations.
+
 ## T04 — Copy plan preview & risk engine (blocked by T03)
 
 **Acceptance:** preview from 2 remotes, exact source/target, conflict/no-overwrite default, estimated cost and capabilities; no writing. Unit and property tests for safe path/recursive transfer.
+
+**Verification (2026-11-09, macOS 27.2.0 arm64):** domain gained `CopyPreview`/`CopyPreviewItem`/`OverwritePolicy::Skip` with validation through `CopyPlan::new` (same source/destination and recursive destinations rejected), exact-name conflict detection, file/folder counts and byte totals; 5 deterministic tests. The desktop 复制到另一栏 action opens a 复制计划（预览） dialog that lists the destination through `list_directory`, shows 源/目标, counts, total size, a warning listing conflicting names with 默认跳过同名文件（不会覆盖）, and an explicit 仅预览：不会写入、覆盖或删除任何云端数据 note. Observed on screen with two disposable `alias` remotes: preview of `olyvotest:readme.txt → olyvodest:` reported the existing `readme.txt` conflict and the Skip policy. Capability flags remain a future model (ProviderCapabilities). No write command exists in the adapter or UI.
 
 ## T05 — Safe copy worker MVP (blocked by T04; human security approval REQUIRED)
 
