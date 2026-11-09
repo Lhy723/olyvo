@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0 — 2026-11-09 (GPUI Kit 0.9.0)
+
+- Upgraded the pinned GPUI Kit from `=0.8.1` to `=0.9.0` (GPUI snapshot 0.3.10 → 0.3.11, gpui-component/base 0.9.0). Release notes list one breaking change — public theme structs are now `#[non_exhaustive]` — which this codebase does not use; the upgrade required zero source changes.
+- Verified: workspace compiles, 20 tests pass, clippy `-D warnings` and rustfmt clean, and the 0.9.0 build boots a native window. On-screen re-observation of the browse/onboarding flows on 0.9.0 is still pending.
+- Docs updated to the new pin: AGENTS.md, README, ARCHITECTURE, DEVELOPMENT, SECURITY, SOURCES, DECISIONS (ADR-0001 update note).
+
 ## 0.1.0 — 2026-11-08 (T01 + T02: navigation and onboarding)
 
 - T01: double-click navigation, clickable breadcrumb from new `CloudPath::segments()`, keyboard navigation (↑/↓/Enter/Escape/Backspace) with a tab-stop file list, row selection highlight; 6 new domain tests (4 initial + 2 from review).

@@ -14,7 +14,7 @@ Build the best local-first desktop client for multiple cloud storage providers: 
 4. **Small changes.** One Task ID per branch/PR. Prefer a minimal, complete vertical slice over new broad abstractions.
 5. **Respect boundaries.** `domain` cannot depend on gpui/rclone; `rclone-adapter` cannot import gpui; `desktop` orchestrates view state.
 6. **UX consistency.** Any user-visible error explains what happened and what to try. Do not bury errors in logs only.
-7. **Avoid ungrounded version upgrades.** GPUI Kit is pinned to `=0.8.1` for reproducibility. Verify docs/releases before changing versions. Commit a Cargo.lock after the first successful dependency resolution.
+7. **Avoid ungrounded version upgrades.** GPUI Kit is pinned to `=0.9.0` for reproducibility. Verify docs/releases before changing versions. Commit a Cargo.lock after the first successful dependency resolution.
 8. **Environment honesty.** If tests cannot run, explicitly report why, which checks ran, and which remain unverified.
 
 ## Agent workflow
@@ -29,7 +29,7 @@ Build the best local-first desktop client for multiple cloud storage providers: 
 
 ## Implementation notes
 
-- Use `gpui_kit::application().with_assets(...)`, `gpui_kit::init(cx)`, and `gpui_kit::open_window(...)` as documented by GPUI Kit 0.8.1.
+- Use `gpui_kit::application().with_assets(...)`, `gpui_kit::init(cx)`, and `gpui_kit::open_window(...)` as documented by GPUI Kit 0.9.0.
 - Never block the GPUI UI thread on subprocess IO. Use background tasks and generation guards.
 - `CloudPath` is a remote-relative path, not a local filesystem path.
 - Implement **copy then verify then optionally delete** for future moves, never direct remote-to-remote destructive rename by default.

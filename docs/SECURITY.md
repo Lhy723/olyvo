@@ -33,4 +33,4 @@ Keep cloud OAuth scopes minimal and provider-specific. Google Drive verification
 
 ## Dependency and reporting
 
-Pin GPUI Kit to `=0.8.1` initially and audit native dependencies. Do not send remote names, paths, auth tokens or telemetry to any service without opt-in. Provide a responsible vulnerability reporting route before public launch.
+Pin GPUI Kit to `=0.9.0` initially and audit native dependencies. Do not send remote names, paths, auth tokens or telemetry to any service without opt-in. Provide a responsible vulnerability reporting route before public launch.

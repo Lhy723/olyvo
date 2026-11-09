@@ -6,6 +6,8 @@ Date: 2026-11-08. Status: accepted for bootstrap.
 
 Why: Desktop UX needs dense lists, split panes, keyboard navigation and native background operations; GPUI Kit is a packaged and version-aligned component layer. Cost: unstable pre-1.0 APIs and OS build requirements. Keep domain crate UI-agnostic.
 
+Update 2026-11-09: pin moved to `=0.9.0` (GPUI snapshot 0.3.10 → 0.3.11) after verifying release notes — the only breaking change is public theme structs becoming `#[non_exhaustive]`, unused here — with zero source changes, green fmt/clippy/tests, and a successful window boot on the upgraded build.
+
 ## ADR-0002: Read-only rclone subprocess for bootstrap
 
 Date: 2026-11-08. Status: accepted for bootstrap.

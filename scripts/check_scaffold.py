@@ -28,7 +28,7 @@ for unsafe_cmd in ('["sync"', '["delete"', '["purge"', 'sh -c', 'cmd /c'):
     if unsafe_cmd in adapter: errors.append('unsafe command in adapter: '+unsafe_cmd)
 json.loads((ROOT/'fixtures/rclone-lsjson.sample.json').read_text())
 version=tomllib.loads((ROOT/'apps/desktop/Cargo.toml').read_text())['dependencies']['gpui-kit']
-if version != '=0.8.1': errors.append('GPUI Kit expected =0.8.1')
+if version != '=0.9.0': errors.append('GPUI Kit expected =0.9.0')
 print('Scaffold checks:', 'FAILED' if errors else 'PASS')
 for err in errors: print(' -',err)
 print('Note: no rustc/cargo compilation performed by this script.')

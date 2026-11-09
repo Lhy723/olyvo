@@ -2,7 +2,7 @@
 
 **One space for every cloud.** | 让所有云盘像一个文件空间一样好用。
 
-> Project bootstrap · 2026-11-08 · Rust 1.99.1 / GPUI Kit 0.8.1 / rclone 1.76.0
+> Project bootstrap · 2026-11-08 · Rust 1.99.1 / GPUI Kit 0.9.0 / rclone 1.76.0
 >
 > **当前状态：可供 Agent 继续开发的工程骨架**。已编写原生 GPUI 桌面窗口、异步只读 rclone 列表与目录浏览、只读 CLI、领域模型及测试、文档和 CI 配置。**尚未实现**账号 OAuth 引导、真正的文件传输、跨云搜索、SQLite 索引和生产安装包。
 
@@ -81,7 +81,7 @@ python3 scripts/check_scaffold.py
 ## 版本来源
 
 - Rust https://blog.rust-lang.org/releases/ （1.99.1，2026-10-15）
-- GPUI Kit https://github.com/longbridge/gpui-kit/releases （v0.8.1，2026-10-26）
+- GPUI Kit https://github.com/longbridge/gpui-kit/releases （v0.9.0，2026-11-02）
 - rclone https://rclone.org/changelog/ （v1.76.0，2026-11-06）
 - rclone RC security https://rclone.org/rc/ （RC 权限与运行用户相当；v0.1 不启用 RC server）
 

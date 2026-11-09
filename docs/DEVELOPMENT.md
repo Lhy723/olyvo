@@ -5,7 +5,7 @@
 | Component | Choice | Why |
 | --- | --- | --- |
 | Rust | `1.99.1` / 2024 edition | latest stable patch (2026-10-15) |
-| GPUI Kit | `=0.8.1` | latest released version (2026-10-26); it supplies pinned GPUI snapshot |
+| GPUI Kit | `=0.9.0` | released 2026-11-02; supplies pinned GPUI 0.3.11 snapshot. 0.9.0 breaking change is limited to `#[non_exhaustive]` theme structs (unused here); upgrade verified 2026-11-09 |
 | rclone | `>=1.76.0` tested target | current upstream release (2026-11-06), with security fixes |
 | async UI | GPUI background executor | no extra Tokio runtime needed for startup explorer |
 | transport | `std::process::Command` read-only | avoids exposing privileged RC server |
