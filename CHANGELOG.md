@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0 — 2026-11-09 (settings dialog)
+
+- Added a 设置 dialog (GPUI Kit Dialog, opened from the toolbar gear): light/dark theme switching applied instantly and persisted to `~/Library/Application Support/Olyvo/settings.txt`, rclone environment summary (version, configured remote count) with a 重新检测 action, and an about/read-only policy note.
+- Verified on screen: dialog opens, dark mode repaints the whole window, and the choice survives an app restart; fmt/clippy `-D warnings`/20 tests green.
+
 ## 0.1.0 — 2026-11-09 (UI rebuilt on GPUI Kit components)
 
 - Rewrote `apps/desktop/src/main.rs` from hand-rolled divs/hex colors into GPUI Kit components: Sidebar for remotes, DataTable for the file list (virtual scrolling, sortable columns, row selection, double-click activation, keyboard navigation), Alert + Spinner for onboarding states, StatusBar footer, Icon/Button throughout.

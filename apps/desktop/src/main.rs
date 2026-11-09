@@ -3,7 +3,8 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, Theme, ThemeMode,
+    WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -17,6 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
+use std::{fs, path::PathBuf};
 
 const EXPLORER_CONTEXT: &str = "OlyvoExplorer";
 
@@ -209,6 +211,7 @@ struct Explorer {
     listing_failed: Option<CloudPath>,
     busy: bool,
     generation: u64,
+    rclone_version: Option<SharedString>,
     table: Entity<TableState<FileTableDelegate>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -239,6 +242,7 @@ impl Explorer {
             listing_failed: None,
             busy: false,
             generation: 0,
+            rclone_version: None,
             table,
             _subscriptions: subscriptions,
         };
@@ -277,8 +281,11 @@ impl Explorer {
 
     fn apply_probe(&mut self, probe: RcloneProbe, cx: &mut Context<Self>) {
         let RcloneProbe {
-            status, remotes, ..
+            status,
+            version,
+            remotes,
         } = probe;
+        self.rclone_version = version.map(SharedString::from);
         match status {
             RcloneStatus::Ready if !remotes.is_empty() => {
                 let previous_remote = self
@@ -589,6 +596,99 @@ impl Explorer {
                     .label("刷新")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
             )
+            .child(
+                Button::new("open-settings")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings)
+                    .label("设置")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            )
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let version = self
+            .rclone_version
+            .clone()
+            .unwrap_or_else(|| SharedString::from("未检测到"));
+        let remote_count = self.remotes.len();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let is_dark = Theme::global(cx).mode.is_dark();
+            let this = this.clone();
+            let version = version.clone();
+            dialog
+                .title("设置")
+                .w(px(480.))
+                .child(
+                    v_flex()
+                        .gap_4()
+                        .p_1()
+                        .child(settings_section_title("外观", cx))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(theme_mode_button(
+                                    "theme-light",
+                                    "浅色",
+                                    !is_dark,
+                                    ThemeMode::Light,
+                                ))
+                                .child(theme_mode_button(
+                                    "theme-dark",
+                                    "深色",
+                                    is_dark,
+                                    ThemeMode::Dark,
+                                )),
+                        )
+                        .child(settings_section_title("rclone 环境", cx))
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .child("版本")
+                                        .child(version),
+                                )
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .child("已配置云盘")
+                                        .child(remote_count.to_string()),
+                                ),
+                        )
+                        .child(
+                            Button::new("settings-recheck")
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("重新检测")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(explorer) = this.upgrade() {
+                                        explorer.update(cx, |explorer, cx| {
+                                            explorer.refresh_remotes(cx);
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(settings_section_title("关于", cx))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "Olyvo 0.1.0 · 只读模式：只调用 rclone 的只读命令，不会修改云端数据，也不会读取或显示 rclone 配置内容。",
+                                ),
+                        ),
+                )
+                .footer(
+                    h_flex().justify_end().child(
+                        Button::new("settings-close")
+                            .label("关闭")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
     }
 
     fn render_breadcrumb(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -987,9 +1087,61 @@ fn format_modified(raw: &str) -> SharedString {
     }
 }
 
+fn settings_section_title(label: &'static str, cx: &App) -> Div {
+    div()
+        .text_sm()
+        .font_semibold()
+        .text_color(cx.theme().foreground)
+        .child(label)
+}
+
+fn theme_mode_button(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    mode: ThemeMode,
+) -> Button {
+    Button::new(id)
+        .small()
+        .label(label)
+        .selected(selected)
+        .on_click(move |_, window, cx| {
+            Theme::change(mode, Some(window), cx);
+            save_theme_mode(mode);
+        })
+}
+
+fn settings_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support/Olyvo/settings.txt"))
+}
+
+fn load_theme_mode() -> ThemeMode {
+    settings_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|raw| {
+            if raw.trim() == "dark" {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        })
+        .unwrap_or(ThemeMode::Light)
+}
+
+fn save_theme_mode(mode: ThemeMode) {
+    if let Some(path) = settings_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, mode.name());
+    }
+}
+
 fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
+        Theme::change(load_theme_mode(), None, cx);
         let refresh_keystroke = if cx.platform_info().is_mac() {
             "cmd-r"
         } else {
