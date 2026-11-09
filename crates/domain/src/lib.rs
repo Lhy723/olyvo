@@ -668,4 +668,125 @@ mod tests {
             CloudPath::parse("backup:Projects").unwrap()
         );
     }
+
+    /// Deterministic property-style sweep over enumerated path/name
+    /// combinations. No proptest dependency: every case is explicit and the
+    /// assertions are invariants that must hold for all of them.
+    fn is_within(candidate: &CloudPath, parent: &CloudPath) -> bool {
+        candidate.remote() == parent.remote()
+            && !parent.relative_path().is_empty()
+            && candidate
+                .relative_path()
+                .starts_with(&format!("{}/", parent.relative_path()))
+    }
+
+    #[test]
+    fn copy_preview_property_sweep_invariants() {
+        let sources = ["drive:", "drive:Projects", "drive:Projects/2026", "s3:照片"];
+        let item_sets: [&[(&str, bool, Option<u64>)]; 4] = [
+            &[("a.txt", false, Some(10))],
+            &[("a.txt", false, Some(10)), ("b.bin", false, None)],
+            &[("docs", true, None)],
+            &[("docs", true, None), ("a.txt", false, Some(7))],
+        ];
+        let destinations = [
+            "backup:",
+            "backup:Projects",
+            "backup:Projects/2026",
+            "drive:Projects/sub",
+            "drive:docs/sub",
+        ];
+
+        for source in sources {
+            for items in item_sets {
+                for destination in destinations {
+                    let source = CloudPath::parse(source).unwrap();
+                    let destination = CloudPath::parse(destination).unwrap();
+                    let items: Vec<CopyPreviewItem> = items
+                        .iter()
+                        .map(|(name, is_dir, bytes)| CopyPreviewItem {
+                            name: (*name).to_owned(),
+                            is_dir: *is_dir,
+                            bytes: *bytes,
+                        })
+                        .collect();
+
+                    // Every directory item must be validated against the
+                    // destination: a destination inside that item is recursive.
+                    // The pane directory itself is also guarded by CopyPlan.
+                    let pane_recursive = is_within(&destination, &source);
+                    let item_recursive = items.iter().filter(|item| item.is_dir).any(|item| {
+                        source
+                            .join(&item.name)
+                            .ok()
+                            .is_some_and(|item_source| is_within(&destination, &item_source))
+                    });
+                    let recursive = pane_recursive || item_recursive;
+
+                    let existing = ["a.txt".to_owned(), "docs".to_owned()];
+                    match CopyPreview::new(
+                        source.clone(),
+                        destination.clone(),
+                        items.clone(),
+                        &existing,
+                    ) {
+                        Err(err) => {
+                            assert_eq!(
+                                err,
+                                DomainError::RecursiveCopy,
+                                "only recursive destinations may fail: {source} -> {destination}"
+                            );
+                            assert!(
+                                recursive,
+                                "unexpected rejection for {source} -> {destination}"
+                            );
+                        }
+                        Ok(preview) => {
+                            assert!(
+                                !recursive,
+                                "recursive case accepted: {source} -> {destination}"
+                            );
+                            assert_eq!(preview.overwrite_policy, OverwritePolicy::Skip);
+                            // Conflicts are exactly the items present in the
+                            // destination listing (subset of items, no extras).
+                            for conflict in &preview.conflicts {
+                                assert!(
+                                    items.iter().any(|item| &item.name == conflict),
+                                    "conflict {conflict} not among items"
+                                );
+                                assert!(existing.contains(conflict));
+                            }
+                            for item in &items {
+                                if existing.contains(&item.name) {
+                                    assert!(
+                                        preview.conflicts.contains(&item.name),
+                                        "missing conflict for {}",
+                                        item.name
+                                    );
+                                }
+                            }
+                            // Totals are known iff no folder and every file
+                            // size is known.
+                            let unknown =
+                                items.iter().any(|item| item.is_dir || item.bytes.is_none());
+                            let expected_total = if unknown {
+                                None
+                            } else {
+                                Some(items.iter().map(|item| item.bytes.unwrap_or(0)).sum())
+                            };
+                            assert_eq!(preview.total_bytes, expected_total);
+                            assert_eq!(
+                                preview.file_count(),
+                                items.iter().filter(|item| !item.is_dir).count()
+                            );
+                            assert_eq!(
+                                preview.folder_count(),
+                                items.iter().filter(|item| item.is_dir).count()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
