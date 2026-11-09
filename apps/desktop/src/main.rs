@@ -18,7 +18,16 @@ use settings::load_theme_mode;
 
 pub(crate) const EXPLORER_CONTEXT: &str = "OlyvoExplorer";
 
-actions!(olyvo, [OpenSelected, NavigateUp, RefreshRemotes]);
+actions!(
+    olyvo,
+    [
+        OpenSelected,
+        NavigateUp,
+        NavigateBack,
+        NavigateForward,
+        RefreshRemotes
+    ]
+);
 
 fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
@@ -32,6 +41,8 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("backspace", NavigateUp, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("alt-left", NavigateBack, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("alt-right", NavigateForward, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(refresh_keystroke, RefreshRemotes, Some(EXPLORER_CONTEXT)),
         ]);
         let options = WindowOptions {

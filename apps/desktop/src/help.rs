@@ -24,6 +24,8 @@ pub fn open_help(window: &mut Window, cx: &mut App) {
                     .child(section_title("当前可用", cx))
                     .child(shortcut_row("打开/进入", "Enter", true, cx))
                     .child(shortcut_row("返回上一级", "Backspace", true, cx))
+                    .child(shortcut_row("后退", "Alt-Left", true, cx))
+                    .child(shortcut_row("前进", "Alt-Right", true, cx))
                     .child(shortcut_row("刷新", refresh, true, cx))
                     .child(shortcut_row("切换左侧窗格", focus_left, true, cx))
                     .child(shortcut_row("切换右侧窗格", focus_right, true, cx))

@@ -4,7 +4,7 @@
 use crate::ui::{centered_panel, format_modified_short, human_bytes, sort_entries};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -289,6 +289,9 @@ pub(crate) enum ExplorerEvent {
 pub struct ExplorerPane {
     side: PaneSide,
     current: Option<CloudPath>,
+    /// Visited paths behind/ahead of `current` for 后退/前进.
+    back: Vec<CloudPath>,
+    forward: Vec<CloudPath>,
     selected: Option<SharedString>,
     /// Path whose listing failed; the content area shows a retry panel.
     listing_failed: Option<CloudPath>,
@@ -343,6 +346,8 @@ impl ExplorerPane {
         Self {
             side,
             current: None,
+            back: Vec::new(),
+            forward: Vec::new(),
             selected: None,
             listing_failed: None,
             busy: false,
@@ -357,6 +362,46 @@ impl ExplorerPane {
     }
 
     pub fn navigate(&mut self, path: CloudPath, window: &mut Window, cx: &mut Context<Self>) {
+        // Re-opening the current folder (refresh, breadcrumb re-click) is not a
+        // history step.
+        if self.current.as_ref() != Some(&path) {
+            if let Some(current) = self.current.clone() {
+                self.back.push(current);
+            }
+            self.forward.clear();
+        }
+        self.load(path, window, cx);
+    }
+
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(previous) = self.back.pop() else {
+            return;
+        };
+        if let Some(current) = self.current.clone() {
+            self.forward.push(current);
+        }
+        self.load(previous, window, cx);
+    }
+
+    pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.forward.pop() else {
+            return;
+        };
+        if let Some(current) = self.current.clone() {
+            self.back.push(current);
+        }
+        self.load(next, window, cx);
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    fn load(&mut self, path: CloudPath, window: &mut Window, cx: &mut Context<Self>) {
         // Every new listing starts with the full folder visible.
         self.clear_filter(window, cx);
         self.current = Some(path.clone());
@@ -704,6 +749,26 @@ impl ExplorerPane {
 
         match &self.current {
             Some(current) => {
+                breadcrumb = breadcrumb.child(
+                    Button::new(self.element_id("pane-back"))
+                        .ghost()
+                        .compact()
+                        .icon(IconName::ChevronLeft)
+                        .tooltip("后退")
+                        .accessibility_label("后退")
+                        .disabled(!self.can_go_back())
+                        .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
+                );
+                breadcrumb = breadcrumb.child(
+                    Button::new(self.element_id("pane-forward"))
+                        .ghost()
+                        .compact()
+                        .icon(IconName::ChevronRight)
+                        .tooltip("前进")
+                        .accessibility_label("前进")
+                        .disabled(!self.can_go_forward())
+                        .on_click(cx.listener(|this, _, window, cx| this.go_forward(window, cx))),
+                );
                 for (index, segment) in current.segments().into_iter().enumerate() {
                     if index > 0 {
                         breadcrumb = breadcrumb.child(
@@ -753,6 +818,7 @@ impl ExplorerPane {
                     .compact()
                     .icon(IconName::ArrowUp)
                     .tooltip("上一级")
+                    .accessibility_label("上一级")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.navigate(parent.clone(), window, cx);
                     })),
@@ -766,6 +832,7 @@ impl ExplorerPane {
                     .compact()
                     .icon(IconName::RefreshCw)
                     .tooltip("刷新")
+                    .accessibility_label("刷新")
                     .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             )
             .into_any_element()

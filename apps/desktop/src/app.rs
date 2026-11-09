@@ -610,6 +610,26 @@ impl OlyvoApp {
         pane.update(cx, |pane, cx| pane.navigate_up(window, cx));
     }
 
+    fn on_action_navigate_back(
+        &mut self,
+        _: &crate::NavigateBack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_entity();
+        pane.update(cx, |pane, cx| pane.go_back(window, cx));
+    }
+
+    fn on_action_navigate_forward(
+        &mut self,
+        _: &crate::NavigateForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_entity();
+        pane.update(cx, |pane, cx| pane.go_forward(window, cx));
+    }
+
     fn on_action_refresh(
         &mut self,
         _: &crate::RefreshRemotes,
@@ -657,6 +677,8 @@ impl Render for OlyvoApp {
                     .key_context(crate::EXPLORER_CONTEXT)
                     .on_action(cx.listener(Self::on_action_open_selected))
                     .on_action(cx.listener(Self::on_action_navigate_up))
+                    .on_action(cx.listener(Self::on_action_navigate_back))
+                    .on_action(cx.listener(Self::on_action_navigate_forward))
                     .on_action(cx.listener(Self::on_action_refresh))
                     .child(self.render_toolbar(cx))
                     .child(self.render_main(cx)),
