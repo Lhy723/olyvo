@@ -1,4 +1,5 @@
-//! Browsing pane: breadcrumb, file table, listing state and status line.
+//! Browsing pane: header with breadcrumb and filter, file table, listing state
+//! and status line. One window hosts two independent panes.
 
 use crate::ui::{centered_panel, format_modified, human_bytes, sort_entries};
 use gpui_kit::assets::IconName;
@@ -7,6 +8,7 @@ use gpui_kit::component::{
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputEvent, InputState},
     status_bar::StatusBar,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState},
     v_flex,
@@ -15,9 +17,37 @@ use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_rclone::{RcloneClient, RcloneError};
 
-/// Table data source. It owns the rows and the column definitions.
+/// Which half of the explorer split a pane occupies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneSide {
+    Left,
+    Right,
+}
+
+impl PaneSide {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// Table data source. It owns the full listing plus the filtered rows that the
+/// table currently shows.
 struct FileTableDelegate {
+    /// Untouched listing, kept so filter changes never need a new request.
+    all_entries: Vec<CloudEntry>,
+    /// Rows currently visible: filtered from `all_entries`, in the applied order.
     entries: Vec<CloudEntry>,
+    filter: String,
     columns: Vec<Column>,
     /// Last applied sort, re-applied when a new listing arrives.
     sort: Option<(usize, ColumnSort)>,
@@ -27,7 +57,9 @@ struct FileTableDelegate {
 impl FileTableDelegate {
     fn new() -> Self {
         Self {
+            all_entries: Vec::new(),
             entries: Vec::new(),
+            filter: String::new(),
             columns: vec![
                 Column::new("name", "名称").width(px(320.)).sortable(),
                 Column::new("size", "大小")
@@ -45,11 +77,50 @@ impl FileTableDelegate {
         self.entries.get(row_ix)
     }
 
+    fn visible_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn total_count(&self) -> usize {
+        self.all_entries.len()
+    }
+
     fn set_entries(&mut self, mut entries: Vec<CloudEntry>) {
         if let Some((col_ix, sort)) = self.sort {
             sort_entries(&mut entries, col_ix, sort);
         }
-        self.entries = entries;
+        self.all_entries = entries;
+        self.apply_filter();
+    }
+
+    fn set_filter(&mut self, filter: &str) {
+        let filter = filter.to_lowercase();
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        self.apply_filter();
+    }
+
+    /// Recompute the visible rows from the full listing. `all_entries` already
+    /// carries the applied sort, so filtering preserves the requested order.
+    fn apply_filter(&mut self) {
+        if self.filter.is_empty() {
+            self.entries.clone_from(&self.all_entries);
+            return;
+        }
+        self.entries = self
+            .all_entries
+            .iter()
+            .filter(|entry| entry.name.to_lowercase().contains(&self.filter))
+            .cloned()
+            .collect();
+    }
+
+    fn sort_by(&mut self, col_ix: usize, sort: ColumnSort) {
+        self.sort = Some((col_ix, sort));
+        sort_entries(&mut self.all_entries, col_ix, sort);
+        self.apply_filter();
     }
 
     fn set_busy(&mut self, busy: bool) {
@@ -63,7 +134,7 @@ impl TableDelegate for FileTableDelegate {
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
-        self.entries.len()
+        self.visible_count()
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
@@ -83,8 +154,7 @@ impl TableDelegate for FileTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        self.sort = Some((col_ix, sort));
-        sort_entries(&mut self.entries, col_ix, sort);
+        self.sort_by(col_ix, sort);
         cx.notify();
     }
 
@@ -95,7 +165,7 @@ impl TableDelegate for FileTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some(entry) = self.entries.get(row_ix) else {
+        let Some(entry) = self.entry(row_ix) else {
             return div().into_any_element();
         };
 
@@ -146,7 +216,7 @@ impl TableDelegate for FileTableDelegate {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {
-        let entry = self.entries.get(row_ix)?;
+        let entry = self.entry(row_ix)?;
         Some(match col_ix {
             0 => SharedString::from(entry.name.as_str()),
             1 => entry
@@ -171,6 +241,11 @@ impl TableDelegate for FileTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let message = if self.filter.is_empty() {
+            "此文件夹为空"
+        } else {
+            "没有匹配的项目"
+        };
         v_flex()
             .size_full()
             .items_center()
@@ -179,7 +254,7 @@ impl TableDelegate for FileTableDelegate {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(Icon::new(IconName::FolderOpen).small())
-            .child("此文件夹为空")
+            .child(message)
     }
 }
 
@@ -190,9 +265,14 @@ pub(crate) enum ExplorerEvent {
     Navigated,
     /// A listing discovered that the rclone executable is gone.
     RcloneMissing,
+    /// The table selection changed.
+    SelectionChanged,
+    /// A navigation finished and the pane shows the requested directory.
+    PathChanged,
 }
 
 pub struct ExplorerPane {
+    side: PaneSide,
     current: Option<CloudPath>,
     selected: Option<SharedString>,
     /// Path whose listing failed; the content area shows a retry panel.
@@ -200,6 +280,8 @@ pub struct ExplorerPane {
     busy: bool,
     generation: u64,
     status: SharedString,
+    filter: Entity<InputState>,
+    filter_query: String,
     table: Entity<TableState<FileTableDelegate>>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -208,36 +290,56 @@ pub struct ExplorerPane {
 impl EventEmitter<ExplorerEvent> for ExplorerPane {}
 
 impl ExplorerPane {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, side: PaneSide) -> Self {
         let table = cx.new(|cx| {
             TableState::new(FileTableDelegate::new(), window, cx)
                 .row_selectable(true)
                 .sortable(true)
                 .cell_selectable(false)
         });
-        let subscriptions = vec![cx.subscribe_in(
-            &table,
-            window,
-            |this, _table, event: &TableEvent, _window, cx| match event {
-                TableEvent::SelectRow(row_ix) => this.select_row(*row_ix, cx),
-                TableEvent::DoubleClickedRow(row_ix) => this.activate_row(*row_ix, cx),
-                _ => {}
-            },
-        )];
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤当前文件夹"));
+        let focus_handle = table.read(cx).focus_handle(cx);
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &table,
+                window,
+                |this, _table, event: &TableEvent, window, cx| match event {
+                    TableEvent::SelectRow(row_ix) => this.select_row(*row_ix, cx),
+                    TableEvent::DoubleClickedRow(row_ix) => {
+                        this.activate_row(*row_ix, window, cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &filter,
+                window,
+                |this, _input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.apply_filter_from_input(cx);
+                    }
+                },
+            ),
+        ];
         Self {
+            side,
             current: None,
             selected: None,
             listing_failed: None,
             busy: false,
             generation: 0,
             status: SharedString::from("正在检测本地 rclone ..."),
+            filter,
+            filter_query: String::new(),
             table,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             _subscriptions: subscriptions,
         }
     }
 
-    pub fn navigate(&mut self, path: CloudPath, cx: &mut Context<Self>) {
+    pub fn navigate(&mut self, path: CloudPath, window: &mut Window, cx: &mut Context<Self>) {
+        // Every new listing starts with the full folder visible.
+        self.clear_filter(window, cx);
         self.current = Some(path.clone());
         self.selected = None;
         self.listing_failed = None;
@@ -274,6 +376,7 @@ impl ExplorerPane {
                             table.refresh(cx);
                             table.clear_selection(cx);
                         });
+                        cx.emit(ExplorerEvent::PathChanged);
                     }
                     Err(error) => state.apply_listing_error(error, &requested, cx),
                 }
@@ -283,9 +386,9 @@ impl ExplorerPane {
         .detach();
     }
 
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(current) = self.current.clone() {
-            self.navigate(current, cx);
+            self.navigate(current, window, cx);
         }
     }
 
@@ -303,12 +406,30 @@ impl ExplorerPane {
         self.busy
     }
 
+    /// Focus the table so keyboard actions land in this pane.
     pub fn focus_pane(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.focus_handle, cx);
+        self.focus_handle.focus(window, cx);
     }
 
     pub fn pane_focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    /// Drop the filter text and show the full folder again.
+    pub fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input_empty = self.filter.read(cx).value().is_empty();
+        if self.filter_query.is_empty() && input_empty {
+            return;
+        }
+        self.filter_query.clear();
+        self.filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_filter("");
+            table.clear_selection(cx);
+            table.refresh(cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn begin_probe(&mut self, cx: &mut Context<Self>) {
@@ -349,17 +470,44 @@ impl ExplorerPane {
             .map(CloudPath::parent)
     }
 
-    pub(crate) fn navigate_up(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(parent) = self.up_path() {
-            self.navigate(parent, cx);
+            self.navigate(parent, window, cx);
         }
     }
 
-    pub(crate) fn activate_selected(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.table.read(cx).selected_row();
         if let Some(row_ix) = selected {
-            self.activate_row(row_ix, cx);
+            self.activate_row(row_ix, window, cx);
         }
+    }
+
+    fn apply_filter_from_input(&mut self, cx: &mut Context<Self>) {
+        let query = self.filter.read(cx).value().to_string();
+        if query == self.filter_query {
+            return;
+        }
+        self.filter_query = query;
+        let filter = self.filter_query.clone();
+        let (visible, total) = self.table.update(cx, |table, cx| {
+            table.delegate_mut().set_filter(&filter);
+            table.clear_selection(cx);
+            table.refresh(cx);
+            (
+                table.delegate().visible_count(),
+                table.delegate().total_count(),
+            )
+        });
+        self.selected = None;
+        if !self.busy {
+            self.status = if self.filter_query.is_empty() {
+                format!("{total} 个项目").into()
+            } else {
+                format!("{visible} / {total} 个项目").into()
+            };
+        }
+        cx.notify();
     }
 
     fn apply_listing_error(
@@ -416,10 +564,11 @@ impl ExplorerPane {
         };
         self.selected = Some(name.clone());
         self.status = format!("已选中：{name}").into();
+        cx.emit(ExplorerEvent::SelectionChanged);
         cx.notify();
     }
 
-    fn activate_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+    fn activate_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((name, is_dir)) = self
             .table
             .read(cx)
@@ -430,6 +579,7 @@ impl ExplorerPane {
             return;
         };
         self.selected = Some(name.clone());
+        cx.emit(ExplorerEvent::SelectionChanged);
         if !is_dir {
             self.status = format!("已选中：{name}（下载与复制将在后续里程碑实现）").into();
             cx.notify();
@@ -442,20 +592,46 @@ impl ExplorerPane {
         else {
             return;
         };
-        self.navigate(path, cx);
+        self.navigate(path, window, cx);
     }
 
-    pub(crate) fn render_breadcrumb(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn element_id(&self, name: &str) -> SharedString {
+        SharedString::from(format!("{name}-{}", self.side.key()))
+    }
+
+    fn empty_hint(&self) -> &'static str {
+        match self.side {
+            PaneSide::Left => "请选择左侧云盘",
+            PaneSide::Right => "选择右侧目标位置",
+        }
+    }
+
+    fn empty_hint_detail(&self) -> &'static str {
+        match self.side {
+            PaneSide::Left => "从左侧选择云盘后开始浏览",
+            PaneSide::Right => "先点击右侧面板，再从左侧选择云盘",
+        }
+    }
+
+    fn empty_icon(&self) -> IconName {
+        match self.side {
+            PaneSide::Left => IconName::Cloud,
+            PaneSide::Right => IconName::FolderOpen,
+        }
+    }
+
+    fn render_breadcrumb(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let mut breadcrumb = h_flex()
             .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .flex_wrap()
+            .items_center()
             .px_4()
-            .py_2()
-            .gap_1()
-            .border_b_1()
-            .border_color(theme.border);
+            .pt_2()
+            .pb_1()
+            .gap_1();
 
         match &self.current {
             Some(current) => {
@@ -479,12 +655,12 @@ impl ExplorerPane {
                             .unwrap_or_else(|| SharedString::from(segment.relative_path()))
                     };
                     breadcrumb = breadcrumb.child(
-                        Button::new(segment.to_string())
+                        Button::new(self.element_id(&format!("crumb-{segment}")))
                             .ghost()
                             .compact()
                             .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.navigate(segment.clone(), cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.navigate(segment.clone(), window, cx);
                             })),
                     );
                 }
@@ -494,29 +670,77 @@ impl ExplorerPane {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("请选择左侧云盘"),
+                        .child(self.empty_hint()),
                 );
             }
         }
 
-        breadcrumb.into_any_element()
+        breadcrumb = breadcrumb.child(div().flex_1());
+
+        if let Some(parent) = self.up_path() {
+            breadcrumb = breadcrumb.child(
+                Button::new(self.element_id("pane-up"))
+                    .ghost()
+                    .compact()
+                    .icon(IconName::ArrowUp)
+                    .tooltip("上一级")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate(parent.clone(), window, cx);
+                    })),
+            );
+        }
+
+        breadcrumb
+            .child(
+                Button::new(self.element_id("pane-refresh"))
+                    .ghost()
+                    .compact()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("刷新")
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
+            .into_any_element()
     }
 
-    pub(crate) fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let muted_foreground = cx.theme().muted_foreground;
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(border)
+            .child(self.render_breadcrumb(cx))
+            .child(
+                h_flex().w_full().px_4().pb_2().gap_2().child(
+                    Input::new(&self.filter).small().cleanable(true).prefix(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .text_color(muted_foreground),
+                    ),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
         if self.current.is_none() {
             return centered_panel(
                 v_flex()
                     .items_center()
                     .gap_2()
                     .child(
-                        Icon::new(IconName::Cloud)
+                        Icon::new(self.empty_icon())
                             .large()
-                            .text_color(cx.theme().muted_foreground),
+                            .text_color(theme.muted_foreground),
                     )
+                    .child(div().text_color(theme.foreground).child(self.empty_hint()))
                     .child(
                         div()
-                            .text_color(cx.theme().foreground)
-                            .child("请选择左侧云盘"),
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(self.empty_hint_detail()),
                     ),
             )
             .into_any_element();
@@ -532,18 +756,18 @@ impl ExplorerPane {
                     .child(
                         div().flex_1().min_w_0().child(
                             Alert::error(
-                                "listing-error",
+                                self.element_id("listing-error"),
                                 "无法读取当前文件夹。请检查网络连接或目录是否存在，然后重试，或返回上一级。",
                             )
                             .title("读取失败"),
                         ),
                     )
                     .child(
-                        Button::new("retry-listing")
+                        Button::new(self.element_id("retry-listing"))
                             .primary()
                             .label("重试")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.navigate(failed.clone(), cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.navigate(failed.clone(), window, cx);
                             })),
                     ),
             );
@@ -567,18 +791,37 @@ impl ExplorerPane {
         content.into_any_element()
     }
 
-    pub(crate) fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (visible, total) = {
+            let delegate = self.table.read(cx).delegate();
+            (delegate.visible_count(), delegate.total_count())
+        };
+        let counts = if visible == total {
+            format!("{total} 个项目")
+        } else {
+            format!("{visible} / {total} 个项目")
+        };
         StatusBar::new()
             .left(div().min_w_0().truncate().child(self.status.clone()))
             .right(
                 h_flex()
-                    .gap_1()
+                    .gap_3()
                     .child(
-                        Icon::new(IconName::Eye)
-                            .xsmall()
-                            .text_color(cx.theme().muted_foreground),
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(counts),
                     )
-                    .child("只读访问"),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::Eye)
+                                    .xsmall()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child("只读访问"),
+                    ),
             )
             .into_any_element()
     }
@@ -588,10 +831,142 @@ impl Render for ExplorerPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .flex_1()
+            .w_full()
             .h_full()
             .min_w_0()
-            .child(self.render_breadcrumb(cx))
+            .child(self.render_header(cx))
             .child(self.render_body(cx))
             .child(self.render_status(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileTableDelegate;
+    use gpui_kit::component::table::ColumnSort;
+    use olyvo_domain::CloudEntry;
+
+    fn synthetic_entries() -> Vec<CloudEntry> {
+        (0..10_000)
+            .map(|index| {
+                let is_dir = index % 10 == 0;
+                let name = match index % 3 {
+                    0 => format!("Alpha_{index:05}"),
+                    1 => format!("beta_{index:05}"),
+                    _ => format!("Gamma_{index:05}"),
+                };
+                CloudEntry {
+                    name,
+                    is_dir,
+                    bytes: if is_dir {
+                        None
+                    } else {
+                        Some(((index as u64) * 37) % 1_000_003)
+                    },
+                    mime_type: None,
+                    modified_at: None,
+                }
+            })
+            .collect()
+    }
+
+    fn visible_names(delegate: &FileTableDelegate) -> Vec<String> {
+        (0..delegate.visible_count())
+            .map(|row| {
+                delegate
+                    .entry(row)
+                    .expect("visible row")
+                    .name
+                    .to_lowercase()
+            })
+            .collect()
+    }
+
+    fn visible_sizes(delegate: &FileTableDelegate) -> Vec<u64> {
+        (0..delegate.visible_count())
+            .map(|row| delegate.entry(row).expect("visible row").bytes.unwrap_or(0))
+            .collect()
+    }
+
+    #[test]
+    fn filters_ten_thousand_entries_case_insensitively() {
+        let mut delegate = FileTableDelegate::new();
+        delegate.set_entries(synthetic_entries());
+        assert_eq!(delegate.visible_count(), 10_000);
+        assert_eq!(delegate.total_count(), 10_000);
+
+        delegate.set_filter("alpha");
+        assert_eq!(delegate.visible_count(), 3_334);
+        assert!(
+            visible_names(&delegate)
+                .iter()
+                .all(|name| name.contains("alpha"))
+        );
+
+        // The same query in upper case must match the same rows.
+        delegate.set_filter("ALPHA");
+        assert_eq!(delegate.visible_count(), 3_334);
+
+        // A mid-name substring, supplied in upper case.
+        delegate.set_filter("MM");
+        assert_eq!(delegate.visible_count(), 3_333);
+        assert!(
+            visible_names(&delegate)
+                .iter()
+                .all(|name| name.contains("mm"))
+        );
+
+        // A filter that matches nothing yields zero rows.
+        delegate.set_filter("no-such-entry");
+        assert_eq!(delegate.visible_count(), 0);
+
+        // Clearing restores every row without another listing.
+        delegate.set_filter("");
+        assert_eq!(delegate.visible_count(), 10_000);
+    }
+
+    #[test]
+    fn sorts_all_and_filtered_rows() {
+        let mut delegate = FileTableDelegate::new();
+        delegate.set_entries(synthetic_entries());
+
+        delegate.sort_by(0, ColumnSort::Ascending);
+        let ascending = visible_names(&delegate);
+        assert!(ascending.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        delegate.sort_by(0, ColumnSort::Descending);
+        let descending = visible_names(&delegate);
+        assert!(descending.windows(2).all(|pair| pair[0] >= pair[1]));
+
+        delegate.sort_by(1, ColumnSort::Ascending);
+        let sizes = visible_sizes(&delegate);
+        assert!(sizes.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        delegate.sort_by(1, ColumnSort::Descending);
+        let sizes = visible_sizes(&delegate);
+        assert!(sizes.windows(2).all(|pair| pair[0] >= pair[1]));
+
+        // Filtering keeps the order applied to the full listing.
+        delegate.set_filter("alpha");
+        assert_eq!(delegate.visible_count(), 3_334);
+        let sizes = visible_sizes(&delegate);
+        assert!(sizes.windows(2).all(|pair| pair[0] >= pair[1]));
+
+        delegate.sort_by(0, ColumnSort::Ascending);
+        let names = visible_names(&delegate);
+        assert_eq!(names.len(), 3_334);
+        assert!(names.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn reselecting_filter_does_not_require_a_relisting() {
+        let mut delegate = FileTableDelegate::new();
+        delegate.set_entries(synthetic_entries());
+        delegate.set_filter("beta");
+        let filtered = delegate.visible_count();
+        delegate.set_filter("alpha");
+        assert_eq!(delegate.total_count(), 10_000);
+        assert!(delegate.visible_count() > 0);
+        assert_ne!(delegate.visible_count(), filtered);
     }
 }

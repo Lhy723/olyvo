@@ -1,6 +1,8 @@
 //! Window shell: probe lifecycle, sidebar, toolbar and onboarding panels.
 
-use crate::explorer::{ExplorerEvent, ExplorerPane};
+use crate::copy_plan;
+use crate::explorer::{ExplorerEvent, ExplorerPane, PaneSide};
+use crate::preview::DetailsPanel;
 use crate::settings;
 use crate::ui::{centered_panel, command_chip, guide_panel, guide_step, readonly_note};
 use gpui_kit::assets::IconName;
@@ -8,7 +10,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
-    h_flex,
+    h_flex, h_resizable, resizable_panel,
     sidebar::{Sidebar, SidebarGroup, SidebarMenuItem},
     spinner::Spinner,
     v_flex,
@@ -17,6 +19,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::CloudPath;
 use olyvo_rclone::{RcloneClient, RcloneProbe, RcloneStatus};
+
+actions!(olyvo, [FocusLeftPane, FocusRightPane]);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectState {
@@ -33,33 +37,80 @@ pub(crate) struct OlyvoApp {
     busy: bool,
     generation: u64,
     rclone_version: Option<SharedString>,
-    pane: Entity<ExplorerPane>,
+    left: Entity<ExplorerPane>,
+    right: Entity<ExplorerPane>,
+    details: Entity<DetailsPanel>,
+    active_pane: PaneSide,
     _subscriptions: Vec<Subscription>,
 }
 
 impl OlyvoApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pane = cx.new(|cx| ExplorerPane::new(window, cx));
+        let left = cx.new(|cx| ExplorerPane::new(window, cx, PaneSide::Left));
+        let right = cx.new(|cx| ExplorerPane::new(window, cx, PaneSide::Right));
+        let details = cx.new(|_| DetailsPanel::new());
+        let app_weak = cx.entity().downgrade();
+        details.update(cx, |panel, _cx| {
+            panel.on_copy_to_other_pane(move |window, cx| {
+                if let Some(app) = app_weak.upgrade() {
+                    app.update(cx, |app, cx| app.open_copy_plan(window, cx));
+                }
+            });
+        });
         let subscriptions = vec![
-            cx.observe(&pane, |_, _, cx| cx.notify()),
-            cx.subscribe(&pane, |this, _pane, event: &ExplorerEvent, cx| {
-                this.on_pane_event(event, cx);
+            cx.observe(&left, |_, _, cx| cx.notify()),
+            cx.observe(&right, |_, _, cx| cx.notify()),
+            cx.subscribe(&left, |this, _pane, event: &ExplorerEvent, cx| {
+                this.on_pane_event(PaneSide::Left, event, cx);
+            }),
+            cx.subscribe(&right, |this, _pane, event: &ExplorerEvent, cx| {
+                this.on_pane_event(PaneSide::Right, event, cx);
             }),
         ];
+
+        let focus_left = if cx.platform_info().is_mac() {
+            "cmd-1"
+        } else {
+            "ctrl-1"
+        };
+        let focus_right = if cx.platform_info().is_mac() {
+            "cmd-2"
+        } else {
+            "ctrl-2"
+        };
+        cx.bind_keys([
+            KeyBinding::new(focus_left, FocusLeftPane, None),
+            KeyBinding::new(focus_right, FocusRightPane, None),
+        ]);
+
         let mut app = Self {
             remotes: Vec::new(),
             connect_state: ConnectState::Probing,
             busy: false,
             generation: 0,
             rclone_version: None,
-            pane,
+            left,
+            right,
+            details,
+            active_pane: PaneSide::Left,
             _subscriptions: subscriptions,
         };
         app.refresh_remotes(cx);
         app
     }
 
-    fn on_pane_event(&mut self, event: &ExplorerEvent, cx: &mut Context<Self>) {
+    fn pane_entity(&self, side: PaneSide) -> Entity<ExplorerPane> {
+        match side {
+            PaneSide::Left => self.left.clone(),
+            PaneSide::Right => self.right.clone(),
+        }
+    }
+
+    fn active_entity(&self) -> Entity<ExplorerPane> {
+        self.pane_entity(self.active_pane)
+    }
+
+    fn on_pane_event(&mut self, side: PaneSide, event: &ExplorerEvent, cx: &mut Context<Self>) {
         match event {
             ExplorerEvent::Navigated => {
                 // A navigation supersedes any running probe.
@@ -72,8 +123,59 @@ impl OlyvoApp {
                 self.connect_state = ConnectState::MissingRclone;
                 self.busy = false;
             }
+            ExplorerEvent::SelectionChanged => {
+                // Interacting with a pane's rows makes it the keyboard target.
+                self.active_pane = side;
+            }
+            ExplorerEvent::PathChanged => {}
         }
+        self.sync_details(cx);
         cx.notify();
+    }
+
+    /// Mirror the active pane's selection into the details panel and decide
+    /// whether "copy to the other pane" is available.
+    fn sync_details(&mut self, cx: &mut Context<Self>) {
+        let pane = self.active_entity();
+        let other = self.pane_entity(self.active_pane.other());
+        let (path, entry, destination_ready) = {
+            let pane = pane.read(cx);
+            let destination_ready = other.read(cx).current_path(cx).is_some();
+            (
+                pane.current_path(cx),
+                pane.selected_entry(cx),
+                destination_ready,
+            )
+        };
+        let copy_enabled = path.is_some() && entry.is_some() && destination_ready;
+        self.details.update(cx, |panel, cx| {
+            panel.show(path, entry);
+            panel.set_copy_enabled(copy_enabled);
+            cx.notify();
+        });
+    }
+
+    fn open_copy_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.active_entity();
+        let destination_pane = self.pane_entity(self.active_pane.other());
+        let (source_path, entry, destination) = {
+            let source = source.read(cx);
+            (
+                source.current_path(cx),
+                source.selected_entry(cx),
+                destination_pane.read(cx).current_path(cx),
+            )
+        };
+        let (Some(source_path), Some(entry), Some(destination)) = (source_path, entry, destination)
+        else {
+            return;
+        };
+        let items = vec![olyvo_domain::CopyPreviewItem {
+            name: entry.name.clone(),
+            is_dir: entry.is_dir,
+            bytes: entry.bytes.unwrap_or(0),
+        }];
+        copy_plan::open_copy_plan(window, cx, source_path, destination, items);
     }
 
     fn refresh_remotes(&mut self, cx: &mut Context<Self>) {
@@ -81,7 +183,10 @@ impl OlyvoApp {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.connect_state = ConnectState::Probing;
-        self.pane.update(cx, |pane, cx| pane.begin_probe(cx));
+        for side in [PaneSide::Left, PaneSide::Right] {
+            self.pane_entity(side)
+                .update(cx, |pane, cx| pane.begin_probe(cx));
+        }
         cx.notify();
 
         let work = cx.background_spawn(async move { RcloneClient::new().probe() });
@@ -108,13 +213,16 @@ impl OlyvoApp {
         self.rclone_version = version.map(SharedString::from);
         match status {
             RcloneStatus::Ready if !remotes.is_empty() => {
-                let current = self.pane.read(cx).current_path(cx);
-                let previous_remote = current.map(|current| current.remote().to_owned());
-                let current_missing =
-                    previous_remote.is_some_and(|remote| !remotes.contains(&remote));
-                if current_missing {
-                    // The remote we were browsing no longer exists.
-                    self.pane.update(cx, |pane, cx| pane.reset(cx));
+                for side in [PaneSide::Left, PaneSide::Right] {
+                    let pane = self.pane_entity(side);
+                    let current_remote = pane
+                        .read(cx)
+                        .current_path(cx)
+                        .map(|path| path.remote().to_owned());
+                    if current_remote.is_some_and(|remote| !remotes.contains(&remote)) {
+                        // The remote this pane was browsing no longer exists.
+                        pane.update(cx, |pane, cx| pane.reset(cx));
+                    }
                 }
                 self.remotes = remotes.into_iter().map(SharedString::from).collect();
                 self.connect_state = ConnectState::Ready;
@@ -123,31 +231,67 @@ impl OlyvoApp {
             }
             RcloneStatus::Ready => {
                 self.remotes.clear();
-                self.pane.update(cx, |pane, cx| pane.reset(cx));
+                self.reset_panes(cx);
                 self.connect_state = ConnectState::NoRemotes;
                 self.set_pane_status("尚未配置任何云盘", cx);
             }
             RcloneStatus::ExecutableMissing => {
                 self.remotes.clear();
-                self.pane.update(cx, |pane, cx| pane.reset(cx));
+                self.reset_panes(cx);
                 self.connect_state = ConnectState::MissingRclone;
                 self.set_pane_status("未检测到 rclone", cx);
             }
             RcloneStatus::CommandFailed(code) => {
                 self.remotes.clear();
-                self.pane.update(cx, |pane, cx| pane.reset(cx));
+                self.reset_panes(cx);
                 self.connect_state = ConnectState::RcloneBroken(code);
                 self.set_pane_status("rclone 命令执行失败", cx);
             }
         }
     }
 
-    fn set_pane_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.pane.update(cx, |pane, _cx| pane.set_status(status));
+    fn reset_panes(&mut self, cx: &mut Context<Self>) {
+        for side in [PaneSide::Left, PaneSide::Right] {
+            self.pane_entity(side).update(cx, |pane, cx| pane.reset(cx));
+        }
     }
 
-    fn navigate(&mut self, path: CloudPath, cx: &mut Context<Self>) {
-        self.pane.update(cx, |pane, cx| pane.navigate(path, cx));
+    fn set_pane_status(&self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let status = status.into();
+        for side in [PaneSide::Left, PaneSide::Right] {
+            self.pane_entity(side)
+                .update(cx, |pane, _cx| pane.set_status(status.clone()));
+        }
+    }
+
+    fn navigate(&mut self, path: CloudPath, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.active_entity();
+        pane.update(cx, |pane, cx| pane.navigate(path, window, cx));
+    }
+
+    fn focus_active_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_entity()
+            .update(cx, |pane, cx| pane.focus_pane(window, cx));
+    }
+
+    fn activate_pane(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_pane = side;
+        self.pane_entity(side)
+            .update(cx, |pane, cx| pane.focus_pane(window, cx));
+        self.sync_details(cx);
+        cx.notify();
+    }
+
+    fn activate_on_click(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_pane == side {
+            return;
+        }
+        let _ = window;
+        self.active_pane = side;
+        // Do not move keyboard focus here: clicks on the filter input or the
+        // breadcrumb must keep their own focus. Row clicks focus the table.
+        self.sync_details(cx);
+        cx.notify();
     }
 
     fn sidebar_hint(&self) -> &'static str {
@@ -162,8 +306,11 @@ impl OlyvoApp {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let current_path = self.pane.read(cx).current_path(cx);
-        let current_remote = current_path.map(|path| path.remote().to_owned());
+        let current_remote = {
+            let pane = self.active_entity();
+            pane.read(cx).current_path(cx)
+        }
+        .map(|path| path.remote().to_owned());
         let mut group = SidebarGroup::new("存储位置");
         if self.connect_state == ConnectState::Ready {
             for remote in &self.remotes {
@@ -173,9 +320,10 @@ impl OlyvoApp {
                     SidebarMenuItem::new(remote.as_str())
                         .icon(Icon::new(IconName::Cloud).small())
                         .active(active)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             if let Ok(path) = CloudPath::root(name.as_str()) {
-                                this.navigate(path, cx);
+                                this.navigate(path, window, cx);
+                                this.focus_active_pane(window, cx);
                             }
                         })),
                 );
@@ -208,8 +356,7 @@ impl OlyvoApp {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let busy = self.busy || self.pane.read(cx).is_busy();
-        let up_path = self.pane.read(cx).up_path();
+        let busy = self.busy || self.left.read(cx).is_busy() || self.right.read(cx).is_busy();
         h_flex()
             .h(px(56.))
             .flex_shrink_0()
@@ -226,25 +373,13 @@ impl OlyvoApp {
             )
             .when(busy, |this| this.child(Spinner::new().small()))
             .child(div().flex_1())
-            .when_some(up_path, |this, parent| {
-                this.child(
-                    Button::new("navigate-up")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowUp)
-                        .label("上一级")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate(parent.clone(), cx);
-                        })),
-                )
-            })
             .child(
-                Button::new("refresh-remotes")
+                Button::new("open-help")
                     .ghost()
                     .small()
-                    .icon(IconName::RefreshCw)
-                    .label("刷新")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
+                    .icon(IconName::BookOpen)
+                    .label("帮助")
+                    .on_click(cx.listener(|_, _, window, cx| crate::help::open_help(window, cx))),
             )
             .child(
                 Button::new("open-settings")
@@ -270,18 +405,67 @@ impl OlyvoApp {
         });
     }
 
-    fn render_breadcrumb(&self, cx: &mut Context<Self>) -> AnyElement {
-        self.pane.update(cx, |pane, cx| pane.render_breadcrumb(cx))
-    }
-
-    fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.connect_state.clone() {
-            ConnectState::Ready => self.pane.update(cx, |pane, cx| pane.render_body(cx)),
+            ConnectState::Ready => self.render_explorer(cx),
             ConnectState::Probing => self.render_probing(cx),
             ConnectState::MissingRclone => Self::render_missing_rclone(cx),
             ConnectState::RcloneBroken(code) => Self::render_rclone_broken(code, cx),
             ConnectState::NoRemotes => Self::render_no_remotes(cx),
         }
+    }
+
+    fn render_explorer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                div().flex_1().min_w_0().h_full().child(
+                    h_resizable("explorer-split")
+                        .child(
+                            resizable_panel()
+                                .size_range(px(240.)..px(4000.))
+                                .child(self.render_pane(PaneSide::Left, cx)),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(240.)..px(4000.))
+                                .child(self.render_pane(PaneSide::Right, cx)),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(280.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_l_1()
+                    .border_color(border)
+                    .child(self.details.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_pane(&self, side: PaneSide, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let active = self.active_pane == side;
+        div()
+            .id(SharedString::from(format!("pane-{}", side.key())))
+            .size_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(if active { theme.primary } else { theme.border })
+            // Capture so a click on a row, a button or the filter still marks
+            // this pane as the active one before the child consumes the event.
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                this.activate_on_click(side, window, cx);
+            }))
+            .child(self.pane_entity(side))
+            .into_any_element()
     }
 
     fn render_probing(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -293,7 +477,7 @@ impl OlyvoApp {
                 .child(
                     div()
                         .text_color(cx.theme().foreground)
-                        .child(self.pane.read(cx).status()),
+                        .child(self.active_entity().read(cx).status()),
                 )
                 .child(
                     div()
@@ -402,35 +586,52 @@ impl OlyvoApp {
         centered_panel(panel).into_any_element()
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
-        self.pane.update(cx, |pane, cx| pane.render_status(cx))
-    }
-
     fn on_action_open_selected(
         &mut self,
         _: &crate::OpenSelected,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pane.update(cx, |pane, cx| pane.activate_selected(cx));
+        let pane = self.active_entity();
+        pane.update(cx, |pane, cx| pane.activate_selected(window, cx));
     }
 
     fn on_action_navigate_up(
         &mut self,
         _: &crate::NavigateUp,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pane.update(cx, |pane, cx| pane.navigate_up(cx));
+        let pane = self.active_entity();
+        pane.update(cx, |pane, cx| pane.navigate_up(window, cx));
     }
 
     fn on_action_refresh(
         &mut self,
         _: &crate::RefreshRemotes,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.refresh_remotes(cx);
+        let pane = self.active_entity();
+        pane.update(cx, |pane, cx| pane.refresh(window, cx));
+    }
+
+    fn on_action_focus_left(
+        &mut self,
+        _: &FocusLeftPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_pane(PaneSide::Left, window, cx);
+    }
+
+    fn on_action_focus_right(
+        &mut self,
+        _: &FocusRightPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_pane(PaneSide::Right, window, cx);
     }
 }
 
@@ -441,6 +642,8 @@ impl Render for OlyvoApp {
             .flex()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_action(cx.listener(Self::on_action_focus_left))
+            .on_action(cx.listener(Self::on_action_focus_right))
             .child(self.render_sidebar(cx))
             .child(
                 v_flex()
@@ -452,9 +655,7 @@ impl Render for OlyvoApp {
                     .on_action(cx.listener(Self::on_action_navigate_up))
                     .on_action(cx.listener(Self::on_action_refresh))
                     .child(self.render_toolbar(cx))
-                    .child(self.render_breadcrumb(cx))
-                    .child(self.render_content(cx))
-                    .child(self.render_status(cx)),
+                    .child(self.render_main(cx)),
             )
     }
 }

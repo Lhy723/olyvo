@@ -212,6 +212,77 @@ impl CopyPlan {
     }
 }
 
+/// One entry considered by a copy preview. Names are destination-relative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyPreviewItem {
+    pub name: String,
+    pub is_dir: bool,
+    pub bytes: u64,
+}
+
+/// How a copy preview resolves entries that already exist at the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverwritePolicy {
+    Skip,
+}
+
+/// Immutable preview ONLY: no method in this crate performs a file mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyPreview {
+    pub source: CloudPath,
+    pub destination: CloudPath,
+    pub items: Vec<CopyPreviewItem>,
+    pub conflicts: Vec<String>,
+    pub total_bytes: u64,
+    pub overwrite_policy: OverwritePolicy,
+}
+
+impl CopyPreview {
+    /// Builds a preview for `items`, marking exact name matches in
+    /// `existing_destination_names` as conflicts. This milestone always skips
+    /// conflicting entries and never writes anything.
+    pub fn new(
+        source: CloudPath,
+        destination: CloudPath,
+        items: Vec<CopyPreviewItem>,
+        existing_destination_names: &[String],
+    ) -> Result<Self, DomainError> {
+        CopyPlan::new(source.clone(), destination.clone())?;
+        let mut conflicts: Vec<String> = items
+            .iter()
+            .filter(|item| existing_destination_names.contains(&item.name))
+            .map(|item| item.name.clone())
+            .collect();
+        conflicts.sort_unstable();
+        conflicts.dedup();
+        let total_bytes = items
+            .iter()
+            .filter(|item| !item.is_dir)
+            .map(|item| item.bytes)
+            .sum::<u64>();
+        Ok(Self {
+            source,
+            destination,
+            items,
+            conflicts,
+            total_bytes,
+            overwrite_policy: OverwritePolicy::Skip,
+        })
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.items.iter().filter(|item| !item.is_dir).count()
+    }
+
+    pub fn folder_count(&self) -> usize {
+        self.items.iter().filter(|item| item.is_dir).count()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +437,154 @@ mod tests {
             TransferState::Completed
                 .transition(TransferState::Running)
                 .is_err()
+        );
+    }
+    fn build_preview(
+        items: Vec<CopyPreviewItem>,
+        existing_destination_names: &[String],
+    ) -> Result<CopyPreview, DomainError> {
+        CopyPreview::new(
+            CloudPath::parse("drive:Projects").unwrap(),
+            CloudPath::parse("backup:Projects").unwrap(),
+            items,
+            existing_destination_names,
+        )
+    }
+    #[test]
+    fn copy_preview_conflicts_are_exact_sorted_and_unique() {
+        let items = vec![
+            CopyPreviewItem {
+                name: "zeta.bin".to_owned(),
+                is_dir: false,
+                bytes: 5,
+            },
+            CopyPreviewItem {
+                name: "notes.md".to_owned(),
+                is_dir: false,
+                bytes: 10,
+            },
+            CopyPreviewItem {
+                name: "App".to_owned(),
+                is_dir: true,
+                bytes: 0,
+            },
+            CopyPreviewItem {
+                name: "fresh.txt".to_owned(),
+                is_dir: false,
+                bytes: 1,
+            },
+            CopyPreviewItem {
+                name: "notes.md".to_owned(),
+                is_dir: false,
+                bytes: 7,
+            },
+        ];
+        let existing = vec![
+            "notes.md".to_owned(),
+            "App".to_owned(),
+            "zeta.bin".to_owned(),
+        ];
+        let preview = build_preview(items, &existing).unwrap();
+        assert_eq!(
+            preview.conflicts,
+            vec![
+                "App".to_owned(),
+                "notes.md".to_owned(),
+                "zeta.bin".to_owned(),
+            ]
+        );
+        assert!(preview.has_conflicts());
+        assert_eq!(preview.overwrite_policy, OverwritePolicy::Skip);
+        assert!(
+            !preview
+                .conflicts
+                .iter()
+                .any(|name| name.as_str() == "fresh.txt")
+        );
+    }
+    #[test]
+    fn copy_preview_matches_conflicts_by_exact_name_only() {
+        let existing = vec!["notes.md".to_owned(), "照片".to_owned()];
+        let preview = build_preview(
+            vec![
+                CopyPreviewItem {
+                    name: "Notes.md".to_owned(),
+                    is_dir: false,
+                    bytes: 1,
+                },
+                CopyPreviewItem {
+                    name: "notes".to_owned(),
+                    is_dir: false,
+                    bytes: 1,
+                },
+            ],
+            &existing,
+        )
+        .unwrap();
+        assert!(preview.conflicts.is_empty());
+        assert!(!preview.has_conflicts());
+    }
+    #[test]
+    fn copy_preview_totals_only_file_bytes() {
+        let preview = build_preview(
+            vec![
+                CopyPreviewItem {
+                    name: "a.txt".to_owned(),
+                    is_dir: false,
+                    bytes: 100,
+                },
+                CopyPreviewItem {
+                    name: "folder".to_owned(),
+                    is_dir: true,
+                    bytes: 999,
+                },
+                CopyPreviewItem {
+                    name: "b.txt".to_owned(),
+                    is_dir: false,
+                    bytes: 24,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(preview.total_bytes, 124);
+        assert_eq!(preview.file_count(), 2);
+        assert_eq!(preview.folder_count(), 1);
+        assert!(preview.conflicts.is_empty());
+        assert_eq!(preview.overwrite_policy, OverwritePolicy::Skip);
+    }
+    #[test]
+    fn copy_preview_rejects_identical_and_recursive_destinations() {
+        let source = CloudPath::parse("drive:docs").unwrap();
+        assert_eq!(
+            CopyPreview::new(source.clone(), source.clone(), Vec::new(), &[]).unwrap_err(),
+            DomainError::SameSourceAndDestination
+        );
+        assert_eq!(
+            CopyPreview::new(
+                source.clone(),
+                CloudPath::parse("drive:docs/nested").unwrap(),
+                Vec::new(),
+                &[],
+            )
+            .unwrap_err(),
+            DomainError::RecursiveCopy
+        );
+    }
+    #[test]
+    fn copy_preview_accepts_empty_item_list() {
+        let preview = build_preview(Vec::new(), &[]).unwrap();
+        assert!(preview.items.is_empty());
+        assert!(preview.conflicts.is_empty());
+        assert!(!preview.has_conflicts());
+        assert_eq!(preview.total_bytes, 0);
+        assert_eq!(preview.file_count(), 0);
+        assert_eq!(preview.folder_count(), 0);
+        assert_eq!(preview.overwrite_policy, OverwritePolicy::Skip);
+        assert_eq!(preview.source, CloudPath::parse("drive:Projects").unwrap());
+        assert_eq!(
+            preview.destination,
+            CloudPath::parse("backup:Projects").unwrap()
         );
     }
 }

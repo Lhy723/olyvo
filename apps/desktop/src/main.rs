@@ -1,8 +1,13 @@
 //! Olyvo's native explorer window. Rclone integration is intentionally read-only.
 //! The UI is built from GPUI Kit components and theme tokens only.
 
+#![recursion_limit = "256"]
+
 mod app;
+mod copy_plan;
 pub mod explorer;
+mod help;
+mod preview;
 mod settings;
 mod ui;
 
