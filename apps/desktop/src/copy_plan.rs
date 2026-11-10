@@ -184,11 +184,22 @@ impl CopyPlanState {
             .iter()
             .map(|item| (item.name.clone(), item.is_dir))
             .collect();
+        let conflicts = preview.conflicts.clone();
         let cancel = self.cancel.clone();
         let work = cx.background_spawn(async move {
             let client = RcloneClient::new();
             let mut outcomes = Vec::with_capacity(items.len());
             for (index, (name, is_dir)) in items.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Same-name items are skipped before touching the adapter.
+                // `rclone copy` would merge a conflicting directory's contents,
+                // which must not happen under the default skip policy.
+                if skip_due_to_conflict(&name, &conflicts) {
+                    outcomes.push((index, None));
+                    continue;
+                }
                 let result = match (source.join(&name), destination.join(&name)) {
                     (Ok(item_source), Ok(item_destination)) => {
                         let request = CopyRequest {
@@ -201,7 +212,7 @@ impl CopyPlanState {
                     // Item names were validated when the preview was built.
                     _ => Err(RcloneError::InvalidResponse),
                 };
-                outcomes.push((index, result));
+                outcomes.push((index, Some(result)));
             }
             outcomes
         });
@@ -216,7 +227,7 @@ impl CopyPlanState {
 
     fn apply_copy_results(
         &mut self,
-        outcomes: Vec<(usize, Result<CopyOutcome, RcloneError>)>,
+        outcomes: Vec<(usize, Option<Result<CopyOutcome, RcloneError>>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -230,23 +241,17 @@ impl CopyPlanState {
             return;
         }
 
-        let conflicts = &self.conflicts;
         let mut cancelled = self.cancel.load(Ordering::Relaxed);
         for (index, result) in outcomes {
             match result {
-                Ok(CopyOutcome::Copied) => {
-                    let skipped = match job.items.get(index) {
-                        Some(item) => conflicts.contains(&item.name),
-                        None => false,
-                    };
-                    let _ = if skipped {
-                        job.mark_skipped(index)
-                    } else {
-                        job.mark_copied(index)
-                    };
+                None => {
+                    let _ = job.mark_skipped(index);
                 }
-                Ok(CopyOutcome::Cancelled) => cancelled = true,
-                Err(_) => {
+                Some(Ok(CopyOutcome::Copied)) => {
+                    let _ = job.mark_copied(index);
+                }
+                Some(Ok(CopyOutcome::Cancelled)) => cancelled = true,
+                Some(Err(_)) => {
                     let _ = job.mark_failed(index);
                 }
             }
@@ -930,4 +935,24 @@ pub fn open_copy_plan(
             .child(state.clone())
             .footer(footer.clone())
     });
+}
+
+/// Same-name items are skipped before any adapter call: `rclone copy` would
+/// merge a conflicting directory's contents, violating the skip policy.
+fn skip_due_to_conflict(name: &str, conflicts: &[String]) -> bool {
+    conflicts.iter().any(|conflict| conflict == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skip_due_to_conflict;
+
+    #[test]
+    fn conflicts_are_skipped_before_copying() {
+        let conflicts = vec!["docs".to_owned(), "readme.txt".to_owned()];
+        assert!(skip_due_to_conflict("docs", &conflicts));
+        assert!(skip_due_to_conflict("readme.txt", &conflicts));
+        assert!(!skip_due_to_conflict("new.txt", &conflicts));
+        assert!(!skip_due_to_conflict("Docs", &conflicts));
+    }
 }

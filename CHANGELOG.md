@@ -3,9 +3,9 @@
 ## 0.1.0 — 2026-11-10 (safe copy execution, T05)
 
 - Copy is now executable: adapter `copy_item` (rclone `copyto`/`copy` with `--ignore-existing`, null stdio, cancellable child), domain `CopyJob` state machine with per-item progress, and a dialog flow (plan → 开始复制 → per-item status → cancel → destination verification → summary).
-- Safety: never overwrites (skip), never deletes or moves; every copy is confirmed in a dialog listing exact source/target/items; jobs are journaled to `~/Library/Application Support/Olyvo/jobs.log` (paths/counts only); destination refresh after completion.
+- Safety: never overwrites (skip), never deletes or moves; conflicting items — files **and folders** — are skipped before any adapter call, so `rclone copy` can never merge a same-name directory's contents; every copy is confirmed in a dialog listing exact source/target/items; jobs are journaled to `~/Library/Application Support/Olyvo/jobs.log` (paths/counts only); destination refresh after completion.
 - UI labels updated from read-only to 浏览与复制 / 复制不覆盖 · 不删除.
-- Verified: 43 tests green; GUI end-to-end copy, conflict skip (destination unchanged), and mid-copy cancel against disposable remotes.
+- Verified: 44 tests green; GUI end-to-end copy, conflict skip (destination unchanged), and mid-copy cancel against disposable remotes.
 - Deferred: retry UI, resumable queue across restarts, hash verification.
 
 ## 0.1.0 — 2026-11-09 (two-pane explorer + copy plan preview, T03/T04)
