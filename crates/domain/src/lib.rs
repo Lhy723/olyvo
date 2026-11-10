@@ -298,6 +298,169 @@ impl CopyPreview {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyItemStatus {
+    Pending,
+    Copied,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyJobItem {
+    pub name: String,
+    pub is_dir: bool,
+    pub status: CopyItemStatus,
+}
+
+/// A validated copy job. This crate models progress only; it never performs I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyJob {
+    pub source: CloudPath,
+    pub destination: CloudPath,
+    pub items: Vec<CopyJobItem>,
+    pub state: TransferState,
+}
+
+impl CopyJob {
+    /// Rejects identical and recursive destinations through the same preview
+    /// validation used by the read-only flow. Item statuses are preserved.
+    pub fn new(
+        source: CloudPath,
+        destination: CloudPath,
+        items: Vec<CopyJobItem>,
+    ) -> Result<Self, DomainError> {
+        CopyPreview::new(
+            source.clone(),
+            destination.clone(),
+            items
+                .iter()
+                .map(|item| CopyPreviewItem {
+                    name: item.name.clone(),
+                    is_dir: item.is_dir,
+                    bytes: None,
+                })
+                .collect(),
+            &[],
+        )?;
+        Ok(Self {
+            source,
+            destination,
+            items,
+            state: TransferState::Draft,
+        })
+    }
+
+    /// A preview is already validated, so this conversion cannot fail.
+    pub fn from_preview(preview: &CopyPreview) -> Self {
+        Self {
+            source: preview.source.clone(),
+            destination: preview.destination.clone(),
+            items: preview
+                .items
+                .iter()
+                .map(|item| CopyJobItem {
+                    name: item.name.clone(),
+                    is_dir: item.is_dir,
+                    status: CopyItemStatus::Pending,
+                })
+                .collect(),
+            state: TransferState::Draft,
+        }
+    }
+
+    fn transition(&mut self, next: TransferState) -> Result<(), DomainError> {
+        self.state = self.state.transition(next)?;
+        Ok(())
+    }
+
+    pub fn approve(&mut self) -> Result<(), DomainError> {
+        self.transition(TransferState::AwaitingApproval)
+    }
+
+    pub fn queue(&mut self) -> Result<(), DomainError> {
+        self.transition(TransferState::Queued)
+    }
+
+    pub fn start(&mut self) -> Result<(), DomainError> {
+        self.transition(TransferState::Running)
+    }
+
+    /// Items may only be resolved while the job is running.
+    fn mark(&mut self, index: usize, status: CopyItemStatus) -> Result<(), DomainError> {
+        if self.state != TransferState::Running {
+            return Err(DomainError::InvalidTransition);
+        }
+        let item = self
+            .items
+            .get_mut(index)
+            .ok_or(DomainError::InvalidTransition)?;
+        item.status = status;
+        Ok(())
+    }
+
+    pub fn mark_copied(&mut self, index: usize) -> Result<(), DomainError> {
+        self.mark(index, CopyItemStatus::Copied)
+    }
+
+    pub fn mark_skipped(&mut self, index: usize) -> Result<(), DomainError> {
+        self.mark(index, CopyItemStatus::Skipped)
+    }
+
+    pub fn mark_failed(&mut self, index: usize) -> Result<(), DomainError> {
+        self.mark(index, CopyItemStatus::Failed)
+    }
+
+    pub fn begin_verifying(&mut self) -> Result<(), DomainError> {
+        self.transition(TransferState::Verifying)
+    }
+
+    pub fn finish(&mut self) -> Result<(), DomainError> {
+        self.transition(TransferState::Completed)
+    }
+
+    /// `Running` and `Verifying` may both fail; no other state may.
+    pub fn fail(&mut self) -> Result<(), DomainError> {
+        self.transition(TransferState::Failed)
+    }
+
+    /// Any non-terminal state can be cancelled. `Verifying` is cancellable at
+    /// the job level even though the shared transition table only carries
+    /// `Verifying -> Completed | Failed`.
+    pub fn cancel(&mut self) -> Result<(), DomainError> {
+        match self.state {
+            TransferState::Draft
+            | TransferState::AwaitingApproval
+            | TransferState::Queued
+            | TransferState::Running
+            | TransferState::Verifying => {
+                self.state = TransferState::Cancelled;
+                Ok(())
+            }
+            TransferState::Completed | TransferState::Failed | TransferState::Cancelled => {
+                Err(DomainError::InvalidTransition)
+            }
+        }
+    }
+
+    /// Resolved items (copied, skipped, or failed) out of total items.
+    pub fn progress(&self) -> (usize, usize) {
+        (
+            self.items
+                .iter()
+                .filter(|item| item.status != CopyItemStatus::Pending)
+                .count(),
+            self.items.len(),
+        )
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.status == CopyItemStatus::Failed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +951,190 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn copy_job_items() -> Vec<CopyJobItem> {
+        vec![
+            CopyJobItem {
+                name: "a.txt".to_owned(),
+                is_dir: false,
+                status: CopyItemStatus::Pending,
+            },
+            CopyJobItem {
+                name: "docs".to_owned(),
+                is_dir: true,
+                status: CopyItemStatus::Pending,
+            },
+        ]
+    }
+
+    fn build_job() -> CopyJob {
+        CopyJob::new(
+            CloudPath::parse("drive:Projects").unwrap(),
+            CloudPath::parse("backup:Projects").unwrap(),
+            copy_job_items(),
+        )
+        .unwrap()
+    }
+
+    fn running_job() -> CopyJob {
+        let mut job = build_job();
+        job.approve().unwrap();
+        job.queue().unwrap();
+        job.start().unwrap();
+        job
+    }
+
+    #[test]
+    fn copy_job_happy_path_completes() {
+        let mut job = build_job();
+        assert_eq!(job.state, TransferState::Draft);
+        assert_eq!(job.progress(), (0, 2));
+
+        job.approve().unwrap();
+        assert_eq!(job.state, TransferState::AwaitingApproval);
+        job.queue().unwrap();
+        assert_eq!(job.state, TransferState::Queued);
+        job.start().unwrap();
+        assert_eq!(job.state, TransferState::Running);
+
+        job.mark_copied(0).unwrap();
+        job.mark_skipped(1).unwrap();
+        assert_eq!(job.items[0].status, CopyItemStatus::Copied);
+        assert_eq!(job.items[1].status, CopyItemStatus::Skipped);
+        assert_eq!(job.progress(), (2, 2));
+        assert!(!job.has_failures());
+
+        job.begin_verifying().unwrap();
+        assert_eq!(job.state, TransferState::Verifying);
+        job.finish().unwrap();
+        assert_eq!(job.state, TransferState::Completed);
+        assert_eq!(job.progress(), (2, 2));
+        assert!(!job.has_failures());
+    }
+
+    #[test]
+    fn copy_job_rejects_out_of_order_transitions() {
+        let mut job = build_job();
+        assert_eq!(job.start().unwrap_err(), DomainError::InvalidTransition);
+        assert_eq!(job.finish().unwrap_err(), DomainError::InvalidTransition);
+        assert_eq!(
+            job.mark_copied(0).unwrap_err(),
+            DomainError::InvalidTransition
+        );
+        assert_eq!(job.state, TransferState::Draft);
+
+        job.approve().unwrap();
+        job.queue().unwrap();
+        job.start().unwrap();
+        assert_eq!(job.finish().unwrap_err(), DomainError::InvalidTransition);
+        let out_of_range = job.items.len();
+        assert_eq!(
+            job.mark_copied(out_of_range).unwrap_err(),
+            DomainError::InvalidTransition
+        );
+        assert_eq!(job.state, TransferState::Running);
+        assert_eq!(job.progress(), (0, 2));
+    }
+
+    #[test]
+    fn copy_job_tracks_failures_in_progress() {
+        let mut job = running_job();
+        job.mark_failed(1).unwrap();
+        assert_eq!(job.items[1].status, CopyItemStatus::Failed);
+        assert!(job.has_failures());
+        assert_eq!(job.progress(), (1, 2));
+
+        job.mark_copied(0).unwrap();
+        assert_eq!(job.progress(), (2, 2));
+        assert!(job.has_failures());
+    }
+
+    #[test]
+    fn copy_job_cancel_only_from_non_terminal_states() {
+        let mut job = build_job();
+        job.cancel().unwrap();
+        assert_eq!(job.state, TransferState::Cancelled);
+        assert_eq!(job.cancel().unwrap_err(), DomainError::InvalidTransition);
+
+        let mut job = running_job();
+        job.cancel().unwrap();
+        assert_eq!(job.state, TransferState::Cancelled);
+
+        let mut job = running_job();
+        job.begin_verifying().unwrap();
+        job.cancel().unwrap();
+        assert_eq!(job.state, TransferState::Cancelled);
+
+        let mut job = running_job();
+        job.begin_verifying().unwrap();
+        job.finish().unwrap();
+        assert_eq!(job.cancel().unwrap_err(), DomainError::InvalidTransition);
+        assert_eq!(job.state, TransferState::Completed);
+    }
+
+    #[test]
+    fn copy_job_new_rejects_identical_and_recursive_destinations() {
+        let source = CloudPath::parse("drive:docs").unwrap();
+        assert_eq!(
+            CopyJob::new(source.clone(), source.clone(), Vec::new()).unwrap_err(),
+            DomainError::SameSourceAndDestination
+        );
+        assert_eq!(
+            CopyJob::new(
+                source.clone(),
+                CloudPath::parse("drive:docs/nested").unwrap(),
+                copy_job_items(),
+            )
+            .unwrap_err(),
+            DomainError::RecursiveCopy
+        );
+        // A root pane is not itself recursive, but its selected folder is.
+        assert_eq!(
+            CopyJob::new(
+                CloudPath::root("drive").unwrap(),
+                CloudPath::parse("drive:docs/sub").unwrap(),
+                copy_job_items(),
+            )
+            .unwrap_err(),
+            DomainError::RecursiveCopy
+        );
+
+        let job = build_job();
+        assert_eq!(job.source, CloudPath::parse("drive:Projects").unwrap());
+        assert_eq!(
+            job.destination,
+            CloudPath::parse("backup:Projects").unwrap()
+        );
+        assert_eq!(job.state, TransferState::Draft);
+        assert_eq!(job.progress(), (0, 2));
+    }
+
+    #[test]
+    fn copy_job_from_preview_starts_pending_and_draft() {
+        let preview = build_preview(
+            vec![
+                CopyPreviewItem {
+                    name: "a.txt".to_owned(),
+                    is_dir: false,
+                    bytes: Some(3),
+                },
+                CopyPreviewItem {
+                    name: "docs".to_owned(),
+                    is_dir: true,
+                    bytes: None,
+                },
+            ],
+            &["a.txt".to_owned()],
+        )
+        .unwrap();
+
+        let job = CopyJob::from_preview(&preview);
+        assert_eq!(job.source, preview.source);
+        assert_eq!(job.destination, preview.destination);
+        assert_eq!(job.state, TransferState::Draft);
+        assert_eq!(job.items, copy_job_items());
+        assert_eq!(job.progress(), (0, 2));
+        assert!(!job.has_failures());
     }
 }

@@ -15,7 +15,7 @@ flowchart LR
 ## Package map
 
 - `crates/domain`: `CloudPath`, `CloudEntry`, `CopyPlan`, transfer state invariants. No I/O.
-- `crates/rclone-adapter`: read-only `rclone listremotes` / `lsjson` command wrappers. No `sh -c`, no RC server, no config dumps.
+- `crates/rclone-adapter`: read-only `rclone listremotes` / `lsjson` wrappers plus copy-only `copy`/`copyto` with `--ignore-existing` (never overwrite/delete/move). No `sh -c`, no RC server, no config dumps.
 - `apps/cli`: smoke tests and user-friendly diagnostic commands.
 - `apps/desktop`: GPUI Kit 0.9.0 native UI. Async processes on background executor; generation tokens discard stale results.
 - `schemas/001_init.sql`: proposed local index and transfer journal, **not applied**.

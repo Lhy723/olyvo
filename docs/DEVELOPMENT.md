@@ -8,7 +8,7 @@
 | GPUI Kit | `=0.9.0` | released 2026-11-02; supplies pinned GPUI 0.3.11 snapshot. 0.9.0 breaking change is limited to `#[non_exhaustive]` theme structs (unused here); upgrade verified 2026-11-09 |
 | rclone | `>=1.76.0` tested target | current upstream release (2026-11-06), with security fixes |
 | async UI | GPUI background executor | no extra Tokio runtime needed for startup explorer |
-| transport | `std::process::Command` read-only | avoids exposing privileged RC server |
+| transport | `std::process::Command`, copy-only writes | avoids exposing privileged RC server; `--ignore-existing` guarantees no overwrite |
 | index (future) | SQLite + FTS5 | no server requirement |
 
 Do not install a second, independently versioned GPUI crate; GPUI Kit already pins its compatible version. Ignore examples targeting older `gpui-component` APIs.
@@ -43,7 +43,7 @@ cargo run -p olyvo-cli -- ls mydrive:
 cargo run -p olyvo-desktop
 ```
 
-No data is mutated by the Olyvo v0.1 commands. rclone's own `config` is an external interactive configuration command and may modify its own settings.
+Only the desktop copy action writes: it copies the selected items into the other pane with `--ignore-existing` (same-name files are skipped, never overwritten) and never deletes or moves anything. Every copy is confirmed in a dialog first and journaled locally. rclone's own `config` is an external interactive configuration command and may modify its own settings.
 
 ## CI and release hygiene
 

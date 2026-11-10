@@ -4,7 +4,7 @@
 
 ## Mission
 
-Build the best local-first desktop client for multiple cloud storage providers: one place, safe operations, a calm and fast native UX. The repo currently contains a **read-only bootstrap**, not a finished product. First make the scaffold compile on the developer's machine and fix compatibility; only then add features.
+Build the best local-first desktop client for multiple cloud storage providers: one place, safe operations, a calm and fast native UX. The repo currently contains a **browsing + copy-only bootstrap** (copy skips conflicts and never overwrites/deletes/moves), not a finished product.
 
 ## Non-negotiables
 

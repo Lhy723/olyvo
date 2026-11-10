@@ -179,7 +179,16 @@ impl OlyvoApp {
             is_dir: entry.is_dir,
             bytes: entry.bytes,
         }];
-        copy_plan::open_copy_plan(window, cx, source_path, destination, items);
+        copy_plan::open_copy_plan(
+            window,
+            cx,
+            source_path,
+            destination,
+            items,
+            move |window, cx| {
+                destination_pane.update(cx, |pane, cx| pane.refresh(window, cx));
+            },
+        );
     }
 
     fn refresh_remotes(&mut self, cx: &mut Context<Self>) {
@@ -354,7 +363,7 @@ impl OlyvoApp {
                 div()
                     .text_xs()
                     .text_color(theme.sidebar_foreground.opacity(0.7))
-                    .child("只读访问"),
+                    .child("复制不覆盖 · 不删除"),
             )
     }
 
@@ -373,7 +382,7 @@ impl OlyvoApp {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("只读预览"),
+                    .child("浏览与复制"),
             )
             .when(busy, |this| this.child(Spinner::new().small()))
             .child(div().flex_1())

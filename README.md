@@ -4,7 +4,7 @@
 
 > Project bootstrap · 2026-11-08 · Rust 1.99.1 / GPUI Kit 0.9.0 / rclone 1.76.0
 >
-> **当前状态：只读双栏浏览器（T03/T04 已完成）**。已实现原生 GPUI 桌面窗口、双栏异步只读浏览（独立路径/过滤/排序/详情面板）、复制计划预览（冲突检测，不写入）、设置与快捷键帮助、只读 CLI、领域模型及测试、文档和 CI 配置。**尚未实现**真正的文件传输（T05，需安全批准）、账号 OAuth 引导、跨云搜索、SQLite 索引和生产安装包。
+> **当前状态：双栏浏览 + 复制（T00–T05 已完成）**。已实现原生 GPUI 桌面窗口、双栏异步浏览（独立路径/过滤/排序/详情/历史）、复制计划预览与执行（确认后复制、同名跳过、不覆盖不删除、可取消、目标校验、任务日志）、设置与快捷键帮助、只读 CLI、领域模型及测试、文档和 CI 配置。**尚未实现**账号 OAuth 引导、跨云搜索、SQLite 索引、移动/删除与生产安装包。
 
 ## 设计理念
 
@@ -42,15 +42,15 @@ cargo run -p olyvo-desktop
 
 Linux 需要安装 GPUI Kit 官方文档列出的系统图形/字体/媒体依赖；Windows 需要 Visual Studio C++ Build Tools。详见 [开发环境](docs/DEVELOPMENT.md)。
 
-> 桌面端目前只是可交互的只读浏览器。**不要把它当成已完成的多云文件管理器**。
+> 桌面端已具备双栏浏览与安全复制；移动、删除、同步仍未实现。**不要把它当成已完成的多云文件管理器**。
 
 ## 目录结构
 
 ```text
-apps/desktop/            GPUI Kit 原生界面（可浏览 rclone remotes / 目录）
+apps/desktop/            GPUI Kit 原生界面（双栏浏览、复制执行、详情、设置）
 apps/cli/                只读 CLI / rclone 自检 / 复制预览
-crates/domain/           CloudPath、CloudEntry、CopyPlan、TransferState
-crates/rclone-adapter/   子进程调用 rclone，解析 lsjson/listremotes
+crates/domain/           CloudPath、CloudEntry、CopyPlan、CopyPreview、CopyJob、TransferState
+crates/rclone-adapter/   子进程调用 rclone（listremotes/lsjson + copy-only 复制）
 schemas/                 未来的本地 SQLite 索引、传输任务表
 fixtures/                脱敏的 rclone 输出样本
 scripts/                 静态工程验收脚本

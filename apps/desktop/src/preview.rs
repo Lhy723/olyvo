@@ -95,7 +95,7 @@ impl DetailsPanel {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("复制执行将在后续版本启用，当前仅生成计划预览"),
+                    .child("复制只写入目标位置，同名文件默认跳过；不会覆盖、删除或移动任何文件。"),
             )
     }
 }

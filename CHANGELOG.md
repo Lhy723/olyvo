@@ -1,7 +1,16 @@
 # Changelog
 
+## 0.1.0 — 2026-11-10 (safe copy execution, T05)
+
+- Copy is now executable: adapter `copy_item` (rclone `copyto`/`copy` with `--ignore-existing`, null stdio, cancellable child), domain `CopyJob` state machine with per-item progress, and a dialog flow (plan → 开始复制 → per-item status → cancel → destination verification → summary).
+- Safety: never overwrites (skip), never deletes or moves; every copy is confirmed in a dialog listing exact source/target/items; jobs are journaled to `~/Library/Application Support/Olyvo/jobs.log` (paths/counts only); destination refresh after completion.
+- UI labels updated from read-only to 浏览与复制 / 复制不覆盖 · 不删除.
+- Verified: 43 tests green; GUI end-to-end copy, conflict skip (destination unchanged), and mid-copy cancel against disposable remotes.
+- Deferred: retry UI, resumable queue across restarts, hash verification.
+
 ## 0.1.0 — 2026-11-09 (two-pane explorer + copy plan preview, T03/T04)
 
+- Per-pane back/forward history (Alt-Left/Alt-Right, header chevrons) with correct semantics: refresh and breadcrumb re-clicks do not add steps; history buttons carry accessibility labels and the help dialog documents the shortcuts.
 - Two-pane explorer: independent left/right panes with their own path, table, filter and selection; resizable split; active-pane border and click activation; sidebar opens remotes in the active pane; Enter/Backspace/Cmd-R act on the active pane; Cmd-1/Cmd-2 switch panes.
 - Per-pane live filter (case-insensitive, keeps sort order) and 10,000-entry delegate tests; details panel shows the selected entry's metadata and a 复制到另一栏 action; help dialog lists shortcuts.
 - T04 copy plan preview: domain `CopyPreview` (exact-name conflicts, counts, totals, Skip policy, same/recursive rejection, 5 tests) and a 复制计划（预览） dialog that inspects the destination via `list_directory` and shows conflicts + explicit read-only notice. No write path exists.

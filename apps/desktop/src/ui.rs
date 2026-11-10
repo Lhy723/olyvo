@@ -61,7 +61,7 @@ pub(crate) fn readonly_note(cx: &App) -> Div {
     div()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child("Olyvo 只调用 rclone 的只读命令，不会读取或显示 rclone 配置内容。")
+        .child("Olyvo 复制只写入目标位置：同名默认跳过，不覆盖、不删除；不会读取或显示 rclone 配置内容。")
 }
 
 pub(crate) fn entry_size(entry: &CloudEntry) -> u64 {

@@ -956,7 +956,7 @@ impl ExplorerPane {
                                     .xsmall()
                                     .text_color(cx.theme().muted_foreground),
                             )
-                            .child("只读访问"),
+                            .child("只读浏览 · 复制不覆盖"),
                     ),
             )
             .into_any_element()

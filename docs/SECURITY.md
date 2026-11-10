@@ -4,7 +4,7 @@ This is a file-management product. The biggest failure is not a crash: it is sil
 
 ## Current state
 
-No write commands are wired. The CLI's `plan-copy` only prints an immutable preview. The UI is read-only; no OAuth tokens are stored in Olyvo.
+Copy-only writes are wired (T05): the desktop can copy selected items into the other pane. Copy uses `rclone copy`/`copyto` with `--ignore-existing` only — it never overwrites, deletes or moves; every execution starts from a confirmation dialog that lists exact source/target/items and the skip policy; the job is cancellable, verified by destination presence/size, and journaled to `~/Library/Application Support/Olyvo/jobs.log` (paths and counts only). The CLI's `plan-copy` still only prints an immutable preview. No OAuth tokens are stored in Olyvo.
 
 ## Mandatory before any write support
 

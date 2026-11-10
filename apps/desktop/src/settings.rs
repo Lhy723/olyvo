@@ -76,7 +76,7 @@ pub(crate) fn open_settings(
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                "Olyvo 0.1.0 · 只读模式：只调用 rclone 的只读命令，不会修改云端数据，也不会读取或显示 rclone 配置内容。",
+                                "Olyvo 0.1.0 · 复制安全模式：复制只写入目标位置，同名默认跳过；不会覆盖、删除或移动文件，也不会读取或显示 rclone 配置内容。",
                             ),
                     ),
             )
