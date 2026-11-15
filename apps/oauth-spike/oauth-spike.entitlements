@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for a signed build with a provisioning profile. The build script
+  replaces TEAM_ID with the OU of the selected signing identity. Without a
+  profile that authorizes these values, macOS kills the process at launch, so
+  the script only uses this file when OLYVO_PROVISIONING_PROFILE is set.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.application-identifier</key>
+    <string>TEAM_ID.com.olyvo.oauthspike</string>
+    <key>com.apple.developer.team-identifier</key>
+    <string>TEAM_ID</string>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>TEAM_ID.com.olyvo.oauthspike</string>
+    </array>
+</dict>
+</plist>

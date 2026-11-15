@@ -1,0 +1,16 @@
+[package]
+name = "olyvo-oauth-spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "olyvo-oauth-spike"
+path = "src/main.rs"
+
+[dependencies]
+olyvo-credentials.workspace = true
+rand.workspace = true
+serde_json.workspace = true
