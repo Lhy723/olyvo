@@ -3,7 +3,7 @@ on:
   push:
   pull_request:
 jobs:
-  core:
+  headless:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -13,13 +13,17 @@ jobs:
           components: rustfmt, clippy
       - run: python3 scripts/check_scaffold.py
       - run: cargo fmt --all -- --check
-      - run: cargo test -p olyvo-domain -p olyvo-rclone -p olyvo-cli
-      - run: cargo clippy -p olyvo-domain -p olyvo-rclone -p olyvo-cli --all-targets -- -D warnings
-  mac-desktop:
+      - run: cargo test -p olyvo-domain -p olyvo-journal -p olyvo-rclone -p olyvo-cli
+      - run: cargo clippy -p olyvo-domain -p olyvo-journal -p olyvo-rclone -p olyvo-cli --all-targets -- -D warnings
+  mac-workspace:
+    # GPUI Kit builds on macOS; this job is what actually runs the desktop
+    # tests (journal-before-write, conflict skipping, journal hardening).
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.1
-      - run: cargo check -p olyvo-desktop
+          components: clippy
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
