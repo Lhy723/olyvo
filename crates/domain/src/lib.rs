@@ -2,7 +2,11 @@
 //! This crate must not import GPUI, rclone, HTTP clients, or SQLite.
 
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, error::Error, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
@@ -891,6 +895,17 @@ pub enum JournalEvent {
         #[serde(default)]
         verification_issues: Vec<String>,
     },
+    /// Additive per-item checkpoint. Older builds drop this event as unknown;
+    /// it can never complete a run on its own.
+    ItemFinished {
+        id: String,
+        at: u64,
+        /// Destination-relative, slash-separated path inside a selected root.
+        path: String,
+        status: CopyItemStatus,
+        #[serde(default)]
+        verification: VerificationLevel,
+    },
 }
 
 impl JournalEvent {
@@ -941,15 +956,37 @@ impl JournalEvent {
         }
     }
 
+    /// One per-item checkpoint. `path` is destination-relative and must stay
+    /// inside the run's selected roots; the fold rejects anything else.
+    pub fn item_finished(
+        id: impl Into<String>,
+        at: u64,
+        path: impl Into<String>,
+        status: CopyItemStatus,
+        verification: VerificationLevel,
+    ) -> Self {
+        Self::ItemFinished {
+            id: id.into(),
+            at,
+            path: path.into(),
+            status,
+            verification,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
-            Self::Started { id, .. } | Self::Finished { id, .. } => id,
+            Self::Started { id, .. }
+            | Self::Finished { id, .. }
+            | Self::ItemFinished { id, .. } => id,
         }
     }
 
     pub fn at(&self) -> u64 {
         match self {
-            Self::Started { at, .. } | Self::Finished { at, .. } => *at,
+            Self::Started { at, .. }
+            | Self::Finished { at, .. }
+            | Self::ItemFinished { at, .. } => *at,
         }
     }
 }
@@ -994,6 +1031,20 @@ impl CopyRecordState {
     }
 }
 
+/// One per-item completion checkpoint folded from an additive journal event.
+///
+/// Checkpoints are evidence, not a terminal outcome: only a `Finished` event
+/// can complete a run. The journal stores the destination-relative path, the
+/// item status, the verification level and a timestamp; never sizes, contents,
+/// credentials or provider output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemCheckpoint {
+    pub relative_path: String,
+    pub status: CopyItemStatus,
+    pub verification: VerificationLevel,
+    pub at: u64,
+}
+
 /// Folded view of one copy run reconstructed from journal events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyRecord {
@@ -1005,11 +1056,39 @@ pub struct CopyRecord {
     pub items: Vec<JournalItem>,
     pub state: CopyRecordState,
     pub verification_issues: Vec<String>,
+    /// Per-item checkpoints in journal order, one per path after merging
+    /// repeated events. A missing checkpoint is absence of evidence, never a
+    /// completion claim.
+    pub item_checkpoints: Vec<ItemCheckpoint>,
 }
 
 impl CopyRecord {
     pub fn is_interrupted(&self) -> bool {
         self.state == CopyRecordState::Interrupted
+    }
+
+    /// The folded checkpoint for one destination-relative path.
+    pub fn checkpoint(&self, relative_path: &str) -> Option<&ItemCheckpoint> {
+        self.item_checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.relative_path == relative_path)
+    }
+
+    /// Paths whose last checkpoint reported `copied` or `skipped`.
+    ///
+    /// This is journal evidence only; a retry still re-lists and verifies the
+    /// destination before treating a file as present.
+    pub fn confirmed_paths(&self) -> Vec<&str> {
+        self.item_checkpoints
+            .iter()
+            .filter(|checkpoint| {
+                matches!(
+                    checkpoint.status,
+                    CopyItemStatus::Copied | CopyItemStatus::Skipped
+                )
+            })
+            .map(|checkpoint| checkpoint.relative_path.as_str())
+            .collect()
     }
 
     /// Counts as `(copied, skipped, failed, pending)`.
@@ -1048,6 +1127,26 @@ impl CopyRecord {
     }
 }
 
+/// Counts produced while folding a journal.
+///
+/// Unknown event types are counted by the journal loader before folding; this
+/// struct counts recognised events that were deliberately not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JournalFoldStats {
+    /// Events applied to a record (one start, one terminal finish, and each
+    /// checkpoint that updated or added a path).
+    pub consumed_events: usize,
+    /// Recognised events that could not be trusted: events for unknown or
+    /// already finished runs, invalid starts/finishes, invalid paths, pending
+    /// status and post-terminal checkpoints. Consistent repeats are not
+    /// untrustworthy and are excluded.
+    pub ignored_events: usize,
+    /// Repeated starts, repeated terminal finishes and checkpoints that repeat
+    /// or weakly re-report existing evidence. Counted once, never applied twice
+    /// and never treated as untrustworthy on their own.
+    pub duplicate_events: usize,
+}
+
 /// Rebuilds one record per copy run from journal events, in journal order.
 ///
 /// Defensive by design: events that do not replay into a validated run are
@@ -1055,7 +1154,21 @@ impl CopyRecord {
 /// ids, non-terminal `Finished` states, duplicate ids, invalid paths and item
 /// names that escape the source directory.
 pub fn fold_journal(events: impl IntoIterator<Item = JournalEvent>) -> Vec<CopyRecord> {
+    fold_journal_with_stats(events).0
+}
+
+/// Folds a journal and reports how many events were applied, ignored or
+/// duplicated. Per-item checkpoints never change the run state: only a
+/// terminal `Finished` event can complete a record.
+pub fn fold_journal_with_stats(
+    events: impl IntoIterator<Item = JournalEvent>,
+) -> (Vec<CopyRecord>, JournalFoldStats) {
     let mut records: Vec<CopyRecord> = Vec::new();
+    // Indexes keep the fold linear at the supported 200k-entry manifest size:
+    // one run-id -> record slot and one path -> checkpoint slot per record.
+    let mut run_index: HashMap<String, usize> = HashMap::new();
+    let mut checkpoint_index: Vec<HashMap<String, usize>> = Vec::new();
+    let mut stats = JournalFoldStats::default();
     for event in events {
         match event {
             JournalEvent::Started {
@@ -1065,13 +1178,24 @@ pub fn fold_journal(events: impl IntoIterator<Item = JournalEvent>) -> Vec<CopyR
                 destination,
                 items,
             } => {
-                if id.is_empty() || records.iter().any(|record| record.id == id) {
+                if run_index.contains_key(&id) {
+                    stats.duplicate_events += 1;
+                    stats.ignored_events += 1;
                     continue;
                 }
-                let Some(record) = validated_record(id, at, &source, &destination, items) else {
+                if id.is_empty() {
+                    stats.ignored_events += 1;
+                    continue;
+                }
+                let Some(record) = validated_record(id.clone(), at, &source, &destination, items)
+                else {
+                    stats.ignored_events += 1;
                     continue;
                 };
+                run_index.insert(id, records.len());
+                checkpoint_index.push(HashMap::new());
                 records.push(record);
+                stats.consumed_events += 1;
             }
             JournalEvent::Finished {
                 id,
@@ -1080,13 +1204,18 @@ pub fn fold_journal(events: impl IntoIterator<Item = JournalEvent>) -> Vec<CopyR
                 items,
                 verification_issues,
             } => {
-                let Some(record) = records.iter_mut().find(|record| record.id == id) else {
+                let Some(&record_index) = run_index.get(&id) else {
+                    stats.ignored_events += 1;
                     continue;
                 };
+                let record = &mut records[record_index];
                 if record.finished_at.is_some() {
+                    stats.duplicate_events += 1;
+                    stats.ignored_events += 1;
                     continue;
                 }
                 let Some(state) = CopyRecordState::from_terminal(state) else {
+                    stats.ignored_events += 1;
                     continue;
                 };
                 // A finish must describe the same items that the start declared.
@@ -1098,16 +1227,95 @@ pub fn fold_journal(events: impl IntoIterator<Item = JournalEvent>) -> Vec<CopyR
                             finished.name != started.name || finished.is_dir != started.is_dir
                         })
                 {
+                    stats.ignored_events += 1;
                     continue;
                 }
                 record.items = items;
                 record.state = state;
                 record.finished_at = Some(at);
                 record.verification_issues = verification_issues;
+                stats.consumed_events += 1;
+            }
+            JournalEvent::ItemFinished {
+                id,
+                at,
+                path,
+                status,
+                verification,
+            } => {
+                let Some(&record_index) = run_index.get(&id) else {
+                    stats.ignored_events += 1;
+                    continue;
+                };
+                let record = &mut records[record_index];
+                // A terminal record is final; a later checkpoint cannot revise
+                // it, so it is counted instead of trusted.
+                if record.finished_at.is_some() || status == CopyItemStatus::Pending {
+                    stats.ignored_events += 1;
+                    continue;
+                }
+                if !checkpoint_path_allowed(record, &path) {
+                    stats.ignored_events += 1;
+                    continue;
+                }
+                let checkpoints = &mut checkpoint_index[record_index];
+                match checkpoints.get(&path).copied() {
+                    None => {
+                        let index = record.item_checkpoints.len();
+                        record.item_checkpoints.push(ItemCheckpoint {
+                            relative_path: path.clone(),
+                            status,
+                            verification,
+                            at,
+                        });
+                        checkpoints.insert(path, index);
+                        stats.consumed_events += 1;
+                    }
+                    Some(index) => {
+                        let existing = &mut record.item_checkpoints[index];
+                        if existing.status == status {
+                            if verification <= existing.verification {
+                                // A consistent or weaker re-report adds no
+                                // evidence: counted, but not untrustworthy and
+                                // never allowed to downgrade the record.
+                                stats.duplicate_events += 1;
+                            } else {
+                                existing.verification = verification;
+                                existing.at = at;
+                                stats.consumed_events += 1;
+                            }
+                        } else {
+                            // A copy checkpoint followed by its verification, or
+                            // a verification that downgrades a copy to failed,
+                            // is a revision: the latest known outcome wins.
+                            *existing = ItemCheckpoint {
+                                relative_path: path,
+                                status,
+                                verification,
+                                at,
+                            };
+                            stats.consumed_events += 1;
+                        }
+                    }
+                }
             }
         }
     }
-    records
+    (records, stats)
+}
+
+/// Rejects a checkpoint path that is not inside one of the run's selected
+/// roots. The journal is untrusted local data, so traversal and unknown roots
+/// are counted as ignored instead of entering a record.
+fn checkpoint_path_allowed(record: &CopyRecord, path: &str) -> bool {
+    if manifest_path(&record.source, path).is_err() {
+        return false;
+    }
+    let root_name = path.split('/').next().unwrap_or("");
+    let Some(root) = record.items.iter().find(|item| item.name == root_name) else {
+        return false;
+    };
+    root.is_dir || path == root.name
 }
 
 /// Re-validates a `Started` event against the same invariants a fresh job must
@@ -1150,6 +1358,7 @@ fn validated_record(
         items,
         state: CopyRecordState::Interrupted,
         verification_issues: Vec::new(),
+        item_checkpoints: Vec::new(),
     })
 }
 
@@ -2078,6 +2287,231 @@ mod tests {
         assert_eq!(records[0].state, CopyRecordState::Cancelled);
         assert_eq!(records[0].counts(), (1, 0, 0, 1));
         assert!(records[0].is_resumable());
+    }
+
+    #[test]
+    fn journal_item_checkpoints_fold_and_refine_verification() {
+        let records = fold_journal([
+            journal_started("run-1", 100),
+            JournalEvent::item_finished(
+                "run-1",
+                110,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::None,
+            ),
+            JournalEvent::item_finished(
+                "run-1",
+                111,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ),
+            JournalEvent::item_finished(
+                "run-1",
+                112,
+                "docs/nested.txt",
+                CopyItemStatus::Skipped,
+                VerificationLevel::Size,
+            ),
+        ]);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.item_checkpoints.len(), 2);
+        let file = record.checkpoint("a.txt").unwrap();
+        assert_eq!(file.status, CopyItemStatus::Copied);
+        assert_eq!(file.verification, VerificationLevel::Size);
+        assert_eq!(file.at, 111);
+        assert_eq!(record.confirmed_paths(), vec!["a.txt", "docs/nested.txt"]);
+        // Checkpoints are evidence only: without a finished event the run stays
+        // interrupted and retryable.
+        assert_eq!(record.state, CopyRecordState::Interrupted);
+        assert!(record.is_resumable());
+    }
+
+    #[test]
+    fn journal_ignores_and_counts_untrusted_item_events() {
+        let (records, stats) = fold_journal_with_stats([
+            journal_started("run-1", 100),
+            // Unknown run id.
+            JournalEvent::item_finished(
+                "ghost",
+                101,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::None,
+            ),
+            // Path outside every selected root.
+            JournalEvent::item_finished(
+                "run-1",
+                102,
+                "../escape.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ),
+            // A file root may not report a child path.
+            JournalEvent::item_finished(
+                "run-1",
+                103,
+                "a.txt/child",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ),
+            // Pending is not a completion outcome.
+            JournalEvent::item_finished(
+                "run-1",
+                104,
+                "a.txt",
+                CopyItemStatus::Pending,
+                VerificationLevel::None,
+            ),
+            // Valid evidence, then an exact repeat that is counted once.
+            JournalEvent::item_finished(
+                "run-1",
+                105,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ),
+            JournalEvent::item_finished(
+                "run-1",
+                106,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ),
+            JournalEvent::finished(
+                "run-1",
+                120,
+                TransferState::Completed,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Skipped]),
+                Vec::new(),
+            ),
+            // A terminal record cannot be revised by a later checkpoint.
+            JournalEvent::item_finished(
+                "run-1",
+                130,
+                "docs/late.txt",
+                CopyItemStatus::Failed,
+                VerificationLevel::None,
+            ),
+        ]);
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, CopyRecordState::Completed);
+        assert_eq!(records[0].item_checkpoints.len(), 1);
+        assert_eq!(
+            records[0].checkpoint("a.txt").unwrap().verification,
+            VerificationLevel::Size
+        );
+        // The exact repeat is counted, but it is consistent evidence and must
+        // not be reported as untrustworthy.
+        assert_eq!(stats.duplicate_events, 1);
+        // ghost, traversal, child-of-file, pending and late checkpoints.
+        assert_eq!(stats.ignored_events, 5);
+        assert_eq!(stats.consumed_events, 3);
+    }
+
+    #[test]
+    fn journal_weaker_verification_does_not_downgrade_a_checkpoint() {
+        let (records, stats) = fold_journal_with_stats([
+            journal_started("run-1", 100),
+            JournalEvent::item_finished(
+                "run-1",
+                110,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Hash,
+            ),
+            // A later, weaker report is redundant and must not weaken evidence.
+            JournalEvent::item_finished(
+                "run-1",
+                111,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ),
+        ]);
+        assert_eq!(records.len(), 1);
+        let checkpoint = records[0].checkpoint("a.txt").unwrap();
+        assert_eq!(checkpoint.verification, VerificationLevel::Hash);
+        assert_eq!(checkpoint.at, 110);
+        assert_eq!(stats.duplicate_events, 1);
+        assert_eq!(stats.ignored_events, 0);
+        assert_eq!(stats.consumed_events, 2);
+    }
+
+    #[test]
+    fn folding_twenty_thousand_checkpoints_stays_fast() {
+        let mut events = vec![journal_started("run-1", 100)];
+        events.extend((0..20_000).map(|index| {
+            JournalEvent::item_finished(
+                "run-1",
+                101,
+                format!("docs/file-{index:05}.txt"),
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            )
+        }));
+
+        let started = std::time::Instant::now();
+        let (records, stats) = fold_journal_with_stats(events);
+        let elapsed = started.elapsed();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].item_checkpoints.len(), 20_000);
+        assert_eq!(stats.consumed_events, 20_001);
+        assert_eq!(stats.ignored_events, 0);
+        assert_eq!(stats.duplicate_events, 0);
+        // A linear index is milliseconds here; the previous per-checkpoint
+        // linear scan measured ~1.9 s at this size.
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "20k-checkpoint fold took {elapsed:?}; expected indexed folding"
+        );
+    }
+
+    #[test]
+    fn journal_item_event_wire_format_is_additive() {
+        let event = JournalEvent::item_finished(
+            "run-1",
+            100,
+            "docs/a.txt",
+            CopyItemStatus::Copied,
+            VerificationLevel::Size,
+        );
+        let line = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            line,
+            concat!(
+                "{\"event\":\"item_finished\",\"id\":\"run-1\",\"at\":100,",
+                "\"path\":\"docs/a.txt\",\"status\":\"copied\",\"verification\":\"size\"}"
+            )
+        );
+        // The checkpoint carries only path/status/verification/time.
+        for forbidden in ["content", "credential", "token", "bytes"] {
+            assert!(!line.contains(forbidden), "{line}");
+        }
+        let decoded: JournalEvent = serde_json::from_str(&line).unwrap();
+        assert_eq!(decoded, event);
+
+        // Existing wire tokens are unchanged by the additive event.
+        assert!(
+            serde_json::to_string(&journal_started("run-2", 200))
+                .unwrap()
+                .contains("\"event\":\"started\"")
+        );
+        assert!(
+            serde_json::to_string(&JournalEvent::finished(
+                "run-2",
+                220,
+                TransferState::Completed,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Copied]),
+                Vec::new(),
+            ))
+            .unwrap()
+            .contains("\"event\":\"finished\"")
+        );
     }
 
     #[test]

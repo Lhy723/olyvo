@@ -10,7 +10,7 @@ use olyvo_domain::{
     CopyItemStatus, JournalEvent, TransferManifest, TransferState, VerificationLevel,
 };
 use olyvo_journal::TransferJournal;
-use std::{error::Error, fmt, io, time::SystemTime};
+use std::{collections::HashMap, error::Error, fmt, io, time::SystemTime};
 
 /// A journal append that failed after planning stopped being read-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +37,24 @@ impl fmt::Display for JournalFailure {
 
 impl Error for JournalFailure {}
 
+/// Journal sink used by the transfer engine.
+///
+/// [`TransferJournal`] implements this; the trait exists so tests can fail one
+/// event kind without making the journal path unusable. Per-item checkpoint
+/// failures are reported, never treated as completion.
+pub trait JournalSink {
+    fn append(&self, event: &JournalEvent) -> io::Result<()>;
+}
+
+impl JournalSink for TransferJournal {
+    fn append(&self, event: &JournalEvent) -> io::Result<()> {
+        TransferJournal::append(self, event)
+    }
+}
+
 /// Final result of one executed run. Per-file detail stays available for the
-/// receipt surface; the journal keeps only top-level items and issue paths.
+/// receipt surface; the journal keeps only top-level items, issue paths and
+/// per-item checkpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferOutcome {
     pub run_id: String,
@@ -48,6 +64,10 @@ pub struct TransferOutcome {
     /// `Some` when a journal event could not be persisted. The remote
     /// operations still happened, so the caller must surface this explicitly.
     pub journal_error: Option<JournalFailure>,
+    /// Per-item checkpoint appends that failed. Checkpoints are best-effort
+    /// evidence: the run continues, verification still decides the state and
+    /// `started`/`finished` remain the mandatory journal gates.
+    pub checkpoint_failures: usize,
 }
 
 impl TransferOutcome {
@@ -110,25 +130,90 @@ pub struct VerificationReport {
 
 impl ApprovedTransfer {
     /// Journals `started`, copies every pending item, verifies it, then journals
-    /// the terminal state.
+    /// the terminal state. Each resolved item also writes a checkpoint.
     ///
     /// A journal write failure before the first remote write aborts the run
-    /// without touching the backend. The backend is responsible for killing and
-    /// reaping a cancelled child before [`CopyOutcome::Cancelled`] returns.
-    pub fn execute<B: RemoteBackend>(
+    /// without touching the backend. A per-item checkpoint failure does not
+    /// abort: the run continues, the outcome reports it in
+    /// [`TransferOutcome::checkpoint_failures`] and `finished` stays the
+    /// terminal gate. The backend is responsible for killing and reaping a
+    /// cancelled child before [`CopyOutcome::Cancelled`] returns.
+    pub fn execute<B: RemoteBackend, J: JournalSink + ?Sized>(
         self,
         backend: &B,
-        journal: &TransferJournal,
+        journal: &J,
         cancel: &CancelToken,
     ) -> TransferOutcome {
         execute_approved(self, backend, journal, cancel)
     }
 }
 
-fn execute_approved<B: RemoteBackend>(
+/// Writes per-item checkpoints immediately and remembers the last evidence per
+/// path, so a routine copy→verify pair does not append an identical line (and
+/// its fsync) twice.
+///
+/// A checkpoint is never allowed to turn into a completion claim: a failed
+/// append leaves the item without a checkpoint, and the in-memory outcome still
+/// comes from the copy/verify results. The last-evidence map is only updated
+/// after a successful append, so a later verification can retry a failed copy
+/// checkpoint with stronger evidence.
+struct CheckpointWriter<'a, J: JournalSink + ?Sized> {
+    journal: &'a J,
+    run_id: &'a str,
+    failures: usize,
+    first_error: Option<JournalFailure>,
+    last_by_path: HashMap<String, (CopyItemStatus, VerificationLevel)>,
+}
+
+impl<'a, J: JournalSink + ?Sized> CheckpointWriter<'a, J> {
+    fn new(journal: &'a J, run_id: &'a str) -> Self {
+        Self {
+            journal,
+            run_id,
+            failures: 0,
+            first_error: None,
+            last_by_path: HashMap::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        relative_path: &str,
+        status: CopyItemStatus,
+        verification: VerificationLevel,
+    ) {
+        if let Some(&(last_status, last_verification)) = self.last_by_path.get(relative_path)
+            && last_status == status
+            && verification <= last_verification
+        {
+            return;
+        }
+        let event = JournalEvent::item_finished(
+            self.run_id,
+            unix_seconds(SystemTime::now()),
+            relative_path,
+            status,
+            verification,
+        );
+        match self.journal.append(&event) {
+            Ok(()) => {
+                self.last_by_path
+                    .insert(relative_path.to_owned(), (status, verification));
+            }
+            Err(error) => {
+                self.failures += 1;
+                if self.first_error.is_none() {
+                    self.first_error = Some(JournalFailure::from_io(error));
+                }
+            }
+        }
+    }
+}
+
+fn execute_approved<B: RemoteBackend, J: JournalSink + ?Sized>(
     approved: ApprovedTransfer,
     backend: &B,
-    journal: &TransferJournal,
+    journal: &J,
     cancel: &CancelToken,
 ) -> TransferOutcome {
     let ApprovedTransfer {
@@ -151,18 +236,43 @@ fn execute_approved<B: RemoteBackend>(
             manifest,
             issues,
             journal_error: Some(JournalFailure::from_io(error)),
+            checkpoint_failures: 0,
         };
     }
 
+    let mut checkpoints = CheckpointWriter::new(journal, &run_id);
     let mut cancelled = cancel.is_cancelled();
     if !cancelled {
-        cancelled = create_directories(backend, &mut manifest, &mut issues, cancel);
+        cancelled = create_directories(
+            backend,
+            &mut manifest,
+            &mut issues,
+            cancel,
+            &mut |path, status, verification| {
+                checkpoints.record(path, status, verification);
+            },
+        );
     }
     if !cancelled {
-        cancelled = copy_files(backend, &mut manifest, &mut issues, cancel);
+        cancelled = copy_files(
+            backend,
+            &mut manifest,
+            &mut issues,
+            cancel,
+            &mut |path, status, verification| {
+                checkpoints.record(path, status, verification);
+            },
+        );
     }
     if !cancelled {
-        let report = verify_manifest(backend, &mut manifest, cancel);
+        let report = verify_manifest_inner(
+            backend,
+            &mut manifest,
+            cancel,
+            &mut |path, status, verification| {
+                checkpoints.record(path, status, verification);
+            },
+        );
         merge_issues(&mut issues, report.issues);
         cancelled = report.cancelled;
     }
@@ -182,7 +292,13 @@ fn execute_approved<B: RemoteBackend>(
         &manifest.root_statuses(),
         issue_paths(&issues),
     );
-    let journal_error = journal.append(&finished).err().map(JournalFailure::from_io);
+    let checkpoint_failures = checkpoints.failures;
+    let mut journal_error = checkpoints.first_error.take();
+    if let Err(error) = journal.append(&finished)
+        && journal_error.is_none()
+    {
+        journal_error = Some(JournalFailure::from_io(error));
+    }
 
     TransferOutcome {
         run_id,
@@ -190,6 +306,7 @@ fn execute_approved<B: RemoteBackend>(
         manifest,
         issues,
         journal_error,
+        checkpoint_failures,
     }
 }
 
@@ -198,6 +315,7 @@ fn create_directories<B: RemoteBackend>(
     manifest: &mut TransferManifest,
     issues: &mut Vec<TransferIssue>,
     cancel: &CancelToken,
+    checkpoint: &mut dyn FnMut(&str, CopyItemStatus, VerificationLevel),
 ) -> bool {
     for index in 0..manifest.empty_directories.len() {
         if cancel.is_cancelled() {
@@ -212,11 +330,16 @@ fn create_directories<B: RemoteBackend>(
             Err(_) => {
                 manifest.empty_directories[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::VerificationFailed {
                         detail: "invalid manifest path".to_owned(),
                     },
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
                 continue;
             }
         };
@@ -224,21 +347,36 @@ fn create_directories<B: RemoteBackend>(
             Ok(DirectoryOutcome::Created) => {
                 manifest.empty_directories[index].status = CopyItemStatus::Copied;
                 manifest.empty_directories[index].verification = VerificationLevel::Presence;
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Copied,
+                    VerificationLevel::Presence,
+                );
             }
             Ok(DirectoryOutcome::Existing) => {
                 manifest.empty_directories[index].status = CopyItemStatus::Skipped;
                 manifest.empty_directories[index].verification = VerificationLevel::Presence;
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Skipped,
+                    VerificationLevel::Presence,
+                );
             }
             Ok(DirectoryOutcome::Cancelled) => return true,
             Err(error) if error.kind == BackendErrorKind::Cancelled => return true,
             Err(error) => {
                 manifest.empty_directories[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::BackendFailed {
                         detail: error.detail,
                     },
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
             }
         }
     }
@@ -250,6 +388,7 @@ fn copy_files<B: RemoteBackend>(
     manifest: &mut TransferManifest,
     issues: &mut Vec<TransferIssue>,
     cancel: &CancelToken,
+    checkpoint: &mut dyn FnMut(&str, CopyItemStatus, VerificationLevel),
 ) -> bool {
     for index in 0..manifest.files.len() {
         if cancel.is_cancelled() {
@@ -264,11 +403,16 @@ fn copy_files<B: RemoteBackend>(
             Err(_) => {
                 manifest.files[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::VerificationFailed {
                         detail: "invalid manifest path".to_owned(),
                     },
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
                 continue;
             }
         };
@@ -277,31 +421,52 @@ fn copy_files<B: RemoteBackend>(
             Err(_) => {
                 manifest.files[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::VerificationFailed {
                         detail: "invalid manifest path".to_owned(),
                     },
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
                 continue;
             }
         };
         match backend.copy_file(&source, &destination, cancel) {
             Ok(CopyOutcome::Copied) => {
                 manifest.files[index].status = CopyItemStatus::Copied;
+                // Verification follows and refines this checkpoint.
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Copied,
+                    VerificationLevel::None,
+                );
             }
             Ok(CopyOutcome::SkippedExisting) => {
                 manifest.files[index].status = CopyItemStatus::Skipped;
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Skipped,
+                    VerificationLevel::None,
+                );
             }
             Ok(CopyOutcome::Cancelled) => return true,
             Err(error) if error.kind == BackendErrorKind::Cancelled => return true,
             Err(error) => {
                 manifest.files[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::BackendFailed {
                         detail: error.detail,
                     },
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
             }
         }
     }
@@ -317,6 +482,15 @@ pub fn verify_manifest<B: RemoteBackend>(
     manifest: &mut TransferManifest,
     cancel: &CancelToken,
 ) -> VerificationReport {
+    verify_manifest_inner(backend, manifest, cancel, &mut |_, _, _| {})
+}
+
+fn verify_manifest_inner<B: RemoteBackend>(
+    backend: &B,
+    manifest: &mut TransferManifest,
+    cancel: &CancelToken,
+    checkpoint: &mut dyn FnMut(&str, CopyItemStatus, VerificationLevel),
+) -> VerificationReport {
     let capabilities = backend.capabilities();
     let mut issues = Vec::new();
 
@@ -330,17 +504,23 @@ pub fn verify_manifest<B: RemoteBackend>(
         match manifest.files[index].status {
             CopyItemStatus::Pending => {
                 manifest.files[index].status = CopyItemStatus::Failed;
-                issues.push(TransferIssue::new(
-                    manifest.files[index].relative_path.clone(),
-                    IssueReason::NotAttempted,
-                ));
+                let path = manifest.files[index].relative_path.clone();
+                issues.push(TransferIssue::new(path.clone(), IssueReason::NotAttempted));
+                checkpoint(
+                    &path,
+                    CopyItemStatus::Failed,
+                    manifest.files[index].verification,
+                );
                 continue;
             }
             CopyItemStatus::Failed => {
-                issues.push(TransferIssue::new(
-                    manifest.files[index].relative_path.clone(),
-                    IssueReason::ItemFailed,
-                ));
+                let path = manifest.files[index].relative_path.clone();
+                issues.push(TransferIssue::new(path.clone(), IssueReason::ItemFailed));
+                checkpoint(
+                    &path,
+                    CopyItemStatus::Failed,
+                    manifest.files[index].verification,
+                );
                 continue;
             }
             CopyItemStatus::Copied | CopyItemStatus::Skipped => {}
@@ -353,21 +533,31 @@ pub fn verify_manifest<B: RemoteBackend>(
         let Ok(source) = manifest.source_path(&relative_path) else {
             manifest.files[index].status = CopyItemStatus::Failed;
             issues.push(TransferIssue::new(
-                relative_path,
+                relative_path.clone(),
                 IssueReason::VerificationFailed {
                     detail: "invalid manifest path".to_owned(),
                 },
             ));
+            checkpoint(
+                &relative_path,
+                CopyItemStatus::Failed,
+                VerificationLevel::None,
+            );
             continue;
         };
         let Ok(destination) = manifest.destination_path(&relative_path) else {
             manifest.files[index].status = CopyItemStatus::Failed;
             issues.push(TransferIssue::new(
-                relative_path,
+                relative_path.clone(),
                 IssueReason::VerificationFailed {
                     detail: "invalid manifest path".to_owned(),
                 },
             ));
+            checkpoint(
+                &relative_path,
+                CopyItemStatus::Failed,
+                VerificationLevel::None,
+            );
             continue;
         };
 
@@ -382,28 +572,43 @@ pub fn verify_manifest<B: RemoteBackend>(
             Err(error) => {
                 manifest.files[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::VerificationFailed {
                         detail: error.detail,
                     },
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
                 continue;
             }
         };
         let Some(object) = object else {
             manifest.files[index].status = CopyItemStatus::Failed;
             issues.push(TransferIssue::new(
-                relative_path,
+                relative_path.clone(),
                 IssueReason::MissingAtDestination,
             ));
+            checkpoint(
+                &relative_path,
+                CopyItemStatus::Failed,
+                VerificationLevel::None,
+            );
             continue;
         };
         if object.is_dir {
             manifest.files[index].status = CopyItemStatus::Failed;
             issues.push(TransferIssue::new(
-                relative_path,
+                relative_path.clone(),
                 IssueReason::DestinationIsDirectory,
             ));
+            checkpoint(
+                &relative_path,
+                CopyItemStatus::Failed,
+                VerificationLevel::None,
+            );
             continue;
         }
         // Existence as a file is confirmed even if a later check fails, so the
@@ -415,12 +620,13 @@ pub fn verify_manifest<B: RemoteBackend>(
             if expected != actual {
                 manifest.files[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::SizeMismatch {
                         expected: Some(expected),
                         actual: Some(actual),
                     },
                 ));
+                checkpoint(&relative_path, CopyItemStatus::Failed, level);
                 continue;
             }
             level = VerificationLevel::Size;
@@ -435,12 +641,19 @@ pub fn verify_manifest<B: RemoteBackend>(
                     if source_hash != destination_hash {
                         manifest.files[index].status = CopyItemStatus::Failed;
                         manifest.files[index].verification = level;
-                        issues.push(TransferIssue::new(relative_path, IssueReason::HashMismatch));
+                        issues.push(TransferIssue::new(
+                            relative_path.clone(),
+                            IssueReason::HashMismatch,
+                        ));
+                        checkpoint(&relative_path, CopyItemStatus::Failed, level);
                         continue;
                     }
                     level = VerificationLevel::Hash;
                 }
                 (Err(error), _) | (_, Err(error)) if error.kind == BackendErrorKind::Cancelled => {
+                    // Presence (and possibly size) was confirmed before the
+                    // cancellation; record that evidence, never more.
+                    checkpoint(&relative_path, manifest.files[index].status, level);
                     return VerificationReport {
                         issues,
                         cancelled: true,
@@ -453,6 +666,7 @@ pub fn verify_manifest<B: RemoteBackend>(
         }
 
         manifest.files[index].verification = level;
+        checkpoint(&relative_path, manifest.files[index].status, level);
     }
 
     for index in 0..manifest.empty_directories.len() {
@@ -465,17 +679,23 @@ pub fn verify_manifest<B: RemoteBackend>(
         match manifest.empty_directories[index].status {
             CopyItemStatus::Pending => {
                 manifest.empty_directories[index].status = CopyItemStatus::Failed;
-                issues.push(TransferIssue::new(
-                    manifest.empty_directories[index].relative_path.clone(),
-                    IssueReason::NotAttempted,
-                ));
+                let path = manifest.empty_directories[index].relative_path.clone();
+                issues.push(TransferIssue::new(path.clone(), IssueReason::NotAttempted));
+                checkpoint(
+                    &path,
+                    CopyItemStatus::Failed,
+                    manifest.empty_directories[index].verification,
+                );
                 continue;
             }
             CopyItemStatus::Failed => {
-                issues.push(TransferIssue::new(
-                    manifest.empty_directories[index].relative_path.clone(),
-                    IssueReason::ItemFailed,
-                ));
+                let path = manifest.empty_directories[index].relative_path.clone();
+                issues.push(TransferIssue::new(path.clone(), IssueReason::ItemFailed));
+                checkpoint(
+                    &path,
+                    CopyItemStatus::Failed,
+                    manifest.empty_directories[index].verification,
+                );
                 continue;
             }
             CopyItemStatus::Copied | CopyItemStatus::Skipped => {}
@@ -486,30 +706,50 @@ pub fn verify_manifest<B: RemoteBackend>(
         let Ok(destination) = manifest.destination_path(&relative_path) else {
             manifest.empty_directories[index].status = CopyItemStatus::Failed;
             issues.push(TransferIssue::new(
-                relative_path,
+                relative_path.clone(),
                 IssueReason::VerificationFailed {
                     detail: "invalid manifest path".to_owned(),
                 },
             ));
+            checkpoint(
+                &relative_path,
+                CopyItemStatus::Failed,
+                VerificationLevel::None,
+            );
             continue;
         };
         match backend.stat(&destination, cancel) {
             Ok(Some(object)) if object.is_dir => {
                 manifest.empty_directories[index].verification = VerificationLevel::Presence;
+                checkpoint(
+                    &relative_path,
+                    manifest.empty_directories[index].status,
+                    VerificationLevel::Presence,
+                );
             }
             Ok(Some(_)) => {
                 manifest.empty_directories[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::DestinationIsFile,
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
             }
             Ok(None) => {
                 manifest.empty_directories[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::MissingAtDestination,
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
             }
             Err(error) if error.kind == BackendErrorKind::Cancelled => {
                 return VerificationReport {
@@ -520,11 +760,16 @@ pub fn verify_manifest<B: RemoteBackend>(
             Err(error) => {
                 manifest.empty_directories[index].status = CopyItemStatus::Failed;
                 issues.push(TransferIssue::new(
-                    relative_path,
+                    relative_path.clone(),
                     IssueReason::VerificationFailed {
                         detail: error.detail,
                     },
                 ));
+                checkpoint(
+                    &relative_path,
+                    CopyItemStatus::Failed,
+                    VerificationLevel::None,
+                );
             }
         }
     }

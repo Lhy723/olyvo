@@ -1,16 +1,18 @@
 mod support;
 
 use olyvo_domain::{
-    CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecordState, TransferState, VerificationLevel,
+    CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecordState, JournalEvent, TransferState,
+    VerificationLevel,
 };
 use olyvo_journal::TransferJournal;
 use olyvo_transfer::{
-    BackendCapabilities, CancelToken, HashKind, IssueReason, PlanOptions, plan, retry_plan,
+    BackendCapabilities, CancelToken, HashKind, IssueReason, JournalSink, PlanOptions, plan,
+    retry_plan,
 };
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     thread,
     time::Duration,
 };
@@ -50,6 +52,95 @@ fn file_root(name: &str, bytes: Option<u64>) -> CopyPreviewItem {
         name: name.to_owned(),
         is_dir: false,
         bytes,
+    }
+}
+
+/// Wraps a real journal and fails selected event kinds, so tests can prove the
+/// partial-write policy without making the whole journal path unusable.
+struct FailingJournal {
+    journal: TransferJournal,
+    fail_items: bool,
+    fail_path: Option<String>,
+    fail_finished: bool,
+    item_attempts: AtomicUsize,
+    cancel_on_first_item: Option<CancelToken>,
+    cancelled: AtomicBool,
+}
+
+impl FailingJournal {
+    fn failing_items(journal: TransferJournal) -> Self {
+        Self {
+            journal,
+            fail_items: true,
+            fail_path: None,
+            fail_finished: false,
+            item_attempts: AtomicUsize::new(0),
+            cancel_on_first_item: None,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn failing_checkpoint_for(journal: TransferJournal, path: &str) -> Self {
+        Self {
+            journal,
+            fail_items: false,
+            fail_path: Some(path.to_owned()),
+            fail_finished: false,
+            item_attempts: AtomicUsize::new(0),
+            cancel_on_first_item: None,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn failing_finished(journal: TransferJournal) -> Self {
+        Self {
+            journal,
+            fail_items: false,
+            fail_path: None,
+            fail_finished: true,
+            item_attempts: AtomicUsize::new(0),
+            cancel_on_first_item: None,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn cancel_on_first_item(journal: TransferJournal, cancel: CancelToken) -> Self {
+        Self {
+            journal,
+            fail_items: false,
+            fail_path: None,
+            fail_finished: false,
+            item_attempts: AtomicUsize::new(0),
+            cancel_on_first_item: Some(cancel),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn item_attempts(&self) -> usize {
+        self.item_attempts.load(Ordering::Relaxed)
+    }
+}
+
+impl JournalSink for FailingJournal {
+    fn append(&self, event: &JournalEvent) -> io::Result<()> {
+        match event {
+            JournalEvent::ItemFinished { path, .. } => {
+                self.item_attempts.fetch_add(1, Ordering::Relaxed);
+                if let Some(cancel) = &self.cancel_on_first_item
+                    && !self.cancelled.swap(true, Ordering::SeqCst)
+                {
+                    cancel.cancel();
+                }
+                if self.fail_items || self.fail_path.as_deref() == Some(path.as_str()) {
+                    return Err(io::Error::other("simulated checkpoint failure"));
+                }
+            }
+            JournalEvent::Finished { .. } if self.fail_finished => {
+                return Err(io::Error::other("simulated terminal journal failure"));
+            }
+            _ => {}
+        }
+        self.journal.append(event)
     }
 }
 
@@ -102,6 +193,11 @@ fn execute_journals_before_the_first_write_and_records_terminal_state() {
 
     let loaded = journal.load().unwrap();
     assert_eq!(loaded.stats.skipped_lines, 0);
+    assert_eq!(
+        loaded.ignored_events(),
+        0,
+        "a healthy copy→verify run must not look untrustworthy"
+    );
     let records = loaded.records();
     assert_eq!(records.len(), 1);
     let record = &records[0];
@@ -118,6 +214,254 @@ fn execute_journals_before_the_first_write_and_records_terminal_state() {
     );
     assert!(record.verification_issues.is_empty());
     assert!(!record.is_resumable());
+    assert_eq!(record.item_checkpoints.len(), 2);
+    for path in ["a.txt", "b.txt"] {
+        let checkpoint = record.checkpoint(path).unwrap();
+        assert_eq!(checkpoint.status, CopyItemStatus::Copied);
+        assert_eq!(checkpoint.verification, VerificationLevel::Size);
+    }
+    assert_eq!(outcome.checkpoint_failures, 0);
+    let raw = fs::read_to_string(journal.path()).unwrap();
+    assert_eq!(
+        raw.matches("\"event\":\"item_finished\"").count(),
+        4,
+        "two files x copy checkpoint + stronger verify checkpoint"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn per_item_checkpoint_failure_is_reported_and_never_faked() {
+    let dir = temp_dir("checkpoint-failure");
+    let inner = journal_in(&dir);
+    let journal = FailingJournal::failing_items(inner.clone());
+    let backend = FakeBackend::new();
+    backend.add_file("drive:a.txt", 5, "a");
+
+    let outcome = plan(
+        &backend,
+        cloud("drive:"),
+        cloud("backup:"),
+        vec![file_root("a.txt", Some(5))],
+        &CancelToken::new(),
+        PlanOptions::default(),
+    )
+    .unwrap()
+    .approve()
+    .execute(&backend, &journal, &CancelToken::new());
+
+    // The copy and verification still happen; only the checkpoint evidence is
+    // missing, and that is reported instead of being presented as completion.
+    assert_eq!(outcome.state, TransferState::Completed);
+    assert_eq!(outcome.copied_files(), 1);
+    assert_eq!(outcome.verification_level(), VerificationLevel::Size);
+    assert_eq!(
+        outcome.checkpoint_failures, 2,
+        "copy and verify checkpoints both failed"
+    );
+    assert!(outcome.journal_error.is_some());
+    assert_eq!(journal.item_attempts(), 2);
+
+    let loaded = inner.load().unwrap();
+    assert_eq!(loaded.stats.skipped_lines, 0);
+    let records = loaded.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].state, CopyRecordState::Completed);
+    assert!(
+        records[0].item_checkpoints.is_empty(),
+        "a failed checkpoint must not claim an item"
+    );
+    let raw = fs::read_to_string(inner.path()).unwrap();
+    assert!(raw.contains("\"event\":\"started\""));
+    assert!(raw.contains("\"event\":\"finished\""));
+    assert!(!raw.contains("\"event\":\"item_finished\""));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_failed_checkpoint_does_not_block_other_items_or_fake_evidence() {
+    let dir = temp_dir("checkpoint-failure-one");
+    let inner = journal_in(&dir);
+    let journal = FailingJournal::failing_checkpoint_for(inner.clone(), "a.txt");
+    let backend = FakeBackend::new();
+    backend.add_file("drive:a.txt", 5, "a");
+    backend.add_file("drive:b.txt", 7, "b");
+
+    let outcome = plan(
+        &backend,
+        cloud("drive:"),
+        cloud("backup:"),
+        vec![file_root("a.txt", Some(5)), file_root("b.txt", Some(7))],
+        &CancelToken::new(),
+        PlanOptions::default(),
+    )
+    .unwrap()
+    .approve()
+    .execute(&backend, &journal, &CancelToken::new());
+
+    assert_eq!(outcome.state, TransferState::Completed);
+    assert_eq!(
+        outcome.checkpoint_failures, 2,
+        "only a.txt's copy and verify checkpoints failed"
+    );
+    assert!(outcome.journal_error.is_some());
+
+    let loaded = inner.load().unwrap();
+    let records = loaded.records();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.state, CopyRecordState::Completed);
+    assert!(
+        record.checkpoint("a.txt").is_none(),
+        "a checkpoint that was never persisted must not appear"
+    );
+    assert_eq!(
+        record.checkpoint("b.txt").unwrap().verification,
+        VerificationLevel::Size
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crash_after_checkpoints_retries_only_unconfirmed_files() {
+    let dir = temp_dir("crash-checkpoints");
+    let inner = journal_in(&dir);
+    // The terminal append fails, simulating a crash after the copy finished.
+    let journal = FailingJournal::failing_finished(inner.clone());
+    let backend = FakeBackend::new();
+    backend.add_file("drive:docs/a.txt", 5, "a");
+    backend.add_file("drive:docs/b.txt", 7, "b");
+    backend.add_file("drive:docs/c.txt", 3, "c");
+    backend.add_file("backup:docs/a.txt", 5, "a");
+    backend.fail_copy("backup:docs/b.txt");
+
+    let outcome = plan(
+        &backend,
+        cloud("drive:"),
+        cloud("backup:"),
+        vec![folder_root("docs")],
+        &CancelToken::new(),
+        PlanOptions::default(),
+    )
+    .unwrap()
+    .approve()
+    .execute(&backend, &journal, &CancelToken::new());
+    assert_eq!(outcome.state, TransferState::Failed);
+    assert!(outcome.journal_error.is_some());
+
+    let loaded = inner.load().unwrap();
+    assert_eq!(loaded.stats.skipped_lines, 0);
+    let (mut records, fold_stats) = loaded.folded();
+    assert_eq!(
+        fold_stats.duplicate_events, 0,
+        "the engine must not write a checkpoint that adds no evidence"
+    );
+    assert_eq!(loaded.ignored_events(), 0);
+    let raw = fs::read_to_string(inner.path()).unwrap();
+    assert_eq!(
+        raw.matches("\"event\":\"item_finished\"").count(),
+        4,
+        "a (skipped), b (failed) and c (copied) with no redundant pair"
+    );
+    assert_eq!(records.len(), 1);
+    let record = records.remove(0);
+    // No finished event reached disk: the run is interrupted even though its
+    // per-item checkpoints survived.
+    assert_eq!(record.state, CopyRecordState::Interrupted);
+    assert!(record.is_resumable());
+    assert_eq!(
+        record.checkpoint("docs/a.txt").unwrap().status,
+        CopyItemStatus::Skipped
+    );
+    assert_eq!(
+        record.checkpoint("docs/b.txt").unwrap().status,
+        CopyItemStatus::Failed
+    );
+    assert_eq!(
+        record.checkpoint("docs/c.txt").unwrap().status,
+        CopyItemStatus::Copied
+    );
+    let mut confirmed = record.confirmed_paths();
+    confirmed.sort_unstable();
+    assert_eq!(confirmed, vec!["docs/a.txt", "docs/c.txt"]);
+
+    // Retry still re-lists and verifies the destination; only the unconfirmed
+    // file is copied.
+    backend.clear_failures();
+    let calls_before = backend.copy_calls().len();
+    let retry = retry_plan(
+        &backend,
+        &record,
+        &CancelToken::new(),
+        PlanOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(retry.conflicts(), vec!["docs/a.txt", "docs/c.txt"]);
+    let retry_outcome = retry
+        .approve()
+        .execute(&backend, &inner, &CancelToken::new());
+    assert_eq!(retry_outcome.state, TransferState::Completed);
+    assert_eq!(
+        backend.copy_calls()[calls_before..].to_vec(),
+        vec!["backup:docs/b.txt".to_owned()]
+    );
+
+    let loaded = inner.load().unwrap();
+    let records = loaded.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].state, CopyRecordState::Interrupted);
+    assert_eq!(records[1].state, CopyRecordState::Completed);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancellation_checkpoints_only_resolved_items() {
+    let dir = temp_dir("cancel-checkpoints");
+    let journal = journal_in(&dir);
+    let backend = FakeBackend::new();
+    backend.add_file("drive:a.txt", 5, "a");
+    backend.add_file("drive:b.txt", 5, "b");
+    let cancel = CancelToken::new();
+    // Cancels as soon as the first per-item checkpoint is durable: a.txt is
+    // resolved, the loop stops before b.txt is attempted.
+    let sink = FailingJournal::cancel_on_first_item(journal.clone(), cancel.clone());
+
+    let outcome = plan(
+        &backend,
+        cloud("drive:"),
+        cloud("backup:"),
+        vec![file_root("a.txt", Some(5)), file_root("b.txt", Some(5))],
+        &CancelToken::new(),
+        PlanOptions::default(),
+    )
+    .unwrap()
+    .approve()
+    .execute(&backend, &sink, &cancel);
+
+    assert_eq!(outcome.state, TransferState::Cancelled);
+    assert_eq!(outcome.copied_files(), 1);
+    assert_eq!(outcome.pending_files(), 1);
+    assert_eq!(backend.copy_calls(), vec!["backup:a.txt".to_owned()]);
+
+    let loaded = journal.load().unwrap();
+    let records = loaded.records();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.state, CopyRecordState::Cancelled);
+    assert_eq!(record.item_checkpoints.len(), 1);
+    assert_eq!(
+        record.checkpoint("a.txt").unwrap().status,
+        CopyItemStatus::Copied
+    );
+    assert!(
+        record.checkpoint("b.txt").is_none(),
+        "an unattempted file must not be checkpointed"
+    );
+    assert!(record.is_resumable());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -536,8 +880,20 @@ fn empty_directories_are_created_and_verified() {
         outcome.manifest.empty_directories[0].relative_path,
         "docs/empty"
     );
+    let raw = fs::read_to_string(journal.path()).unwrap();
+    assert_eq!(
+        raw.matches("\"event\":\"item_finished\"").count(),
+        1,
+        "the verify pass must not repeat the created directory's checkpoint"
+    );
 
-    let records = journal.load().unwrap().records();
+    let loaded = journal.load().unwrap();
+    assert_eq!(
+        loaded.ignored_events(),
+        0,
+        "an empty directory's single checkpoint is not untrustworthy"
+    );
+    let records = loaded.records();
     assert_eq!(records[0].state, CopyRecordState::Completed);
     assert_eq!(records[0].items[0].status, CopyItemStatus::Copied);
 

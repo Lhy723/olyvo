@@ -21,17 +21,24 @@
 //! - Each append is one `write` of a complete line plus a sync. A process that
 //!   dies mid-write leaves at most one unreadable tail line; the loader skips
 //!   it and the next append terminates it before writing a new record.
+//! - Per-item `ItemFinished` checkpoints are additive under the same format
+//!   version: they carry only a destination-relative path, status, verification
+//!   level and timestamp, and can never complete a run without `Finished`.
+//!   Builds that do not know the event drop it as an unknown line.
 //! - When the current file reaches [`JOURNAL_MAX_BYTES`], it is rotated before a
 //!   `Started` event into numbered segments, keeping the latest
 //!   [`JOURNAL_RETAINED_SEGMENTS`] segments. Runs without a terminal `Finished`
-//!   event are copied into the new current file first, so rotating never drops
-//!   an active run or strands its later `Finished` record; the stale copies in
+//!   event are copied into the new current file first together with their
+//!   checkpoints, so rotating never drops an active run, strands its later
+//!   `Finished` record or reorders its checkpoint evidence; the stale copies in
 //!   the rotated segment are removed.
 //!
 //! This crate does no network or rclone access and never stores file contents,
 //! credentials or provider output. It has no GPUI dependency.
 
-use olyvo_domain::{CopyRecord, JournalEvent, TransferState, fold_journal};
+use olyvo_domain::{
+    CopyRecord, JournalEvent, JournalFoldStats, TransferState, fold_journal_with_stats,
+};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -48,7 +55,8 @@ pub const JOURNAL_FILE_NAME: &str = "transfers.jsonl";
 /// A newly created journal starts with a `{"olyvo_journal":1}` header line.
 /// Files without a header predate the version marker and are still folded as
 /// legacy journals; a header naming a newer version is rejected instead of
-/// being presented as a complete history.
+/// being presented as a complete history. Additive per-item events do not bump
+/// the version: an older build drops them and still reads the run history.
 pub const JOURNAL_FORMAT_VERSION: u32 = 1;
 
 /// Rotate to a new segment once the current journal reaches this size.
@@ -240,32 +248,48 @@ fn data_dir_from(
 /// UI can say "N 条记录无法读取" without printing untrusted content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct JournalLoadStats {
+    /// Events that parsed as a known journal event.
     pub events: usize,
+    /// Lines that are not usable JSON or do not describe a known event shape.
     pub skipped_lines: usize,
+    /// Valid JSON lines whose `event` token is not known to this build. A newer
+    /// writer may add event types; they are counted, never interpreted.
+    pub unknown_events: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedJournal {
     pub events: Vec<JournalEvent>,
     pub stats: JournalLoadStats,
+    /// Folded once at load time: the history UI calls `ignored_events()` and
+    /// `records()`, and folding a large run twice doubled the load cost.
+    folded: FoldedJournal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct FoldedJournal {
+    records: Vec<CopyRecord>,
+    stats: JournalFoldStats,
 }
 
 impl LoadedJournal {
     /// Folds the events into one record per copy run, in journal order.
     pub fn records(&self) -> Vec<CopyRecord> {
-        fold_journal(self.events.iter().cloned())
+        self.folded.records.clone()
+    }
+
+    /// Records plus the fold counts (applied, ignored and duplicate events).
+    pub fn folded(&self) -> (Vec<CopyRecord>, JournalFoldStats) {
+        (self.folded.records.clone(), self.folded.stats)
     }
 
     /// Events that parsed as JSON but did not fold into a trustworthy record
-    /// (unknown run ids, inconsistent item lists, invalid paths). Reported so a
-    /// partially usable journal is never presented as complete.
+    /// (unknown run ids, inconsistent item lists, invalid paths and event types
+    /// this build does not know). Consistent duplicate checkpoints are counted
+    /// in `folded().1.duplicate_events` instead: a routine copy→verify pair is
+    /// not corruption and must not trigger this warning.
     pub fn ignored_events(&self) -> usize {
-        let consumed: usize = self
-            .records()
-            .iter()
-            .map(|record| 1 + usize::from(record.finished_at.is_some()))
-            .sum();
-        self.stats.events.saturating_sub(consumed)
+        self.folded.stats.ignored_events + self.stats.unknown_events
     }
 }
 
@@ -388,16 +412,33 @@ impl TransferJournal {
         }
         let mut events = Vec::new();
         let mut skipped_lines = 0;
+        let mut unknown_events = 0;
         for index in (1..=self.retained_segments).rev() {
-            self.read_segment(&self.segment_path(index), &mut events, &mut skipped_lines)?;
+            self.read_segment(
+                &self.segment_path(index),
+                &mut events,
+                &mut skipped_lines,
+                &mut unknown_events,
+            )?;
         }
-        self.read_segment(&self.path, &mut events, &mut skipped_lines)?;
+        self.read_segment(
+            &self.path,
+            &mut events,
+            &mut skipped_lines,
+            &mut unknown_events,
+        )?;
         let event_count = events.len();
+        let (records, fold_stats) = fold_journal_with_stats(events.iter().cloned());
         Ok(LoadedJournal {
             events,
             stats: JournalLoadStats {
                 events: event_count,
                 skipped_lines,
+                unknown_events,
+            },
+            folded: FoldedJournal {
+                records,
+                stats: fold_stats,
             },
         })
     }
@@ -413,6 +454,7 @@ impl TransferJournal {
         path: &Path,
         events: &mut Vec<JournalEvent>,
         skipped_lines: &mut usize,
+        unknown_events: &mut usize,
     ) -> io::Result<()> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -442,6 +484,7 @@ impl TransferJournal {
             }
             match serde_json::from_str::<JournalEvent>(line) {
                 Ok(event) => events.push(event),
+                Err(_) if is_unknown_event(line) => *unknown_events += 1,
                 Err(_) => *skipped_lines += 1,
             }
         }
@@ -509,8 +552,8 @@ impl TransferJournal {
                 // copies in the rotated segment are stale and would otherwise
                 // be reported as untrustworthy duplicate events.
                 let carried_ids: HashSet<&str> =
-                    carried.iter().map(|(id, _)| id.as_str()).collect();
-                self.rewrite_without_carried_starts(&self.segment_path(1), &carried_ids)?;
+                    carried.iter().map(|run| run.id.as_str()).collect();
+                self.rewrite_without_carried_events(&self.segment_path(1), &carried_ids)?;
             }
         }
         if let Some(parent) = self
@@ -523,16 +566,18 @@ impl TransferJournal {
         Ok(true)
     }
 
-    /// `Started` lines of runs that have no terminal `Finished` event, in
-    /// journal order. A scan that meets a file written in a newer format fails
-    /// before anything is renamed or removed.
-    fn rotation_carry_lines(&self) -> io::Result<Vec<(String, Vec<u8>)>> {
+    /// Lines of every run that has no terminal `Finished` event, in journal
+    /// order. A run's `Started` line and its per-item checkpoints travel
+    /// together; otherwise the carried start would sit after checkpoints that
+    /// stayed behind in the rotated segment. A scan that meets a file written
+    /// in a newer format fails before anything is renamed or removed.
+    fn rotation_carry_lines(&self) -> io::Result<Vec<CarriedRun>> {
         let mut paths: Vec<PathBuf> = (1..=self.retained_segments)
             .rev()
             .map(|index| self.segment_path(index))
             .collect();
         paths.push(self.path.clone());
-        let mut runs: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        let mut runs: Vec<CarriedRun> = Vec::new();
         let mut index_by_id: HashMap<String, usize> = HashMap::new();
         for path in paths {
             let bytes = match fs::read(&path) {
@@ -563,34 +608,43 @@ impl TransferJournal {
                             index_by_id.entry(id.clone())
                         {
                             slot.insert(runs.len());
-                            runs.push((id, raw.to_vec(), false));
+                            runs.push(CarriedRun {
+                                id,
+                                lines: vec![raw.to_vec()],
+                                finished: false,
+                            });
+                        }
+                    }
+                    JournalEvent::ItemFinished { id, .. } => {
+                        // A checkpoint seen before its start cannot be grouped;
+                        // it stays in the rotated segment and folds as ignored.
+                        if let Some(index) = index_by_id.get(&id) {
+                            runs[*index].lines.push(raw.to_vec());
                         }
                     }
                     JournalEvent::Finished { id, state, .. } => {
                         if is_terminal(state)
                             && let Some(index) = index_by_id.get(&id)
                         {
-                            runs[*index].2 = true;
+                            runs[*index].finished = true;
                         }
                     }
                 }
             }
         }
-        Ok(runs
-            .into_iter()
-            .filter(|(_, _, finished)| !finished)
-            .map(|(id, line, _)| (id, line))
-            .collect())
+        Ok(runs.into_iter().filter(|run| !run.finished).collect())
     }
 
-    fn write_current_with_carried(&self, carried: &[(String, Vec<u8>)]) -> io::Result<()> {
+    fn write_current_with_carried(&self, carried: &[CarriedRun]) -> io::Result<()> {
         let mut file = open_private_append(&self.path)?;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(journal_header_line().as_bytes());
         bytes.push(b'\n');
-        for (_, line) in carried {
-            bytes.extend_from_slice(line);
-            bytes.push(b'\n');
+        for run in carried {
+            for line in &run.lines {
+                bytes.extend_from_slice(line);
+                bytes.push(b'\n');
+            }
         }
         file.write_all(&bytes)?;
         file.flush()?;
@@ -599,8 +653,9 @@ impl TransferJournal {
     }
 
     /// Atomically replaces a rotated segment with the same lines minus the
-    /// `Started` events that were just copied into the new current file.
-    fn rewrite_without_carried_starts(
+    /// `Started` and `ItemFinished` events that were just copied into the new
+    /// current file.
+    fn rewrite_without_carried_events(
         &self,
         segment: &Path,
         carried_ids: &HashSet<&str>,
@@ -612,7 +667,9 @@ impl TransferJournal {
                 .ok()
                 .and_then(|line| serde_json::from_str::<JournalEvent>(line.trim()).ok())
                 .is_some_and(|event| match event {
-                    JournalEvent::Started { id, .. } => carried_ids.contains(id.as_str()),
+                    JournalEvent::Started { id, .. } | JournalEvent::ItemFinished { id, .. } => {
+                        carried_ids.contains(id.as_str())
+                    }
                     JournalEvent::Finished { .. } => false,
                 });
             if duplicated {
@@ -636,6 +693,17 @@ impl TransferJournal {
         path.push(".tmp");
         PathBuf::from(path)
     }
+}
+
+/// Raw lines of one unfinished run that must move with the new current file.
+///
+/// The lines are kept in journal order; grouping several runs only reorders
+/// independent runs, never events inside one run.
+#[derive(Debug)]
+struct CarriedRun {
+    id: String,
+    lines: Vec<Vec<u8>>,
+    finished: bool,
 }
 
 fn is_terminal(state: TransferState) -> bool {
@@ -705,6 +773,21 @@ fn declared_format_version(line: &str) -> Option<u64> {
         .ok()?
         .get("olyvo_journal")?
         .as_u64()
+}
+
+/// True for a valid JSON object with an `event` token this build does not know.
+///
+/// A newer writer may add event types; counting them separately keeps them out
+/// of both the folded history and the "corrupt line" count.
+fn is_unknown_event(line: &str) -> bool {
+    const KNOWN_TOKENS: [&str; 3] = ["started", "finished", "item_finished"];
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    let Some(token) = value.get("event").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    !KNOWN_TOKENS.contains(&token)
 }
 
 fn remove_if_exists(path: &Path) -> io::Result<()> {
@@ -801,7 +884,9 @@ pub fn elapsed_label(at: u64, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use olyvo_domain::{CloudPath, CopyItemStatus, CopyRecordState, TransferState};
+    use olyvo_domain::{
+        CloudPath, CopyItemStatus, CopyRecordState, TransferState, VerificationLevel,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -825,6 +910,26 @@ mod tests {
             &CloudPath::parse("backup:Projects").unwrap(),
             &[("a.txt".to_owned(), false)],
         )
+    }
+
+    fn started_with_docs(id: &str, at: u64) -> JournalEvent {
+        JournalEvent::started(
+            id,
+            at,
+            &CloudPath::parse("drive:Projects").unwrap(),
+            &CloudPath::parse("backup:Projects").unwrap(),
+            &[("a.txt".to_owned(), false), ("docs".to_owned(), true)],
+        )
+    }
+
+    fn item(
+        id: &str,
+        at: u64,
+        path: &str,
+        status: CopyItemStatus,
+        verification: VerificationLevel,
+    ) -> JournalEvent {
+        JournalEvent::item_finished(id, at, path, status, verification)
     }
 
     fn finished(id: &str, at: u64, state: TransferState, status: CopyItemStatus) -> JournalEvent {
@@ -908,10 +1013,269 @@ mod tests {
         let journal = TransferJournal::new(&path);
         let loaded = journal.load().unwrap();
         assert_eq!(loaded.stats.events, 1);
-        // The three broken lines are counted, the truncated tail included.
-        assert_eq!(loaded.stats.skipped_lines, 3);
+        // The unknown event type is counted separately from the two broken
+        // lines (garbage text and the truncated tail).
+        assert_eq!(loaded.stats.unknown_events, 1);
+        assert_eq!(loaded.stats.skipped_lines, 2);
         let records = loaded.records();
         assert_eq!(records.len(), 1);
+        assert!(records[0].is_interrupted());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_event_tokens_are_counted_but_never_folded() {
+        let dir = temp_dir("unknown-events");
+        let path = dir.join(JOURNAL_FILE_NAME);
+        let started_line = serde_json::to_string(&started("run-1", 100)).unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\nnot json\n",
+                journal_header_line(),
+                started_line,
+                "{\"event\":\"moved\",\"id\":\"run-1\",\"path\":\"a.txt\"}",
+            ),
+        )
+        .unwrap();
+
+        let loaded = TransferJournal::new(&path).load().unwrap();
+        assert_eq!(loaded.stats.events, 1);
+        assert_eq!(loaded.stats.unknown_events, 1);
+        assert_eq!(loaded.stats.skipped_lines, 1);
+        let records = loaded.records();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].item_checkpoints.is_empty());
+        assert_eq!(
+            loaded.ignored_events(),
+            1,
+            "an unknown event is counted as unmergeable, not trusted"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_item_checkpoints_fold_after_a_crash() {
+        let dir = temp_dir("item-checkpoints");
+        let journal = TransferJournal::new(dir.join(JOURNAL_FILE_NAME));
+        journal.append(&started_with_docs("run-1", 100)).unwrap();
+        journal
+            .append(&item(
+                "run-1",
+                110,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ))
+            .unwrap();
+        journal
+            .append(&item(
+                "run-1",
+                111,
+                "docs/b.txt",
+                CopyItemStatus::Failed,
+                VerificationLevel::None,
+            ))
+            .unwrap();
+
+        let loaded = journal.load().unwrap();
+        assert_eq!(loaded.stats.events, 3);
+        assert_eq!(loaded.stats.skipped_lines, 0);
+        assert_eq!(loaded.ignored_events(), 0);
+        let records = loaded.records();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        // No finished event: the run is interrupted even though checkpoints
+        // exist, and retry stays available.
+        assert_eq!(record.state, CopyRecordState::Interrupted);
+        assert!(record.is_resumable());
+        assert_eq!(record.item_checkpoints.len(), 2);
+        assert_eq!(
+            record.checkpoint("a.txt").unwrap().verification,
+            VerificationLevel::Size
+        );
+        assert_eq!(
+            record.checkpoint("docs/b.txt").unwrap().status,
+            CopyItemStatus::Failed
+        );
+        assert_eq!(record.confirmed_paths(), vec!["a.txt"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_item_events_are_counted_once() {
+        let dir = temp_dir("duplicate-items");
+        let journal = TransferJournal::new(dir.join(JOURNAL_FILE_NAME));
+        journal.append(&started_with_docs("run-1", 100)).unwrap();
+        let event = item(
+            "run-1",
+            110,
+            "docs/a.txt",
+            CopyItemStatus::Copied,
+            VerificationLevel::Size,
+        );
+        journal.append(&event).unwrap();
+        journal.append(&event).unwrap();
+
+        let loaded = journal.load().unwrap();
+        assert_eq!(loaded.stats.skipped_lines, 0);
+        let (records, stats) = loaded.folded();
+        assert_eq!(records, loaded.records(), "folded() is the cached fold");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].item_checkpoints.len(), 1);
+        assert_eq!(stats.duplicate_events, 1);
+        assert_eq!(
+            stats.ignored_events, 0,
+            "a consistent repeat is not untrustworthy"
+        );
+        assert_eq!(
+            loaded.ignored_events(),
+            0,
+            "routine duplicates must not trigger the unreadable-history warning"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item_checkpoints_survive_rotation_with_their_run() {
+        let dir = temp_dir("rotation-items");
+        let journal = TransferJournal::new(dir.join(JOURNAL_FILE_NAME)).with_rotation(1, 2);
+        journal.append(&started_with_docs("run-1", 100)).unwrap();
+        journal
+            .append(&item(
+                "run-1",
+                110,
+                "docs/a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ))
+            .unwrap();
+        journal
+            .append(&item(
+                "run-1",
+                111,
+                "docs/a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Hash,
+            ))
+            .unwrap();
+        // The next run's start rotates the journal while run-1 is still active.
+        journal.append(&started_with_docs("run-2", 200)).unwrap();
+
+        let loaded = journal.load().unwrap();
+        assert_eq!(loaded.stats.skipped_lines, 0);
+        assert_eq!(
+            loaded.ignored_events(),
+            0,
+            "a carried start must precede its checkpoints"
+        );
+        let records = loaded.records();
+        assert_eq!(records.len(), 2);
+        let run_1 = records.iter().find(|record| record.id == "run-1").unwrap();
+        assert_eq!(run_1.item_checkpoints.len(), 1);
+        assert_eq!(
+            run_1.item_checkpoints[0].verification,
+            VerificationLevel::Hash
+        );
+        assert!(run_1.is_interrupted());
+
+        let rotated = fs::read_to_string(journal.segment_path(1)).unwrap();
+        assert!(
+            !rotated.contains("\"run-1\""),
+            "carried lines must be removed from the rotated segment: {rotated}"
+        );
+        let current = fs::read_to_string(journal.path()).unwrap();
+        assert_eq!(
+            current
+                .lines()
+                .filter(|line| line.contains("\"run-1\""))
+                .count(),
+            3,
+            "start plus two checkpoints travel together: {current}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_run_checkpoints_survive_repeated_rotations() {
+        let dir = temp_dir("rotation-items-repeated");
+        let journal = TransferJournal::new(dir.join(JOURNAL_FILE_NAME)).with_rotation(1, 2);
+        journal.append(&started_with_docs("run-1", 100)).unwrap();
+        journal
+            .append(&item(
+                "run-1",
+                110,
+                "docs/a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ))
+            .unwrap();
+        journal.append(&started_with_docs("run-2", 200)).unwrap();
+        journal
+            .append(&item(
+                "run-1",
+                111,
+                "docs/b.txt",
+                CopyItemStatus::Skipped,
+                VerificationLevel::Size,
+            ))
+            .unwrap();
+        journal.append(&started_with_docs("run-3", 300)).unwrap();
+
+        let loaded = journal.load().unwrap();
+        assert_eq!(loaded.stats.skipped_lines, 0);
+        assert_eq!(loaded.ignored_events(), 0);
+        let records = loaded.records();
+        assert_eq!(records.len(), 3);
+        let run_1 = records.iter().find(|record| record.id == "run-1").unwrap();
+        assert_eq!(run_1.item_checkpoints.len(), 2);
+        assert_eq!(
+            run_1.checkpoint("docs/a.txt").unwrap().verification,
+            VerificationLevel::Size
+        );
+        assert_eq!(
+            run_1.checkpoint("docs/b.txt").unwrap().status,
+            CopyItemStatus::Skipped
+        );
+        assert!(run_1.is_interrupted());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_item_lines_do_not_hide_the_readable_prefix() {
+        let dir = temp_dir("corrupt-items");
+        let path = dir.join(JOURNAL_FILE_NAME);
+        let started_line = serde_json::to_string(&started_with_docs("run-1", 100)).unwrap();
+        let valid_item = serde_json::to_string(&item(
+            "run-1",
+            110,
+            "docs/a.txt",
+            CopyItemStatus::Copied,
+            VerificationLevel::Size,
+        ))
+        .unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n",
+                journal_header_line(),
+                started_line,
+                // A known token with an invalid status is a corrupt line.
+                "{\"event\":\"item_finished\",\"id\":\"run-1\",\"at\":109,\"path\":\"docs/zzz.txt\",\"status\":\"weird\"}",
+                valid_item,
+                // A truncated checkpoint loses only itself.
+                "{\"event\":\"item_finished\",\"id\":\"run-1\",\"at\":111",
+            ),
+        )
+        .unwrap();
+
+        let loaded = TransferJournal::new(&path).load().unwrap();
+        assert_eq!(loaded.stats.events, 2);
+        assert_eq!(loaded.stats.unknown_events, 0);
+        assert_eq!(loaded.stats.skipped_lines, 2);
+        let records = loaded.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].item_checkpoints.len(), 1);
         assert!(records[0].is_interrupted());
         let _ = fs::remove_dir_all(&dir);
     }
