@@ -115,8 +115,8 @@ fn theme_mode_button(
 }
 
 fn settings_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support/Olyvo/settings.txt"))
+    // Same platform data directory as the transfer journal.
+    olyvo_journal::default_data_dir().map(|dir| dir.join("settings.txt"))
 }
 
 pub(crate) fn load_theme_mode() -> ThemeMode {

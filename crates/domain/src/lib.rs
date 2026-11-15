@@ -152,6 +152,8 @@ pub struct CloudEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// Journaled on disk, so the wire names are part of the format.
+#[serde(rename_all = "snake_case")]
 pub enum TransferState {
     Draft,
     AwaitingApproval,
@@ -298,8 +300,10 @@ impl CopyPreview {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CopyItemStatus {
+    #[default]
     Pending,
     Copied,
     Skipped,
@@ -459,6 +463,293 @@ impl CopyJob {
             .iter()
             .any(|item| item.status == CopyItemStatus::Failed)
     }
+}
+
+/// One line of the local transfer journal.
+///
+/// The journal is an append-only event log: a `Started` event is persisted
+/// *before* the first remote write, and a `Finished` event when the job reaches
+/// a terminal state. Folding the log tells a restarted app which runs were
+/// interrupted and what is safe to retry. Journal events never carry file
+/// contents, credentials or rclone output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum JournalEvent {
+    Started {
+        id: String,
+        at: u64,
+        source: String,
+        destination: String,
+        items: Vec<JournalItem>,
+    },
+    Finished {
+        id: String,
+        at: u64,
+        state: TransferState,
+        items: Vec<JournalItem>,
+        #[serde(default)]
+        verification_issues: Vec<String>,
+    },
+}
+
+impl JournalEvent {
+    /// `items` are `(name, is_dir)` pairs; every item starts `Pending`.
+    pub fn started(
+        id: impl Into<String>,
+        at: u64,
+        source: &CloudPath,
+        destination: &CloudPath,
+        items: &[(String, bool)],
+    ) -> Self {
+        Self::Started {
+            id: id.into(),
+            at,
+            source: source.as_rclone_arg(),
+            destination: destination.as_rclone_arg(),
+            items: items
+                .iter()
+                .map(|(name, is_dir)| JournalItem {
+                    name: name.clone(),
+                    is_dir: *is_dir,
+                    status: CopyItemStatus::Pending,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn finished(
+        id: impl Into<String>,
+        at: u64,
+        state: TransferState,
+        items: &[CopyJobItem],
+        verification_issues: Vec<String>,
+    ) -> Self {
+        Self::Finished {
+            id: id.into(),
+            at,
+            state,
+            items: items
+                .iter()
+                .map(|item| JournalItem {
+                    name: item.name.clone(),
+                    is_dir: item.is_dir,
+                    status: item.status,
+                })
+                .collect(),
+            verification_issues,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Started { id, .. } | Self::Finished { id, .. } => id,
+        }
+    }
+
+    pub fn at(&self) -> u64 {
+        match self {
+            Self::Started { at, .. } | Self::Finished { at, .. } => *at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalItem {
+    pub name: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub status: CopyItemStatus,
+}
+
+/// Last known outcome of a journaled copy run.
+///
+/// `Interrupted` means a `Started` event has no `Finished` event: the app
+/// stopped (crash, force quit, power loss) while the copy was running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyRecordState {
+    Interrupted,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl CopyRecordState {
+    fn from_terminal(state: TransferState) -> Option<Self> {
+        match state {
+            TransferState::Completed => Some(Self::Completed),
+            TransferState::Failed => Some(Self::Failed),
+            TransferState::Cancelled => Some(Self::Cancelled),
+            TransferState::Draft
+            | TransferState::AwaitingApproval
+            | TransferState::Queued
+            | TransferState::Running
+            | TransferState::Verifying => None,
+        }
+    }
+
+    pub fn is_success(self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+/// Folded view of one copy run reconstructed from journal events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyRecord {
+    pub id: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub source: CloudPath,
+    pub destination: CloudPath,
+    pub items: Vec<JournalItem>,
+    pub state: CopyRecordState,
+    pub verification_issues: Vec<String>,
+}
+
+impl CopyRecord {
+    pub fn is_interrupted(&self) -> bool {
+        self.state == CopyRecordState::Interrupted
+    }
+
+    /// Counts as `(copied, skipped, failed, pending)`.
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        let count = |status: CopyItemStatus| {
+            self.items
+                .iter()
+                .filter(|item| item.status == status)
+                .count()
+        };
+        (
+            count(CopyItemStatus::Copied),
+            count(CopyItemStatus::Skipped),
+            count(CopyItemStatus::Failed),
+            count(CopyItemStatus::Pending),
+        )
+    }
+
+    /// Items a retry would attempt: everything that is not already copied.
+    ///
+    /// Retrying is safe by construction — the copy path never overwrites
+    /// (`--ignore-existing`), so re-attempting an item either copies it or is
+    /// skipped as a same-name conflict.
+    pub fn retry_items(&self) -> Vec<JournalItem> {
+        self.items
+            .iter()
+            .filter(|item| item.status != CopyItemStatus::Copied)
+            .cloned()
+            .collect()
+    }
+
+    /// A run the user can safely re-attempt: it did not complete and still has
+    /// at least one item that is not confirmed copied.
+    pub fn is_resumable(&self) -> bool {
+        !self.state.is_success() && !self.retry_items().is_empty()
+    }
+}
+
+/// Rebuilds one record per copy run from journal events, in journal order.
+///
+/// Defensive by design: events that do not replay into a validated run are
+/// dropped instead of producing an untrustworthy record. That covers unknown
+/// ids, non-terminal `Finished` states, duplicate ids, invalid paths and item
+/// names that escape the source directory.
+pub fn fold_journal(events: impl IntoIterator<Item = JournalEvent>) -> Vec<CopyRecord> {
+    let mut records: Vec<CopyRecord> = Vec::new();
+    for event in events {
+        match event {
+            JournalEvent::Started {
+                id,
+                at,
+                source,
+                destination,
+                items,
+            } => {
+                if id.is_empty() || records.iter().any(|record| record.id == id) {
+                    continue;
+                }
+                let Some(record) = validated_record(id, at, &source, &destination, items) else {
+                    continue;
+                };
+                records.push(record);
+            }
+            JournalEvent::Finished {
+                id,
+                at,
+                state,
+                items,
+                verification_issues,
+            } => {
+                let Some(record) = records.iter_mut().find(|record| record.id == id) else {
+                    continue;
+                };
+                if record.finished_at.is_some() {
+                    continue;
+                }
+                let Some(state) = CopyRecordState::from_terminal(state) else {
+                    continue;
+                };
+                // A finish must describe the same items that the start declared.
+                if items.len() != record.items.len()
+                    || items
+                        .iter()
+                        .zip(record.items.iter())
+                        .any(|(finished, started)| {
+                            finished.name != started.name || finished.is_dir != started.is_dir
+                        })
+                {
+                    continue;
+                }
+                record.items = items;
+                record.state = state;
+                record.finished_at = Some(at);
+                record.verification_issues = verification_issues;
+            }
+        }
+    }
+    records
+}
+
+/// Re-validates a `Started` event against the same invariants a fresh job must
+/// satisfy; returns `None` when the persisted data cannot be trusted.
+fn validated_record(
+    id: String,
+    at: u64,
+    source: &str,
+    destination: &str,
+    items: Vec<JournalItem>,
+) -> Option<CopyRecord> {
+    let source = CloudPath::parse(source).ok()?;
+    let destination = CloudPath::parse(destination).ok()?;
+    // Identical and recursive destinations must never be journaled as runnable.
+    CopyPlan::new(source.clone(), destination.clone()).ok()?;
+    // Every item name must be a single path component inside the source. The
+    // preview only needs this for directories; a journal is untrusted input, so
+    // files are validated too.
+    if items
+        .iter()
+        .any(|item| source.join(item.name.as_str()).is_err())
+    {
+        return None;
+    }
+    let preview_items: Vec<CopyPreviewItem> = items
+        .iter()
+        .map(|item| CopyPreviewItem {
+            name: item.name.clone(),
+            is_dir: item.is_dir,
+            bytes: None,
+        })
+        .collect();
+    CopyPreview::new(source.clone(), destination.clone(), preview_items, &[]).ok()?;
+    Some(CopyRecord {
+        id,
+        started_at: at,
+        finished_at: None,
+        source,
+        destination,
+        items,
+        state: CopyRecordState::Interrupted,
+        verification_issues: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -1136,5 +1427,294 @@ mod tests {
         assert_eq!(job.items, copy_job_items());
         assert_eq!(job.progress(), (0, 2));
         assert!(!job.has_failures());
+    }
+
+    fn journal_started(id: &str, at: u64) -> JournalEvent {
+        JournalEvent::started(
+            id,
+            at,
+            &CloudPath::parse("drive:Projects").unwrap(),
+            &CloudPath::parse("backup:Projects").unwrap(),
+            &[("a.txt".to_owned(), false), ("docs".to_owned(), true)],
+        )
+    }
+
+    fn job_items_with(statuses: &[CopyItemStatus]) -> Vec<CopyJobItem> {
+        copy_job_items()
+            .into_iter()
+            .zip(statuses.iter().copied())
+            .map(|(item, status)| CopyJobItem { status, ..item })
+            .collect()
+    }
+
+    #[test]
+    fn journal_started_without_finish_is_interrupted() {
+        let records = fold_journal([journal_started("run-1", 100)]);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.id, "run-1");
+        assert_eq!(record.started_at, 100);
+        assert_eq!(record.finished_at, None);
+        assert_eq!(record.state, CopyRecordState::Interrupted);
+        assert!(record.is_interrupted());
+        assert!(record.is_resumable());
+        assert_eq!(record.source, CloudPath::parse("drive:Projects").unwrap());
+        assert_eq!(
+            record.destination,
+            CloudPath::parse("backup:Projects").unwrap()
+        );
+        assert_eq!(record.items.len(), 2);
+        assert!(
+            record
+                .items
+                .iter()
+                .all(|item| item.status == CopyItemStatus::Pending)
+        );
+        assert_eq!(record.counts(), (0, 0, 0, 2));
+        assert_eq!(record.retry_items().len(), 2);
+        assert!(record.verification_issues.is_empty());
+    }
+
+    #[test]
+    fn journal_finished_records_terminal_state_and_item_statuses() {
+        let records = fold_journal([
+            journal_started("run-1", 100),
+            JournalEvent::finished(
+                "run-1",
+                140,
+                TransferState::Failed,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Failed]),
+                vec!["a.txt".to_owned()],
+            ),
+        ]);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.state, CopyRecordState::Failed);
+        assert_eq!(record.finished_at, Some(140));
+        assert_eq!(record.counts(), (1, 0, 1, 0));
+        assert_eq!(record.verification_issues, vec!["a.txt".to_owned()]);
+        assert!(record.is_resumable());
+        // Only the non-copied item is retried; retrying never re-copies.
+        let retry = record.retry_items();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].name, "docs");
+        assert!(retry[0].is_dir);
+
+        let completed = fold_journal([
+            journal_started("run-2", 200),
+            JournalEvent::finished(
+                "run-2",
+                220,
+                TransferState::Completed,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Skipped]),
+                Vec::new(),
+            ),
+        ]);
+        assert_eq!(completed[0].state, CopyRecordState::Completed);
+        assert!(completed[0].state.is_success());
+        assert_eq!(completed[0].counts(), (1, 1, 0, 0));
+        assert!(!completed[0].is_resumable());
+        assert_eq!(completed[0].retry_items().len(), 1);
+    }
+
+    #[test]
+    fn journal_drops_events_that_cannot_be_trusted() {
+        // Journal lines are untrusted local data: a persisted path must re-parse
+        // through `CloudPath`, so a local filesystem path can never replay.
+        let local_path: JournalEvent = serde_json::from_value(serde_json::json!({
+            "event": "started",
+            "id": "run-local",
+            "at": 108,
+            "source": "/etc/passwd",
+            "destination": "backup:Projects",
+            "items": [{"name": "passwd", "is_dir": false}],
+        }))
+        .unwrap();
+        let valid = journal_started("run-1", 100);
+        let records = fold_journal([
+            // Unknown run ids cannot be folded into anything.
+            JournalEvent::finished(
+                "ghost",
+                101,
+                TransferState::Completed,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Copied]),
+                Vec::new(),
+            ),
+            valid.clone(),
+            // A duplicate start for the same id is ambiguous, so it is ignored.
+            journal_started("run-1", 102),
+            // A non-terminal finish is not a durable outcome.
+            JournalEvent::finished(
+                "run-1",
+                103,
+                TransferState::Running,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Copied]),
+                Vec::new(),
+            ),
+            // A finish for a different item set does not describe this run.
+            JournalEvent::finished(
+                "run-1",
+                104,
+                TransferState::Completed,
+                &job_items_with(&[CopyItemStatus::Copied]),
+                Vec::new(),
+            ),
+            // Identical source and destination can never be a valid run.
+            JournalEvent::started(
+                "run-bad-path",
+                105,
+                &CloudPath::parse("drive:Projects").unwrap(),
+                &CloudPath::parse("drive:Projects").unwrap(),
+                &[("a.txt".to_owned(), false)],
+            ),
+            // A recursive destination must be rejected on replay as well.
+            JournalEvent::started(
+                "run-recursive",
+                106,
+                &CloudPath::parse("drive:docs").unwrap(),
+                &CloudPath::parse("drive:docs/sub").unwrap(),
+                &[("a.txt".to_owned(), false)],
+            ),
+            // Item names are single path components; traversal cannot replay.
+            JournalEvent::started(
+                "run-traversal",
+                107,
+                &CloudPath::parse("drive:Projects").unwrap(),
+                &CloudPath::parse("backup:Projects").unwrap(),
+                &[("../escape.txt".to_owned(), false)],
+            ),
+            local_path,
+        ]);
+
+        assert_eq!(records.len(), 1, "only the trustworthy run is folded");
+        assert_eq!(records[0].id, "run-1");
+        assert_eq!(records[0].state, CopyRecordState::Interrupted);
+        assert_eq!(records[0].finished_at, None);
+        assert_eq!(records[0].started_at, 100);
+    }
+
+    #[test]
+    fn journal_finish_after_finish_keeps_the_first_outcome() {
+        let records = fold_journal([
+            journal_started("run-1", 100),
+            JournalEvent::finished(
+                "run-1",
+                110,
+                TransferState::Completed,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Copied]),
+                Vec::new(),
+            ),
+            JournalEvent::finished(
+                "run-1",
+                120,
+                TransferState::Failed,
+                &job_items_with(&[CopyItemStatus::Failed, CopyItemStatus::Failed]),
+                Vec::new(),
+            ),
+        ]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, CopyRecordState::Completed);
+        assert_eq!(records[0].finished_at, Some(110));
+        assert_eq!(records[0].counts(), (2, 0, 0, 0));
+    }
+
+    #[test]
+    fn journal_wire_format_uses_snake_case_tokens() {
+        // The on-disk journal is a compatibility surface; changing these
+        // tokens would silently orphan existing records.
+        let cases = [
+            (TransferState::Completed, "\"completed\""),
+            (TransferState::Failed, "\"failed\""),
+            (TransferState::Cancelled, "\"cancelled\""),
+            (TransferState::Running, "\"running\""),
+            (TransferState::Verifying, "\"verifying\""),
+        ];
+        for (state, expected) in cases {
+            assert_eq!(serde_json::to_string(&state).unwrap(), expected);
+        }
+        assert_eq!(
+            serde_json::to_string(&CopyItemStatus::Copied).unwrap(),
+            "\"copied\""
+        );
+        let item = JournalItem {
+            name: "a.txt".to_owned(),
+            is_dir: false,
+            status: CopyItemStatus::Skipped,
+        };
+        assert_eq!(
+            serde_json::to_string(&item).unwrap(),
+            "{\"name\":\"a.txt\",\"is_dir\":false,\"status\":\"skipped\"}"
+        );
+    }
+
+    #[test]
+    fn journal_events_round_trip_through_json_lines() {
+        let events = [
+            journal_started("run-1", 100),
+            JournalEvent::finished(
+                "run-1",
+                140,
+                TransferState::Cancelled,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Pending]),
+                Vec::new(),
+            ),
+        ];
+        let encoded: Vec<String> = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect();
+        assert!(encoded[0].contains("\"event\":\"started\""));
+        assert!(encoded[1].contains("\"event\":\"finished\""));
+
+        let decoded: Vec<JournalEvent> = encoded
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(decoded, events);
+
+        let records = fold_journal(decoded);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, CopyRecordState::Cancelled);
+        assert_eq!(records[0].counts(), (1, 0, 0, 1));
+        assert!(records[0].is_resumable());
+    }
+
+    #[test]
+    fn journal_json_tolerates_unknown_fields_and_rejects_unknown_events() {
+        // Forward compatibility: a newer writer may add fields we ignore.
+        let started = serde_json::json!({
+            "event": "started",
+            "id": "run-1",
+            "at": 100,
+            "source": "drive:Projects",
+            "destination": "backup:Projects",
+            "items": [{"name": "a.txt", "is_dir": false}],
+            "future_field": {"anything": true},
+        });
+        let event: JournalEvent = serde_json::from_value(started).unwrap();
+        assert_eq!(event.id(), "run-1");
+
+        // An unknown event kind is a malformed line, not a silent success.
+        let unknown = serde_json::json!({"event": "moved", "id": "run-1"});
+        assert!(serde_json::from_value::<JournalEvent>(unknown).is_err());
+    }
+
+    #[test]
+    fn journal_retry_items_exclude_copied_items_only() {
+        let records = fold_journal([
+            journal_started("run-1", 100),
+            JournalEvent::finished(
+                "run-1",
+                110,
+                TransferState::Cancelled,
+                &job_items_with(&[CopyItemStatus::Copied, CopyItemStatus::Skipped]),
+                Vec::new(),
+            ),
+        ]);
+        let record = &records[0];
+        let retry = record.retry_items();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].name, "docs");
+        assert_eq!(retry[0].status, CopyItemStatus::Skipped);
     }
 }

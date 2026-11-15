@@ -4,7 +4,7 @@
 
 > Project bootstrap · 2026-11-08 · Rust 1.99.1 / GPUI Kit 0.9.0 / rclone 1.76.0
 >
-> **当前状态：双栏浏览 + 复制（T00–T05 已完成）**。已实现原生 GPUI 桌面窗口、双栏异步浏览（独立路径/过滤/排序/详情/历史）、复制计划预览与执行（确认后复制、同名跳过、不覆盖不删除、可取消、目标校验、任务日志）、设置与快捷键帮助、只读 CLI、领域模型及测试、文档和 CI 配置。**尚未实现**账号 OAuth 引导、跨云搜索、SQLite 索引、移动/删除与生产安装包。
+> **当前状态：双栏浏览 + 复制 + 传输记录（T00–T05b 已完成）**。已实现原生 GPUI 桌面窗口、双栏异步浏览（独立路径/过滤/排序/详情/历史）、复制计划预览与执行（确认后复制、同名跳过、不覆盖不删除、可取消、目标校验）、**持久化传输记录**（复制前先落盘、中断任务重启后可见、重试需再次确认）、设置与快捷键帮助、只读 CLI、领域模型及测试、文档和 CI 配置。**尚未实现**账号 OAuth 引导、跨云搜索、SQLite 索引、移动/删除与生产安装包。
 
 ## 设计理念
 
@@ -35,6 +35,7 @@ rclone listremotes
 cargo run -p olyvo-cli -- doctor
 cargo run -p olyvo-cli -- remotes
 cargo run -p olyvo-cli -- ls 'mydrive:'
+cargo run -p olyvo-cli -- transfers   # 本地复制记录（只读）
 
 # 5. 启动 GPUI 桌面端
 cargo run -p olyvo-desktop
@@ -48,8 +49,9 @@ Linux 需要安装 GPUI Kit 官方文档列出的系统图形/字体/媒体依�
 
 ```text
 apps/desktop/            GPUI Kit 原生界面（双栏浏览、复制执行、详情、设置）
-apps/cli/                只读 CLI / rclone 自检 / 复制预览
-crates/domain/           CloudPath、CloudEntry、CopyPlan、CopyPreview、CopyJob、TransferState
+apps/cli/                只读 CLI / rclone 自检 / 复制预览 / 传输记录
+crates/domain/           CloudPath、CloudEntry、CopyPlan、CopyPreview、CopyJob、TransferState、JournalEvent/CopyRecord
+crates/journal/          本地传输日志（transfers.jsonl）：先落盘后复制、折叠恢复、平台数据目录
 crates/rclone-adapter/   子进程调用 rclone（listremotes/lsjson + copy-only 复制）
 schemas/                 未来的本地 SQLite 索引、传输任务表
 fixtures/                脱敏的 rclone 输出样本
@@ -62,11 +64,21 @@ docs/                    PRD、架构、安全、设计约束、里程碑与 Age
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p olyvo-domain -p olyvo-rclone
+cargo test --workspace
 cargo clippy -p olyvo-domain -p olyvo-rclone -p olyvo-cli --all-targets -- -D warnings
 cargo check -p olyvo-desktop
 python3 scripts/check_scaffold.py
 ```
+
+## 本地数据
+
+复制记录保存在系统用户数据目录下的 `transfers.jsonl`（仅路径、项目名与状态，不含文件内容与凭据）：
+
+- macOS：`~/Library/Application Support/Olyvo/`
+- Linux：`$XDG_DATA_HOME/olyvo/` 或 `~/.local/share/olyvo/`
+- Windows：`%APPDATA%\Olyvo\`
+
+删除该目录只会清空界面设置与复制历史，不会影响任何云端文件。
 
 ## 项目交接给 Agent
 

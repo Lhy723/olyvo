@@ -7,7 +7,7 @@ errors=[]
 required=['Cargo.toml','rust-toolchain.toml','AGENTS.md','docs/PRODUCT.md',
     'docs/SECURITY.md','docs/ARCHITECTURE.md','docs/TASKS.md',
     'apps/desktop/src/main.rs','apps/cli/src/main.rs',
-    'crates/domain/src/lib.rs','crates/rclone-adapter/src/lib.rs']
+    'crates/domain/src/lib.rs','crates/journal/src/lib.rs','crates/rclone-adapter/src/lib.rs']
 for f in required:
     if not (ROOT/f).exists(): errors.append('missing: '+f)
 workspace=tomllib.loads((ROOT/'Cargo.toml').read_text())
@@ -23,6 +23,14 @@ if 'gpui_kit::*' not in desktop or 'open_window(' not in desktop:
 # Domain docs may mention rclone; imports are the forbidden coupling.
 if 'use rclone' in (ROOT/'crates/domain/src/lib.rs').read_text():
     errors.append('domain depends on rclone')
+# The journal crate is local, durable storage: no UI toolkit, no rclone coupling.
+journal_cargo=tomllib.loads((ROOT/'crates/journal/Cargo.toml').read_text())
+for dep in journal_cargo.get('dependencies', {}):
+    if dep in ('gpui-kit','gpui','olyvo-rclone'):
+        errors.append('journal crate must not depend on '+dep)
+journal=(ROOT/'crates/journal/src/lib.rs').read_text()
+for forbidden in ('use gpui', 'use olyvo_rclone'):
+    if forbidden in journal: errors.append('journal crate imports '+forbidden)
 adapter=(ROOT/'crates/rclone-adapter/src/lib.rs').read_text()
 for unsafe_cmd in ('["sync"', '["delete"', '["purge"', 'sh -c', 'cmd /c'):
     if unsafe_cmd in adapter: errors.append('unsafe command in adapter: '+unsafe_cmd)

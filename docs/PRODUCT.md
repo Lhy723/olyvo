@@ -32,13 +32,15 @@ People store files across Google Drive, OneDrive, S3, NAS/WebDAV and other servi
 
 ### Current bootstrap (implemented)
 - Native GPUI window.
-- Detect existing rclone remotes; list one directory; descend/back through folders; basic file selection.
-- Read-only CLI (`doctor`, `remotes`, `ls`, `plan-copy`), domain validation tests.
+- Detect existing rclone remotes; two-pane browsing with history, filter, details and sorting.
+- Copy-only execution: confirmation dialog, exact items, skip-on-conflict, cancellation, destination verification.
+- Durable local journal (`transfers.jsonl`): written before the first remote write; interrupted runs are listed after restart and can be retried only through the confirmation dialog.
+- CLI (`doctor`, `remotes`, `ls`, `plan-copy`, `transfers`); domain and journal invariant tests.
 
 ### MVP target (not implemented)
 - Connect account wizard and provider capability indicators.
 - Two-pane browser with drag/drop, sort, selection, pagination and scalable virtual lists.
-- **Copy only** with explicit preview, no overwrite by default, progress, cancellation, restart recovery, checksums where supported.
+- **Copy only** with explicit preview, no overwrite by default, progress, cancellation, restart recovery (done), checksums where supported (pending).
 - Safe task persistence and diagnostic logs with redaction.
 
 ### Post-MVP

@@ -4,10 +4,11 @@ use crate::copy_plan;
 use crate::explorer::{ExplorerEvent, ExplorerPane, PaneSide};
 use crate::preview::DetailsPanel;
 use crate::settings;
+use crate::transfers::{self, TransferHistory};
 use crate::ui::{centered_panel, command_chip, guide_panel, guide_step, readonly_note};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex, h_resizable, resizable_panel,
@@ -18,6 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::CloudPath;
+use olyvo_journal::TransferJournal;
 use olyvo_rclone::{RcloneClient, RcloneProbe, RcloneStatus};
 
 actions!(olyvo, [FocusLeftPane, FocusRightPane]);
@@ -41,6 +43,10 @@ pub(crate) struct OlyvoApp {
     right: Entity<ExplorerPane>,
     details: Entity<DetailsPanel>,
     active_pane: PaneSide,
+    /// Local durable copy journal; `None` when no per-user data directory exists.
+    journal: Option<TransferJournal>,
+    history: TransferHistory,
+    interrupted_banner_dismissed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -83,6 +89,8 @@ impl OlyvoApp {
             KeyBinding::new(focus_right, FocusRightPane, None),
         ]);
 
+        let journal = TransferJournal::open_default();
+        let history = TransferHistory::load(journal.as_ref());
         let mut app = Self {
             remotes: Vec::new(),
             connect_state: ConnectState::Probing,
@@ -93,6 +101,9 @@ impl OlyvoApp {
             right,
             details,
             active_pane: PaneSide::Left,
+            journal,
+            history,
+            interrupted_banner_dismissed: false,
             _subscriptions: subscriptions,
         };
         app.refresh_remotes(cx);
@@ -179,14 +190,19 @@ impl OlyvoApp {
             is_dir: entry.is_dir,
             bytes: entry.bytes,
         }];
+        let this = cx.entity().downgrade();
         copy_plan::open_copy_plan(
             window,
             cx,
             source_path,
             destination,
             items,
+            self.journal.clone(),
             move |window, cx| {
                 destination_pane.update(cx, |pane, cx| pane.refresh(window, cx));
+                if let Some(app) = this.upgrade() {
+                    app.update(cx, |app, cx| app.refresh_history(cx));
+                }
             },
         );
     }
@@ -307,6 +323,47 @@ impl OlyvoApp {
         cx.notify();
     }
 
+    /// Re-reads the local journal after a copy or retry changes it.
+    fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        self.history = TransferHistory::load(self.journal.as_ref());
+        if self.history.interrupted_count() == 0 {
+            self.interrupted_banner_dismissed = false;
+        }
+        cx.notify();
+    }
+
+    fn open_transfer_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let journal = self.journal.clone();
+        let history = self.history.clone();
+        transfers::open_transfer_center(window, cx, history, move |record, window, cx| {
+            window.close_dialog(cx);
+            let (source, destination) = (record.source.clone(), record.destination.clone());
+            let items = transfers::retry_preview_items(&record);
+            let journal = journal.clone();
+            let this = this.clone();
+            copy_plan::open_copy_plan(
+                window,
+                cx,
+                source,
+                destination,
+                items,
+                journal,
+                move |window, cx| {
+                    if let Some(app) = this.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.refresh_history(cx);
+                            for side in [PaneSide::Left, PaneSide::Right] {
+                                app.pane_entity(side)
+                                    .update(cx, |pane, cx| pane.refresh(window, cx));
+                            }
+                        });
+                    }
+                },
+            );
+        });
+    }
+
     fn sidebar_hint(&self) -> &'static str {
         match &self.connect_state {
             ConnectState::Probing => "正在检测...",
@@ -386,6 +443,19 @@ impl OlyvoApp {
             )
             .when(busy, |this| this.child(Spinner::new().small()))
             .child(div().flex_1())
+            .child(
+                Button::new("open-transfers")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ListChecks)
+                    .label(transfers_button_label(
+                        self.history.interrupted_count(),
+                        self.history.records.len(),
+                    ))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_transfer_center(window, cx)),
+                    ),
+            )
             .child(
                 Button::new("open-help")
                     .ghost()
@@ -479,6 +549,58 @@ impl OlyvoApp {
             }))
             .child(self.pane_entity(side))
             .into_any_element()
+    }
+
+    /// A single, dismissible notice about runs interrupted by an app exit.
+    /// Shown while browsing; the toolbar keeps the record count visible in every
+    /// onboarding state.
+    fn render_interrupted_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let interrupted = self.history.interrupted_count();
+        if interrupted == 0
+            || self.interrupted_banner_dismissed
+            || self.connect_state != ConnectState::Ready
+        {
+            return None;
+        }
+        Some(
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .p_3()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Alert::warning(
+                        "interrupted-transfers",
+                        format!(
+                            "上次有 {interrupted} 个复制任务被中断（应用在复制过程中退出）。已复制的项目可能已存在，重试会跳过同名文件，不会覆盖。"
+                        ),
+                    )
+                    .title("有复制任务中断"),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("view-interrupted-transfers")
+                        .small()
+                        .label("查看记录")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_transfer_center(window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("dismiss-interrupted-transfers")
+                        .small()
+                        .ghost()
+                        .icon(IconName::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.interrupted_banner_dismissed = true;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_probing(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -690,7 +812,21 @@ impl Render for OlyvoApp {
                     .on_action(cx.listener(Self::on_action_navigate_forward))
                     .on_action(cx.listener(Self::on_action_refresh))
                     .child(self.render_toolbar(cx))
+                    .when_some(self.render_interrupted_banner(cx), |this, banner| {
+                        this.child(banner)
+                    })
                     .child(self.render_main(cx)),
             )
+    }
+}
+
+/// Compact transfer-records label: interrupted runs are the actionable part.
+fn transfers_button_label(interrupted: usize, total: usize) -> SharedString {
+    if interrupted > 0 {
+        SharedString::from(format!("传输记录 · {interrupted} 中断"))
+    } else if total > 0 {
+        SharedString::from(format!("传输记录 · {total}"))
+    } else {
+        SharedString::from("传输记录")
     }
 }

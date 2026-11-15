@@ -30,6 +30,12 @@ pub fn open_help(window: &mut Window, cx: &mut App) {
                     .child(shortcut_row("切换左侧窗格", focus_left, true, cx))
                     .child(shortcut_row("切换右侧窗格", focus_right, true, cx))
                     .child(shortcut_row("过滤当前文件夹", "点击过滤框输入", true, cx))
+                    .child(shortcut_row(
+                        "查看/重试传输记录",
+                        "工具栏「传输记录」",
+                        true,
+                        cx,
+                    ))
                     .child(section_title("即将支持", cx))
                     .child(shortcut_row("打开设置", "Cmd-,", false, cx)),
             )

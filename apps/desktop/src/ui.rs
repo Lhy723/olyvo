@@ -123,3 +123,10 @@ pub(crate) fn format_modified_short(raw: &str) -> SharedString {
         None => SharedString::from(raw),
     }
 }
+
+/// Wall-clock seconds since the Unix epoch, used for local journal records.
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}

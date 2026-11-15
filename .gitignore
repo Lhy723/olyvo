@@ -16,3 +16,6 @@
 .rclone/
 local-data/
 .DS_Store
+
+# Local agent session logs (not part of the project)
+.claude/logs/

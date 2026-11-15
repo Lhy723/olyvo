@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.0 — 2026-11-15 (durable transfer journal, T05b)
+
+- **Crash safety:** a copy run now writes `{"event":"started",…}` to `transfers.jsonl` and fsyncs it **before** the first remote write. If the record cannot be written, the copy does not start (the dialog explains why) — an untracked remote write is no longer possible. The terminal state is journaled as `{"event":"finished",…}` with per-item statuses and verification issues.
+- **New crate `olyvo-journal`** (`crates/journal`): append-only JSON journal, platform data-directory resolution (macOS `~/Library/Application Support/Olyvo`, Linux `$XDG_DATA_HOME/olyvo`, Windows `%APPDATA%\Olyvo`), corruption-tolerant loading (broken lines are counted, not fatal), and no GPUI/rclone dependencies.
+- **Recovery + retry:** on startup the journal is folded with `olyvo_domain::fold_journal`; a run with a start but no finish is 已中断. A dismissible banner announces interrupted runs, the new 传输记录 dialog lists runs with state/counts and offers 重试, and retrying reopens the normal confirmation dialog for the items that are not confirmed copied. Nothing is retried automatically and the copy path still uses `--ignore-existing`, so a retry can never overwrite.
+- **Refuses to trust bad data:** unknown run ids, non-terminal `finished` states, duplicate ids, mismatched item lists, non-cloud paths, traversal item names and recursive destinations are dropped and counted (`已忽略 N 条`), separately from unparseable lines. Journal wire tokens are pinned by a test.
+- **CLI:** `olyvo-cli transfers` prints the local journal read-only (records, states, counts, which runs are retryable) — still no write path in the CLI. `settings.txt` moved to the same per-platform data directory.
+- **Removed:** the old terminal-only `jobs.log` writer, superseded by `transfers.jsonl`.
+- Tests: 73 green with `cargo test --workspace` (domain 34, journal 9, rclone 14, desktop 16). A shell-shim test snapshots the journal file *while* the copy command runs, proving the record exists before the remote write; other tests prove an unwritable or missing journal produces zero adapter calls, and that conflicting items never reach the adapter.
+- Verified: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 scripts/check_scaffold.py` (now also checks the journal crate boundary); `olyvo-cli transfers` against a mixed-quality journal in an isolated `HOME` (1 已完成, 1 已中断 · 可重试, 1 行无法解析, 1 条内容不可信); the desktop binary boots with an interrupted record and shows an on-screen window (CoreGraphics window list).
+- **Not verified:** the new dialog/banner content was not visually inspected — this session has no macOS screen-recording permission, so no screenshot or UI-content claim is made; a human should confirm the 传输记录 dialog, banner and 重试 flow on screen.
+- Deferred: hash verification when the backend provides it, an automatic resume queue (intentionally absent), and the transfer-queue UI beyond the record list. T06 (SQLite index + search) stays blocked on the human approval gate for local-indexing defaults.
+
 ## 0.1.0 — 2026-11-10 (safe copy execution, T05)
 
 - Copy is now executable: adapter `copy_item` (rclone `copyto`/`copy` with `--ignore-existing`, null stdio, cancellable child), domain `CopyJob` state machine with per-item progress, and a dialog flow (plan → 开始复制 → per-item status → cancel → destination verification → summary).

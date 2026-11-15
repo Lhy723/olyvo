@@ -8,4 +8,5 @@ license.workspace = true
 [dependencies]
 gpui-kit = "=0.9.0"
 olyvo-domain.workspace = true
+olyvo-journal.workspace = true
 olyvo-rclone.workspace = true
