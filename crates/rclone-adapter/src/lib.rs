@@ -1,16 +1,30 @@
 //! Safe rclone command adapter.
 //! Copy-only, non-overwriting mutations; no shell; no raw secrets in errors.
 
+mod parse;
+mod process;
+
 use olyvo_domain::{CloudEntry, CloudPath};
-use serde::Deserialize;
+pub use parse::{MINIMUM_RCLONE_VERSION, RcloneVersion, RemoteListing, parse_remote_listing};
 use std::{
     error::Error,
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::Ordering,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
+    },
+    time::{Duration, Instant},
 };
+
+/// Default upper bound for probe and one-shot listing commands.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum bytes in one physical `lsjson -R` line, excluding the newline.
+pub const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
+
+const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum RcloneError {
@@ -34,6 +48,70 @@ impl fmt::Display for RcloneError {
 }
 impl Error for RcloneError {}
 
+/// Typed failure for bounded and streaming operations.
+///
+/// [`RcloneError`] is kept as the legacy surface because callers match it
+/// exhaustively. This richer enum adds timeouts, cancellation, output bounds
+/// and version checks while still never carrying raw stderr.
+#[derive(Debug)]
+pub enum RcloneFailure {
+    NotFound,
+    CommandFailed(Option<i32>),
+    Io(std::io::Error),
+    InvalidResponse,
+    TimedOut {
+        after: Duration,
+    },
+    Cancelled,
+    OutputTooLarge {
+        limit: usize,
+    },
+    UnsupportedVersion {
+        found: RcloneVersion,
+        minimum: RcloneVersion,
+    },
+}
+impl fmt::Display for RcloneFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "rclone executable not found; install rclone >= 1.76.0"),
+            Self::CommandFailed(code) => write!(
+                f,
+                "rclone returned non-zero exit status ({code:?}); no raw stderr was exposed"
+            ),
+            Self::Io(err) => write!(f, "unable to execute rclone: {}", err.kind()),
+            Self::InvalidResponse => write!(f, "rclone returned unexpected data"),
+            Self::TimedOut { after } => write!(
+                f,
+                "rclone did not produce a result within {after:?}; no raw stderr was exposed"
+            ),
+            Self::Cancelled => write!(f, "rclone operation was cancelled"),
+            Self::OutputTooLarge { limit } => {
+                write!(f, "rclone output exceeded the {limit} byte limit")
+            }
+            Self::UnsupportedVersion { found, minimum } => {
+                write!(f, "rclone {found} is older than the required {minimum}")
+            }
+        }
+    }
+}
+impl Error for RcloneFailure {}
+
+impl From<RcloneFailure> for RcloneError {
+    fn from(failure: RcloneFailure) -> Self {
+        match failure {
+            RcloneFailure::NotFound => Self::NotFound,
+            RcloneFailure::CommandFailed(code) => Self::CommandFailed(code),
+            RcloneFailure::Io(err) => Self::Io(err),
+            RcloneFailure::InvalidResponse => Self::InvalidResponse,
+            RcloneFailure::TimedOut { .. }
+            | RcloneFailure::Cancelled
+            | RcloneFailure::OutputTooLarge { .. }
+            | RcloneFailure::UnsupportedVersion { .. } => Self::CommandFailed(None),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RcloneClient {
     executable: PathBuf,
@@ -56,21 +134,19 @@ impl RcloneClient {
     }
 
     fn execute(&self, args: &[&str]) -> Result<String, RcloneError> {
-        // Avoid shell expansion, interpolation, or logging command args.
-        let output = Command::new(&self.executable)
-            .args(args)
-            .output()
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    RcloneError::NotFound
-                } else {
-                    RcloneError::Io(err)
-                }
-            })?;
-        if !output.status.success() {
-            return Err(RcloneError::CommandFailed(output.status.code()));
-        }
-        String::from_utf8(output.stdout).map_err(|_| RcloneError::InvalidResponse)
+        self.execute_bounded(args, DEFAULT_TIMEOUT, &AtomicBool::new(false))
+            .map_err(RcloneError::from)
+    }
+
+    fn execute_bounded(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, RcloneFailure> {
+        let bytes =
+            process::run_capture(&self.executable, args, timeout, cancel, MAX_CAPTURE_BYTES)?;
+        String::from_utf8(bytes).map_err(|_| RcloneFailure::InvalidResponse)
     }
 
     pub fn version(&self) -> Result<String, RcloneError> {
@@ -82,14 +158,50 @@ impl RcloneClient {
             .ok_or(RcloneError::InvalidResponse)
     }
 
+    /// List remotes, returning only the accepted names.
+    ///
+    /// Malformed rows are skipped; use [`Self::list_remotes_report`] to see how
+    /// many were skipped. An all-malformed response is still rejected.
     pub fn list_remotes(&self) -> Result<Vec<String>, RcloneError> {
-        parse_remotes(&self.execute(&["listremotes"])?).ok_or(RcloneError::InvalidResponse)
+        Ok(self.list_remotes_report()?.remotes)
+    }
+
+    /// List remotes together with the malformed-row count.
+    pub fn list_remotes_report(&self) -> Result<RemoteListing, RcloneError> {
+        self.list_remotes_bounded(DEFAULT_TIMEOUT, &AtomicBool::new(false))
+            .map_err(RcloneError::from)
+    }
+
+    /// Bounded, cancellable remote listing with per-row skip counting.
+    pub fn list_remotes_bounded(
+        &self,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<RemoteListing, RcloneFailure> {
+        let raw = self.execute_bounded(&["listremotes"], timeout, cancel)?;
+        let listing = parse::parse_remote_listing(&raw);
+        if listing.remotes.is_empty() && listing.skipped > 0 {
+            return Err(RcloneFailure::InvalidResponse);
+        }
+        Ok(listing)
     }
 
     pub fn list_directory(&self, path: &CloudPath) -> Result<Vec<CloudEntry>, RcloneError> {
+        self.list_directory_bounded(path, DEFAULT_TIMEOUT, &AtomicBool::new(false))
+            .map_err(RcloneError::from)
+    }
+
+    /// Bounded, cancellable one-directory listing.
+    pub fn list_directory_bounded(
+        &self,
+        path: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CloudEntry>, RcloneFailure> {
         let target = path.as_rclone_arg();
-        let response = self.execute(&["lsjson", "--max-depth", "1", &target])?;
-        parse_entries(&response)
+        let raw =
+            self.execute_bounded(&["lsjson", "--max-depth", "1", &target], timeout, cancel)?;
+        parse::parse_entries(&raw)
     }
 
     /// Copy one item without overwriting. Never deletes or moves anything.
@@ -104,7 +216,7 @@ impl RcloneClient {
         let subcommand = if request.is_dir { "copy" } else { "copyto" };
         let source = request.source.as_rclone_arg();
         let destination = request.destination.as_rclone_arg();
-        // Output is discarded: rclone output may contain paths or credentials.
+        // Output and stdin are null: rclone output may contain paths or credentials.
         let mut child = Command::new(&self.executable)
             .args([
                 subcommand,
@@ -113,6 +225,7 @@ impl RcloneClient {
                 "--ignore-existing",
                 "--stats=0",
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -147,6 +260,172 @@ impl RcloneClient {
             }
         }
     }
+
+    /// Best-effort environment snapshot. Never exposes stderr or config contents.
+    pub fn probe(&self) -> RcloneProbe {
+        self.probe_with_timeout(DEFAULT_TIMEOUT, &AtomicBool::new(false))
+    }
+
+    /// Bounded, cancellable probe. Each command gets its own `timeout`.
+    pub fn probe_with_timeout(&self, timeout: Duration, cancel: &AtomicBool) -> RcloneProbe {
+        let version = match self.execute_bounded(&["version"], timeout, cancel) {
+            Ok(output) => match output.lines().next() {
+                Some(line) => line.to_owned(),
+                None => {
+                    return RcloneProbe {
+                        status: RcloneStatus::CommandFailed(None),
+                        version: None,
+                        remotes: Vec::new(),
+                    };
+                }
+            },
+            Err(failure) => {
+                return RcloneProbe {
+                    status: status_from_failure(&failure),
+                    version: None,
+                    remotes: Vec::new(),
+                };
+            }
+        };
+        // Remotes are only reported once both commands succeed: Ready means the
+        // environment is fully usable, not just that a binary exists.
+        match self.list_remotes_bounded(timeout, cancel) {
+            Ok(listing) => RcloneProbe {
+                status: RcloneStatus::Ready,
+                version: Some(version),
+                remotes: listing.remotes,
+            },
+            Err(failure) => RcloneProbe {
+                status: status_from_failure(&failure),
+                version: Some(version),
+                remotes: Vec::new(),
+            },
+        }
+    }
+
+    /// Resolve the configured executable to an absolute path without a shell.
+    ///
+    /// A bare name is searched on `PATH`; a relative path with a separator is
+    /// resolved against the current directory. The result is only returned when
+    /// the target is an executable regular file.
+    pub fn absolute_executable(&self) -> Result<PathBuf, RcloneFailure> {
+        if self.executable.is_absolute() {
+            return is_executable_file(&self.executable)
+                .then_some(self.executable.clone())
+                .ok_or(RcloneFailure::NotFound);
+        }
+        if self.executable.components().count() > 1 {
+            let candidate = std::env::current_dir()
+                .map_err(RcloneFailure::Io)?
+                .join(&self.executable);
+            return is_executable_file(&candidate)
+                .then_some(candidate)
+                .ok_or(RcloneFailure::NotFound);
+        }
+        let path = std::env::var_os("PATH").ok_or(RcloneFailure::NotFound)?;
+        find_executable_in(&self.executable, std::env::split_paths(&path))
+            .ok_or(RcloneFailure::NotFound)
+    }
+
+    /// Check that the installed rclone is at least [`MINIMUM_RCLONE_VERSION`].
+    pub fn require_supported_version(&self) -> Result<RcloneVersion, RcloneFailure> {
+        let raw = self.execute_bounded(&["version"], DEFAULT_TIMEOUT, &AtomicBool::new(false))?;
+        let found = parse::parse_rclone_version(&raw).ok_or(RcloneFailure::InvalidResponse)?;
+        if found < MINIMUM_RCLONE_VERSION {
+            Err(RcloneFailure::UnsupportedVersion {
+                found,
+                minimum: MINIMUM_RCLONE_VERSION,
+            })
+        } else {
+            Ok(found)
+        }
+    }
+
+    /// Stream `rclone lsjson -R` line by line.
+    ///
+    /// The whole stdout is never buffered: one physical line is read at a time
+    /// and callers receive each parsed row through `on_entry`. Lines longer than
+    /// [`MAX_STREAM_LINE_BYTES`] are drained and counted as skipped. Invalid
+    /// JSON rows are skipped and counted as well; callers must inspect
+    /// [`StreamSummary::skipped_lines`] before trusting a scan.
+    ///
+    /// `timeout` bounds the wait *between* lines (a stall timeout), so a large
+    /// but progressing listing is not cut off. Cancellation is checked at least
+    /// every 50 ms and before every row; a cancelled or timed-out child is
+    /// killed and reaped before this returns. A non-zero exit status is an error
+    /// even if some rows were already delivered, and so is a stream that ends
+    /// without both the opening `[` and the closing `]`: a truncated scan is
+    /// never reported as a complete one.
+    pub fn stream_recursive_listing<F>(
+        &self,
+        path: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        mut on_entry: F,
+    ) -> Result<StreamSummary, RcloneFailure>
+    where
+        F: FnMut(RecursiveEntry),
+    {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RcloneFailure::Cancelled);
+        }
+        let target = path.as_rclone_arg();
+        let mut child = process::spawn(&self.executable, &["lsjson", "-R", target.as_str()])?;
+        let Some(stdout) = child.stdout.take() else {
+            process::kill_and_reap(&mut child);
+            return Err(RcloneFailure::InvalidResponse);
+        };
+        let (lines, reader) = process::spawn_line_reader(stdout, MAX_STREAM_LINE_BYTES);
+        let mut summary = StreamSummary::default();
+        let mut state = StreamState::default();
+        let mut last_activity = Instant::now();
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                process::kill_and_reap(&mut child);
+                drop(lines);
+                let _ = reader.join();
+                return Err(RcloneFailure::Cancelled);
+            }
+            match lines.recv_timeout(process::STREAM_POLL_INTERVAL) {
+                Ok(process::StreamEvent::Line(line)) => {
+                    last_activity = Instant::now();
+                    state.consume(&line, &mut summary, &mut on_entry);
+                }
+                Ok(process::StreamEvent::TooLong) => {
+                    last_activity = Instant::now();
+                    summary.skipped_lines += 1;
+                }
+                Ok(process::StreamEvent::Failed(err)) => {
+                    process::kill_and_reap(&mut child);
+                    drop(lines);
+                    let _ = reader.join();
+                    return Err(RcloneFailure::Io(err));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if last_activity.elapsed() >= timeout {
+                        process::kill_and_reap(&mut child);
+                        drop(lines);
+                        let _ = reader.join();
+                        return Err(RcloneFailure::TimedOut { after: timeout });
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let status = process::wait_bounded(&mut child, timeout, cancel);
+                    drop(lines);
+                    let _ = reader.join();
+                    let status = status?;
+                    if !status.success() {
+                        return Err(RcloneFailure::CommandFailed(status.code()));
+                    }
+                    if !state.saw_open || !state.closed {
+                        return Err(RcloneFailure::InvalidResponse);
+                    }
+                    return Ok(summary);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,111 +455,200 @@ pub struct RcloneProbe {
     pub remotes: Vec<String>,
 }
 
-fn status_from_error(err: RcloneError) -> RcloneStatus {
-    match err {
-        RcloneError::NotFound => RcloneStatus::ExecutableMissing,
-        RcloneError::CommandFailed(code) => RcloneStatus::CommandFailed(code),
-        RcloneError::Io(_) | RcloneError::InvalidResponse => RcloneStatus::CommandFailed(None),
-    }
+/// One row from a recursive `lsjson -R` listing.
+///
+/// `path` is the remote-relative path including the name, exactly as rclone
+/// reported it. Directories always carry no byte count: some backends report a
+/// non-negative `Size` for them, and that number is discarded rather than
+/// exposed as if it were file content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecursiveEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub bytes: Option<u64>,
+    pub mime_type: Option<String>,
+    pub modified_at: Option<String>,
 }
 
-impl RcloneClient {
-    /// Best-effort environment snapshot. Never exposes stderr or config contents.
-    pub fn probe(&self) -> RcloneProbe {
-        let version = match self.version() {
-            Ok(version) => version,
-            Err(err) => {
-                return RcloneProbe {
-                    status: status_from_error(err),
-                    version: None,
-                    remotes: Vec::new(),
-                };
-            }
+/// Counters for one streaming scan.
+///
+/// A non-zero `skipped_lines` means the scan is incomplete and must not be
+/// treated as a full listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamSummary {
+    pub entries: usize,
+    pub skipped_lines: usize,
+}
+
+#[derive(Default)]
+struct StreamState {
+    saw_open: bool,
+    closed: bool,
+}
+
+impl StreamState {
+    fn consume<F>(&mut self, line: &[u8], summary: &mut StreamSummary, on_entry: &mut F)
+    where
+        F: FnMut(RecursiveEntry),
+    {
+        let Ok(text) = std::str::from_utf8(line) else {
+            summary.skipped_lines += 1;
+            return;
         };
-        // Remotes are only reported once both commands succeed: Ready means the
-        // environment is fully usable, not just that a binary exists.
-        match self.list_remotes() {
-            Ok(remotes) => RcloneProbe {
-                status: RcloneStatus::Ready,
-                version: Some(version),
-                remotes,
-            },
-            Err(err) => RcloneProbe {
-                status: status_from_error(err),
-                version: Some(version),
-                remotes: Vec::new(),
-            },
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if text == "[" {
+            self.saw_open = true;
+            return;
+        }
+        if text == "]" {
+            self.closed = true;
+            return;
+        }
+        let text = text.strip_suffix(',').unwrap_or(text).trim_end();
+        if !self.saw_open || self.closed {
+            summary.skipped_lines += 1;
+            return;
+        }
+        match parse::parse_recursive_entry(text) {
+            Some(entry) => {
+                summary.entries += 1;
+                on_entry(entry);
+            }
+            None => summary.skipped_lines += 1,
         }
     }
 }
 
-fn parse_remotes(raw: &str) -> Option<Vec<String>> {
-    raw.lines()
-        .map(|line| {
-            let name = line.strip_suffix(':')?;
-            CloudPath::root(name).ok()?;
-            Some(name.to_owned())
-        })
-        .collect()
+fn status_from_failure(failure: &RcloneFailure) -> RcloneStatus {
+    match failure {
+        RcloneFailure::NotFound => RcloneStatus::ExecutableMissing,
+        RcloneFailure::CommandFailed(code) => RcloneStatus::CommandFailed(*code),
+        _ => RcloneStatus::CommandFailed(None),
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct RcloneJsonEntry {
-    #[serde(rename = "Name")]
-    name: String,
-    #[serde(rename = "IsDir")]
-    is_dir: bool,
-    #[serde(rename = "Size")]
-    size: Option<i64>,
-    #[serde(rename = "MimeType")]
-    mime_type: Option<String>,
-    #[serde(rename = "ModTime")]
-    modified_at: Option<String>,
+fn find_executable_in(
+    executable: &Path,
+    directories: impl IntoIterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    let names = executable_names(executable);
+    for directory in directories {
+        for name in &names {
+            let candidate = directory.join(name);
+            if is_executable_file(&candidate) {
+                return Some(std::path::absolute(&candidate).unwrap_or(candidate));
+            }
+        }
+    }
+    None
 }
 
-fn parse_entries(raw: &str) -> Result<Vec<CloudEntry>, RcloneError> {
-    let entries: Vec<RcloneJsonEntry> =
-        serde_json::from_str(raw).map_err(|_| RcloneError::InvalidResponse)?;
-    Ok(entries
-        .into_iter()
-        .map(|e| CloudEntry {
-            name: e.name,
-            is_dir: e.is_dir,
-            bytes: e.size.and_then(|v| u64::try_from(v).ok()),
-            mime_type: e.mime_type,
-            modified_at: e.modified_at,
-        })
-        .collect())
+fn executable_names(executable: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut names = vec![executable.to_path_buf()];
+        if executable.extension().is_none() {
+            names.push(executable.with_extension("exe"));
+            names.push(executable.with_extension("cmd"));
+            names.push(executable.with_extension("bat"));
+        }
+        names
+    }
+    #[cfg(not(windows))]
+    {
+        vec![executable.to_path_buf()]
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
     #[test]
     fn parses_remotes() {
+        let listing = parse::parse_remote_listing("drive:\ns3:\n");
+        assert_eq!(listing.remotes, vec!["drive".to_owned(), "s3".to_owned()]);
+        assert_eq!(listing.skipped, 0);
+        let listing = parse::parse_remote_listing("my drive:\nplus+name:\nat@host:\n");
         assert_eq!(
-            parse_remotes("drive:\ns3:\n"),
-            Some(vec!["drive".into(), "s3".into()])
+            listing.remotes,
+            vec![
+                "my drive".to_owned(),
+                "plus+name".to_owned(),
+                "at@host".to_owned()
+            ]
         );
-        assert!(parse_remotes("bad remote:\n").is_none());
+        assert_eq!(listing.skipped, 0);
     }
+
     #[test]
     fn parses_lsjson() {
         let sample = r#"[{"Name":"docs","IsDir":true,"Size":-1},{"Name":"file.txt","IsDir":false,"Size":42,"MimeType":"text/plain"}]"#;
-        let result = parse_entries(sample).unwrap();
+        let result = parse::parse_entries(sample).unwrap();
         assert_eq!(result[0].bytes, None);
         assert_eq!(result[1].bytes, Some(42));
         assert_eq!(result[1].mime_type.as_deref(), Some("text/plain"));
     }
+
+    #[test]
+    fn directories_never_carry_bytes() {
+        // Real rclone (v1.76.0, local backend) reports a non-negative Size for
+        // directories. Both parse paths must discard it.
+        let sample = r#"[{"Name":"local-dir","IsDir":true,"Size":96},{"Name":"remote-dir","IsDir":true,"Size":-1},{"Name":"file.txt","IsDir":false,"Size":42}]"#;
+        let entries = parse::parse_entries(sample).unwrap();
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].bytes, None);
+        assert!(entries[1].is_dir);
+        assert_eq!(entries[1].bytes, None);
+        assert_eq!(entries[2].bytes, Some(42));
+
+        let dir =
+            parse::parse_recursive_entry(r#"{"Path":"sub","Name":"sub","IsDir":true,"Size":96}"#)
+                .unwrap();
+        assert!(dir.is_dir);
+        assert_eq!(dir.bytes, None);
+        let file = parse::parse_recursive_entry(
+            r#"{"Path":"sub/a.txt","Name":"a.txt","IsDir":false,"Size":7}"#,
+        )
+        .unwrap();
+        assert_eq!(file.bytes, Some(7));
+    }
+
     #[test]
     fn rejects_invalid_json() {
-        assert!(parse_entries("{}").is_err());
+        assert!(parse::parse_entries("{}").is_err());
     }
+
     #[test]
     fn malformed_remote_output_is_rejected() {
-        assert!(parse_remotes("some text\n").is_none());
+        let listing = parse::parse_remote_listing("some text\n");
+        assert!(listing.remotes.is_empty());
+        assert_eq!(listing.skipped, 1);
     }
+
     #[test]
     fn probe_reports_missing_executable() {
         let client =
@@ -290,6 +658,7 @@ mod tests {
         assert_eq!(probe.version, None);
         assert!(probe.remotes.is_empty());
     }
+
     #[test]
     fn probe_reports_command_failure() {
         let client = RcloneClient::with_executable(std::path::PathBuf::from("/usr/bin/false"));
@@ -298,6 +667,7 @@ mod tests {
         assert_eq!(probe.version, None);
         assert!(probe.remotes.is_empty());
     }
+
     #[test]
     fn probe_reports_version_without_valid_remotes() {
         // `/bin/echo version` yields a version line, but `listremotes` echoes
@@ -309,6 +679,7 @@ mod tests {
         assert_eq!(probe.status, RcloneStatus::CommandFailed(None));
         assert!(probe.remotes.is_empty());
     }
+
     #[cfg(unix)]
     fn probe_script(name: &str, body: &str) -> (RcloneClient, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -322,6 +693,7 @@ mod tests {
         std::fs::set_permissions(&path, permissions).unwrap();
         (RcloneClient::with_executable(path.clone()), path)
     }
+
     #[cfg(unix)]
     fn cleanup_script(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
@@ -329,6 +701,7 @@ mod tests {
             let _ = std::fs::remove_dir(dir);
         }
     }
+
     #[cfg(unix)]
     #[test]
     fn probe_ready_with_remotes() {
@@ -339,6 +712,7 @@ mod tests {
         assert_eq!(probe.remotes, vec!["a".to_owned()]);
         cleanup_script(&script);
     }
+
     #[cfg(unix)]
     #[test]
     fn probe_ready_with_empty_remotes() {
@@ -355,6 +729,7 @@ mod tests {
         assert!(probe.remotes.is_empty());
         cleanup_script(&script);
     }
+
     #[cfg(unix)]
     fn copy_script(
         name: &str,
@@ -374,11 +749,13 @@ mod tests {
         std::fs::set_permissions(&path, permissions).unwrap();
         (RcloneClient::with_executable(path.clone()), path, args_file)
     }
+
     #[cfg(unix)]
     fn cleanup_copy_script(script: &std::path::Path, args_file: &std::path::Path) {
         let _ = std::fs::remove_file(args_file);
         cleanup_script(script);
     }
+
     fn file_copy_request() -> CopyRequest {
         CopyRequest {
             source: CloudPath::parse("drive:docs/a.txt").unwrap(),
@@ -386,6 +763,7 @@ mod tests {
             is_dir: false,
         }
     }
+
     #[cfg(unix)]
     #[test]
     fn copy_item_file_uses_copyto_without_forbidden_commands() {
@@ -411,6 +789,7 @@ mod tests {
         }
         cleanup_copy_script(&script, &args_file);
     }
+
     #[cfg(unix)]
     #[test]
     fn copy_item_dir_uses_copy() {
@@ -430,6 +809,7 @@ mod tests {
         assert!(lines.contains(&"--ignore-existing"));
         cleanup_copy_script(&script, &args_file);
     }
+
     #[cfg(unix)]
     #[test]
     fn copy_item_reports_non_zero_exit() {
@@ -438,6 +818,7 @@ mod tests {
         assert!(matches!(result, Err(RcloneError::CommandFailed(Some(3)))));
         cleanup_copy_script(&script, &args_file);
     }
+
     #[cfg(unix)]
     #[test]
     fn copy_item_skips_spawn_when_precancelled() {
@@ -450,6 +831,7 @@ mod tests {
         assert!(!args_file.exists());
         cleanup_copy_script(&script, &args_file);
     }
+
     #[test]
     fn copy_item_reports_missing_executable() {
         let client = RcloneClient::with_executable(std::path::PathBuf::from(
@@ -457,5 +839,500 @@ mod tests {
         ));
         let result = client.copy_item(&file_copy_request(), &AtomicBool::new(false));
         assert!(matches!(result, Err(RcloneError::NotFound)));
+    }
+
+    #[test]
+    fn remote_names_preserve_unicode_and_skip_malformed_rows() {
+        let raw =
+            "my drive:\r\nplus+name:\nat@host:\n远程:\n  \n:\nbad\u{7f}name:\nname:with:colon:\n";
+        let listing = parse::parse_remote_listing(raw);
+        assert_eq!(
+            listing.remotes,
+            vec!["my drive", "plus+name", "at@host", "远程"]
+        );
+        assert_eq!(listing.skipped, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_remotes_accepts_legal_names_and_counts_bad_rows() {
+        let (client, script) = probe_script(
+            "legal-remotes",
+            "printf 'my drive:\\nplus+name:\\nat@host:\\n远程:\\nmalformed row\\n'",
+        );
+        let listing = client
+            .list_remotes_bounded(Duration::from_secs(2), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(
+            listing.remotes,
+            vec!["my drive", "plus+name", "at@host", "远程"]
+        );
+        assert_eq!(listing.skipped, 1);
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_accepts_legal_remote_names() {
+        let (client, script) = probe_script(
+            "probe-legal-remotes",
+            "if [ \"$1\" = version ]; then echo 'rclone v1.76.0'; else printf 'my drive:\\nplus+name:\\nat@host:\\n'; fi",
+        );
+        let probe = client.probe();
+        assert_eq!(probe.status, RcloneStatus::Ready);
+        assert_eq!(probe.remotes, vec!["my drive", "plus+name", "at@host"]);
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_skips_malformed_remotes_instead_of_failing() {
+        let (client, script) = probe_script(
+            "probe-mixed-remotes",
+            "if [ \"$1\" = version ]; then echo 'rclone v1.76.0'; else printf 'good:\\nnot a remote\\n'; fi",
+        );
+        let probe = client.probe();
+        assert_eq!(probe.status, RcloneStatus::Ready);
+        assert_eq!(probe.remotes, vec!["good"]);
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_remotes_rejects_all_malformed_rows() {
+        let (client, script) = probe_script("all-bad-remotes", "printf 'some text\\n'");
+        let result = client.list_remotes_bounded(Duration::from_secs(2), &AtomicBool::new(false));
+        assert!(matches!(result, Err(RcloneFailure::InvalidResponse)));
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_remotes_times_out() {
+        let (client, script) = probe_script("list-timeout", "exec sleep 0.3");
+        let result =
+            client.list_remotes_bounded(Duration::from_millis(50), &AtomicBool::new(false));
+        assert!(matches!(result, Err(RcloneFailure::TimedOut { .. })));
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_timeout_reports_command_failure() {
+        let (client, script) = probe_script("probe-timeout", "exec sleep 0.3");
+        let probe = client.probe_with_timeout(Duration::from_millis(50), &AtomicBool::new(false));
+        assert_eq!(probe.status, RcloneStatus::CommandFailed(None));
+        assert!(probe.version.is_none());
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_remotes_precancelled_does_not_spawn() {
+        let (client, script, args_file) = copy_script(
+            "list-precancelled",
+            "printf '%s\\n' \"$@\" > '{args}'\nexit 0",
+        );
+        let result = client.list_remotes_bounded(Duration::from_secs(2), &AtomicBool::new(true));
+        assert!(matches!(result, Err(RcloneFailure::Cancelled)));
+        assert!(!args_file.exists());
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_remotes_reports_exit_code_without_exposing_stderr() {
+        let (client, script) = probe_script("list-exit-secret", "echo 'SECRET-TOKEN' >&2\nexit 3");
+        let error = client
+            .list_remotes_bounded(Duration::from_secs(2), &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(matches!(error, RcloneFailure::CommandFailed(Some(3))));
+        let message = error.to_string();
+        assert!(!message.contains("SECRET-TOKEN"));
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_directory_reports_invalid_json() {
+        let (client, script) = probe_script("list-invalid-json", "echo '{}'");
+        let path = CloudPath::parse("drive:root").unwrap();
+        let result =
+            client.list_directory_bounded(&path, Duration::from_secs(2), &AtomicBool::new(false));
+        assert!(matches!(result, Err(RcloneFailure::InvalidResponse)));
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_directory_passes_paths_with_spaces_as_one_argument() {
+        let (client, script, args_file) =
+            copy_script("list-args", "printf '%s\\n' \"$@\" > '{args}'\necho '[]'");
+        let path = CloudPath::parse("drive:my folder").unwrap();
+        let entries = client
+            .list_directory_bounded(&path, Duration::from_secs(2), &AtomicBool::new(false))
+            .unwrap();
+        assert!(entries.is_empty());
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["lsjson", "--max-depth", "1", "drive:my folder"]
+        );
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    fn stream_body(output: &str, exit_code: i32) -> String {
+        format!(
+            "printf '%s\\n' \"$@\" > '{{args}}'\ncat <<'OLYVO_STREAM'\n{}\nOLYVO_STREAM\nexit {exit_code}",
+            output.trim_end_matches('\n')
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_yields_entries_and_preserves_argv() {
+        let output = "[\n{\"Path\":\"a.txt\",\"Name\":\"a.txt\",\"Size\":1,\"MimeType\":\"text/plain\",\"IsDir\":false},\n{\"Path\":\"sub\",\"Name\":\"sub\",\"Size\":96,\"IsDir\":true},\n{\"Path\":\"sub/b.txt\",\"Name\":\"b.txt\",\"Size\":2,\"IsDir\":false}\n]";
+        let (client, script, args_file) = copy_script("stream-ok", &stream_body(output, 0));
+        let path = CloudPath::parse("drive:my folder/file name.txt").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut entries = Vec::new();
+        let summary = client
+            .stream_recursive_listing(&path, Duration::from_secs(2), &cancel, |entry| {
+                entries.push(entry);
+            })
+            .unwrap();
+        assert_eq!(
+            summary,
+            StreamSummary {
+                entries: 3,
+                skipped_lines: 0
+            }
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, "a.txt");
+        assert_eq!(entries[0].bytes, Some(1));
+        assert!(!entries[0].is_dir);
+        assert!(entries[1].is_dir);
+        assert_eq!(entries[1].bytes, None);
+        assert_eq!(entries[2].path, "sub/b.txt");
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["lsjson", "-R", "drive:my folder/file name.txt"]
+        );
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_cancels_after_the_first_row() {
+        let output = "[\n{\"Path\":\"a\",\"Name\":\"a\",\"IsDir\":false,\"Size\":1},\n{\"Path\":\"b\",\"Name\":\"b\",\"IsDir\":false,\"Size\":2},\n{\"Path\":\"c\",\"Name\":\"c\",\"IsDir\":false,\"Size\":3}\n]";
+        let (client, script, args_file) = copy_script("stream-cancel", &stream_body(output, 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut seen = 0_usize;
+        let result =
+            client.stream_recursive_listing(&path, Duration::from_secs(2), &cancel, |_entry| {
+                seen += 1;
+                cancel.store(true, Ordering::Relaxed);
+            });
+        assert!(matches!(result, Err(RcloneFailure::Cancelled)));
+        assert_eq!(seen, 1);
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_reports_non_zero_exit_after_rows() {
+        let output = "[\n{\"Path\":\"a\",\"Name\":\"a\",\"IsDir\":false,\"Size\":1}\n]";
+        let (client, script, args_file) = copy_script("stream-exit", &stream_body(output, 5));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let mut seen = 0_usize;
+        let result = client.stream_recursive_listing(
+            &path,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |_entry| seen += 1,
+        );
+        assert!(matches!(result, Err(RcloneFailure::CommandFailed(Some(5)))));
+        assert_eq!(seen, 1);
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_skips_invalid_json_rows() {
+        let output = "[\nnot json\n{\"Name\":\"missing-path\",\"IsDir\":false}\n{\"Path\":\"ok\",\"Name\":\"ok\",\"IsDir\":false,\"Size\":1}\n]";
+        let (client, script, args_file) =
+            copy_script("stream-invalid-json", &stream_body(output, 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let summary = client
+            .stream_recursive_listing(
+                &path,
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+                |_entry| {},
+            )
+            .unwrap();
+        assert_eq!(
+            summary,
+            StreamSummary {
+                entries: 1,
+                skipped_lines: 2
+            }
+        );
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_skips_oversized_lines_and_continues() {
+        let oversized = "x".repeat(MAX_STREAM_LINE_BYTES + 1);
+        let output = format!(
+            "[\n{oversized}\n{{\"Path\":\"ok\",\"Name\":\"ok\",\"IsDir\":false,\"Size\":1}}\n]"
+        );
+        let (client, script, args_file) = copy_script("stream-oversized", &stream_body(&output, 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let summary = client
+            .stream_recursive_listing(
+                &path,
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+                |_entry| {},
+            )
+            .unwrap();
+        assert_eq!(
+            summary,
+            StreamSummary {
+                entries: 1,
+                skipped_lines: 1
+            }
+        );
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_times_out_without_output() {
+        let (client, script) = probe_script("stream-timeout", "exec sleep 0.3");
+        let path = CloudPath::parse("drive:root").unwrap();
+        let result = client.stream_recursive_listing(
+            &path,
+            Duration::from_millis(50),
+            &AtomicBool::new(false),
+            |_entry| {},
+        );
+        assert!(matches!(result, Err(RcloneFailure::TimedOut { .. })));
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_rejects_output_without_array_envelope() {
+        let (client, script, args_file) =
+            copy_script("stream-no-array", &stream_body("not an array", 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let result = client.stream_recursive_listing(
+            &path,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |_entry| {},
+        );
+        assert!(matches!(result, Err(RcloneFailure::InvalidResponse)));
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_accepts_empty_directory() {
+        // Real rclone emits `[\n]\n` for an empty directory.
+        let (client, script, args_file) = copy_script("stream-empty-dir", &stream_body("[\n]", 0));
+        let path = CloudPath::parse("drive:empty").unwrap();
+        let summary = client
+            .stream_recursive_listing(
+                &path,
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+                |_entry| {},
+            )
+            .unwrap();
+        assert_eq!(summary, StreamSummary::default());
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_rejects_truncated_stream_after_rows() {
+        // The closing `]` never arrives; without the envelope check this would
+        // look like a complete one-row scan.
+        let output = "[\n{\"Path\":\"a\",\"Name\":\"a\",\"IsDir\":false,\"Size\":1}";
+        let (client, script, args_file) = copy_script("stream-truncated", &stream_body(output, 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let mut seen = 0_usize;
+        let result = client.stream_recursive_listing(
+            &path,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |_entry| seen += 1,
+        );
+        assert!(matches!(result, Err(RcloneFailure::InvalidResponse)));
+        assert_eq!(seen, 1);
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_rejects_only_opening_bracket() {
+        let (client, script, args_file) = copy_script("stream-open-only", &stream_body("[", 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let result = client.stream_recursive_listing(
+            &path,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |_entry| {},
+        );
+        assert!(matches!(result, Err(RcloneFailure::InvalidResponse)));
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_precancelled_does_not_spawn() {
+        let (client, script, args_file) = copy_script("stream-precancel", &stream_body("[]", 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let result = client.stream_recursive_listing(
+            &path,
+            Duration::from_secs(2),
+            &AtomicBool::new(true),
+            |_entry| {},
+        );
+        assert!(matches!(result, Err(RcloneFailure::Cancelled)));
+        assert!(!args_file.exists());
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[test]
+    fn bounded_line_reader_enforces_limit_and_drains() {
+        use std::io::BufReader;
+
+        let mut accepted = vec![b'x'; MAX_STREAM_LINE_BYTES];
+        accepted.push(b'\n');
+        let mut reader = BufReader::new(accepted.as_slice());
+        match process::read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES).unwrap() {
+            process::LineRead::Line(line) => assert_eq!(line.len(), MAX_STREAM_LINE_BYTES),
+            _ => panic!("expected an accepted line"),
+        }
+        assert!(matches!(
+            process::read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES).unwrap(),
+            process::LineRead::Eof
+        ));
+
+        let mut oversized = vec![b'x'; MAX_STREAM_LINE_BYTES + 1];
+        oversized.extend_from_slice(b"\nnext\n");
+        let mut reader = BufReader::new(oversized.as_slice());
+        assert!(matches!(
+            process::read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES).unwrap(),
+            process::LineRead::TooLong
+        ));
+        match process::read_bounded_line(&mut reader, MAX_STREAM_LINE_BYTES).unwrap() {
+            process::LineRead::Line(line) => assert_eq!(line, b"next"),
+            _ => panic!("expected the line after an oversized one"),
+        }
+    }
+
+    #[test]
+    fn parses_rclone_versions() {
+        assert_eq!(
+            parse::parse_rclone_version("rclone v1.76.0"),
+            Some(RcloneVersion::new(1, 76, 0))
+        );
+        assert_eq!(
+            parse::parse_rclone_version("rclone v1.76.0-DEV"),
+            Some(RcloneVersion::new(1, 76, 0))
+        );
+        assert_eq!(
+            parse::parse_rclone_version("rclone v1.76"),
+            Some(RcloneVersion::new(1, 76, 0))
+        );
+        assert_eq!(
+            parse::parse_rclone_version("rclone v2.0.0"),
+            Some(RcloneVersion::new(2, 0, 0))
+        );
+        assert_eq!(parse::parse_rclone_version("rclone version"), None);
+        assert_eq!(parse::parse_rclone_version(""), None);
+    }
+
+    #[test]
+    fn minimum_version_is_1_76_0() {
+        assert!(RcloneVersion::new(1, 75, 9) < MINIMUM_RCLONE_VERSION);
+        assert!(RcloneVersion::new(1, 76, 0) >= MINIMUM_RCLONE_VERSION);
+        assert!(RcloneVersion::new(2, 0, 0) >= MINIMUM_RCLONE_VERSION);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_supported_version_accepts_minimum() {
+        let (client, script) = probe_script("version-min", "echo 'rclone v1.76.0'");
+        assert_eq!(
+            client.require_supported_version().unwrap(),
+            RcloneVersion::new(1, 76, 0)
+        );
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_supported_version_rejects_old_rclone() {
+        let (client, script) = probe_script("version-old", "echo 'rclone v1.65.2'");
+        match client.require_supported_version() {
+            Err(RcloneFailure::UnsupportedVersion { found, minimum }) => {
+                assert_eq!(found, RcloneVersion::new(1, 65, 2));
+                assert_eq!(minimum, MINIMUM_RCLONE_VERSION);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_executable_resolves_configured_path() {
+        let (client, script) = probe_script("absolute-exe", "exit 0");
+        assert_eq!(client.absolute_executable().unwrap(), script);
+        cleanup_script(&script);
+    }
+
+    #[test]
+    fn absolute_executable_reports_missing_binary() {
+        let client = RcloneClient::with_executable(std::path::PathBuf::from(
+            "olyvo-nonexistent-rclone-absolute",
+        ));
+        assert!(matches!(
+            client.absolute_executable(),
+            Err(RcloneFailure::NotFound)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_executable_on_search_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("olyvo-rclone-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let executable = dir.join("rclone");
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+        assert_eq!(
+            find_executable_in(Path::new("rclone"), [dir.clone()]),
+            Some(executable)
+        );
+        std::fs::write(dir.join("notes"), "").unwrap();
+        assert_eq!(find_executable_in(Path::new("notes"), [dir.clone()]), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
