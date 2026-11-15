@@ -2,7 +2,7 @@
 //! This crate must not import GPUI, rclone, HTTP clients, or SQLite.
 
 use serde::{Deserialize, Serialize};
-use std::{error::Error, fmt};
+use std::{collections::HashSet, error::Error, fmt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
@@ -462,6 +462,407 @@ impl CopyJob {
         self.items
             .iter()
             .any(|item| item.status == CopyItemStatus::Failed)
+    }
+}
+
+/// How strongly one item was verified at the destination.
+///
+/// The levels are ordered from weakest to strongest, so a caller can require a
+/// minimum level (for example "at least size") without matching every variant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationLevel {
+    /// No destination check was possible.
+    #[default]
+    None,
+    /// The object exists with the expected kind.
+    Presence,
+    /// The object exists and its size matches.
+    Size,
+    /// The object exists and its content hash matches.
+    Hash,
+}
+
+impl VerificationLevel {
+    pub fn is_verified(self) -> bool {
+        self != Self::None
+    }
+
+    /// True when this level is at least as strong as `required`.
+    pub fn meets(self, required: Self) -> bool {
+        self >= required
+    }
+}
+
+/// One file in a per-file copy manifest.
+///
+/// `relative_path` is destination-relative and slash separated. It is validated
+/// against the selected root and against traversal before a manifest exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferFile {
+    pub relative_path: String,
+    /// `None` when the source size is unknown; never treated as zero bytes.
+    pub bytes: Option<u64>,
+    pub status: CopyItemStatus,
+    pub verification: VerificationLevel,
+}
+
+impl TransferFile {
+    pub fn pending(relative_path: impl Into<String>, bytes: Option<u64>) -> Self {
+        Self {
+            relative_path: relative_path.into(),
+            bytes,
+            status: CopyItemStatus::Pending,
+            verification: VerificationLevel::None,
+        }
+    }
+}
+
+/// An empty directory that a file copy cannot create implicitly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferDirectory {
+    pub relative_path: String,
+    pub status: CopyItemStatus,
+    pub verification: VerificationLevel,
+}
+
+impl TransferDirectory {
+    pub fn pending(relative_path: impl Into<String>) -> Self {
+        Self {
+            relative_path: relative_path.into(),
+            status: CopyItemStatus::Pending,
+            verification: VerificationLevel::None,
+        }
+    }
+}
+
+/// Validated per-file copy manifest.
+///
+/// Folders are expanded to files so a partially copied folder can be retried
+/// file by file. Conflicts are exact destination paths, never whole folders:
+/// an existing path is skipped (or reported) and never overwritten, while a
+/// missing file inside an existing folder may still be copied additively.
+///
+/// The constructor reuses [`CopyPreview`] for the selected roots, so identical
+/// and recursive destinations keep the same rejection rules as the read-only
+/// preview flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferManifest {
+    pub source: CloudPath,
+    pub destination: CloudPath,
+    pub roots: Vec<CopyPreviewItem>,
+    pub files: Vec<TransferFile>,
+    pub empty_directories: Vec<TransferDirectory>,
+    pub overwrite_policy: OverwritePolicy,
+}
+
+impl TransferManifest {
+    /// Builds a manifest after validating every path against the selected roots.
+    ///
+    /// Every folder root must be represented by at least one file or by an
+    /// explicit empty-directory record; this keeps empty folders copyable
+    /// instead of silently dropping them.
+    pub fn new(
+        source: CloudPath,
+        destination: CloudPath,
+        roots: Vec<CopyPreviewItem>,
+        files: Vec<TransferFile>,
+        empty_directories: Vec<TransferDirectory>,
+    ) -> Result<Self, DomainError> {
+        // Path, recursion and folder-root invariants are the same as preview.
+        CopyPreview::new(source.clone(), destination.clone(), roots.clone(), &[])?;
+
+        let mut root_names = HashSet::new();
+        for root in &roots {
+            source.join(&root.name)?;
+            if !root_names.insert(root.name.as_str()) {
+                return Err(DomainError::InvalidPath);
+            }
+        }
+
+        let mut file_paths = HashSet::new();
+        for file in &files {
+            manifest_path(&source, &file.relative_path)?;
+            let root =
+                manifest_root(&roots, &file.relative_path).ok_or(DomainError::InvalidPath)?;
+            if root.is_dir {
+                if !file.relative_path.starts_with(&format!("{}/", root.name)) {
+                    return Err(DomainError::InvalidPath);
+                }
+            } else if file.relative_path != root.name {
+                return Err(DomainError::InvalidPath);
+            }
+            if !file_paths.insert(file.relative_path.as_str()) {
+                return Err(DomainError::InvalidPath);
+            }
+        }
+
+        let mut directory_paths = HashSet::new();
+        for directory in &empty_directories {
+            manifest_path(&source, &directory.relative_path)?;
+            let root =
+                manifest_root(&roots, &directory.relative_path).ok_or(DomainError::InvalidPath)?;
+            if !root.is_dir {
+                return Err(DomainError::InvalidPath);
+            }
+            let is_root_itself = directory.relative_path == root.name;
+            if !is_root_itself
+                && !directory
+                    .relative_path
+                    .starts_with(&format!("{}/", root.name))
+            {
+                return Err(DomainError::InvalidPath);
+            }
+            if file_paths.contains(directory.relative_path.as_str())
+                || !directory_paths.insert(directory.relative_path.as_str())
+            {
+                return Err(DomainError::InvalidPath);
+            }
+            // An explicitly created directory is empty by definition: no file
+            // or other explicit directory may live below it, and it cannot be
+            // nested inside a file or another explicit directory.
+            if file_paths.iter().copied().any(|path| {
+                is_below(path, &directory.relative_path) || is_below(&directory.relative_path, path)
+            }) || directory_paths.iter().copied().any(|path| {
+                is_below(path, &directory.relative_path) || is_below(&directory.relative_path, path)
+            }) {
+                return Err(DomainError::InvalidPath);
+            }
+        }
+
+        for root in &roots {
+            let has_file = file_paths
+                .iter()
+                .any(|path| first_component(path) == root.name);
+            let has_directory = directory_paths
+                .iter()
+                .any(|path| first_component(path) == root.name);
+            if root.is_dir {
+                if !has_file && !has_directory {
+                    return Err(DomainError::InvalidPath);
+                }
+            } else if !has_file {
+                return Err(DomainError::InvalidPath);
+            }
+        }
+
+        Ok(Self {
+            source,
+            destination,
+            roots,
+            files,
+            empty_directories,
+            overwrite_policy: OverwritePolicy::Skip,
+        })
+    }
+
+    /// Resolves a validated destination-relative path against the source.
+    pub fn source_path(&self, relative_path: &str) -> Result<CloudPath, DomainError> {
+        manifest_path(&self.source, relative_path)
+    }
+
+    /// Resolves a validated destination-relative path against the destination.
+    pub fn destination_path(&self, relative_path: &str) -> Result<CloudPath, DomainError> {
+        manifest_path(&self.destination, relative_path)
+    }
+
+    /// Top-level items in the shape the journal and the approval UI use.
+    pub fn root_items(&self) -> Vec<(String, bool)> {
+        self.roots
+            .iter()
+            .map(|root| (root.name.clone(), root.is_dir))
+            .collect()
+    }
+
+    /// Aggregates file and directory statuses back into top-level journal items.
+    ///
+    /// Pending wins over copied and failed wins over pending, so a partially
+    /// copied folder is never reported as a completed top-level item.
+    pub fn root_statuses(&self) -> Vec<CopyJobItem> {
+        self.roots
+            .iter()
+            .map(|root| {
+                let status = if root.is_dir {
+                    let statuses = self
+                        .files
+                        .iter()
+                        .filter(|file| first_component(&file.relative_path) == root.name)
+                        .map(|file| file.status)
+                        .chain(
+                            self.empty_directories
+                                .iter()
+                                .filter(|directory| {
+                                    first_component(&directory.relative_path) == root.name
+                                })
+                                .map(|directory| directory.status),
+                        );
+                    aggregate_status(statuses)
+                } else {
+                    self.files
+                        .iter()
+                        .find(|file| file.relative_path == root.name)
+                        .map_or(CopyItemStatus::Pending, |file| file.status)
+                };
+                CopyJobItem {
+                    name: root.name.clone(),
+                    is_dir: root.is_dir,
+                    status,
+                }
+            })
+            .collect()
+    }
+
+    /// Destination paths that already existed and were therefore not written.
+    pub fn conflicts(&self) -> Vec<&str> {
+        let mut paths: Vec<&str> = self
+            .files
+            .iter()
+            .filter(|file| file.status == CopyItemStatus::Skipped)
+            .map(|file| file.relative_path.as_str())
+            .chain(
+                self.empty_directories
+                    .iter()
+                    .filter(|directory| directory.status == CopyItemStatus::Skipped)
+                    .map(|directory| directory.relative_path.as_str()),
+            )
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn directory_count(&self) -> usize {
+        self.empty_directories.len()
+    }
+
+    /// Sum of known file sizes, or `None` when any file size is unknown.
+    pub fn total_bytes(&self) -> Option<u64> {
+        let mut total = 0_u64;
+        for file in &self.files {
+            total = total.checked_add(file.bytes?)?;
+        }
+        Some(total)
+    }
+
+    /// Counts as `(copied, skipped, failed, pending)` files.
+    pub fn file_counts(&self) -> (usize, usize, usize, usize) {
+        let count = |status: CopyItemStatus| {
+            self.files
+                .iter()
+                .filter(|file| file.status == status)
+                .count()
+        };
+        (
+            count(CopyItemStatus::Copied),
+            count(CopyItemStatus::Skipped),
+            count(CopyItemStatus::Failed),
+            count(CopyItemStatus::Pending),
+        )
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.status == CopyItemStatus::Failed)
+            || self
+                .empty_directories
+                .iter()
+                .any(|directory| directory.status == CopyItemStatus::Failed)
+    }
+
+    /// Weakest verification level across resolved items.
+    ///
+    /// Returns `None` when any item is still pending or when the manifest is
+    /// empty: an incomplete run must never claim a verified level.
+    pub fn verification_level(&self) -> VerificationLevel {
+        let mut level = VerificationLevel::Hash;
+        let mut any = false;
+        for (status, verification) in self
+            .files
+            .iter()
+            .map(|file| (file.status, file.verification))
+            .chain(
+                self.empty_directories
+                    .iter()
+                    .map(|directory| (directory.status, directory.verification)),
+            )
+        {
+            any = true;
+            if status == CopyItemStatus::Pending {
+                return VerificationLevel::None;
+            }
+            level = level.min(verification);
+        }
+        if any { level } else { VerificationLevel::None }
+    }
+}
+
+fn manifest_root<'a>(
+    roots: &'a [CopyPreviewItem],
+    relative_path: &str,
+) -> Option<&'a CopyPreviewItem> {
+    let name = first_component(relative_path);
+    roots.iter().find(|root| root.name == name)
+}
+
+fn first_component(relative_path: &str) -> &str {
+    relative_path.split('/').next().unwrap_or("")
+}
+
+fn is_below(path: &str, parent: &str) -> bool {
+    !parent.is_empty()
+        && path.len() > parent.len()
+        && path.starts_with(parent)
+        && path.as_bytes().get(parent.len()) == Some(&b'/')
+}
+
+fn manifest_path(base: &CloudPath, relative_path: &str) -> Result<CloudPath, DomainError> {
+    if relative_path.is_empty()
+        || relative_path.starts_with('/')
+        || relative_path.ends_with('/')
+        || relative_path.contains('\\')
+        || relative_path.chars().any(char::is_control)
+    {
+        return Err(DomainError::InvalidPath);
+    }
+    let mut path = base.clone();
+    for component in relative_path.split('/') {
+        if component.is_empty() || matches!(component, "." | "..") {
+            return Err(DomainError::InvalidPath);
+        }
+        path = path.join(component)?;
+    }
+    Ok(path)
+}
+
+fn aggregate_status(statuses: impl Iterator<Item = CopyItemStatus>) -> CopyItemStatus {
+    let mut any = false;
+    let mut pending = false;
+    let mut failed = false;
+    let mut copied = false;
+    for status in statuses {
+        any = true;
+        match status {
+            CopyItemStatus::Pending => pending = true,
+            CopyItemStatus::Copied => copied = true,
+            CopyItemStatus::Skipped => {}
+            CopyItemStatus::Failed => failed = true,
+        }
+    }
+    if failed {
+        CopyItemStatus::Failed
+    } else if pending {
+        CopyItemStatus::Pending
+    } else if copied {
+        CopyItemStatus::Copied
+    } else if any {
+        CopyItemStatus::Skipped
+    } else {
+        CopyItemStatus::Pending
     }
 }
 
@@ -1716,5 +2117,298 @@ mod tests {
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].name, "docs");
         assert_eq!(retry[0].status, CopyItemStatus::Skipped);
+    }
+
+    fn manifest_source() -> CloudPath {
+        CloudPath::parse("drive:Projects").unwrap()
+    }
+
+    fn manifest_destination() -> CloudPath {
+        CloudPath::parse("backup:Projects").unwrap()
+    }
+
+    fn folder_root(name: &str) -> CopyPreviewItem {
+        CopyPreviewItem {
+            name: name.to_owned(),
+            is_dir: true,
+            bytes: None,
+        }
+    }
+
+    fn file_root(name: &str, bytes: Option<u64>) -> CopyPreviewItem {
+        CopyPreviewItem {
+            name: name.to_owned(),
+            is_dir: false,
+            bytes,
+        }
+    }
+
+    fn default_manifest_roots() -> Vec<CopyPreviewItem> {
+        vec![folder_root("docs"), file_root("notes.md", Some(3))]
+    }
+
+    fn build_manifest(
+        roots: Vec<CopyPreviewItem>,
+        files: Vec<TransferFile>,
+        directories: Vec<TransferDirectory>,
+    ) -> Result<TransferManifest, DomainError> {
+        TransferManifest::new(
+            manifest_source(),
+            manifest_destination(),
+            roots,
+            files,
+            directories,
+        )
+    }
+
+    fn try_default_manifest(
+        files: Vec<TransferFile>,
+        directories: Vec<TransferDirectory>,
+    ) -> Result<TransferManifest, DomainError> {
+        build_manifest(default_manifest_roots(), files, directories)
+    }
+
+    fn marked_file(
+        relative_path: &str,
+        bytes: Option<u64>,
+        status: CopyItemStatus,
+        verification: VerificationLevel,
+    ) -> TransferFile {
+        TransferFile {
+            relative_path: relative_path.to_owned(),
+            bytes,
+            status,
+            verification,
+        }
+    }
+
+    #[test]
+    fn verification_levels_are_ordered_and_require_a_minimum() {
+        assert!(VerificationLevel::None < VerificationLevel::Presence);
+        assert!(VerificationLevel::Presence < VerificationLevel::Size);
+        assert!(VerificationLevel::Size < VerificationLevel::Hash);
+        assert!(!VerificationLevel::None.is_verified());
+        assert!(VerificationLevel::Presence.is_verified());
+        assert!(VerificationLevel::Hash.meets(VerificationLevel::Size));
+        assert!(!VerificationLevel::Presence.meets(VerificationLevel::Size));
+    }
+
+    #[test]
+    fn transfer_manifest_validates_and_aggregates_roots() {
+        let manifest = try_default_manifest(
+            vec![
+                marked_file(
+                    "docs/a.txt",
+                    Some(5),
+                    CopyItemStatus::Copied,
+                    VerificationLevel::Size,
+                ),
+                marked_file(
+                    "docs/b.txt",
+                    Some(7),
+                    CopyItemStatus::Skipped,
+                    VerificationLevel::Size,
+                ),
+                marked_file(
+                    "notes.md",
+                    Some(3),
+                    CopyItemStatus::Copied,
+                    VerificationLevel::Hash,
+                ),
+            ],
+            vec![TransferDirectory {
+                relative_path: "docs/empty".to_owned(),
+                status: CopyItemStatus::Copied,
+                verification: VerificationLevel::Presence,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(manifest.file_count(), 3);
+        assert_eq!(manifest.directory_count(), 1);
+        assert_eq!(manifest.total_bytes(), Some(15));
+        assert_eq!(manifest.file_counts(), (2, 1, 0, 0));
+        assert_eq!(manifest.conflicts(), vec!["docs/b.txt"]);
+        assert_eq!(
+            manifest.root_items(),
+            vec![("docs".to_owned(), true), ("notes.md".to_owned(), false)]
+        );
+        assert_eq!(
+            manifest.root_statuses(),
+            vec![
+                CopyJobItem {
+                    name: "docs".to_owned(),
+                    is_dir: true,
+                    status: CopyItemStatus::Copied,
+                },
+                CopyJobItem {
+                    name: "notes.md".to_owned(),
+                    is_dir: false,
+                    status: CopyItemStatus::Copied,
+                },
+            ]
+        );
+        // The weakest resolved item is an explicitly created directory.
+        assert_eq!(manifest.verification_level(), VerificationLevel::Presence);
+        assert_eq!(
+            manifest.source_path("docs/a.txt").unwrap(),
+            CloudPath::parse("drive:Projects/docs/a.txt").unwrap()
+        );
+        assert_eq!(
+            manifest.destination_path("docs/a.txt").unwrap(),
+            CloudPath::parse("backup:Projects/docs/a.txt").unwrap()
+        );
+
+        // A pending item makes the run unverified and its folder pending.
+        let mut pending = manifest.clone();
+        pending.files[0].status = CopyItemStatus::Pending;
+        pending.files[0].verification = VerificationLevel::None;
+        assert_eq!(pending.root_statuses()[0].status, CopyItemStatus::Pending);
+        assert_eq!(pending.verification_level(), VerificationLevel::None);
+
+        // A single failed file fails the whole folder even if it also has
+        // copied files.
+        let mut failed = manifest.clone();
+        failed.files[1].status = CopyItemStatus::Failed;
+        assert_eq!(failed.root_statuses()[0].status, CopyItemStatus::Failed);
+        assert!(failed.has_failures());
+    }
+
+    #[test]
+    fn transfer_manifest_rejects_unsafe_or_unrooted_paths() {
+        let valid = try_default_manifest(
+            vec![
+                TransferFile::pending("docs/a.txt", Some(5)),
+                TransferFile::pending("notes.md", Some(3)),
+            ],
+            vec![TransferDirectory::pending("docs/empty")],
+        );
+        assert!(valid.is_ok(), "{valid:?}");
+
+        let invalid_files = [
+            vec![TransferFile::pending("../escape.txt", Some(1))],
+            vec![TransferFile::pending("docs/../../escape.txt", Some(1))],
+            vec![TransferFile::pending("/docs/a.txt", Some(1))],
+            vec![TransferFile::pending("other/a.txt", Some(1))],
+            // A file cannot represent a folder root itself.
+            vec![TransferFile::pending("docs", Some(1))],
+            // A selected file root is exactly one file.
+            vec![TransferFile::pending("notes.md/nested.txt", Some(1))],
+            vec![
+                TransferFile::pending("docs/a.txt", Some(1)),
+                TransferFile::pending("docs/a.txt", Some(1)),
+            ],
+        ];
+        for files in invalid_files {
+            let result = try_default_manifest(files.clone(), Vec::new());
+            assert_eq!(
+                result.unwrap_err(),
+                DomainError::InvalidPath,
+                "files: {files:?}"
+            );
+        }
+
+        let invalid_directories = [
+            vec![TransferDirectory::pending("docs/a.txt")],
+            vec![TransferDirectory::pending("notes.md")],
+            vec![
+                TransferDirectory::pending("docs/empty"),
+                TransferDirectory::pending("docs/empty/deep"),
+            ],
+            vec![
+                TransferDirectory::pending("docs/empty"),
+                TransferDirectory::pending("docs/empty"),
+            ],
+        ];
+        for directories in invalid_directories {
+            let result = try_default_manifest(
+                vec![
+                    TransferFile::pending("docs/a.txt", Some(5)),
+                    TransferFile::pending("notes.md", Some(3)),
+                ],
+                directories.clone(),
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                DomainError::InvalidPath,
+                "directories: {directories:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_manifest_requires_roots_to_be_represented() {
+        // An empty folder root is represented by its own explicit directory.
+        let manifest = build_manifest(
+            vec![folder_root("empty")],
+            Vec::new(),
+            vec![TransferDirectory::pending("empty")],
+        )
+        .unwrap();
+        assert_eq!(manifest.directory_count(), 1);
+        assert_eq!(manifest.file_count(), 0);
+
+        assert_eq!(
+            build_manifest(vec![folder_root("empty")], Vec::new(), Vec::new()).unwrap_err(),
+            DomainError::InvalidPath
+        );
+        assert_eq!(
+            build_manifest(vec![file_root("notes.md", Some(3))], Vec::new(), Vec::new(),)
+                .unwrap_err(),
+            DomainError::InvalidPath
+        );
+        // A selected folder with nothing below it cannot be silently dropped.
+        assert_eq!(
+            build_manifest(
+                vec![folder_root("docs"), file_root("notes.md", Some(3))],
+                vec![TransferFile::pending("notes.md", Some(3))],
+                Vec::new(),
+            )
+            .unwrap_err(),
+            DomainError::InvalidPath
+        );
+    }
+
+    #[test]
+    fn transfer_manifest_keeps_recursive_destination_invariants() {
+        assert_eq!(
+            TransferManifest::new(
+                manifest_source(),
+                manifest_source(),
+                default_manifest_roots(),
+                vec![
+                    TransferFile::pending("docs/a.txt", Some(1)),
+                    TransferFile::pending("notes.md", Some(1)),
+                ],
+                Vec::new(),
+            )
+            .unwrap_err(),
+            DomainError::SameSourceAndDestination
+        );
+        assert!(
+            build_manifest(
+                vec![folder_root("docs"), file_root("notes.md", Some(3))],
+                vec![
+                    TransferFile::pending("docs/a.txt", Some(1)),
+                    TransferFile::pending("notes.md", Some(1)),
+                ],
+                Vec::new(),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            TransferManifest::new(
+                manifest_source(),
+                CloudPath::parse("drive:Projects/sub").unwrap(),
+                default_manifest_roots(),
+                vec![
+                    TransferFile::pending("docs/a.txt", Some(1)),
+                    TransferFile::pending("notes.md", Some(1)),
+                ],
+                Vec::new(),
+            )
+            .unwrap_err(),
+            DomainError::RecursiveCopy
+        );
     }
 }

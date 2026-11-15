@@ -6,6 +6,7 @@ members = [
     "crates/domain",
     "crates/journal",
     "crates/rclone-adapter",
+    "crates/transfer",
 ]
 
 [workspace.package]
@@ -19,5 +20,6 @@ license = "MIT"
 olyvo-domain = { path = "crates/domain" }
 olyvo-journal = { path = "crates/journal" }
 olyvo-rclone = { path = "crates/rclone-adapter" }
+olyvo-transfer = { path = "crates/transfer" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

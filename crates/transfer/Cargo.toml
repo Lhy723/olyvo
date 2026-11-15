@@ -1,0 +1,10 @@
+[package]
+name = "olyvo-transfer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+olyvo-domain.workspace = true
+olyvo-journal.workspace = true
