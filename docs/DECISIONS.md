@@ -1,36 +1,58 @@
 # Architecture decision records
 
-## ADR-0001: Native Rust + GPUI Kit 0.8.1
+Status vocabulary: **accepted** = decided; **provisional** = temporary; **superseded** = replaced; **accepted (design)** = design approved, implementation still gated by the listed approvals. New records are additive; do not rewrite old ones except for dated update notes.
 
-Date: 2026-11-08. Status: accepted for bootstrap.
+## Index
 
-Why: Desktop UX needs dense lists, split panes, keyboard navigation and native background operations; GPUI Kit is a packaged and version-aligned component layer. Cost: unstable pre-1.0 APIs and OS build requirements. Keep domain crate UI-agnostic.
+| ADR | Date | Status | Subject |
+| --- | --- | --- | --- |
+| 0001 | 2026-11-08 | accepted | Native Rust + GPUI Kit |
+| 0002 | 2026-11-08 | accepted | Read-only rclone subprocess |
+| 0003 | 2026-11-08 | accepted, partially implemented | Explicit staged writes |
+| 0004 | 2026-11-08 | provisional | Olyvo name |
+| 0005 | 2026-11-09 | accepted | UI from GPUI Kit components and theme tokens |
+| 0006 | 2026-11-15 | accepted | Durable local transfer journal |
+| 0007 | 2026-11-15 | accepted | Product direction B: search-first multi-cloud workbench |
+| 0008 | 2026-11-15 | accepted | Keep GPUI Kit, rewrite the shell and orchestration |
+| 0009 | 2026-11-15 | accepted (design) | In-app OAuth + Keychain + short-lived access token |
+| 0010 | 2026-11-15 | accepted (design) | Catalog: SQLite FTS5 + app-layer CJK bigram, opt-in |
+| 0011 | 2026-11-15 | accepted | macOS first, cross-platform retained |
 
-Update 2026-11-09: pin moved to `=0.9.0` (GPUI snapshot 0.3.10 → 0.3.11) after verifying release notes — the only breaking change is public theme structs becoming `#[non_exhaustive]`, unused here — with zero source changes, green fmt/clippy/tests, and a successful window boot on the upgraded build.
+## ADR-0001: Native Rust + GPUI Kit
 
-## ADR-0002: Read-only rclone subprocess for bootstrap
+Date: 2026-11-08. Status: accepted.
 
-Date: 2026-11-08. Status: accepted for bootstrap.
+Why: desktop UX needs dense lists, split panes, keyboard navigation and native background operations; GPUI Kit is a packaged, version-aligned component layer. Cost: unstable pre-1.0 APIs and OS build requirements. Keep the domain crate UI-agnostic.
 
-Why: rclone is mature and multi-provider; no need to reimplement protocols. Start with process invocation without shell and without exposing privileged RC. Limit scope to listremotes/lsjson/version until audited worker exists.
+Update 2026-11-09: pin moved to `=0.9.0` (GPUI snapshot 0.3.10 → 0.3.11) after verifying release notes — the only breaking change was public theme structs becoming `#[non_exhaustive]`, unused here — with zero source changes, green fmt/clippy/tests, and a successful window boot.
+
+Update 2026-11-15: GPUI Kit 0.9.1 was released on 2026-11-09 and includes a dependency security upgrade (`rustls-webpki` / `webpki-root-certs`, CVE-2026-111943; the advisory detail was unavailable and severity is unconfirmed). The repository stays pinned to `=0.9.0` until a human approves a separate upgrade task. The stack choice and its **exit conditions** are now recorded in ADR-0008; the 2026-11-15 stack evaluation found GPUI Kit competitive only after migration cost and DnD scope are discounted.
+
+## ADR-0002: Read-only rclone subprocess
+
+Date: 2026-11-08. Status: accepted.
+
+Why: rclone is mature and multi-provider; no need to reimplement protocols. Start with process invocation without shell and without exposing the privileged RC endpoint. Limit scope to `listremotes`/`lsjson`/`version` until an audited worker exists.
+
+Update 2026-11-15: copy-only writes (`copy`/`copyto` with `--ignore-existing`) are now implemented in the same argv-safe style. OAuth-managed accounts add a memory-only config and a short-lived access token (ADR-0009). RC remains excluded. The adapter must never write `rclone.conf` or invoke `rclone config` on the user's behalf.
 
 ## ADR-0003: Explicit, staged writes
 
-Date: 2026-11-08. Status: accepted as safety principle (implementation pending).
+Date: 2026-11-08. Status: accepted as a safety principle; partially implemented.
 
-All future copy jobs require plan + approval + persistent job state + verification. Never implicitly delete originals. Revisit API design with UI and security review prior to T05.
+All copy jobs require plan + approval + persistent job state + verification. Never implicitly delete originals. The copy-only path (T05/T05b) implements plan, approval, journal-before-write and presence/size verification. Destructive operations (delete, move, overwrite, sync) remain **unimplemented and unapproved**; any future proposal needs a confirmation UI, dry run, conflict strategy, partial-artifact reporting and replayable fault-injection tests.
 
 ## ADR-0004: Name is provisional
 
 Date: 2026-11-08. Status: provisional.
 
-'Olyvo' is a temporary working brand, not legally cleared. Avoid registering domains or publishing official installers without trademark and app-store collision checks.
+“Olyvo” is a temporary working brand, not legally cleared. Avoid registering domains or publishing official installers without trademark and app-store collision checks. Provider OAuth verification requires a public homepage and privacy policy, so the brand must be settled before production OAuth submission.
 
 ## ADR-0005: UI is built from GPUI Kit components and theme tokens
 
 Date: 2026-11-09. Status: accepted.
 
-Why: the first bootstrap UI hand-rolled lists, breadcrumbs, focus and keyboard handling with hardcoded hex colors. That duplicated behavior the Kit already ships (virtual scrolling, row selection, keyboard navigation, accessibility semantics) and diverged from its visual system. The desktop UI now composes Sidebar, DataTable, Alert, Button, Icon, Spinner and StatusBar, reads colors from `cx.theme()`, uses `SharedString` for persistent text, and routes keyboard commands through typed Actions with key bindings. Cost: the UI is coupled to Kit component APIs (pre-1.0); upgrades require reading release notes and re-verifying the surface.
+Why: the first bootstrap UI hand-rolled lists, breadcrumbs, focus and keyboard handling with hardcoded hex colors. That duplicated behavior the Kit already ships (virtual scrolling, row selection, keyboard navigation, accessibility semantics) and diverged from its visual system. The desktop UI composes Sidebar, DataTable, Alert, Button, Icon, Spinner and StatusBar, reads colors from `cx.theme()`, uses `SharedString` for persistent text, and routes keyboard commands through typed Actions with key bindings. Cost: the UI is coupled to pre-1.0 Kit component APIs; upgrades require reading release notes and re-verifying the surface. The rewritten shell keeps this rule.
 
 ## ADR-0006: Durable local transfer journal
 
@@ -38,12 +60,155 @@ Date: 2026-11-15. Status: accepted.
 
 Why: T05 appended only a terminal summary line, so a crash or force quit during a copy left no local trace — remote files may have been written that Olyvo could not explain afterwards. `docs/SECURITY.md` requires persisting a transfer **before** execution.
 
-Decision: a small `crates/journal` crate (`olyvo-journal`, no GPUI, no rclone) owns an append-only line-delimited JSON journal, `transfers.jsonl`, in the per-user data directory (macOS `~/Library/Application Support/Olyvo`, Linux `$XDG_DATA_HOME/olyvo` else `~/.local/share/olyvo`, Windows `%APPDATA%\Olyvo`):
+Decision: a small `crates/journal` crate (`olyvo-journal`, no GPUI, no rclone) owns an append-only line-delimited JSON journal, `transfers.jsonl`, in the per-user data directory:
 
-- `{"event":"started",…}` is written and `sync_data()`-flushed before the first remote write. If it cannot be persisted, **no copy starts** — a copy with no local record is not allowed.
-- `{"event":"finished",…}` carries the terminal state, per-item status, and verification issues.
-- `olyvo-domain::fold_journal` replays events into `CopyRecord`s. A `started` without `finished` is `Interrupted` (app exited mid-copy). Any event that does not replay into a validated run — unknown id, non-terminal state, duplicate id, mismatched item list, non-cloud/invalid path, traversal item name, recursive destination — is counted and dropped instead of trusted.
+- `{"event":"started",…}` is written and `sync_data()`-flushed before the first remote write. If it cannot be persisted, **no copy starts**.
+- `{"event":"finished",…}` carries the terminal state, per-item status and verification issues.
+- `olyvo-domain::fold_journal` replays events into `CopyRecord`s. A `started` without `finished` is `Interrupted`. Any event that does not replay into a validated run — unknown id, non-terminal state, duplicate id, mismatched item list, non-cloud/invalid path, traversal item name, recursive destination — is counted and dropped instead of trusted.
 - Retrying a recorded run reopens the normal confirmation dialog; nothing is retried automatically. The copy path keeps `--ignore-existing`, so a retry can never overwrite.
-- The journal stores names, `is_dir` flags and statuses only: no file contents, no sizes, no credentials, no rclone output.
+- The journal stores names, `is_dir` flags and statuses only: no contents, sizes, credentials or rclone output.
 
-Costs: one journal read at startup, two fsyncs per copy run, and an on-disk format that must stay backward compatible — the wire tokens are pinned by a test. The plain-text journal is readable by the local user; it is metadata only and can be deleted, which simply clears the history.
+Costs: one journal read at startup, two fsyncs per copy run, and an on-disk format that must stay backward compatible — the wire tokens are pinned by a test.
+
+Update 2026-11-15: the per-file manifest work (ADR-0007 / Phase 1) adds per-item completion events so a crash preserves confirmed files; the event format must remain additive and old builds must drop unknown events. The data directory and journal file are currently created with the default umask (`0755`/`0644`); target is `0700`/`0600` (task F4). The plain-text journal is metadata and can be deleted, which clears the history.
+
+## ADR-0007: Product direction B — search-first multi-cloud workbench
+
+Date: 2026-11-15. Status: accepted (project owner).
+
+Context: the 2026-11-15 product and UX audits (S1/S4) found the product identity split: a two-pane transfer client implementing half of an “all clouds, one space” promise. Both audits recommended building A (a cross-cloud mover) first, then B. The owner reviewed the costs and chose **B directly**: a multi-cloud workbench with global filename search as the core job, keeping GPUI Kit and rewriting the shell/orchestration. The owner also chose macOS first and in-app OAuth for v1. This decision is not reopened by documentation; the trade-off is recorded and the engineering team works within it.
+
+Decision:
+
+- v1 is **B**: home/search, recent, single-window browse, cross-cloud copy, download/open, OAuth onboarding, transfer dock and receipts.
+- **Not in v1:** upload, delete, move, rename, overwrite, sync/backup, mount, sharing, AI/duplicate detection, local-disk location, multi-window, telemetry, auto-update, Windows/Linux release.
+- The two-pane layout is an optional advanced mode, not the default information architecture.
+- Backend assets (`domain`, `journal`, `rclone-adapter`) and the safety invariants are retained; the desktop shell and orchestration are rewritten.
+
+Costs accepted:
+
+- Desktop rewrite: **25–35 person-days** (S2 estimate, ±30%, desktop only, excludes new capabilities) versus 15–20 for A. Catalog, OAuth, home/search and download/open are **additional and were not estimated** by the surveys. No estimate is a delivery date.
+- Google Drive’s read scope (`drive.readonly`) is restricted: verification, an annual re-verification, a homepage/privacy policy/authorized domains, and a possible security assessment. Writing to Google needs another scope approval or an imported rclone remote.
+- The index is a trust-critical system: stale or incomplete results directly erode the core promise. Freshness, recall and privacy work is part of v1, not polish.
+- A signed macOS build is a dependency for the data-protection Keychain; packaging is manual with GPUI Kit (no bundler/updater).
+- The UI surface is larger than A, and the product competes with Finder/Spotlight and provider clients on search quality.
+
+Consequences and rollback:
+
+- Success is measured by search recall/latency/freshness, copy integrity and onboarding completion (see `docs/PRODUCT.md` release gate), not by feature count.
+- If the catalog cannot meet the recall/latency/freshness gate after C3, or OAuth is blocked by signing/provider verification at O1/O2, the fallback is an **A-shaped release** (import-only rclone remotes, browse + safe copy, search behind a flag). Invoking the fallback requires a new human decision recorded here; it must not happen silently.
+- What does not change in any fallback: copy-only safety, journal-before-write, no overwrite/delete/move, no plaintext credentials.
+
+## ADR-0008: Keep GPUI Kit, rewrite the shell and orchestration
+
+Date: 2026-11-15. Status: accepted.
+
+Context: the 2026-11-15 stack evaluation (S3) scored five candidates on 10 weighted criteria and then discounted them for migration cost and for the confirmed downgrade of cross-pane drag and drop from P0 to an enhancement.
+
+| View | Tauri 2 | GPUI Kit | SwiftUI | egui | Flutter |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pure capability | 90.4 | 73.6 | 84.6 | 58.8 | 62.0 |
+| + migration cost | 80.3 | 78.9 | 71.7 | 59.0 | 53.6 |
+| + DnD weight reduced | 80.7 | 80.0 | — | — | — |
+
+Decision: keep **GPUI Kit 0.9.0** and Rust, and rewrite `apps/desktop`'s shell, state ownership and orchestration. Reasons:
+
+- 4,408 lines of desktop source (3,822 production + 586 tests) already run; the problem is information architecture and task ownership, not the renderer.
+- The backend crates are UI-agnostic and stay; Tauri would still rewrite the UI and add a second language/runtime.
+- After migration cost and the DnD scope change, the capability gap versus Tauri is ~0.7 points, not 16.8.
+- macOS-only v1 avoids the cross-platform packaging burden that favors Tauri today.
+
+Rejected alternatives:
+
+- **Tauri 2** (capability leader): would rewrite the full UI, add Rust + TypeScript toolchains and IPC, keep a WebView, and still lack native Quick Look/menu parity; Tauri 3 is already at alpha. Reconsider if DnD becomes non-negotiable and the spike fails, or if a hard cross-platform requirement appears.
+- **SwiftUI** (84.6): the local toolchain (Command Line Tools only) cannot compile `@State` without full Xcode; it would abandon the Rust crates or require UniFFI, and lock the product to Apple platforms.
+- **egui** (58.8): no bundler, weak accessibility, unresolved IME issues (70 open), and a weaker table than the current Kit.
+- **Flutter** (62.0): its built-in DataTable is not virtualized, macOS notarization still needs Xcode, and all Rust bridging would be rewritten for a lower ceiling.
+
+Mitigations and exit conditions:
+
+- Keep a thin `ui/kit` adapter layer so Kit components are imported in one place, making a future stack change cheaper.
+- Run a **1–2 week DnD spike** before promising row dragging: 3 selected rows to the other pane, folder row and empty-space hit testing, cancel/escape, multi-select preserved. The keyboard/“Copy to…” path remains the baseline if it fails.
+- Re-evaluate the stack if any of these occur: the DnD spike fails and DnD is declared non-negotiable; two consecutive Kit upgrades require business-code changes; packaging/notarization cannot be reproduced in CI; the Kit is archived or has another 6-month release gap; cross-platform becomes a hard v1 requirement; an open IME bug blocks Chinese input in a core flow; a security advisory requires an incompatible major upgrade.
+- Accepted costs: manual packaging and no built-in updater; row DnD, Shift-range selection, Quick Look-style preview and native menus are self-built or deferred; pre-1.0 pin; weekly snapshots and a single-maintainer concentration; debug binary 111 MB (release size unmeasured).
+
+## ADR-0009: In-app OAuth + Keychain + short-lived access token
+
+Date: 2026-11-15. Status: accepted (design). **Approved 2026-11-15:** Google read-only scope, OneDrive/Dropbox copy-destination write scopes, the signed-build/Keychain spike (O1) and the minimal dependency set. **Still pending:** distribution channel/MAS vs Developer ID, Google write scopes, SQLCipher, changing biometrics, and non-macOS OAuth.
+
+Context: v1 needs non-technical onboarding. rclone’s shared Google client is retiring, and provider rules differ: Google desktop apps are public clients and must use PKCE with loopback; Microsoft native apps must not use a client secret and rotate refresh tokens; Dropbox recommends PKCE for desktop apps without a secret. rclone’s env-defined remotes do **not** persist a rotated refresh token, so handing rclone the refresh token would silently lose Microsoft’s new token. macOS requires an explicit data-protection Keychain (`kSecUseDataProtectionKeychain`) for `kSecAttrAccessible` to apply, and that requires a signed app with an entitlement.
+
+Decision:
+
+- **Authorization:** PKCE S256, 32-byte `state`, one-shot `127.0.0.1` loopback listener with a random port, system browser, 5-minute timeout, Host/state/path validation, CSP on the callback page.
+- **Storage:** only the refresh token and metadata in the macOS data-protection Keychain (`AfterFirstUnlockThisDeviceOnly`, non-synchronizable, default access group, `provider:account_id` key). Access tokens live only in process memory and the managed child environment, are never persisted, and are refreshed 10 minutes before expiry, single-flight per account.
+- **Injection:** each managed account gets an opaque remote (`olyvo_<p>_<id>`), a cleared environment plus an allowlist, `RCLONE_CONFIG_OLYVO_<P>_<ID>_*` fields, a real RFC3339 expiry, and `--config=` / `--config /dev/null` so rclone’s config is memory-only. The only bearer credential injected is the short-lived access token. Google’s public desktop `client_secret` may be passed because rclone’s Drive backend requires it and is not a bearer credential; Microsoft/Dropbox client secrets and every refresh token never enter the child environment or argv.
+- **Provider scopes:** Google Drive `drive.readonly` in v1; OneDrive `Files.Read` + `Files.ReadWrite` + `offline_access` + `User.Read`; Dropbox `account_info.read` + `files.metadata.read` + `files.content.read` + `files.content.write`. **`Files.ReadWrite` and `files.content.write` are broad write scopes that technically permit delete/move; Olyvo requests them only for copy destinations and enforces no-delete/no-move/no-overwrite in argv/code (`copy`/`copyto`, `--ignore-existing`, no `sync`/`delete`/`move`/`purge`, conflict skip before the adapter), not by OAuth scope.** No separate sharing scope is requested. **Approved 2026-11-15:** Google read-only plus OneDrive/Dropbox copy-destination write scopes. **Google write scopes remain unapproved**, so copying *to* Google uses an imported rclone remote. The read-only fallback for OneDrive/Dropbox is not the approved path; changing it requires a new decision.
+- **Refresh/rotation:** Olyvo owns refresh. Microsoft’s new refresh token replaces the old one; Google/Dropbox keep the old value if the response omits a new one. After a refresh failure with an expired token, retry once, then ask the user to re-authorize.
+- **Disconnect:** delete the local Keychain entry first (local access stops), then best-effort revoke at the provider, then delete account metadata and its index rows. Uninstalling does not remove Keychain items; the UI says so.
+- **No plaintext fallback.** If the Keychain is unavailable, account setup fails with an actionable error.
+
+Rejected alternatives:
+
+- **`rclone authorize`:** tokens on stdout, fixed port 53682, backend defaults without PKCE/minimal scopes for Dropbox/OneDrive, shared client, parsing an unstable human-readable output. Usable only as a manual rescue path, not production.
+- **`rclone.conf` / `config create` / temporary config:** tokens persist (plus an `.old` backup); config encryption puts the password in an environment variable; it modifies the user’s config and creates account-boundary confusion.
+- **rclone RC:** officially equivalent to shell access, `config/dump` exposes credentials, no per-endpoint scopes, and it needs a long-lived daemon with its own credentials.
+- **Refresh token in the child environment:** same-user processes can read it via `ps -E`; it would also be lost on rotation because env-only remotes are not written back.
+
+Consequences: three provider integrations, Google restricted-scope verification and annual review, an unknown Dropbox production-review process, a signed-build/entitlement dependency, per-provider refresh/rotation/revocation maintenance, and a ~1-hour exposure window for the access token to same-user processes. Keychain protects at-rest data and other apps/users, not a compromised same-user session. Non-macOS platforms are unsupported until a platform credential store exists (ADR-0011).
+
+## ADR-0010: Catalog — SQLite FTS5 + app-layer CJK bigram, opt-in
+
+Date: 2026-11-15. Status: accepted (design); T06’s default-retention approval was recorded on 2026-11-15. **Approved 2026-11-15:** v1 uses plain SQLite + directory `0700`/files `0600` + FileVault guidance + opt-in. **SQLCipher remains pending** and needs a separate ADR and benchmark before a public release; do not claim encryption until implemented and verified.
+
+Context: global filename search is the core v1 job. FTS5’s `unicode61` treats a run of Han characters as one token, so 2-character Chinese queries recall 0–14.2%; `trigram` cannot match queries shorter than 3 characters (0% for 2-character Chinese). A measured 1M-row synthetic benchmark on 2026-11-15 compared tokenizers.
+
+Decision:
+
+- **Index:** SQLite FTS5, `content=''`, `contentless_delete=1`, `unicode61`, storing only space-separated grams. The **application** normalizes (NFKC + lowercase), splits writing-system runs, emits all adjacent 2-character bigrams for CJK/kana/Hangul, and keeps ASCII runs as prefix terms. Writes and queries share the same gram function.
+- **Query:** CJK terms become quoted bigram phrases (order/adjacency, equivalent to substring); ASCII terms become prefixes; all terms AND; FTS5 syntax characters are always treated as data; a bounded `LIKE` fallback covers single CJK characters, symbols/emoji and low-hit short terms, with an interrupt handle.
+- **Ranking:** bm25 candidates (limit 500) re-ranked in Rust by exact → prefix → token-prefix → substring, then modified-desc/path; grouped by account; no fake global counts.
+- **Privacy:** metadata only (path, kind, size, modified), no name duplication, no content/hash/thumbnail/OCR; opt-in globally and per account, default off; directory `0700`, DB/WAL/SHM `0600`; clear deletes the database files. v1 plain SQLite is approved 2026-11-15; SQLCipher remains deferred to a separate ADR and benchmark, and no encryption claim may be made until it is implemented and verified.
+- **Lifecycle:** first recursive streaming scan with limits (250k/account, 15 min, depth 64), generation-based cleanup only on success, bounded refresh (100 directories/10 min), event-driven upsert on browse, stale/partial markers, disconnect cleanup only after a successful probe, no automatic resume.
+- **Migrations:** `user_version` + `application_id`; migrations live in `crates/catalog/migrations/`; `schemas/001` is historical and `schemas/002` (if added) is design-only.
+- **Dependency:** `rusqlite` with `bundled` (SQLite 3.54.1; must be ≥3.51.3 to include the WAL-reset race fix). New dependency requires approval.
+
+Measured basis (2026-11-15, 1M synthetic names): bigram recall 100% for 2-character queries versus 0–14.2% (`unicode61`) and 0 (`trigram` MATCH); join + bm25 p50 23.9 ms / p95 76.4 ms, cold first query 563 ms; full DB 176.5 MB (FTS 35.6 MB; `unicode61` 53.6 MB; `trigram` 102.1 MB); batch upsert ~86k/s; WAL read during write 2.3 ms.
+
+Rejected alternatives:
+
+- `unicode61` alone: unacceptable recall for Chinese.
+- `trigram` as primary: cannot answer 2-character queries and is the largest index.
+- A custom FTS5 tokenizer (C extension): high FFI/signing complexity; `rusqlite` does not expose registration; revisit only if scale/quality demands.
+- Tantivy/ngram: a second index, storage and migration surface; not “small changes”.
+- External search service: violates local-first/no-server and privacy.
+- Pure `LIKE`: acceptable only as a bounded fallback (≈50 ms/1M with no hits, linear growth).
+
+Consequences and open items: FTS volume (~36 MB/1M), app-level gram consistency tests, query escaping, no FTS `highlight()` (highlight in Rust), `detail=column` is incompatible with multi-token phrase queries, `contentless_delete` is incompatible with `columnsize=0`; SQLCipher implementation, indexing folder names, per-account path filters, single-character policy, simplified/traditional mapping, retention limits and an exact-prefix `name` index remain open (see the human-approvals table and S6 §11).
+
+## ADR-0011: macOS first, cross-platform retained
+
+Date: 2026-11-15. Status: accepted.
+
+Decision: v1 ships and is QA’d on macOS only. Crates and protocols remain platform-neutral; Linux/Windows keep code paths and data-directory resolution but are not release targets and have no GUI/OAuth QA. GPUI Kit’s Windows/Linux prerequisites remain documented, not verified.
+
+Consequences: signing/notarization is a macOS problem; the data-protection Keychain and OAuth loopback listener are macOS-first; Windows/Linux OAuth is disabled by approved default (2026-11-15) with “not supported on this platform yet” and no plaintext fallback. Enabling it or adding a plaintext fallback requires a new decision and a platform credential store. Do not advertise Windows/Linux support. If cross-platform becomes a hard requirement, run a stack spike before committing to GPUI Kit packaging (ADR-0008).
+
+## Human approvals: recorded and pending
+
+On 2026-11-15 the project owner recorded the approvals below. **Approved** items no longer block their tasks; **pending** items remain unapproved and must not be implemented. The table is the status source of truth; do not read an “approved” default as approval of a broader change.
+
+| # | Decision | Status (2026-11-15) | Still unapproved / impact |
+| --- | --- | --- | --- |
+| 1 | **Provider scopes** — Google Drive, OneDrive, Dropbox | **Approved:** Google `drive.readonly` (restricted) only; OneDrive `Files.ReadWrite` and Dropbox `files.content.write` only for copy destinations. These are broad write scopes that technically permit delete/move; Olyvo forbids delete/move/overwrite in argv/code, not via scope. **Not approved:** Google write scopes (`drive`/`drive.file`) — copying to Google still uses an imported rclone remote. | Google verification/annual re-verification, homepage/privacy policy/authorized domains, possible security assessment; broader scopes expand review and privacy surface |
+| 2 | **Signing and distribution** — Developer ID + notarized `.app` vs Mac App Store + App Sandbox | **Partially approved:** proceed with the signed-build/Keychain spike (O1). **Not approved:** the distribution channel and the Developer ID vs MAS/App Sandbox choice; decide after the O1 spike. | DP Keychain entitlement/provisioning, OAuth loopback listener, child-process network access, $99/year account, update channel; MAS adds sandbox constraints and review |
+| 3 | **SQLCipher timing** — plain SQLite + `0600` + FileVault vs SQLCipher | **Approved for v1:** plain SQLite + directory `0700`/files `0600` + FileVault guidance + opt-in. **Not approved:** SQLCipher implementation; requires a separate ADR and benchmark before a public release. Do not claim encryption until implemented and verified. | Key stored in Keychain, scan while locked, performance, migration via `sqlcipher_export` |
+| 4 | **New direct dependencies** — HTTP/TLS, Security framework, crypto/encoding, SQLite | **Approved:** minimal pinned set — HTTP/TLS client (`ureq`/`reqwest` + rustls), `security-framework`/`core-foundation`, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite` (bundled). **Not approved:** additional dependencies beyond this set. | Supply chain, licenses, native build requirements, CI time; a transitive crate in `Cargo.lock` is not approval |
+| 5 | **Biometrics** — none vs optional “require Touch ID on launch” | **Approved default:** none in v1. **Not approved:** enabling a Touch ID requirement; that is a future decision. | `kSecAccessControlUserPresence`, locked-screen refresh failures, extra UX and test matrix |
+| 6 | **Cross-platform OAuth** — disabled vs implemented (DPAPI/libsecret) | **Approved default:** disabled with an explicit “not supported on this platform yet” and no plaintext fallback. **Not approved:** implementing Windows/Linux OAuth or any plaintext fallback. | Windows/Linux usability, credential-store work |
+| 7 | **GPUI Kit 0.9.1 upgrade** (secondary, recorded by S3) | **Pending.** | Dependency security fix; separate task after release notes and test re-run; do not fold into a feature PR |
+| 8 | **rclone distribution** (secondary) | **Pending.** | Bundle/sign a fixed rclone ≥1.76.0 in release; `PATH` in development with a warning; prevents PATH hijacking |
+| 9 | **Brand/privacy policy/domain** (secondary) | **Pending.** | Google/Dropbox verification requires public materials; ADR-0004 still provisional |
+| 10 | **Telemetry / conflict “keep both” / local-disk location** (secondary) | **Pending / not approved.** | Each needs its own product and safety review; local disk remains a v1.1 candidate |
+
+**Still unapproved, explicitly:** Google write scopes, the MAS/App Sandbox distribution choice, SQLCipher, changing the biometrics or cross-platform OAuth defaults, GPUI Kit 0.9.1, rclone bundling/signing, brand/privacy/domain, telemetry, “keep both”, and a browsable local-disk location. None of these may be implemented by implication.

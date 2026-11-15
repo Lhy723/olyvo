@@ -1,13 +1,53 @@
-# Version and API references (reviewed 2026-11-08)
+# Version and API references
 
-- Official Rust releases: https://blog.rust-lang.org/releases/ (Rust 1.99.1 announced Oct 15 2026)
-- Rust Forge release table: https://forge.rust-lang.org/ (stable series 1.99 as of Nov 8 2026)
-- GPUI Kit releases: https://github.com/longbridge/gpui-kit/releases/tag/v0.9.0
-- GPUI Kit quick start: https://gpui-kit.com/docs/getting-started
-- GPUI Kit sample: https://github.com/longbridge/gpui-kit/blob/main/README.md
-- GPUI Kit async patterns: https://github.com/longbridge/gpui-kit/blob/main/skills/gpui-kit/references/gpui/context.md
-- rclone 1.76.0 changelog: https://rclone.org/changelog/
-- rclone security on RC API: https://rclone.org/rc/
-- rclone lsjson: https://rclone.org/commands/rclone_lsjson/
+Reviewed 2026-11-15 for the product/architecture reset. These are pin decisions and sources, not perpetual claims about the latest releases. Re-verify before upgrading or shipping.
 
-Freshness warning: These are pin decisions for this scaffold, not perpetual claims about the latest versions. Verify again before upgrading or shipping.
+## Pins in this repository
+
+- Rust 1.99.1 (2026-10-15) — https://blog.rust-lang.org/releases/ ; release table https://forge.rust-lang.org/
+- GPUI Kit **`=0.9.0`** (2026-11-02) — https://github.com/longbridge/gpui-kit/releases/tag/v0.9.0 ; quick start https://gpui-kit.com/docs/getting-started ; async patterns https://github.com/longbridge/gpui-kit/blob/main/skills/gpui-kit/references/gpui/context.md
+  - 0.9.1 (2026-11-09) exists and includes a `rustls-webpki` / `webpki-root-certs` security upgrade (CVE-2026-111943; advisory detail unavailable, severity unconfirmed). Not adopted; separate approval/task.
+  - Packaging is manual: `Info.plist` → `codesign` → `hdiutil` → `notarytool` → `stapler`; no bundler/updater. https://gpui-kit.com/docs/packaging
+- rclone 1.76.0 (2026-11-06) — https://rclone.org/changelog/ ; docs https://rclone.org/docs/ ; `lsjson` https://rclone.org/commands/rclone_lsjson/
+- rclone RC security — https://rclone.org/rc/ (equivalent to shell access; not used)
+- SQLite 3.54.1 via `rusqlite` `bundled` (planned catalog) — https://sqlite.org/fts5.html , https://sqlite.org/wal.html ; rusqlite/libsqlite3-sys https://docs.rs/crate/libsqlite3-sys/latest
+- SQLCipher (deferred) — `rusqlite` `bundled-sqlcipher`; decision and benchmark required before public release.
+
+## OAuth and credentials (planned, ADR-0009)
+
+- Google Identity, native app: https://developers.google.com/identity/protocols/oauth2/native-app
+- Google Drive scopes (restricted/sensitive): https://developers.google.com/workspace/drive/api/guides/api-specific-auth
+- Google OAuth verification: https://support.google.com/cloud/answer/9110914 ; branding: https://support.google.com/cloud/answer/10311615
+- Microsoft identity platform auth code + PKCE: https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow
+- Microsoft redirect URI rules (`http://localhost`, port ignored): https://learn.microsoft.com/en-us/entra/identity-platform/reply-url
+- Microsoft Graph permissions: https://learn.microsoft.com/en-us/graph/permissions-reference
+- Dropbox OAuth guide: https://developers.dropbox.com/oauth-guide
+- Apple TN3137, macOS Keychains (file-based vs data protection): https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains
+- Apple keychain data protection: https://support.apple.com/guide/security/keychain-data-protection-secb0694df1a/web
+- Keychain access groups: https://developer.apple.com/documentation/security/sharing-access-to-keychain-items-among-a-collection-of-apps
+- Keychain accessibility/access control: https://developer.apple.com/documentation/security/restricting-keychain-item-accessibility
+- rclone source behaviors: `fs/configmap.go` (env-only sections are not written back), `fs/config/config.go` + `default_storage.go` (`--config=` memory-only), `lib/oauthutil/oauthutil.go` (token JSON/expiry, fixed port 53682), `fs/config/authorize.go` (stdout token, no config write).
+
+## Stack evaluation (2026-11-15, ADR-0008)
+
+- GPUI Kit releases/activity: https://github.com/longbridge/gpui-kit
+- Tauri 2: https://v2.tauri.app/ ; macOS signing/notarization https://v2.tauri.app/distribute/sign/macos/
+- egui/eframe: https://github.com/emilk/egui ; egui issues (IME) https://github.com/emilk/egui/issues
+- SwiftUI `Table`: https://developer.apple.com/documentation/swiftui/table
+- Flutter desktop/macOS: https://docs.flutter.dev/platform-integration/macos/building
+
+## Olyvo documentation
+
+- Product: `docs/PRODUCT.md`
+- Design: `docs/DESIGN.md`
+- Architecture: `docs/ARCHITECTURE.md`
+- Decisions: `docs/DECISIONS.md`
+- Security: `docs/SECURITY.md`
+- Roadmap/tasks: `docs/ROADMAP.md`, `docs/TASKS.md`
+- Development: `docs/DEVELOPMENT.md`
+
+## Internal surveys (2026-11-15)
+
+The reset is based on six read-only surveys (S1 product audit, S2 architecture audit, S3 stack evaluation, S4 UX/IA, S5 OAuth design, S6 catalog design). Their reports live in the tower workspace, **not in this repository**, and are not runtime documentation. Key measured facts are restated in the ADRs with their dates; code paths are cited where relevant. Treat numbers such as the 1M-row search benchmark, the 73-test count and the stack scores as measurements/judgments from that date, not as guarantees.
+
+Freshness warning: verify versions, provider policies and measured baselines again before upgrading, submitting OAuth apps or publishing installers.

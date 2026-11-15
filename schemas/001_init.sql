@@ -1,4 +1,9 @@
--- DESIGN ONLY. Not applied by the application. Database encryption and user consent TBD.
+-- HISTORICAL DESIGN ONLY. Not applied, not read at runtime, do not build on it.
+-- Kept for traceability of the 2026-11-08 bootstrap. Known mismatches:
+--   * files: no integer id, no FTS/scan state/generation, redundant name column;
+--   * state tokens are PascalCase while the journal wire format is snake_case;
+--   * transfer_jobs is superseded by ADR-0006 (append-only transfers.jsonl), not SQL.
+-- The catalog schema/migrations belong to crates/catalog/migrations/ (see schemas/README.md).
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS remotes (
   id TEXT PRIMARY KEY,

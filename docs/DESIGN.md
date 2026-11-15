@@ -1,33 +1,210 @@
 # Experience direction — Olyvo
 
-Target: calm, native, useful. Not an FTP client UI with a cloud icon.
+Target: **calm, native, search-first**. Not an FTP client with a cloud icon, and not a second Finder. The window has one job: help the user find a file across accounts and act on it safely.
 
-## Information architecture
+Status: design contract for v1, reset 2026-11-15. The current bootstrap implements a two-pane browser with a modal copy dialog; the layout below is the target, not a description of the current build.
 
-Sidebar: unified home, locations (per provider), favorites (future), transfers (future), settings.
-Center: files and folders with breadcrumbs, virtualized rows and sorting (done).
-Inspector: selected file metadata, source/provider, path, available operations (future).
-Bottom: transfer queue with explicit status (future).
+## Principles
 
-## Interaction rules
+1. **Search is the front door.** The home screen leads with a search field, recent files and account state — not with two empty panes.
+2. **One window, one place.** Navigation changes the main content; it never opens a second window or a modal that blocks the task.
+3. **The transfer is not a dialog.** It is a dock at the bottom, visible across navigation, collapsible, and never owns the task state.
+4. **Density over decoration.** Compact rows, visible paths, few chrome elements. Brand comes from spacing, type and restrained color, not from a navy wash.
+5. **Progressive disclosure.** Raw remote names, rclone versions, MIME/charset, journal paths and exit codes live in settings/diagnostics or tooltips, not in the main surface.
+6. **Honest state.** Loading, stale, partial, offline, cancelling and verifying are distinct states, each with its own copy. No 100% before verification.
+7. **Keyboard and pointer are peers.** Every command has a keyboard path; drag and drop is an enhancement gated by a spike (see “Drag and drop”).
+8. **Recovery is a first-class screen.** Interruptions, auth failures and quota errors are surfaced on first paint with a next action, not buried in logs.
 
-- Single click selects; double click opens on desktop (current bootstrap uses click-to-open for folders, to be corrected).
-- Keyboard-first: Cmd/Ctrl+K global search, arrows navigate, space quick look (future).
-- Background indexing does not hijack focus.
-- Never call a provider 'offline' based only on one transient timeout.
-- Progress is real; never show 100% before verification.
-- Accessibility: focus outlines, text labels, high contrast, full keyboard navigation.
+## Window anatomy
 
-## Visual language
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Sidebar 220 │ Toolbar 44: ‹ ›  breadcrumb/title        ⌕ search   dock  ⚙   │
+│             ├──────────────────────────────────────────────┬─────────────────┤
+│ Home        │ Main content                                  │ Inspector 300   │
+│ Search      │   Home: search + recent + account cards       │ (optional,      │
+│ Accounts    │   Browse: file table + breadcrumbs            │  Cmd-I)         │
+│   Drive     │   Search: grouped results + stale banner      │                 │
+│   OneDrive  ├──────────────────────────────────────────────┴─────────────────┤
+│ Recent      │ Transfer dock 36 collapsed / 200–320 expanded                   │
+│ Transfers 2 ├────────────────────────────────────────────────────────────────┤
+│ Settings    │ Status bar 24: accounts · active tasks · selection               │
+└─────────────┴────────────────────────────────────────────────────────────────┘
+```
 
-Initial palette: deep navy backgrounds, warm off-white text, restrained teal for action, subtle slate borders. Follow system theme later. Prefer spacing and typography over decorative gradients. Use GPUI Kit semantic theme tokens once integrated; current bootstrap has constant colors only.
+- **Sidebar 220 px (collapsible):** Home, Search, Accounts (grouped by provider, health dot per account), Recent, Transfers with active count, Settings. No favorites in v1 (deferred).
+- **Toolbar 44 px:** back/forward for the current route, breadcrumb or route title, global search entry, transfer-dock toggle, settings. No static “My files” title.
+- **Main content:** route-dependent (Home, Search results, Browse, Transfers history, Settings). Never renders two empty panes by default.
+- **Inspector 300 px:** closed by default; opens only with a selection or Cmd-I; metadata, human-readable type, location, provider, actions. Technical details collapse behind “technical info”.
+- **Transfer dock:** collapsed height 36 px, expanded 200–320 px; survives navigation; one row per run with progress, bytes, speed/ETA when available, state, cancel/retry/details.
+- **Status bar 24 px:** global only — connected accounts, active task count, current selection summary. Per-pane counts live in the pane header, not here.
+- **Two-pane mode (advanced):** a single toolbar toggle turns Browse into two independent panes for users who want the classic layout. It reuses the same table, history and selection components. It is not the default and not the onboarding surface.
 
-## Screens for future design review
+Window minimum 960×600; default 1180×760 (not 1440×880). Sidebar and inspector widths persist; the window restores its last size and route.
 
-1. First launch / connect provider.
-2. Unified home (recent, favorites and search).
-3. Two-pane cross-cloud file manager.
-4. Transfer approval diff: source, target, collisions, estimated cost.
-5. Transfer center with recoverable error states. *(Bootstrap: 传输记录 dialog lists runs with state and counts, offers 重试 through the confirmation dialog, and a dismissible banner announces interrupted runs. A real queue with progress and per-item retry is future work.)*
+## Routes and states
 
-Require screenshot QA on macOS/Windows/Linux before closing any user-facing task.
+| Route | Content | States to design |
+| --- | --- | --- |
+| **Onboarding** | Provider cards, permission explanation, browser hand-off, success/failure | First run, no accounts, keychain unavailable, rclone missing, provider denied, scope missing, network failure |
+| **Home** | Large search field, recent files, account cards, “continue where you left off” | Empty (no accounts), ready, recently used missing, index off, index partial |
+| **Search** | Query field, grouped results per account, stale/partial banner, result actions | Typing/debouncing, searching, no results, index off, index stale, index error, result vanished |
+| **Browse** | Breadcrumbs, table (name/size/modified), multi-select, filter, sort, empty folder | Loading skeleton, ready, empty, filter-empty, permission/auth error, provider error, disconnected account |
+| **Transfers** | Running, interrupted, completed, failed runs; retry/clear/details | Empty, running, cancelling, verifying, interrupted, failed, partially verified |
+| **Settings** | Accounts, indexing/privacy, appearance, diagnostics, about | Index off/on, clear confirmation, keychain unavailable, rclone version, export running |
+| **Inspector** | Selected file metadata and actions | No selection (closed), file, folder, multiple selection, unknown size/type |
+| **Recovery** | Interrupted-run banner, auth-needed card, quota/network error panel | One run, several runs, retry in progress, retry failed |
+| **Two-pane mode** | Source and destination panes, per-pane history/selection | Active pane, no destination, recursive-copy rejection, conflict |
+
+### Home
+
+Search field (autofocus), a short privacy line (“Searches filenames only; indexing is off until you enable it.”), recent files (up to 20, grouped by day), and account cards. Account cards show provider, display name, live status and last probe time; “Add account” is the primary action. If there are no accounts, the empty state explains OAuth and the import alternative in one sentence each.
+
+### Search
+
+- Query results are grouped by account, not interleaved. Each group shows the account name and how many rows it owns in the fetched candidate window (“N in the first 500”), plus up to 50 displayed rows; never a fake global count.
+- Each row: filename (middle-truncated with tooltip), parent path, size, modified time, and state badges (`indexed 3h ago`, `possibly stale`).
+- A stale/partial banner appears when the account's last complete scan is older than 7 days, the scan was partial, or the index is off. It offers “Rescan account” and “Why?”.
+- Actions: open/download, show in folder (locate), copy to…, copy path. All actions revalidate the entry against a live listing first; if it changed, show “This file changed since it was indexed” and refresh the row.
+- A query shorter than 2 characters for CJK, or a pure-symbol query, may use a bounded `LIKE` fallback; the UI shows “searching” without pretending the FTS index answered.
+
+### Browse
+
+- Breadcrumbs show the account and path; the account name uses the friendly display name, raw remote name in the tooltip.
+- Columns: name (flexible), size (right-aligned, folder shows “—”), modified (right-aligned). Maximum three columns. Modification time is sortable; folders sort first by default (user can change).
+- Multi-select with click, Cmd-click and Shift-range; keyboard selection and type-ahead. Selection survives pane switches; only the active pane owns keyboard focus.
+- Row height: 28 px compact / 36 px comfortable; header 28 px. At least 12 rows visible at 720 px height.
+- Empty folder: “This folder is empty” + Refresh. No filter box when the folder cannot be filtered usefully.
+- Errors keep the current path and selection, and offer Retry / Re-authorize / Choose another account as appropriate.
+
+### Inspector
+
+Name, human-readable type (“PDF document”, “Folder”, “Image”), size, modified time, account and path, provider, and actions (Open, Download, Copy to…, Copy path). Raw MIME/charset and ids collapse under “Technical info”. No inspector when nothing is selected.
+
+### Transfer dock and receipt
+
+- Each run row: source → destination, state chip, progress bar, bytes copied/total when known, speed/ETA when available, and item count. If byte-level progress is unavailable, show an indeterminate bar plus per-item counts — never a fake percentage.
+- Running rows offer Cancel; interrupted/failed rows offer Retry and Details; completed rows offer Show in destination and Receipt.
+- Cancel shows “Cancelling…” until the child process is reaped, then “Cancelled”. It never claims cancellation earlier.
+- Receipt: per-item status (`copied — unverified`, `verified — size`, `verified — SHA-256`, `skipped — same name`, `failed — reason`), verification method per provider capability, and partial-artifact notes. “Copied” and “verified” are distinct words and distinct colors.
+- The dock is not a modal. Browsing, search and settings remain usable during a copy.
+
+### Onboarding
+
+1. Choose provider (Google Drive, OneDrive, Dropbox) or “Import existing rclone remotes”.
+2. Explain the scope in plain language before the browser opens: what Olyvo will read, what it may write (only files the user explicitly copies; Google is read-only in v1; OneDrive/Dropbox write scopes technically permit delete/move, but Olyvo enforces no delete/move/overwrite in code/argv, not scope), what it will never do, and where the refresh token is stored (macOS Keychain; access tokens are only in memory and the managed child environment).
+3. Open the system browser (PKCE + loopback); show a waiting state with “Cancel”.
+4. On return: exchange token, probe the account, show the account card. On failure: one actionable error (denied, expired, network, keychain unavailable).
+5. Offer “Add another account” and “Start searching”.
+
+The terminal `rclone config` path remains available as an import fallback, but it must not be the first-run primary path. Command blocks are copyable and links clickable.
+
+## Key journeys and action counts
+
+Action = a deliberate click/keypress that changes state, excluding typing the query or the browser's consent page.
+
+| Journey | Steps | Count |
+| --- | --- | --- |
+| Find a file by name — click | Cmd-K → type → click result | 2 (including the search open) |
+| Find a file by name — keyboard | Cmd-K → type → ↓ → Enter | 3 (including the search open) |
+| Open a found file | search → select → Enter (downloads to temp, opens default app) | 1 after selection |
+| Copy a search result | select → Copy to… → choose recent target or picker → confirm preview | 4 |
+| Copy from Browse | select (multi) → Copy to… → confirm preview | 3 |
+| Copy to the other pane (two-pane mode) | select → drag (spike-gated) or Cmd-C → Cmd-V → confirm | 2–3 |
+| Connect a second account | Add account → choose provider → browser consent → return | 3 in-app + browser consent |
+| Resume after interruption | banner (visible) → Details → Retry → confirm | 3 clicks after launch |
+| Clear the index | Settings → Indexing → Clear → confirm | 4 (including opening Settings) |
+
+These counts are design targets; they must be validated by usability testing, not asserted in release notes. The search-copy path is intentionally one action longer than browse-copy because destination choice is explicit.
+
+## Density and layout
+
+- Sidebar 220 px; main content min 480 px; inspector 300 px only when open; two-pane min 320 px per pane.
+- Row heights 28/36 px; header 28 px; toolbar 44 px; status bar 24 px; dock 36 collapsed / 200–320 expanded.
+- Type: 13 px body, 11 px metadata, two sizes per row at most; tabular figures for sizes and times; monospace only for diagnostic paths.
+- Sizes: one decimal + unit; times: `MM-DD HH:mm` this year, `YYYY-MM-DD` otherwise; folders show “—” for size.
+- Every surface has one primary button. Accent color only for primary actions, focus and progress. Amber for conflicts, red for failure/cancel, green only for verified.
+- Follow the system appearance by default (light/dark), with a manual override. Use semantic theme tokens from `cx.theme()`; no hardcoded hex values in UI code. A teal accent token is the brand action color; it must not be used for status.
+- Motion 120–160 ms ease-out; respect Reduce Motion; no decorative gradients or glow.
+- Contrast ≥4.5:1 for body text; focus ring 2 px and always visible; color is never the only state indicator.
+
+## Keyboard map (macOS; Ctrl on Windows/Linux)
+
+| Action | Shortcut | Scope |
+| --- | --- | --- |
+| Search | Cmd-K | Global |
+| Open / enter folder | Enter | Current view |
+| Up one folder | Backspace | Browse |
+| Back / forward | Cmd-[ / Cmd-] | Current route |
+| Refresh | Cmd-R | Current view |
+| Filter current folder | Cmd-F | Browse |
+| Select all | Cmd-A | Current list |
+| Clear selection / close layer | Esc | Current view |
+| Copy (selection to clipboard as a transfer intent) | Cmd-C | Browse/Search |
+| Paste into destination | Cmd-V | Browse (two-pane or current account) |
+| Copy to… (choose destination) | Cmd-Shift-C | Browse/Search |
+| Toggle transfer dock | Cmd-J | Global |
+| Cancel active task | Cmd-. | Transfer dock |
+| Retry interrupted/failed | Cmd-Shift-R | Transfer dock |
+| Inspector | Cmd-I | Global |
+| Settings | Cmd-, | Global |
+| Help / shortcuts | ? | Global |
+| Switch route | Cmd-1 Home, Cmd-2 Browse, Cmd-3 Search | Global |
+| Focus left/right pane (two-pane mode only) | Cmd-Option-1 / Cmd-Option-2 | Two-pane mode |
+
+Rules: every menu/context item maps to the same command as the shortcut; disabled items explain why in a tooltip and offer the fixing action; the help sheet is generated from the real command table, never a “coming soon” list. Routes keep Cmd-1/2/3 in every mode; two-pane pane focus uses Cmd-Option-1/2 so the two maps never collide.
+
+## Feedback and latency budgets
+
+| Event | Budget | Behavior |
+| --- | --- | --- |
+| Click/keypress | ≤100 ms | Immediate pressed state, row highlight, focus ring |
+| Route change | ≤100 ms skeleton | Content p50 ≤300 ms from local/cache; preserve layout |
+| Spinner | only after 300 ms | With a label (“Reading…”); cancellable after 1 s |
+| Search input | 150 ms debounce | First results ≤200 ms from the local index; stale query results discarded |
+| Progress | first ≤500 ms, then ≥1 Hz | Bytes/total when known; per-item counts otherwise; hide ETA if unknown |
+| Cancel | ≤100 ms acknowledgement | “Cancelling…” until the child exits and is reaped |
+| Error | ≤200 ms inline | Keep current path and selection; no toast-only errors |
+| Verification | separate state | “Verifying…” after transfer; progress caps at 99% until verified |
+| Interruption notice | first paint after launch | “2 runs interrupted; 3/17 items confirmed copied” + View / Dismiss |
+
+## Error and recovery pattern
+
+Every error answers four questions in this order:
+
+1. **Object:** what failed (“Could not copy to OneDrive/Backups”).
+2. **Cause:** plain language (“Your sign-in expired”, “The destination folder no longer exists”, “The network dropped”, “Not enough space”).
+3. **Preserved state:** what is safe (“3 of 12 items were copied and will not be repeated; 9 have not started”).
+4. **Next step:** one primary action (“Re-authorize”, “Retry unfinished items”, “Choose another destination”) and one secondary (“Copy diagnostics”).
+
+Forbidden: “Unknown error”, a bare exit code, a log-only message, or a disabled button with no explanation. Cancellation and failure must list partial artifacts. Retry is idempotent and re-lists the destination.
+
+## Trust and verification
+
+- Conflict policy is visible before the copy starts; default is skip. Overwrite, delete and move do not exist in v1. “Keep both” (auto-rename) is not v1; it needs cross-provider case-sensitivity rules and tests first.
+- Receipt status vocabulary is fixed: `copied — unverified`, `verified — size`, `verified — SHA-256`, `skipped — same name`, `failed — reason`. v1 receipts use SHA-256 when available; MD5 is a capability flag only and is never shown as a receipt verification level.
+- If a provider does not expose hashes, say so: “This provider does not provide a hash; verified by size only.” Never print a generic “verified”.
+- The “never overwrites or deletes” statement appears once, at the preview decision point. Do not repeat it in every status bar.
+- The journal invariant stays: `started` is flushed before the first remote write; an interrupted run is surfaced, never auto-resumed; retry always re-confirms.
+
+## Drag and drop
+
+- The baseline copy path is keyboard/pointer: select → Copy to… → confirm. Drag and drop is an **enhancement**, never the only path.
+- A 1–2 week spike must prove: dragging 3 selected rows to the other pane, hitting a folder row, hitting empty space, cancel/escape, and preserving multi-select. GPUI Kit 0.9.x DataTable has no row-level drag and drop; Shift-range selection also needs a custom delegate. If the spike fails, the product still ships with the three-action path; do not promise DnD in release notes before it passes.
+- While dragging, show a copy cursor (cross-cloud copy never moves), highlight valid targets and explain invalid ones (“Cannot copy a folder into itself”).
+
+## Chinese input (IME) QA
+
+GPUI Kit has open macOS Pinyin issues (notably #3605, candidate popup surviving focus transfer to a dialog). These paths are mandatory QA: filter field → search results → copy preview dialog → destination picker. The candidate window must not survive focus transfer, and text must not be inserted into the wrong field. Do not claim Chinese input is verified without an on-screen test.
+
+## Accessibility and performance
+
+- Every action is keyboard reachable; focus order follows the visual layout; focus is never lost after navigation or a transfer update.
+- AX semantics for tables/rows/cells come from the Kit; each row label includes name, kind and size; state is not conveyed by color alone.
+- At 200% text scaling, primary actions and paths remain readable; respect Reduce Motion.
+- 10k-row lists are virtualized; UI thread never does subprocess or database IO; navigation uses generation tokens to discard stale results; selection and progress update incrementally, not by rebuilding the table.
+- 60 fps is a target verified by a real benchmark, not an assumption. Large folders must not block typing or scrolling.
+
+## Screenshot QA
+
+Every user-facing task closes only after on-screen observation on macOS (or the target platform). If screen recording is unavailable, say “window present, content not observed” and leave the task open. Never claim a UI was visually verified when it was not.
