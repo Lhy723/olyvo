@@ -9,7 +9,29 @@ use zeroize::Zeroizing;
 use crate::{CredentialError, SecretString};
 
 /// Versioned Keychain value schema. Bump only with a migration plan.
+///
+/// Migration policy:
+///
+/// - `schema:1` is the initial layout. Future builds must keep reading it (a
+///   1→N migration), so existing Keychain entries survive upgrades.
+/// - A record whose `schema` is not in [`SUPPORTED_SCHEMA_VERSIONS`] is
+///   rejected with [`CredentialError::UnsupportedSchema`] before the rest of
+///   the payload is interpreted. A newer version is never guessed at, and an
+///   older/unknown version is never migrated implicitly.
+/// - Fields are not added, removed or renamed inside a schema version:
+///   unknown fields are rejected. A future build that writes schema 1 with an
+///   extra field would make that record unreadable here, which is why the
+///   version must be bumped and the migration made explicit.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Schema versions this build can decode. Extend together with an explicit
+/// migration from every still-supported older version.
+pub const SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[1];
+
+/// Hard bound for a Keychain value. A valid record is at most ~40 KiB before
+/// JSON escaping (16 KiB token + 16 KiB scopes + small metadata), so this
+/// leaves room for escaping while refusing an unexpectedly huge blob.
+const MAX_RECORD_BYTES: usize = 131_072;
 
 const MAX_ACCOUNT_ID_BYTES: usize = 256;
 const MAX_EMAIL_BYTES: usize = 320;
@@ -251,7 +273,30 @@ impl CredentialRecord {
     }
 
     /// Parses a Keychain value and rejects records bound to another account.
+    ///
+    /// The schema number is read before the rest of the payload so a record
+    /// written by a newer build is reported as `UnsupportedSchema`, even when
+    /// its fields no longer match this build's layout. Only the versions in
+    /// [`SUPPORTED_SCHEMA_VERSIONS`] are decoded; schema-1 records additionally
+    /// reject unknown fields so a stray access token cannot be accepted.
     pub fn from_json(value: &[u8], expected_key: &CredentialKey) -> Result<Self, CredentialError> {
+        if value.len() > MAX_RECORD_BYTES {
+            return Err(CredentialError::InvalidRecord(
+                "credential record exceeds the maximum size",
+            ));
+        }
+
+        #[derive(Deserialize)]
+        struct SchemaProbe {
+            schema: u32,
+        }
+
+        let probe: SchemaProbe = serde_json::from_slice(value)
+            .map_err(|_| CredentialError::InvalidRecord("credential JSON is malformed"))?;
+        if !SUPPORTED_SCHEMA_VERSIONS.contains(&probe.schema) {
+            return Err(CredentialError::UnsupportedSchema(probe.schema));
+        }
+
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct RawRecord {
@@ -270,6 +315,8 @@ impl CredentialRecord {
 
         let raw: RawRecord = serde_json::from_slice(value)
             .map_err(|_| CredentialError::InvalidRecord("credential JSON is malformed"))?;
+        // Defense in depth: `RawRecord` describes the schema-1 layout. A build
+        // that adds another supported version must add its decoder here.
         if raw.schema != SCHEMA_VERSION {
             return Err(CredentialError::UnsupportedSchema(raw.schema));
         }
@@ -443,6 +490,10 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(value["schema"], SCHEMA_VERSION);
         assert_eq!(value["refresh_token"], SENTINEL);
+        assert!(
+            value.get("access_token").is_none(),
+            "access tokens must never be persisted"
+        );
 
         let parsed = CredentialRecord::from_json(&json, &key).unwrap();
         assert_eq!(parsed.refresh_token().expose(), SENTINEL);
@@ -473,29 +524,77 @@ mod tests {
     }
 
     #[test]
-    fn parsing_rejects_a_newer_schema_without_guessing() {
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&record(key(Provider::Google, "acct-1")).to_json().unwrap())
-                .unwrap();
-        value["schema"] = serde_json::json!(2);
-        let bytes = serde_json::to_vec(&value).unwrap();
+    fn schema_policy_reads_only_the_registered_versions() {
+        assert!(SUPPORTED_SCHEMA_VERSIONS.contains(&SCHEMA_VERSION));
+        assert_eq!(SUPPORTED_SCHEMA_VERSIONS, &[1]);
+
+        let key = key(Provider::Google, "acct-1");
+        let bytes = record(key.clone()).to_json().unwrap();
+        assert!(CredentialRecord::from_json(&bytes, &key).is_ok());
+
+        let mut newer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        newer["schema"] = serde_json::json!(2);
+        // A future layout may drop fields this build knows and add ones it
+        // does not. The schema must still be reported before the payload is
+        // interpreted, rather than surfacing as "malformed".
+        newer.as_object_mut().unwrap().remove("scopes");
+        newer["future_field"] = serde_json::json!("not understood by this build");
+        let newer = serde_json::to_vec(&newer).unwrap();
         assert_eq!(
-            CredentialRecord::from_json(&bytes, &key(Provider::Google, "acct-1")).unwrap_err(),
+            CredentialRecord::from_json(&newer, &key).unwrap_err(),
             CredentialError::UnsupportedSchema(2)
+        );
+
+        let mut older: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        older["schema"] = serde_json::json!(0);
+        let older = serde_json::to_vec(&older).unwrap();
+        assert_eq!(
+            CredentialRecord::from_json(&older, &key).unwrap_err(),
+            CredentialError::UnsupportedSchema(0)
         );
     }
 
     #[test]
-    fn parsing_rejects_unknown_fields() {
+    fn schema_one_unknown_fields_are_rejected_until_an_explicit_migration() {
         let mut value: serde_json::Value =
             serde_json::from_slice(&record(key(Provider::Google, "acct-1")).to_json().unwrap())
                 .unwrap();
         value["access_token"] = serde_json::json!("must-never-be-stored");
         let bytes = serde_json::to_vec(&value).unwrap();
-        assert!(matches!(
-            CredentialRecord::from_json(&bytes, &key(Provider::Google, "acct-1")),
-            Err(CredentialError::InvalidRecord(_))
-        ));
+        assert_eq!(
+            CredentialRecord::from_json(&bytes, &key(Provider::Google, "acct-1")).unwrap_err(),
+            CredentialError::InvalidRecord("credential JSON is malformed")
+        );
+    }
+
+    #[test]
+    fn an_oversized_record_is_rejected_before_parsing() {
+        let key = key(Provider::Google, "acct-1");
+        let bytes = vec![b' '; MAX_RECORD_BYTES + 1];
+        assert_eq!(
+            CredentialRecord::from_json(&bytes, &key).unwrap_err(),
+            CredentialError::InvalidRecord("credential record exceeds the maximum size")
+        );
+    }
+
+    #[test]
+    fn key_debug_redacts_the_account_id() {
+        let key = key(Provider::Google, "acct-sentinel-id");
+        let debug = format!("{key:?}");
+        assert!(!debug.contains("acct-sentinel-id"));
+        assert!(debug.contains("google"));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn provider_extras_debug_redacts_the_drive_id() {
+        let extras = ProviderExtras {
+            drive_id: Some("sentinel-drive-id".to_owned()),
+            drive_type: Some("personal".to_owned()),
+        };
+        let debug = format!("{extras:?}");
+        assert!(!debug.contains("sentinel-drive-id"));
+        assert!(debug.contains("personal"));
     }
 
     #[test]

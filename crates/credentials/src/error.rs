@@ -43,6 +43,10 @@ pub enum CredentialError {
 
 impl CredentialError {
     /// True when the environment, not the code, prevents credential storage.
+    ///
+    /// Onboarding should show the error and stop before starting OAuth; a
+    /// blocked store is never treated as "not signed in" and never falls back
+    /// to a plaintext file.
     pub fn is_blocked(&self) -> bool {
         matches!(
             self,
@@ -51,6 +55,11 @@ impl CredentialError {
                 | Self::NotAvailable
                 | Self::UnsupportedPlatform
         )
+    }
+
+    /// True only for the unsigned/unbundled-build entitlement failure.
+    pub fn is_missing_entitlement(&self) -> bool {
+        matches!(self, Self::MissingEntitlement)
     }
 
     /// The raw `OSStatus`, when the error came from the system Keychain.
@@ -108,7 +117,10 @@ impl fmt::Display for CredentialError {
             }
             Self::UnsupportedSchema(version) => write!(
                 f,
-                "stored credential schema {version} is not supported by this build; update Olyvo"
+                "the stored credential uses schema {version}, which this build does not read; \
+                 nothing was modified — use a build that supports that schema (this build writes \
+                 schema {}) rather than deleting the credential blindly",
+                crate::SCHEMA_VERSION
             ),
             Self::Keychain(code) => write!(
                 f,
@@ -155,6 +167,49 @@ mod tests {
             assert!(message.len() > 20);
             assert!(!message.contains("sentinel-token"));
         }
+    }
+
+    #[test]
+    fn missing_entitlement_is_actionable_and_names_the_signed_build() {
+        let error = CredentialError::MissingEntitlement;
+        assert!(error.is_missing_entitlement());
+        assert!(!CredentialError::NotAvailable.is_missing_entitlement());
+        let message = error.to_string();
+        assert!(message.contains("signed .app"));
+        assert!(message.contains("provisioning profile"));
+        assert!(message.contains("keychain access group"));
+        assert!(message.contains("no plaintext fallback"));
+        assert_eq!(error.status_code(), Some(ERR_SEC_MISSING_ENTITLEMENT));
+    }
+
+    #[test]
+    fn unsupported_schema_names_the_version_and_preserves_the_record() {
+        let message = CredentialError::UnsupportedSchema(2).to_string();
+        assert!(message.contains("schema 2"));
+        assert!(message.contains("nothing was modified"));
+        assert!(message.contains("rather than deleting"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_status_mapping_keeps_not_found_distinct_from_unavailable() {
+        assert_eq!(
+            from_os_status(ERR_SEC_ITEM_NOT_FOUND),
+            CredentialError::ItemNotFound
+        );
+        assert_eq!(
+            from_os_status(ERR_SEC_MISSING_ENTITLEMENT),
+            CredentialError::MissingEntitlement
+        );
+        assert_eq!(
+            from_os_status(ERR_SEC_NOT_AVAILABLE),
+            CredentialError::NotAvailable
+        );
+        assert_eq!(
+            from_os_status(-12345),
+            CredentialError::Keychain(-12345),
+            "unknown codes keep only the numeric status"
+        );
     }
 
     #[test]
