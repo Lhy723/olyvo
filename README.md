@@ -4,7 +4,7 @@
 
 > Project reset · 2026-11-15 · Rust 1.99.1 / GPUI Kit 0.9.0 / rclone 1.76.0
 >
-> **当前状态：仍是双栏浏览 + 复制 + 传输日志的 bootstrap，不是 v1。** 已实现原生 GPUI 窗口、双栏异步浏览、复制预览与执行（同名跳过、不覆盖不删除、可取消、目标校验）、持久化传输记录（复制前先落盘、中断可见、重试需再次确认）、只读 CLI 与 73 个测试。**尚未实现**：应用内 OAuth、跨云文件名搜索、单窗口工作台、首页/最近、下载打开、后台传输坞、收据、打包签名。产品方向已由项目所有者定为 **B：搜索优先的多云工作台**（ADR-0007），桌面端保留 GPUI Kit、重写外壳与编排层。
+> **当前状态：桌面端仍是双栏浏览 + 复制 + 传输日志的 bootstrap，不是 v1；后端已先行落地。** 已实现原生 GPUI 窗口、双栏异步浏览、复制预览与执行（同名跳过、不覆盖不删除、可取消、目标校验）、持久化传输记录（复制前先落盘、中断可见、重试需再次确认）、只读 CLI，以及 `olyvo-transfer`（逐项 checkpoint）、`olyvo-catalog` + `olyvo-catalog-rclone`、`olyvo-credentials`、`olyvo-oauth` 和 adapter 受管 env builder；`cargo test --workspace` 为 **433 passed / 1 ignored**。**尚未实现或未接线**：应用内 OAuth 引导、跨云文件名搜索 UI、单窗口工作台、首页/最近、下载打开、后台传输坞、收据、打包签名；桌面仍使用旧的 dialog-owned 复制路径。真实 GUI、OAuth 流程、Keychain roundtrip 与 1M benchmark 均未验证。产品方向已由项目所有者定为 **B：搜索优先的多云工作台**（ADR-0007），桌面端保留 GPUI Kit、重写外壳与编排层；M11/W5A shell 仍在进行且未合入。
 
 ## 产品方向
 
@@ -29,7 +29,7 @@ Olyvo 不再定位为“带云图标的双栏 FTP 客户端”。v1 的核心是
 brew install rclone
 rclone version
 
-# 3. 至少设置一个 remote（当前唯一的真实连接方式；OAuth 尚未实现）
+# 3. 至少设置一个 remote（应用内 OAuth 引导尚未实现；当前通过导入 rclone remote 连接）
 rclone config
 rclone listremotes
 
@@ -45,24 +45,30 @@ cargo run -p olyvo-desktop
 
 Linux 需要 GPUI Kit 官方文档列出的图形/字体/媒体依赖；Windows 需要 Visual Studio C++ Build Tools。v1 只对 macOS 做发布与 QA，Windows/Linux 保留代码路径但不承诺支持。详见 [开发环境](docs/DEVELOPMENT.md)。
 
-> 桌面端目前只有双栏浏览与安全复制；搜索、OAuth、首页、传输坞仍未实现。**不要把它当成已完成的多云工作台。**
+> 桌面端目前仍是双栏浏览与安全复制；搜索 UI、OAuth 引导、首页、传输坞尚未实现，后端引擎也尚未接线。**不要把它当成已完成的多云工作台。**
 
 ## 目录结构
 
 ```text
 apps/desktop/            GPUI Kit 原生界面（当前：双栏浏览、复制执行、详情、设置；目标：单窗口工作台）
 apps/cli/                只读 CLI：doctor / remotes / ls / plan-copy / transfers
-crates/domain/           CloudPath、CopyPlan/CopyPreview、CopyJob、TransferState、JournalEvent/CopyRecord
-crates/journal/          本地传输日志 transfers.jsonl：先落盘后复制、折叠恢复、平台数据目录
-crates/rclone-adapter/   子进程调用 rclone（listremotes/lsjson + copy-only 复制）
-schemas/                 001 为历史设计；002/migrations 归属见 schemas/README.md
+apps/oauth-spike/        非发布 spike：签名/Keychain/rclone 探针与 runbook
+crates/domain/           CloudPath、CopyPlan/CopyPreview、TransferManifest、JournalEvent/CopyRecord
+crates/journal/          本地传输日志 transfers.jsonl：格式头、轮转/flock、item_finished、折叠恢复
+crates/rclone-adapter/   子进程调用 rclone（listremotes/lsjson + copy-only 复制 + 受管 env builder）
+crates/transfer/         无 UI 传输引擎：manifest → approve → execute → verify → retry
+crates/catalog/          SQLite FTS5 + 中文 bigram + 扫描生命周期
+crates/catalog-rclone/   catalog 的 ListingSource 与 rclone 流式 adapter 的组合层
+crates/credentials/      macOS data-protection Keychain 存储（无明文回退）
+crates/oauth/            PKCE/loopback/exchange/refresh/revoke 协议层（无 token 存储）
+schemas/                 001 为历史设计；catalog migrations 在 crates/catalog/migrations/
 fixtures/                脱敏的 rclone 输出样本
 scripts/                 静态工程验收脚本
 docs/                    PRD、设计、架构、安全、决策、路线图、任务与开发指南
-.github/workflows/       基础 CI（尚未覆盖 workspace 测试）
+.github/workflows/       CI：headless（Ubuntu）+ mac-workspace（workspace tests/clippy）
 ```
 
-**目标 crate（尚未创建）**：`olyvo-transfer`（无 UI 传输引擎）、`olyvo-catalog`（SQLite FTS5 + 中文 bigram）、`olyvo-oauth`（PKCE/loopback/刷新）、`olyvo-credentials`（Keychain 存储；SecretString 在 domain）。详见 [架构](docs/ARCHITECTURE.md)。
+上述 crate 均已在 main 实现。桌面仍未调用 `transfer`/`catalog`/`catalog-rclone`/`credentials`/`oauth`；W3 与 O5 是后续接线。详见 [架构](docs/ARCHITECTURE.md)。
 
 ## 质量命令
 
@@ -73,7 +79,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 python3 scripts/check_scaffold.py
 ```
 
-CI 目前只测试 domain/rclone/cli，macOS job 只做 `cargo check`；journal 的 9 个测试和 desktop 的 16 个测试不在 CI 中。这是已知缺口（任务 F3），合并前请本地跑 `cargo test --workspace`。真实 GUI 验证需要在有屏幕录制权限的机器上人工观察。
+CI 有两个 job：`headless`（Ubuntu：scaffold、fmt、domain/journal/rclone/cli 测试与 clippy）和 `mac-workspace`（macOS：`cargo test --workspace` + workspace clippy，433 tests）。Ubuntu job 仍不运行 transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike，这是已知缺口；合并前请本地跑 `cargo test --workspace`。真实 GUI 验证需要在有屏幕录制权限的机器上人工观察；当前没有 GUI 观察记录。
 
 ## 本地数据
 
@@ -81,9 +87,10 @@ CI 目前只测试 domain/rclone/cli，macOS job 只做 `cargo check`；journal 
 
 - `transfers.jsonl`：复制记录（仅路径、项目名与状态，不含文件内容与凭据）。
 - `settings.txt`：仅主题。
-- `catalog.sqlite3`（尚未实现）：可选的本地文件名索引；默认关闭，只存元数据。
+- `catalog.sqlite3`：可选的本地文件名索引（后端与 bridge 已实现，尚未接线到 UI）；默认关闭，只存元数据。
+- `transfers.jsonl.1`/`.2` 与 `transfers.jsonl.lock`：轮转段与追加锁，均为 `0600`。
 
-目标权限是目录 `0700`、文件 `0600`；当前 journal 仍使用默认 umask（已知缺口，任务 F4）。删除数据目录只会清空界面设置、复制历史与索引，不会影响任何云端文件。卸载应用不会自动删除钥匙串条目；请先“断开账号”。
+权限：目录 `0700`，journal/轮转段/锁/catalog 文件 `0600`（已实现）；`settings.txt` 仍跟随 umask（已知缺口）。删除数据目录只会清空界面设置、复制历史与索引，不会影响任何云端文件。卸载应用不会自动删除钥匙串条目；请先“断开账号”。真实 Keychain 写入仍 BLOCKED（`-34018`），需要签名 build 与 provisioning profile。
 
 ## 文档
 

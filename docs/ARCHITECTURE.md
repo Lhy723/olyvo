@@ -11,10 +11,12 @@ flowchart LR
       C[apps/cli<br/>read-only diagnostics]
     end
     subgraph Services
-      T[olyvo-transfer<br/>planned]
-      K[olyvo-catalog<br/>planned]
-      O[olyvo-oauth<br/>planned]
-      CR[olyvo-credentials<br/>planned]
+      T[olyvo-transfer<br/>implemented]
+      K[olyvo-catalog<br/>implemented backend]
+      KR[olyvo-catalog-rclone<br/>implemented bridge]
+      O[olyvo-oauth<br/>implemented protocol]
+      CR[olyvo-credentials<br/>implemented]
+      SP[apps/oauth-spike<br/>non-shipping spike]
     end
     subgraph Core
       DM[olyvo-domain<br/>implemented]
@@ -29,47 +31,53 @@ flowchart LR
     C --> J
     T --> DM
     T --> J
-    T --> R
-    K --> DM
-    O --> CR
-    O --> DM
-    CR --> DM
+    K --> Q[(bundled SQLite<br/>FTS5)]
+    KR --> K
+    KR --> R
+    O -.-> CR
+    CR --> SF[Security.framework<br/>data-protection Keychain]
+    SP --> CR
+    SP --> R
     R --> DM
     R --> P[rclone CLI subprocess]
     P --> S[user providers]
 ```
 
+The diagram mixes implemented and target wiring. On 2026-11-16 the desktop still calls the journal and adapter directly and does **not** call `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone` or `olyvo-credentials`; those services are wired by W3/O5. `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth` are on main; O5 onboarding UI is not built, and the adapter’s managed env builder is implemented (O4/M20). `apps/oauth-spike` is a proof-of-concept binary that is built in the workspace but is not a shipping product surface.
+
 ## Crates
 
 | Crate | Status | Responsibility | May depend on | Must not depend on |
 | --- | --- | --- | --- | --- |
-| `crates/domain` (`olyvo-domain`) | implemented, extend | Pure models: `CloudPath`, `CloudEntry`, `CopyPlan`/`CopyPreview`, `TransferState`/`CopyJob`, journal event model, `ProviderCapabilities`, `TransferErrorKind`, generic `SecretString` (redacted/zeroizing; no token semantics) | `serde`, `zeroize` (new) | GPUI, rclone, journal, SQLite, network, OS credential APIs |
-| `crates/journal` (`olyvo-journal`) | implemented, extend | Append-only `transfers.jsonl`, fsync-before-write, corruption-tolerant load, fold support, platform data directory; planned rotation/lock/version/parent-fsync | std, serde, `olyvo-domain` (for shared record types only) | GPUI, rclone, network, credential APIs |
-| `crates/rclone-adapter` (`olyvo-rclone`) | implemented, harden | Argv-safe subprocess: `listremotes`, `lsjson`, `copy`/`copyto`; planned streaming recursive list, timeouts, cancellation, managed-account env builder, typed errors | std, serde, `olyvo-domain` (including `SecretString`) | GPUI, SQLite, Keychain/credentials crate, OAuth HTTP, shell invocation |
-| `crates/transfer` (`olyvo-transfer`) | **planned** | UI-free transfer engine: plan/approval, folder manifest, execution, cancel, verification, retry planning, journal coordination; shared by desktop/CLI | `olyvo-domain`, `olyvo-journal`, the `RemoteBackend` trait | GPUI, SQLite, Keychain, network (except through the backend trait) |
-| `crates/catalog` (`olyvo-catalog`) | **planned** | SQLite FTS5 schema/migrations, CJK bigram grams, query builder/escaping, read/write connections, scan state machine, stale metadata, tier ranking; no content | `rusqlite` (bundled), `olyvo-domain`; a `ListingSource` trait implemented by the caller | GPUI, rclone, network, Keychain (SQLCipher keys arrive through a trait) |
-| `crates/oauth` (`olyvo-oauth`) | **planned** | PKCE S256, loopback listener, authorization/token/refresh/revoke, provider configs and scope checks; returns credentials through the store trait | HTTP/TLS client, `olyvo-credentials` (types/store trait) | GPUI, rclone, SQLite |
-| `crates/credentials` (`olyvo-credentials`) | **planned** | Credential store trait, macOS data-protection Keychain implementation, in-memory fake; uses `olyvo-domain::SecretString`; no plaintext fallback | Security.framework (`security-framework`/`core-foundation`), `zeroize`, `olyvo-domain` | GPUI, rclone, SQLite, network |
+| `crates/domain` (`olyvo-domain`) | implemented, extend | Pure models: `CloudPath`, `CloudEntry`, `CopyPlan`/`CopyPreview`, `TransferState`/`CopyJob`, `TransferManifest`/per-file status, journal event model, `ProviderCapabilities`, `TransferErrorKind` | `serde` | GPUI, rclone, journal, SQLite, network, OS credential APIs, secrets |
+| `crates/journal` (`olyvo-journal`) | implemented, extend | Append-only `transfers.jsonl`, fsync-before-write, corruption-tolerant load, fold support, platform data directory, format header/version, 1 MiB rotation with two retained segments, exclusive `.lock` flock, `0700`/`0600` modes; additive `item_finished` checkpoints under format v1 | std, serde, `olyvo-domain` (for shared record types only) | GPUI, rclone, network, credential APIs |
+| `crates/rclone-adapter` (`olyvo-rclone`) | implemented | Argv-safe subprocess: `listremotes`, `lsjson`, `copy`/`copyto`; bounded timeouts/cancellation, streaming recursive list, typed errors, absolute path/version checks; managed-account env builder (`ManagedEnvBuilder`/`ManagedRclone`) with allowlist and short-lived token | std, serde, `olyvo-domain` | GPUI, SQLite, Keychain/credentials crate, OAuth HTTP, shell invocation |
+| `crates/transfer` (`olyvo-transfer`) | implemented engine, not wired | UI-free transfer engine: plan/approval, per-file manifest, execution, per-item `item_finished` checkpoints, cancel, verification, retry planning, journal coordination | `olyvo-domain`, `olyvo-journal`, the `RemoteBackend` trait (defined here) | GPUI, rclone, SQLite, Keychain, network, process spawning (except through the backend trait) |
+| `crates/catalog` (`olyvo-catalog`) | implemented backend, not wired | SQLite FTS5 schema/migrations, NFKC + CJK bigram grams, query builder/escaping, read/write connections, scan state machine, stale metadata, tier ranking; no content | `rusqlite` (bundled), `unicode-normalization`; a `ListingSource` trait implemented by `catalog-rclone`. It does not depend on `olyvo-domain` today | GPUI, rclone, network, Keychain (SQLCipher keys arrive through a trait) |
+| `crates/catalog-rclone` (`olyvo-catalog-rclone`) | implemented bridge, not wired to UI | Composition crate implementing `ListingSource` over the adapter’s streaming `lsjson -R`/directory listing; filters directories, maps exit codes/typed errors, keeps cancellation/kill+reap; 36 tests | `olyvo-catalog`, `olyvo-domain`, `olyvo-rclone` | GPUI, SQLite, network/HTTP, shell/process spawning |
+| `crates/oauth` (`olyvo-oauth`) | implemented | Protocol-only PKCE S256, loopback listener, authorization/token/refresh/revoke, provider configs and scope checks; own redacting `SecretString`; caller persists at the boundary; 68 tests | approved HTTP/TLS (`ureq` + rustls), `base64`, `sha2`, `url`, `rand`, `zeroize` | GPUI, rclone, SQLite, credentials (no store dependency), network calls in tests |
+| `crates/credentials` (`olyvo-credentials`) | implemented | Credential store trait, macOS data-protection Keychain implementation, in-memory fake; owns its zeroizing `SecretString`; no plaintext fallback; `probe_write`/attributes-only `list`/closed schema 1; 37 tests | `serde`, `serde_json`, `zeroize`; macOS `security-framework-sys` + `core-foundation`. It does not depend on `olyvo-domain` | GPUI, rclone, SQLite, network, file-based token storage |
+| `apps/oauth-spike` | implemented spike, not shipped | Signed-build/Keychain/rclone probe binary + runbook; uses a random spike service and disposable account; no production client IDs | `olyvo-credentials`, `rand`, `serde_json` | shipping code (test/spike only); real provider accounts; production client IDs |
 | `apps/desktop` | rewrite shell | GPUI views, `SessionStore`/reducer, effects, transfer dock, onboarding; owns no token | all of the above through services | direct journal/rclone calls in view modules; token values in state |
-| `apps/cli` | keep, extend read-only | `doctor`, `remotes`, `ls`, `plan-copy`, `transfers`; planned `catalog status` | domain, journal, adapter, transfer (read-only) | write commands, UI |
+| `apps/cli` | keep, extend read-only | `doctor`, `remotes`, `ls`, `plan-copy`, `transfers`; read-only `catalog status` still planned (M19 delivered the bridge, not the CLI command) | domain, journal, adapter, transfer (read-only) | write commands, UI |
 
-`RemoteBackend` is the boundary that lets `olyvo-transfer` and `olyvo-catalog` be tested without a real rclone. It lives in `olyvo-rclone` (or a small `backend` module) and is implemented by `RcloneCli` plus test fakes. The desktop/CLI composition root injects the concrete backend; views and domain never see it. For the catalog, the desktop/CLI supplies a small adapter from `RcloneCli` to the catalog's `ListingSource` trait; `olyvo-rclone` does not depend on `olyvo-catalog`.
+`RemoteBackend` is the boundary that lets `olyvo-transfer` and `olyvo-catalog` be tested without a real rclone. On main it lives in `olyvo-transfer` (`crates/transfer/src/backend.rs`) and is implemented by test fakes; the desktop/CLI composition root must inject a concrete adapter (W3). It deliberately has no overwrite, delete, move or sync method, so the engine cannot express those requests. For the catalog, `crates/catalog-rclone` (M19, 36 tests) implements `ListingSource` over `olyvo-rclone`; `olyvo-rclone` must not depend on `olyvo-catalog`.
 
 ## Boundary rules
 
-1. **`domain` is pure.** No I/O, no process, no SQLite, no GPUI, no token persistence. `CloudPath` stays remote-relative (never a local filesystem path).
+1. **`domain` is pure.** No I/O, no process, no SQLite, no GPUI, no token persistence, no secret types. `CloudPath` stays remote-relative (never a local filesystem path).
 2. **`journal` is local storage.** No UI, no rclone, no network, no credentials. It is the durability boundary, not an orchestrator.
-3. **`rclone-adapter` is a process adapter.** No shell (`sh -c`, `cmd /c`), no RC server, no config dumps, no `rclone config` writes, no OAuth HTTP. It receives an access token only at the env-builder boundary; it never reads Keychain.
+3. **`rclone-adapter` is a process adapter.** No shell (`sh -c`, `cmd /c`), no RC server, no config dumps, no `rclone config` writes, no OAuth HTTP. The managed env builder clears the child environment and emits only `PATH`/`HOME`/`TMPDIR` plus generated `RCLONE_CONFIG_OLYVO_*`; the only bearer credential is a short-lived access token; no refresh token or Microsoft/Dropbox secret can be represented; Google’s public desktop `client_secret` is the only accepted client secret. Every managed child uses `--config=` and an absolute rclone path. Managed copy only targets managed remotes in the session; imported destinations are a gap.
 4. **`transfer` owns task state.** It survives view destruction. No view may own a running task, and closing a dialog must not detach a run from its journal/result path.
-5. **`catalog` never lists remotes itself.** It consumes a streaming listing source; the caller (desktop service or CLI) wires `rclone-adapter` to it. `cargo tree -p olyvo-catalog` must contain no HTTP/TLS/rclone crate.
-6. **`oauth` never stores tokens.** It exchanges and refreshes them and hands them to `credentials`. It never imports GPUI or rclone.
-7. **`credentials` never falls back to plaintext.** If the Keychain is unavailable, the account flow fails with an actionable error; it must not write a token file.
+5. **`catalog` never lists remotes itself.** It consumes a streaming listing source; `catalog-rclone` is the only composition point that knows both catalog and adapter. `cargo tree -p olyvo-catalog` must contain no HTTP/TLS/rclone crate.
+6. **`oauth` never stores tokens and does not depend on the credential store.** It exchanges and refreshes token sets and exposes a commit step; the caller converts/persists through `credentials`. It defines its own redacting `SecretString` and never imports GPUI or rclone.
+7. **`credentials` never falls back to plaintext.** If the Keychain is unavailable, the account flow fails with an actionable error; it must not write a token file. `probe_write` gates onboarding before the browser flow; `list` returns attributes only; schema 1 is closed. The crate owns its `SecretString` and does not depend on `olyvo-domain`.
 8. **UI holds no token.** `apps/desktop` stores account IDs and display models. Token values exist only in the credential, OAuth and adapter boundary code, in local variables, for the shortest possible lifetime.
-9. **Enforcement.** `scripts/check_scaffold.py` already rejects some forbidden imports and unsafe commands; it must grow checks for the new crates (catalog no network/rclone, credentials no plaintext, transfer no GPUI) as those crates land. Review also greps for `gpui_kit` imports in non-UI crates and `olyvo_rclone`/`olyvo_journal` imports in view modules.
+9. **Enforcement.** `scripts/check_scaffold.py` rejects the known forbidden coupling: domain/rclone imports; journal GPUI/rclone; catalog network/TLS/rclone/GPUI dependencies and imports; transfer GPUI/rclone/process spawning; credentials file/database storage dependencies and raw file writes; oauth GPUI/rclone/SQLite/credentials dependencies; catalog-rclone GPUI/SQLite/network/process coupling; every directory under `crates/` must be a workspace member. It also rejects `sync`/`delete`/`purge`/shell argv in the adapter. The script is structural, not a compile; review still greps for `gpui_kit` imports in non-UI crates and `olyvo_rclone`/`olyvo_journal` imports in view modules.
 
 ## Desktop state ownership
 
-The current `OlyvoApp` coordinates two pane entities, a details view and a dialog-owned copy task. That ownership is the structural cause of P0-3 (closing the dialog loses the task) and P0-4 (nominal progress). The target shell replaces it with:
+The current `OlyvoApp` coordinates two pane entities, a details view and a dialog-owned copy task. That ownership is the structural cause of P0-3 (closing the dialog loses the task) and P0-4 (nominal progress). **Status 2026-11-16:** the shell on main is still this design; W5A/M11 is rebuilding it on a branch and is not merged. The target shell replaces the current ownership with:
 
 - **`SessionStore`** — the single owner of: accounts and their live status, current route, per-pane path/history/selection/filter, search query/results/state, inspector selection, transfer dock snapshot, banners and toasts.
 - **Reducer** — `Command` in, `Effect` out, `Event` back in. Effects are async background jobs (listing, probe, search, transfer, OAuth) tagged with a request ID. The reducer discards stale responses; views never keep their own generation counters.
@@ -77,7 +85,7 @@ The current `OlyvoApp` coordinates two pane entities, a details view and a dialo
 - **Views** — render an immutable snapshot and dispatch commands. No business logic, no `Rc<dyn Fn>` cross-module callbacks, no subprocess or database calls on the UI thread.
 - **Task lifetime** — a transfer is owned by the transfer service, not by a dialog or the dock. Closing or collapsing the dock, navigating away or switching routes does not cancel or detach it.
 
-This is a rewrite of the shell, not of the backend. `crates/domain`, `crates/journal` and `crates/rclone-adapter` keep their invariants and tests.
+This is a rewrite of the shell, not of the backend. `crates/domain`, `crates/journal`, `crates/rclone-adapter`, `crates/transfer` and `crates/catalog` keep their invariants and tests.
 
 ## Data directory
 
@@ -89,16 +97,18 @@ Resolved by `olyvo_journal::default_data_dir()`:
 | Linux | `$XDG_DATA_HOME/olyvo/` else `~/.local/share/olyvo/` |
 | Windows | `%APPDATA%\Olyvo\` |
 
-Contents (planned unless marked):
+Contents (implemented unless marked):
 
 | File | Status | Contents |
 | --- | --- | --- |
-| `transfers.jsonl` | implemented | Append-only transfer journal: run id, source/destination, item names/kinds/statuses, timestamps. No contents, sizes, credentials or rclone output. |
-| `settings.txt` | implemented | Theme mode only. Never credentials. |
-| `catalog.sqlite3` (+`-wal`, `-shm`) | planned | Filename metadata index; opt-in. |
+| `transfers.jsonl` | implemented | Append-only transfer journal: run id, source/destination, item names/kinds/statuses, timestamps. No contents, sizes, credentials or rclone output. Starts with `{"olyvo_journal":1}`; pre-header files are read as legacy. |
+| `transfers.jsonl.1`, `transfers.jsonl.2` | implemented | Rotated journal segments (1 MiB rotation, two retained), newest `.1`. Runs without `Finished` are carried into the new current file before rotation. |
+| `transfers.jsonl.lock` | implemented | Sibling lock file for the exclusive append lock (`0600`); contains no data. |
+| `settings.txt` | implemented | Theme mode only. Never credentials. Still written with `fs::write`, so its mode follows the umask until a later permissions task. |
+| `catalog.sqlite3` (+`-wal`, `-shm`) | implemented backend, not wired | Opt-in filename metadata index. Migration backups `catalog.sqlite3.backup-*` may appear during an upgrade and are removed by clear. |
 | `logs/` | planned | Redacted diagnostic logs; no filenames, paths, queries or tokens. |
 
-Permissions: directory `0700`, every file `0600` (Unix). The catalog must pre-create the database with mode `0600` before SQLite opens it; WAL and SHM inherit the mode. **Current defect:** `crates/journal` uses `create_dir_all` + default `OpenOptions`, so with a default umask the directory is `0755` and `transfers.jsonl` is `0644`. Fixing this is task F4; catalog must not copy the pattern.
+Permissions: directory `0700`, every Olyvo-written file `0600` (Unix). `olyvo_journal::ensure_data_dir()` creates the directory `0700` from the start and narrows an existing one; `ensure_private_file_mode()` forces `0600` and is applied to the journal, its rotated segments and the lock file on open/append. The catalog pre-creates the database `0600` before SQLite opens it, hardens `-wal`/`-shm`, and its clear path deletes the database, WAL, SHM, rollback journal and migration backups before recreating an empty `0600` database. The catalog uses crate-local helpers rather than the journal function; the invariant is the same. `settings.txt` remains the one default-mode file.
 
 ## Account model
 
@@ -111,39 +121,46 @@ The sidebar groups both kinds by provider. “Connected” is only shown after a
 
 ## Listing lifecycle
 
-**Implemented:** `lsjson --max-depth 1` via an argument vector, full stdout buffered, no timeout/cancel; remote names are validated through `CloudPath`, so a legal rclone name with a space, `+` or `@` fails the whole list (P0-2). Target:
+**Implemented (W1A, 2026-11-16):** `lsjson --max-depth 1` through an argv vector with a bounded timeout (`DEFAULT_TIMEOUT = 30 s`) and cancellation; stdout is buffered for this non-recursive call with a `MAX_CAPTURE_BYTES = 64 MiB` cap. Remote names are parsed independently of `CloudPath`, so legal names with spaces, `+`, `@` and Unicode list correctly; malformed rows are counted and skipped instead of failing the whole list. `stream_recursive_listing` parses `lsjson -R` line by line with a 64 KiB line cap, cancellation checks before every row and at least every 50 ms, a stall timeout between lines (not a total-duration cap), kill-and-reap on cancel/timeout, and rejection of a stream missing its opening `[` or closing `]`; a non-zero exit is an error even after rows. Errors are typed; raw stderr is never surfaced.
+
+The target listing flow is:
 
 1. User selects account/path.
-2. `CloudPath` rejects traversal; remote-name validation is separate from path validation.
-3. The effect calls the backend with a timeout and a cancellation token; it never runs on the UI thread.
-4. The adapter runs `rclone lsjson --max-depth 1 --no-mimetype <remote:path>` with no shell, parses entries defensively (skip/count malformed rows; reject the response only above a threshold).
-5. The result returns through a request ID; the reducer discards stale responses.
-6. Errors are typed (`auth`, `permission`, `quota`, `network`, `not_found`, `invalid_response`, `timeout`, `unknown`), not raw stderr.
+2. `CloudPath` rejects traversal; remote-name validation is separate from path validation (implemented in the adapter).
+3. The effect calls the backend with a timeout and a cancellation token; it never runs on the UI thread. Adapter support exists; the catalog bridge is merged, but desktop/service wiring remains W3.
+4. The adapter runs `rclone lsjson --max-depth 1 --no-mimetype <remote:path>` with no shell, parses entries defensively (skip/count malformed rows; reject the response only above a threshold). Implemented.
+5. The result returns through a request ID; the reducer discards stale responses. Pending the `SessionStore` (W5A/M11).
+6. Errors are typed (`auth`, `permission`, `quota`, `network`, `not_found`, `invalid_response`, `timeout`, `unknown`), not raw stderr. The adapter emits typed `RcloneError`/`RcloneFailure`; the UI mapping is pending.
 
-For recursive scans and folder manifests, the adapter gains a **streaming** API that parses `lsjson -R` line by line (rclone v1.76 prints one object per line between `[` and `]`), checks cancellation per row and never buffers the whole tree. The current `Command::output()` path must not be reused for catalogs or folder manifests.
+For recursive scans and folder manifests, `stream_recursive_listing` parses `lsjson -R` line by line (rclone v1.76 prints one object per line between `[` and `]`), checks cancellation per row and never buffers the whole tree. `crates/catalog-rclone` (W4B/M19) implements the catalog’s `ListingSource` over it; W3 still needs the transfer `RemoteBackend`. `Command::output()` must not be reused for catalogs or folder manifests.
 
 ## Transfer lifecycle
 
 ### Implemented today
 
-`CopyPlan`/`CopyPreview` validates source/destination, rejects recursive destinations, detects exact-name conflicts and computes counts/totals. The dialog lists exact top-level items; `CopyJob` walks the state machine; `copy_item` runs `rclone copyto`/`copy` with `--ignore-existing`, null stdio and a 100 ms cancellation poll that kills and reaps the child. `started` is flushed to `transfers.jsonl` before the first write; `finished` records per-item status and verification issues. On restart, a start without a finish is `Interrupted`; retry reopens the confirmation dialog. Verification is presence/kind/known size; folders are only checked for top-level existence. A folder is one item, so progress is `0/1` and a retried folder is skipped wholesale — the root cause of P0-1/P0-4.
+Two paths exist; only the first is reachable from the app.
+
+1. **Legacy desktop path (app, P0-1/P0-4 open).** `CopyPlan`/`CopyPreview` validates source/destination, rejects recursive destinations, detects exact-name conflicts and computes counts/totals. The dialog lists exact top-level items; `CopyJob` walks the state machine; `copy_item` runs `rclone copyto`/`copy` with `--ignore-existing`, null stdio and a 100 ms cancellation poll that kills and reaps the child. `started` is flushed to `transfers.jsonl` before the first write; `finished` records per-item status and verification issues. On restart, a start without a finish is `Interrupted`; retry reopens the confirmation dialog. Verification is presence/kind/known size; folders are only checked for top-level existence. A folder is one item, so progress is `0/1` and a retried folder is skipped wholesale.
+2. **`olyvo-transfer` engine (crates/transfer, W2/M10 + W2B/M15, not wired).** `plan()` walks the source through `RemoteBackend`, expands folders into `TransferManifest` files plus explicit empty directories, and classifies per-file conflicts (same name with equal size = skipped/verified by size; same name with a different or unknown size = pending, because the backend never overwrites; destination kind conflicts and blocked-by-file paths are recorded). Scans are bounded (`max_entries` 200,000, `max_depth` 64). `TransferPlan::approve()` is the only route to `execute()`; `execute()` appends `started` before any backend call, creates empty directories, copies pending files one at a time (`copy_file`; skip-existing is the only non-write outcome), writes an additive `item_finished` checkpoint after each resolved copy/verify step, verifies every file (presence, size, hash when `BackendCapabilities::hash` advertises one) and empty directory, then appends `finished` with the terminal state and issue paths. `CheckpointWriter` skips identical/weaker repeats so a routine copy→verify pair does not double-append. `retry_plan()` re-lists source/destination and retries only unconfirmed files; the fold only trusts a terminal `Finished` for completion, indexes checkpoints linearly (20k regression) and counts consistent repeats as `duplicate_events`, not untrusted `ignored_events`. A checkpoint append failure does not abort the run and is reported in `checkpoint_failures`/`journal_error`; it never fabricates completion. A `started` failure aborts with zero backend calls; a `finished` failure leaves the run `Interrupted`. `RemoteBackend` has no overwrite/delete/move/sync method and requires a cancellation to kill and reap any child before returning `Cancelled`. 22 tests (17 execute, 5 plan). **Not delivered:** a concrete `RcloneCli` backend (W3) and desktop/CLI wiring.
 
 ### Target pipeline
 
-1. **Draft** — selection (files and folders) plus destination.
-2. **Plan** — expand folders into a per-file manifest (streaming source listing), list the destination prefix for conflicts, compute counts/known bytes, choose per-file conflict decisions (default skip). The preview must say when a folder's size is unknown until listing completes.
-3. **Approve** — human confirmation of source, destination, manifest summary, conflict policy and verification level. No automatic approval.
-4. **Persist** — write `started` with the manifest identity and items (names/kinds only; sizes stay in memory and are re-derived on retry); `sync_data()` before the first remote write. If it cannot be persisted, no copy starts.
-5. **Execute** — copy files one at a time (or a bounded small concurrency) with `--ignore-existing`; append per-item completion events (or periodic checkpoints) so a crash preserves confirmed items; cancellation kills and reaps the child and records `Cancelled`.
-6. **Verify** — per file: presence, kind, size; hash only when the provider exposes one and the user chose hash verification. A folder is verified only when every manifest file is confirmed. Distinguish `copied — unverified`, `verified — size`, `verified — SHA-256`, `skipped — same name`, `failed`, and partial results.
-7. **Finish** — append `finished` with terminal state, per-item statuses, verification level and partial artifacts; refresh the destination view.
-8. **Retry** — only from an explicit user action; re-list the destination, retry only items not confirmed copied, re-confirm. Never auto-resume. A retried folder must never be skipped as a whole.
+1. **Draft** — selection (files and folders) plus destination. The engine takes both directly.
+2. **Plan** — expand folders into a per-file manifest, list the destination for conflicts, compute counts/known bytes, default to skip. Implemented in `olyvo-transfer::plan`.
+3. **Approve** — human confirmation of source, destination, manifest summary, conflict policy and verification level. Implemented as the plan/`ApprovedTransfer` type-state; the UI approval is still the old dialog.
+4. **Persist** — write `started` with the manifest identity and items (names/kinds only; sizes stay in memory and are re-derived on retry); `sync_data()` before the first remote write. Implemented in the engine; a journal failure aborts before the backend.
+5. **Execute** — copy files one at a time with `--ignore-existing` through the injected backend; cancellation kills and reaps the child before `Cancelled`. Implemented. Additive `item_finished` checkpoints (path/status/verification/time only) are written after each resolved copy/verify step, so a crash preserves confirmed items; a checkpoint failure never fabricates completion.
+6. **Verify** — per file: presence, kind, size; hash only when the backend exposes one. Implemented, including a capability-aware hash pass. Distinguish `copied — unverified`, `verified — size`, `verified — SHA-256`, `skipped — same name`, `failed`, and partial results; the engine exposes the manifest/verification level, but the receipt UI is not built.
+7. **Finish** — append `finished` with terminal state, per-item root statuses and issue paths. Implemented; refreshing the destination view is not.
+8. **Retry** — only from an explicit user action; re-list the destination, retry only items not confirmed copied, re-confirm. `retry_plan` implements the planning half; never auto-resume. A retried folder is never skipped as a whole.
 
-**Progress:** per-item `N/M` always; bytes/total when file sizes are known; speed/ETA only if a trustworthy source exists. v1 does not parse `--stats` text or stderr. `--use-json-log --stats=1s` is a future option only after a security review of the output format and redaction. If no byte source exists, show an indeterminate bar and per-item counts — never a fake percentage or ETA.
+**Progress:** per-item `N/M` always; bytes/total when file sizes are known; speed/ETA only if a trustworthy source exists. v1 does not parse `--stats` text or stderr. `--use-json-log --stats=1s` is a future option only after a security review of the output format and redaction. If no byte source exists, show an indeterminate bar and per-item counts — never a fake percentage or ETA. The engine returns per-file counts and statuses; no UI progress rate is implemented (W3).
 
-**Journal evolution:** the terminal-only format is backward compatible; per-item events are additive and carry an event type/version. Old builds must ignore unknown event types rather than corrupt the fold; the wire-format test pins the tokens. Rotation/locking/parent-directory fsync are planned hardening, not present.
+**Journal evolution:** the terminal-only format is backward compatible; `started`/`finished` wire tokens are pinned by tests. Rotation (1 MiB), two retained segments, the exclusive `.lock` flock, the format header and parent-directory fsync are implemented (W1B). `item_finished` is implemented (W2B/M15, `a4433d9`) as an additive event under format v1 with only `id`/`at`/destination-relative `path`/`status`/`verification`; it never completes a run, old builds drop it as unknown, the fold indexes checkpoints linearly (20k regression), consistent repeats count as duplicates rather than untrusted events, and rotation carries an active run's checkpoints together with its `started`/`finished`.
 
 ## OAuth token lifecycle
+
+**Status 2026-11-16:** the storage, protocol and managed-env pieces are implemented. `crates/credentials` (37 tests) provides the data-protection Keychain store with `probe_write`, attributes-only `list`, closed schema 1 and no plaintext fallback; `crates/oauth` (68 tests) provides PKCE/loopback/exchange/refresh/revoke, provider configs and mock HTTP; the adapter’s managed env builder (M20, 69 adapter tests) injects only a short-lived access token with a cleared allowlist and `--config=`. `apps/oauth-spike` is a non-shipping probe with 13 tests. No onboarding UI (O5), real account or provider registration exists. Real-machine Keychain access remains **BLOCKED (`-34018`)** without a provisioning profile, and the rclone env probe is the only spike step that passed. The lifecycle below is the target, not an observed end-to-end flow.
 
 ```
 register app (human approval)
@@ -169,22 +186,22 @@ Details that constrain the implementation:
 
 ## Catalog scan and search lifecycle
 
-**Schema (design, migration 002):** `accounts` (one row per rclone name, opt-in flag, scan status/generation/count), `dirs` (bounded refresh queue with `last_listed_at`/`last_status`), `entries` (integer id = FTS rowid, account, remote-relative path, kind, size, modified, indexed_at, generation, unique `(account_id, path)`), `entries_fts` (`grams`, `content=''`, `contentless_delete=1`, `unicode61`). `PRAGMA application_id` identifies the file; `user_version` is the only migration version. No name duplication, no MIME/hash/content/thumbnail.
+**Schema (implemented, migration 002):** `meta` (default-off `indexing_enabled`), `accounts` (one row per rclone name, opt-in flag, scan status/generation/count/timestamps), `dirs` (refresh queue with `last_listed_at` = last attempt and `last_status`), `entries` (integer id = FTS rowid, account, remote-relative path, **sparse `normalized_name`**, kind, size, modified, indexed_at, generation, unique `(account_id, path)`), `entries_fts` (`grams`, `content=''`, `contentless_delete=1`, `unicode61`). `PRAGMA application_id = 0x4F4C5956` identifies the file; `user_version = 2` is the only migration version. Migrations live in `crates/catalog/migrations/`; an upgrade from a non-empty older schema takes a `VACUUM INTO` backup first. No content/MIME/hash/thumbnail and no duplicate display-name column (the sparse key is documented in the ADR-0010 addendum). **Bridge:** `crates/catalog-rclone` (W4B/M19, 36 tests) implements `ListingSource` over `RcloneCli` on main; a CLI `catalog status` is not implemented. The bridge filters directory rows because the adapter argv does not yet add `--no-mimetype`/`--files-only` (follow-up), and catalog can only address managed `olyvo_` names until `CloudPath` accepts imported names with spaces/`+`/`@`/non-ASCII.
 
-**Scan:**
+**Scan (implemented in `olyvo-catalog`):**
 
-1. Global `indexing_enabled` is false by default; each account is disabled by default. Both must be enabled, and the user must read the privacy note and confirm.
-2. First scan: `generation += 1`, status `running`; stream `rclone lsjson -R --no-mimetype --files-only` (limits: 250k entries/account, 15 min, depth 64, `--tpslimit 8`, `--checkers 4`); upsert in batches of 1,000 inside a transaction, writing base and FTS rows together.
+1. Global `indexing_enabled` is false by default in `meta`; each account is disabled by default. Both must be enabled before `scan_account`/`refresh` will touch a source (`NotOptedIn` otherwise). The user-facing privacy confirmation is still a UI task.
+2. First scan: `generation += 1`, status `running`; the injected `ListingSource` (now `catalog-rclone`) streams recursive entries; limits 250,000 entries/account, 15 minutes and depth 64; upsert in batches of 1,000 with base + FTS rows in one transaction. `--tpslimit 8`/`--checkers 4` are adapter-side suggestions, not enforced by the catalog.
 3. Success: delete rows with an older generation in the same transaction, set `complete`, update count/time.
-4. Cancel/failure/crash: delete nothing; keep the partial generation and mark `cancelled`/`error`/`partial`. A `running` status found at startup becomes `partial`; no automatic resume.
-5. Bounded refresh: up to 100 directories or 10 minutes per round, oldest `last_listed_at` first, current browse directory first. A failed listing only marks `error`; it never deletes rows. An empty successful directory deletes its direct children.
-6. Event-driven freshness: every normal browse upserts its `--max-depth 1` result through the same code path.
-7. Disconnect cleanup only after a successful probe confirms the remote is gone; never clean up when rclone is missing or probing failed.
-8. One-click clear deletes `catalog.sqlite3`, `-wal` and `-shm` (because `DELETE` + checkpoint leaves recoverable pages), then recreates an empty `0600` database.
+4. Cancel/failure/crash or a reached limit: delete nothing; keep the partial generation and mark `cancelled`/`error`/`partial`. A `running` status found at startup becomes `partial`; no automatic resume.
+5. Bounded refresh: up to 100 directories or 10 minutes per round; the current browse directory first, then never-attempted directories, then the oldest `last_listed_at`. `last_listed_at` records the attempt regardless of outcome, so a directory that keeps failing cannot starve the queue; a failed listing only marks `error` and deletes nothing. An empty successful directory deletes its direct children (plus the subtree of a removed child directory).
+6. Event-driven freshness: `record_directory` applies a normal `--max-depth 1` browse result through the same safe path; it is a no-op unless both opt-ins are on.
+7. Disconnect cleanup only after a successful live probe returns `ProbeOutcome::Missing`; a probe error or a missing rclone keeps every row.
+8. One-click clear deletes `catalog.sqlite3`, `-wal`, `-shm`, the rollback journal and migration backups (because `DELETE` + checkpoint leaves recoverable pages), then recreates an empty `0600` database.
 
-**Search:** normalize NFKC + lowercase; split into writing-system runs. CJK/kana/Hangul runs of length ≥2 produce all adjacent 2-character bigrams; ASCII runs become prefix terms; every term is ANDed. The query builder never interpolates raw FTS5 syntax. A CJK query becomes a quoted phrase of bigrams, which preserves order/adjacency and matches `LIKE` semantics. Fallback: single CJK characters, emoji/symbol-only queries, and low-hit short terms use a bounded `LIKE` scan with an interrupt handle. Ranking: bm25 candidate set (limit 500), then Rust tiers exact → prefix → token-prefix → substring, with modified-desc/path tie-breaks. Results group by account, cap 50 per group / 200 total, and carry `indexed_at`. Queries never hit the network; every action revalidates first.
+**Search (implemented in `olyvo-catalog`):** normalize NFKC + lowercase; split into writing-system runs. CJK/kana/Hangul runs of length ≥2 produce all adjacent 2-character bigrams; ASCII runs of length ≥2 become quoted prefix terms; single characters, symbols and emoji use the bounded fallback; every run fragment is ANDed. Punctuation and whitespace are boundaries, never indexed (so `x.txt` means `x` AND `txt`). The query builder never interpolates raw FTS5 syntax. A CJK query becomes a quoted phrase of bigrams, which preserves order/adjacency. Ranking: bm25 candidate set (`MAX_CANDIDATES = 500`), then Rust tiers exact → prefix → token-prefix → substring, with modified-desc/path tie-breaks; results are capped at `MAX_RESULTS = 200`. The `SearchResponse` carries `truncated`, `fallback_used`, `cancelled`, `partial` and `stale` (an account index older than 7 days). Bounds: 2 s query budget, 100 ms `LIKE` budget, 20,000 `LIKE` rows, cancellation through a SQLite interrupt handle. The backend returns per-account fields but does not group or cap per account; the UI grouping (50/group) is C3. Queries never hit the network; every action revalidates first (not built).
 
-**Measured basis (2026-11-15, 1M synthetic names):** bigram recall equals `LIKE` (100%) while `unicode61` is 0–14.2% for 2-character Chinese and `trigram` MATCH is 0 for 2-character queries; join + bm25 p50 23.9 ms / p95 76.4 ms; full DB 176.5 MB, FTS 35.6 MB; batch upsert ~86k/s. These are survey measurements, not re-run by this document. Targets: p95 ≤120 ms warm at 1M, DB ≤250 MB, scan ≥50k/s, cancel ≤1 s, query cancel ≤100 ms.
+**Measured basis:** the original survey measured bigram recall equal to `LIKE` (100%) while `unicode61` was 0–14.2% for 2-character Chinese and `trigram` MATCH was 0; join + bm25 p50 23.9 ms / p95 76.4 ms; DB 176.5 MB, FTS 35.6 MB; batch upsert ~86k/s. M12 reported a post-implementation release run (2026-11-15, 1M synthetic names): scan 61,743 rows/s, DB 154.6 MiB, search p95 24.0–93.5 ms depending on the query and 0.12 ms in-flight cancellation. **This docs pass did not re-run the benchmark.** Targets: p95 ≤120 ms warm at 1M, DB ≤250 MB, scan ≥50k/s, cancel ≤1 s, query cancel ≤100 ms.
 
 ## Download/open lifecycle
 
@@ -205,8 +222,8 @@ Details that constrain the implementation:
 ## Schema and compatibility
 
 - `schemas/001_init.sql` is **historical design only** and is not applied. Its `files` table lacks an integer id/FTS/scan state, its state tokens are PascalCase while the journal uses snake_case, and its `transfer_jobs` table was superseded by ADR-0006 (`transfers.jsonl`). Do not build on it.
-- `schemas/002_*` (when added) is a design artifact; the source of truth for catalog migrations is `crates/catalog/migrations/`, applied by `user_version` in a transaction with a `VACUUM INTO` backup before upgrade.
-- Journal wire tokens are pinned by tests. New event types/fields are additive; old builds must drop unknown events rather than corrupt a fold. The journal remains readable plain text; it is metadata, not a secret store.
+- `schemas/002_*` does not exist. The implemented source of truth is `crates/catalog/migrations/002_catalog.sql`, applied by `user_version` in a transaction with a `VACUUM INTO` backup before an upgrade from a non-empty older schema.
+- Journal wire tokens are pinned by tests; the current format header is `{"olyvo_journal":1}` and pre-header journals are read as legacy. New event types/fields are additive; old builds must drop unknown events rather than corrupt a fold. The journal remains readable plain text; it is metadata, not a secret store.
 - `settings.txt` stays theme-only. Account metadata and tokens never enter it.
 
 ## Operational constraints
@@ -222,13 +239,16 @@ Details that constrain the implementation:
 
 ## Implemented versus planned
 
-| Area | Today | Target |
+| Area | Today (main `268d003`) | Target |
 | --- | --- | --- |
-| Backend models | `CloudPath`, copy plan/preview, job state machine, journal fold; 57 backend tests (73 workspace) | Add manifest/per-file status, capabilities, typed errors, secret wrapper |
-| Listing | `lsjson --max-depth 1`, full buffer, no timeout; remote-name bug | Streaming, timeouts, cancellation, separate remote-name rules |
-| Transfer | Dialog-owned, top-level items, presence/size verification, folder retry broken | Service-owned, per-file manifest/journal, real progress, per-file verification, safe retry |
-| Catalog | None (`schemas/001` only) | SQLite FTS5 + bigram, opt-in scan/refresh, search UI |
-| OAuth | None (terminal `rclone config` guidance) | PKCE + loopback + Keychain + env injection |
-| Shell | Two-pane + modal dialog + 280 px inspector | Single-window search-first shell + dock + optional inspector/two-pane |
+| Backend models | `CloudPath`, copy plan/preview, job state machine, journal fold with `item_finished` checkpoints, `TransferManifest`/per-file status, `VerificationLevel`, typed backend errors; **433 workspace tests** (433 passed, 1 ignored benchmark) | Provider capabilities wiring, remaining search/UI surfaces |
+| Listing | Adapter: argv `lsjson --max-depth 1` with 30 s timeout/cancel, streaming `lsjson -R` with 64 KiB lines and truncated-stream rejection, separate remote-name parsing; `catalog-rclone` bridge on main | Desktop/service wiring (W3) |
+| Transfer engine | `olyvo-transfer`: per-file manifest, approve, execute/verify/retry, journal-before-write, per-item checkpoints, no overwrite/delete/move; 22 tests; **not wired** | W3 wiring, receipt UI |
+| Transfer app | Dialog-owned, top-level items, presence/size verification, folder retry broken (P0-1/P0-3/P0-4) | Service-owned, real progress, per-file verification, safe retry |
+| Catalog | `olyvo-catalog` backend: migration 002, FTS5 bigram, opt-in scan/refresh/stale/partial/clear; 54 tests + 1 ignored benchmark; `catalog-rclone` bridge 36 tests | Read-only `catalog status`; C3 search UI; adapter `--no-mimetype`/`--files-only` follow-up; imported-name addressing gap |
+| Credentials | `olyvo-credentials`: Keychain store, `probe_write`, attributes-only `list`, closed schema 1, no plaintext fallback; 37 tests; live Keychain **BLOCKED `-34018`** | Signed-build roundtrip + production onboarding (O5) |
+| OAuth | `crates/oauth` protocol 68 tests; `apps/oauth-spike` 13 tests; no onboarding UI | O5 onboarding + real provider registrations |
+| Managed env | Adapter `ManagedEnvBuilder`/`ManagedRclone`: cleared env + allowlist, short-lived access token, no refresh token, `--config=`, absolute rclone; 69 adapter tests total | O5 wiring; imported destinations are not supported |
+| Shell | Two-pane + modal dialog + 280 px inspector; W5A/M11 in progress on a branch | Single-window search-first shell + dock + optional inspector/two-pane |
 | Download/open | None | Temp download + default app + receipt |
-| CLI | `doctor`, `remotes`, `ls`, `plan-copy`, `transfers` | Add read-only `catalog status`/`search`; no writes |
+| CLI | `doctor`, `remotes`, `ls`, `plan-copy`, `transfers` (38 tests) | Add read-only `catalog status`/`search`; no writes |

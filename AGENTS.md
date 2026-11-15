@@ -6,7 +6,7 @@
 
 Build a local-first **multi-cloud workbench** for macOS: one search box across the user's cloud accounts, a calm single-window browser, and a safe cross-cloud copy path whose results are verifiable. Direction B was chosen by the project owner on 2026-11-15 (ADR-0007); the repo still contains a two-pane copy-only bootstrap, not the target product.
 
-The backend (`crates/domain`, `crates/journal`, `crates/rclone-adapter`) is the most valuable asset and keeps its boundaries. The desktop shell and orchestration are being rewritten.
+The backend crates (`domain`, `journal`, `rclone-adapter`, `transfer`, `catalog`, `catalog-rclone`, `credentials`, `oauth`) are implemented on main and keep their boundaries; the desktop shell and orchestration are still being rewritten (M11/W5A is in progress and not merged).
 
 ## Non-negotiables
 
@@ -14,7 +14,7 @@ The backend (`crates/domain`, `crates/journal`, `crates/rclone-adapter`) is the 
 2. **Credential isolation.** Never print, log or persist tokens, secrets, config contents or stderr that may contain them. The UI holds no token. In the cleared rclone environment the only bearer credential is a short-lived access token; no refresh token or Microsoft/Dropbox client secret is ever present; Google’s public desktop `client_secret` may be present because rclone requires it and is not a bearer credential. Refresh tokens live only in the Keychain and process memory. Never enable the rclone RC server or write `rclone.conf`.
 3. **Never fake state.** A displayed account is “connected” only after a live probe. Progress, verification level, index freshness and partial results must be reported honestly; an incomplete transfer is never “completed”. Demo/test fixtures must be labeled; remotes come from rclone/OAuth, never hardcoded.
 4. **Small changes.** One Task ID per branch/PR; prefer a minimal, complete vertical slice over new abstractions. Do not start a task whose dependency or human approval is missing.
-5. **Respect boundaries.** `domain` has no I/O/UI/rclone/SQLite. `journal` has no UI/rclone/network. `rclone-adapter` has no GPUI/Keychain. `catalog` has no GPUI/rclone/network. `oauth` has no GPUI/rclone. `credentials` has no plaintext fallback. Views in `desktop` do not call rclone/journal directly; the transfer task is owned by a service, not a dialog.
+5. **Respect boundaries.** `domain` has no I/O/UI/rclone/SQLite/secret types. `journal` has no UI/rclone/network. `rclone-adapter` has no GPUI/Keychain and its managed env builder carries no refresh token. `catalog` has no GPUI/rclone/network; `catalog-rclone` is the only composition crate that knows both catalog and adapter. `oauth` has no GPUI/rclone/SQLite and does not depend on `credentials`; `credentials` has no plaintext fallback. Views in `desktop` do not call rclone/journal directly; the transfer task is owned by a service, not a dialog.
 6. **UX consistency.** Any user-visible error explains what happened, what state was preserved and what to try. No raw stderr, exit codes alone or “unknown error”. Do not bury errors in logs.
 7. **Pins and dependencies.** GPUI Kit stays `=0.9.0` until a separate approved upgrade task. The minimal dependency set (HTTP/TLS, Security framework, SQLite, crypto, URL) was approved 2026-11-15; additional direct dependencies require a new approval. A transitive entry in `Cargo.lock` is not approval.
 8. **Environment honesty.** If a test or GUI check cannot run, say why, which checks ran and which remain unverified. Never claim a window was observed when only the process/window list was checked.
@@ -57,11 +57,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p olyvo-cli -- doctor
 cargo run -p olyvo-cli -- transfers
 cargo run -p olyvo-desktop
-# planned: cargo test -p olyvo-transfer -p olyvo-catalog -p olyvo-oauth -p olyvo-credentials
-# planned: cargo bench -p olyvo-catalog
+cargo test -p olyvo-transfer -p olyvo-catalog -p olyvo-catalog-rclone -p olyvo-credentials -p olyvo-oauth -p olyvo-oauth-spike
+cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture
 ```
 
-CI must run the workspace tests (including journal/desktop) and workspace clippy; a macOS-only `cargo check` is not sufficient. Do not merge with a red test that covers the change.
+CI must run the workspace tests (including journal/desktop/credentials/oauth) and workspace clippy; the macOS `mac-workspace` job runs `cargo test --workspace`, while the Ubuntu `headless` job still omits the newer portable crates. Do not merge with a red test that covers the change.
 
 ## Definition of Done
 
