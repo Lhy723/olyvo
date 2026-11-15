@@ -1,0 +1,16 @@
+[package]
+name = "olyvo-oauth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OAuth 2.0 public-client protocol (PKCE S256, loopback, token exchange/refresh/revoke) with no credential storage"
+publish = false
+
+[dependencies]
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+url.workspace = true
+zeroize.workspace = true

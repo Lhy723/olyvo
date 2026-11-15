@@ -8,6 +8,7 @@ members = [
     "crates/credentials",
     "crates/domain",
     "crates/journal",
+    "crates/oauth",
     "crates/rclone-adapter",
     "crates/transfer",
 ]
@@ -24,13 +25,18 @@ olyvo-catalog = { path = "crates/catalog" }
 olyvo-credentials = { path = "crates/credentials" }
 olyvo-domain = { path = "crates/domain" }
 olyvo-journal = { path = "crates/journal" }
+olyvo-oauth = { path = "crates/oauth" }
 olyvo-rclone = { path = "crates/rclone-adapter" }
 olyvo-transfer = { path = "crates/transfer" }
+base64 = "=0.22.1"
 core-foundation = "0.10"
 rand = "0.9"
 security-framework-sys = { version = "2.17", features = ["OSX_10_15"] }
+sha2 = "=0.10.9"
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-normalization = "=0.1.26"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+url = "=2.5.8"
 zeroize = "1"
