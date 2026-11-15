@@ -1,0 +1,752 @@
+//! End-to-end tests for the read-only CLI.
+//!
+//! Every test runs the real binary with a throwaway `HOME` and a fake `rclone`
+//! shell shim on `PATH`. The shim records its argv and writes config/token-like
+//! sentinels to stderr, so the tests can prove that the CLI never forwards
+//! rclone stderr, config content or tokens, and never invokes a mutating
+//! subcommand.
+
+#![cfg(unix)]
+
+use olyvo_domain::{CloudPath, CopyItemStatus, CopyJobItem, JournalEvent, TransferState};
+use olyvo_journal::TransferJournal;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const TOKEN_SENTINEL: &str = "OLYVO_TEST_TOKEN_5f1d9c";
+const CONFIG_SENTINEL: &str = "OLYVO_TEST_CONFIG_2b7a4e";
+const STDERR_SENTINEL: &str = "OLYVO_TEST_STDERR_9c3e11";
+
+static SANDBOX_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+struct Sandbox {
+    root: PathBuf,
+    bin: PathBuf,
+    home: PathBuf,
+    data: PathBuf,
+    args_log: PathBuf,
+}
+
+impl Sandbox {
+    fn new(label: &str) -> Self {
+        let unique = SANDBOX_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "olyvo-cli-integration-{}-{label}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let home = root.join("home");
+        let data = root.join("data");
+        let args_log = root.join("rclone-args.log");
+        for dir in [&bin, &home, &data] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        Self {
+            root,
+            bin,
+            home,
+            data,
+            args_log,
+        }
+    }
+
+    /// Installs a `rclone` shim. It always records argv and emits sentinels on
+    /// stderr before running `dispatch`.
+    fn install_shim(&self, dispatch: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            "#!/bin/sh\n\
+             {{\n  echo '--- invocation ---'\n  for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n}} >> \"$OLYVO_TEST_ARGS\"\n\
+             printf '%s\\n' 'config: {CONFIG_SENTINEL}' >&2\n\
+             printf '%s\\n' 'stderr: {STDERR_SENTINEL}' >&2\n\
+             {dispatch}\n"
+        );
+        let path = self.bin.join("rclone");
+        fs::write(&path, script).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_olyvo-cli"));
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("OLYVO_TEST_ARGS", &self.args_log)
+            .env("PATH", &self.bin);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+
+    fn args(&self) -> Option<String> {
+        fs::read_to_string(&self.args_log).ok()
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.home
+                .join("Library/Application Support/Olyvo/transfers.jsonl")
+        } else {
+            self.data.join("olyvo/transfers.jsonl")
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn combined(output: &Output) -> String {
+    format!("{}\n{}", stdout(output), stderr(output))
+}
+
+fn exit_code(output: &Output) -> i32 {
+    output.status.code().expect("CLI terminated by signal")
+}
+
+fn assert_contains(text: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} in output:\n{text}"
+        );
+    }
+}
+
+fn assert_no_secret_leak(output: &Output) {
+    let text = combined(output);
+    for sentinel in [CONFIG_SENTINEL, STDERR_SENTINEL, TOKEN_SENTINEL] {
+        assert!(
+            !text.contains(sentinel),
+            "leaked {sentinel:?} in output:\n{text}"
+        );
+    }
+}
+
+/// Proves the CLI only asked rclone for read-only information.
+fn assert_read_only_argv(log: &str) {
+    for forbidden in ["config", "copy", "sync", "delete", "purge", "move"] {
+        assert!(
+            !log.contains(forbidden),
+            "forbidden rclone argument {forbidden:?} in:\n{log}"
+        );
+    }
+}
+
+const HEALTHY_SHIM: &str = r#"if [ "$1" = "version" ]; then
+  echo "rclone v1.76.0"
+  exit 0
+fi
+if [ "$1" = "listremotes" ]; then
+  printf 'drive:\ns3:\n'
+  exit 0
+fi
+exit 0"#;
+
+#[test]
+fn help_lists_read_only_commands() {
+    let sandbox = Sandbox::new("help");
+    let output = sandbox.run(&["help"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &[
+            "doctor",
+            "remotes",
+            "ls",
+            "plan-copy",
+            "transfers",
+            "只读",
+            "不打印 rclone 配置内容",
+        ],
+    );
+    assert_no_secret_leak(&output);
+    assert!(sandbox.args().is_none(), "help must not invoke rclone");
+}
+
+#[test]
+fn no_arguments_prints_help() {
+    let sandbox = Sandbox::new("no-args");
+    let output = sandbox.run(&[]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(&stdout(&output), &["Olyvo", "plan-copy"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn unknown_command_is_actionable_and_escaped() {
+    let sandbox = Sandbox::new("unknown");
+    let output = sandbox.run(&["frobnicate"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stderr(&output), &["不支持的命令", "frobnicate", "next:"]);
+    assert_contains(&stdout(&output), &["plan-copy", "transfers"]);
+
+    let injected = sandbox.run(&["bad\u{1b}[31m"]);
+    assert_eq!(exit_code(&injected), 1);
+    let text = stderr(&injected);
+    assert!(!text.contains('\u{1b}'), "terminal escape leaked: {text:?}");
+    assert_contains(&text, &["bad?[31m", "next:"]);
+    assert_no_secret_leak(&injected);
+}
+
+#[test]
+fn doctor_reports_a_healthy_environment_without_leaks() {
+    let sandbox = Sandbox::new("doctor-ok");
+    sandbox.install_shim(HEALTHY_SHIM);
+    let output = sandbox.run(&["doctor"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &[
+            "rclone: rclone v1.76.0",
+            "版本检查: 正常",
+            "已配置云盘: 2",
+            "状态: 正常",
+        ],
+    );
+    assert_no_secret_leak(&output);
+    let log = sandbox.args().expect("shim should record arguments");
+    assert_contains(&log, &["version", "listremotes"]);
+    assert_read_only_argv(&log);
+}
+
+#[test]
+fn doctor_explains_a_missing_rclone() {
+    let sandbox = Sandbox::new("doctor-missing");
+    let output = sandbox.run(&["doctor"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["未找到 rclone", "1.76.0", "next:"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn doctor_rejects_an_old_rclone_version() {
+    let sandbox = Sandbox::new("doctor-old");
+    sandbox.install_shim(
+        r#"if [ "$1" = "version" ]; then echo "rclone v1.60.1"; exit 0; fi
+if [ "$1" = "listremotes" ]; then echo "drive:"; exit 0; fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["doctor"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stdout(&output),
+        &["rclone v1.60.1", "版本过低", "1.76.0", "next:"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn doctor_does_not_claim_support_for_an_unparseable_version() {
+    let sandbox = Sandbox::new("doctor-nightly");
+    sandbox.install_shim(
+        r#"if [ "$1" = "version" ]; then echo "rclone nightly"; exit 0; fi
+if [ "$1" = "listremotes" ]; then echo "drive:"; exit 0; fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["doctor"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["无法解析版本号", "1.76.0", "next:"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn doctor_hints_about_remote_names_with_space_plus_or_at() {
+    let sandbox = Sandbox::new("doctor-names");
+    sandbox.install_shim(
+        r#"if [ "$1" = "version" ]; then echo "rclone v1.76.0"; exit 0; fi
+if [ "$1" = "listremotes" ]; then printf 'my drive:\nshare+x:\nmail@host:\n'; exit 0; fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["doctor"]);
+    // The pre-hardening adapter rejects this list as one unparseable response;
+    // a hardened adapter (M8) will list the names and doctor must still warn.
+    // Both worlds must stay actionable and leak-free.
+    let code = exit_code(&output);
+    assert!(code == 0 || code == 1, "unexpected exit code {code}");
+    assert_contains(&stdout(&output), &["空格", "+", "@", "兼容"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn doctor_explains_a_listremotes_failure_without_stderr() {
+    let sandbox = Sandbox::new("doctor-list-fail");
+    sandbox.install_shim(
+        r#"if [ "$1" = "version" ]; then echo "rclone v1.76.0"; exit 0; fi
+exit 7"#,
+    );
+    let output = sandbox.run(&["doctor"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["退出码 7", "空格", "next:"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn doctor_explains_a_version_failure() {
+    let sandbox = Sandbox::new("doctor-version-fail");
+    sandbox.install_shim("exit 9");
+    let output = sandbox.run(&["doctor"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["无法读取版本", "退出码 9", "next:"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn doctor_rejects_extra_arguments() {
+    let sandbox = Sandbox::new("doctor-extra");
+    let output = sandbox.run(&["doctor", "--verbose"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stderr(&output), &["不接受额外参数", "next:"]);
+    assert_no_secret_leak(&output);
+    assert!(sandbox.args().is_none(), "extra args must not reach rclone");
+}
+
+#[test]
+fn remotes_lists_configured_remotes_read_only() {
+    let sandbox = Sandbox::new("remotes");
+    sandbox.install_shim(
+        r#"if [ "$1" = "listremotes" ]; then printf 'drive:\ns3:\n'; exit 0; fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["remotes"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_eq!(stdout(&output), "drive:\ns3:\n");
+    assert_no_secret_leak(&output);
+    let log = sandbox.args().expect("shim should record arguments");
+    assert_contains(&log, &["listremotes"]);
+    assert_read_only_argv(&log);
+}
+
+#[test]
+fn remotes_explains_an_empty_configuration() {
+    let sandbox = Sandbox::new("remotes-empty");
+    sandbox.install_shim("exit 0");
+    let output = sandbox.run(&["remotes"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &["没有已配置的远程", "rclone config", "next:"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn remotes_explains_a_missing_rclone() {
+    let sandbox = Sandbox::new("remotes-missing");
+    let output = sandbox.run(&["remotes"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["未找到 rclone", "1.76.0", "next:"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn remotes_explains_a_failure_without_stderr() {
+    let sandbox = Sandbox::new("remotes-fail");
+    sandbox.install_shim("exit 3");
+    let output = sandbox.run(&["remotes"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stdout(&output),
+        &["无法列出已配置的云盘", "退出码 3", "空格", "next:"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn ls_prints_entries_read_only() {
+    let sandbox = Sandbox::new("ls");
+    sandbox.install_shim(
+        r#"if [ "$1" = "lsjson" ]; then
+  printf '%s' '[{"Name":"Projects","IsDir":true,"Size":-1},{"Name":"brief.pdf","IsDir":false,"Size":10240}]'
+  exit 0
+fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["ls", "drive:Projects"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &["DIR", "Projects", "FILE", "10240", "brief.pdf", "共 2 项"],
+    );
+    assert_no_secret_leak(&output);
+    let log = sandbox.args().expect("shim should record arguments");
+    assert_contains(&log, &["lsjson", "--max-depth", "1", "drive:Projects"]);
+    assert_read_only_argv(&log);
+}
+
+#[test]
+fn ls_escapes_control_characters_in_names() {
+    let sandbox = Sandbox::new("ls-escapes");
+    sandbox.install_shim(
+        r#"if [ "$1" = "lsjson" ]; then
+  printf '%s' '[{"Name":"evil\u001b[31mred","IsDir":false,"Size":1}]'
+  exit 0
+fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["ls", "drive:Projects"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    let text = stdout(&output);
+    assert!(!text.contains('\u{1b}'), "terminal escape leaked: {text:?}");
+    assert_contains(&text, &["evil?[31mred"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn ls_explains_an_unparseable_response_without_echoing_it() {
+    let sandbox = Sandbox::new("ls-bad-json");
+    sandbox.install_shim(&format!(
+        r#"if [ "$1" = "lsjson" ]; then printf '%s' 'not-json {TOKEN_SENTINEL}'; exit 0; fi
+exit 0"#
+    ));
+    let output = sandbox.run(&["ls", "drive:docs"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stdout(&output),
+        &["无法读取目录", "无法使用的数据", "next:"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn ls_rejects_an_invalid_path_with_guidance() {
+    let sandbox = Sandbox::new("ls-invalid-path");
+    let output = sandbox.run(&["ls", "not-a-path"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stderr(&output), &["不是有效的云端路径", "远程名", "next:"]);
+    assert_no_secret_leak(&output);
+    assert!(
+        sandbox.args().is_none(),
+        "invalid input must not reach rclone"
+    );
+}
+
+#[test]
+fn ls_requires_a_path_argument() {
+    let sandbox = Sandbox::new("ls-usage");
+    let output = sandbox.run(&["ls"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stderr(&output),
+        &["参数不正确", "用法: olyvo-cli ls", "next:"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+const PREVIEW_SHIM: &str = r#"if [ "$1" = "lsjson" ]; then
+  case "$4" in
+    "drive:src")
+      printf '%s' '[{"Name":"a.txt","IsDir":false,"Size":10},{"Name":"b.txt","IsDir":false,"Size":20},{"Name":"folder","IsDir":true,"Size":-1}]'
+      ;;
+    "s3:dst")
+      printf '%s' '[{"Name":"b.txt","IsDir":false,"Size":20}]'
+      ;;
+    *) exit 6 ;;
+  esac
+  exit 0
+fi
+exit 0"#;
+
+#[test]
+fn plan_copy_previews_files_folders_and_conflicts() {
+    let sandbox = Sandbox::new("plan-preview");
+    sandbox.install_shim(PREVIEW_SHIM);
+    let output = sandbox.run(&["plan-copy", "drive:src", "s3:dst"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    let text = stdout(&output);
+    assert_contains(
+        &text,
+        &[
+            "只读预览: drive:src -> s3:dst",
+            "2 个文件 · 1 个文件夹",
+            "已知总大小: 未知",
+            "冲突: 1 项",
+            "跳过  b.txt",
+            "同名,跳过",
+            "不覆盖、不删除、不移动",
+            "CLI 没有复制、删除或移动命令",
+        ],
+    );
+    assert!(
+        !text.contains("not implemented"),
+        "stale v0.1 copy text is back:\n{text}"
+    );
+    assert_no_secret_leak(&output);
+    let log = sandbox.args().expect("shim should record arguments");
+    assert_contains(&log, &["lsjson", "drive:src", "s3:dst"]);
+    assert_eq!(log.matches("lsjson").count(), 2, "unexpected argv:\n{log}");
+    assert_read_only_argv(&log);
+}
+
+#[test]
+fn plan_copy_rejects_identical_paths_before_listing() {
+    let sandbox = Sandbox::new("plan-identical");
+    let output = sandbox.run(&["plan-copy", "drive:src", "drive:src"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["源和目标相同", "next:", "未复制"]);
+    assert_no_secret_leak(&output);
+    assert!(sandbox.args().is_none(), "must reject before listing");
+}
+
+#[test]
+fn plan_copy_rejects_a_destination_inside_the_source() {
+    let sandbox = Sandbox::new("plan-recursive");
+    let output = sandbox.run(&["plan-copy", "drive:src", "drive:src/sub"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["目标位于源目录内部", "next:", "未复制"]);
+    assert_no_secret_leak(&output);
+    assert!(sandbox.args().is_none(), "must reject before listing");
+}
+
+#[test]
+fn plan_copy_rejects_a_destination_that_is_a_source_subfolder() {
+    let sandbox = Sandbox::new("plan-root-child");
+    sandbox.install_shim(
+        r#"if [ "$1" = "lsjson" ]; then
+  case "$4" in
+    "drive:") printf '%s' '[{"Name":"sub","IsDir":true,"Size":-1}]' ;;
+    "drive:sub") printf '[]' ;;
+    *) exit 6 ;;
+  esac
+  exit 0
+fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["plan-copy", "drive:", "drive:sub"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["目标与源目录中的子目录重叠", "next:"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn plan_copy_explains_a_source_listing_failure() {
+    let sandbox = Sandbox::new("plan-source-fail");
+    sandbox.install_shim(
+        r#"if [ "$1" = "lsjson" ]; then exit 5; fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["plan-copy", "drive:src", "s3:dst"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stdout(&output),
+        &["无法读取源目录", "退出码 5", "单个文件", "next:"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn plan_copy_refuses_a_preview_without_the_destination_listing() {
+    let sandbox = Sandbox::new("plan-destination-fail");
+    sandbox.install_shim(
+        r#"if [ "$1" = "lsjson" ]; then
+  case "$4" in
+    "drive:src") printf '%s' '[{"Name":"a.txt","IsDir":false,"Size":10}]' ;;
+    *) exit 6 ;;
+  esac
+  exit 0
+fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["plan-copy", "drive:src", "s3:dst"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stdout(&output),
+        &[
+            "无法读取目标目录",
+            "不生成可能误导的预览",
+            "next:",
+            "未复制",
+        ],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn plan_copy_reports_an_empty_source() {
+    let sandbox = Sandbox::new("plan-empty");
+    sandbox.install_shim(
+        r#"if [ "$1" = "lsjson" ]; then printf '[]'; exit 0; fi
+exit 0"#,
+    );
+    let output = sandbox.run(&["plan-copy", "drive:src", "s3:dst"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &["只读预览", "源目录为空", "未复制、覆盖、删除或移动任何文件"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn plan_copy_requires_two_arguments() {
+    let sandbox = Sandbox::new("plan-usage");
+    let output = sandbox.run(&["plan-copy", "drive:src"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stderr(&output),
+        &["参数不正确", "用法: olyvo-cli plan-copy", "next:"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+fn append_raw_journal(path: &Path, line: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+fn seed_mixed_journal(sandbox: &Sandbox) -> PathBuf {
+    let path = sandbox.journal_path();
+    let journal = TransferJournal::new(path.clone());
+    let source = CloudPath::parse("drive:docs").unwrap();
+    let destination = CloudPath::parse("s3:backup").unwrap();
+    journal
+        .append(&JournalEvent::started(
+            "run-done",
+            1_700_000_000,
+            &source,
+            &destination,
+            &[("a.txt".to_owned(), false)],
+        ))
+        .unwrap();
+    journal
+        .append(&JournalEvent::finished(
+            "run-done",
+            1_700_000_010,
+            TransferState::Completed,
+            &[CopyJobItem {
+                name: "a.txt".to_owned(),
+                is_dir: false,
+                status: CopyItemStatus::Copied,
+            }],
+            Vec::new(),
+        ))
+        .unwrap();
+    journal
+        .append(&JournalEvent::started(
+            "run-open",
+            1_700_000_020,
+            &source,
+            &destination,
+            &[("b.txt".to_owned(), false)],
+        ))
+        .unwrap();
+    append_raw_journal(&path, TOKEN_SENTINEL);
+    path
+}
+
+#[test]
+fn transfers_reports_an_empty_journal() {
+    let sandbox = Sandbox::new("transfers-empty");
+    let output = sandbox.run(&["transfers"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &[
+            "Olyvo 本地复制记录",
+            "日志文件:",
+            "记录: 0 条(还没有复制记录)",
+        ],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn transfers_summarizes_runs_and_explains_unusable_lines() {
+    let sandbox = Sandbox::new("transfers-mixed");
+    seed_mixed_journal(&sandbox);
+    let output = sandbox.run(&["transfers"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    let text = stdout(&output);
+    assert_contains(
+        &text,
+        &[
+            "1 行无法解析",
+            "记录: 2 条(其中 1 条中断)",
+            "[已完成]",
+            "[已中断]",
+            "已复制 1 · 跳过 0 · 失败 0 · 待处理 0",
+            "已复制 0 · 跳过 0 · 失败 0 · 待处理 1 · 可重试",
+            "next: 1 条记录可以在桌面端",
+        ],
+    );
+    assert!(
+        !text.contains(TOKEN_SENTINEL),
+        "corrupt journal content was echoed:\n{text}"
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn transfers_explains_an_unusable_journal() {
+    let sandbox = Sandbox::new("transfers-unusable");
+    let path = sandbox.journal_path();
+    append_raw_journal(&path, "not-json");
+    append_raw_journal(
+        &path,
+        r#"{"event":"finished","id":"ghost","at":1,"state":"completed","items":[]}"#,
+    );
+    let output = sandbox.run(&["transfers"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &[
+            "1 行无法解析",
+            "1 条事件无法归入可信记录",
+            "记录: 0 条可用记录(1 行无法解析,1 条事件不可信)",
+            "next:",
+        ],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn transfers_explains_an_unreadable_journal() {
+    let sandbox = Sandbox::new("transfers-unreadable");
+    fs::create_dir_all(sandbox.journal_path()).unwrap();
+    let output = sandbox.run(&["transfers"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["无法读取本地日志", "next:"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn transfers_requires_a_data_directory() {
+    let sandbox = Sandbox::new("transfers-no-home");
+    let output = sandbox
+        .command()
+        .env_remove("HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("APPDATA")
+        .args(["transfers"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["无法定位本地数据目录", "HOME", "next:"]);
+    assert_no_secret_leak(&output);
+}

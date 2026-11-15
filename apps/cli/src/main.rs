@@ -1,110 +1,406 @@
-use olyvo_domain::{CloudPath, CopyPlan, CopyRecordState};
+use olyvo_domain::{
+    CloudPath, CopyPlan, CopyPreview, CopyPreviewItem, CopyRecordState, DomainError,
+};
 use olyvo_journal::{TransferJournal, elapsed_label};
-use olyvo_rclone::{RcloneClient, RcloneStatus};
-use std::error::Error;
+use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
 use std::process::ExitCode;
 
+/// Minimum rclone version for managed use (`docs/SECURITY.md`).
+const MIN_RCLONE: (u64, u64, u64) = (1, 76, 0);
+/// Untrusted names (remotes, entries, argv) are truncated before printing.
+const DISPLAY_CHAR_LIMIT: usize = 200;
+/// Preview listings stay readable in a terminal and in test snapshots.
+const PREVIEW_ITEM_LIMIT: usize = 20;
+
 fn main() -> ExitCode {
-    match run() {
-        Ok(code) => code,
-        Err(err) => {
-            eprintln!("Olyvo: {err}");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run(&args)
+}
+
+fn run(args: &[String]) -> ExitCode {
+    let client = RcloneClient::new();
+    match args.first().map(String::as_str) {
+        Some("doctor") => run_doctor(&client, &args[1..]),
+        Some("remotes") => run_remotes(&client, &args[1..]),
+        Some("ls") => run_ls(&client, &args[1..]),
+        Some("plan-copy") => run_plan_copy(&client, &args[1..]),
+        Some("transfers") => run_transfers(&args[1..]),
+        Some("help" | "--help" | "-h") | None => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        Some(command) => {
+            print_help();
+            eprintln!("Olyvo: 不支持的命令 `{}`。", display_text(command));
+            eprintln!("next: 运行 `olyvo-cli help` 查看可用命令;所有命令都是只读的。");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> Result<ExitCode, Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
-    let client = RcloneClient::new();
-    match args.next().as_deref() {
-        Some("doctor") => return Ok(run_doctor(&client)),
-        Some("transfers") => return Ok(run_transfers()),
-        Some("remotes") => {
-            for remote in client.list_remotes()? {
-                println!("{remote}:");
+fn run_doctor(client: &RcloneClient, args: &[String]) -> ExitCode {
+    if !expect_no_args("doctor", args) {
+        return ExitCode::FAILURE;
+    }
+    println!("Olyvo 只读环境检测");
+    let probe = client.probe();
+    match &probe.status {
+        RcloneStatus::Ready => run_doctor_ready(&probe),
+        RcloneStatus::ExecutableMissing => run_doctor_missing(),
+        other => run_doctor_failed(&probe, other),
+    }
+}
+
+fn run_doctor_ready(probe: &RcloneProbe) -> ExitCode {
+    let Some(version) = probe.version.as_deref() else {
+        println!("rclone: 版本未知(version 命令没有返回版本行)");
+        println!("status: 无法确认 rclone 版本");
+        println!("next: 运行 `rclone version` 检查安装后重试。");
+        return ExitCode::FAILURE;
+    };
+    println!("rclone: {}", display_text(version));
+    if !report_version_check(version) {
+        println!("status: rclone 版本不满足要求,升级后重试。");
+        return ExitCode::FAILURE;
+    }
+    println!("已配置云盘: {}", probe.remotes.len());
+    for remote in &probe.remotes {
+        if needs_compatibility_note(remote) {
+            println!(
+                "注意(远程名兼容性): 远程「{}」包含空格、+、@ 或其他非 [a-z0-9_.-] 字符;旧版 Olyvo 可能无法读取该名称。若 `olyvo-cli ls` 失败,可先在 rclone 中重命名该远程(建议只用字母、数字、_、-、.)。",
+                display_text(remote)
+            );
+        }
+    }
+    println!("状态: 正常(未读取或打印 rclone 配置内容,未修改任何云盘文件)");
+    if probe.remotes.is_empty() {
+        println!("next: 尚未配置云盘,可在终端运行 rclone config 添加账号后重试。");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_doctor_missing() -> ExitCode {
+    println!("rclone: 未找到可执行文件");
+    println!("status: 未找到 rclone 可执行文件");
+    println!(
+        "next: 安装 rclone >= 1.76.0(例如 `brew install rclone`,或参考 https://rclone.org/install/ ),确认它在 PATH 中后重试。"
+    );
+    ExitCode::FAILURE
+}
+
+fn run_doctor_failed(probe: &RcloneProbe, status: &RcloneStatus) -> ExitCode {
+    let exit_code = match status {
+        RcloneStatus::CommandFailed(Some(code)) => Some(*code),
+        _ => None,
+    };
+    if let Some(version) = probe.version.as_deref() {
+        println!("rclone: {}", display_text(version));
+        report_version_check(version);
+        match exit_code {
+            Some(code) => {
+                println!("status: rclone 命令执行失败(退出码 {code});未显示 rclone 的 stderr。");
+                println!(
+                    "可能原因: 某个远程名包含空格、+、@ 等字符(已知兼容性问题),或 rclone 配置损坏/无法读取。"
+                );
+                println!(
+                    "next: 运行 `rclone listremotes` 确认远程名;若名称含空格/+/@,请暂时重命名为字母、数字、_、-、. 组合后重试。"
+                );
+            }
+            None => {
+                println!("status: rclone 能报告版本,但 `listremotes` 的输出无法解析。");
+                println!(
+                    "可能原因: 远程名包含空格、+、@ 等字符(旧版解析限制,属于远程名兼容性问题),或输出格式异常。"
+                );
+                println!(
+                    "next: 运行 `rclone listremotes` 确认远程名;若名称含空格/+/@,请暂时重命名后重试。"
+                );
             }
         }
-        Some("ls") => {
-            let path = CloudPath::parse(&args.next().ok_or("usage: olyvo-cli ls remote:path")?)?;
-            for item in client.list_directory(&path)? {
+    } else {
+        println!("rclone: 无法读取版本");
+        match exit_code {
+            Some(code) => {
+                println!("status: rclone 命令执行失败(退出码 {code});未显示 rclone 的 stderr。");
+                println!(
+                    "next: 运行 `rclone version` 检查安装与执行权限;必要时重新安装 rclone >= 1.76.0。"
+                );
+            }
+            None => {
+                println!("status: rclone 命令失败且没有退出码;未显示 rclone 的 stderr。");
+                println!("next: 运行 `rclone version` 检查安装;确认可执行文件不是损坏的包装脚本。");
+            }
+        }
+    }
+    println!("提示: Olyvo 不会打印 rclone 配置内容或 stderr。");
+    ExitCode::FAILURE
+}
+
+fn run_remotes(client: &RcloneClient, args: &[String]) -> ExitCode {
+    if !expect_no_args("remotes", args) {
+        return ExitCode::FAILURE;
+    }
+    match client.list_remotes() {
+        Ok(remotes) if remotes.is_empty() => {
+            println!("(没有已配置的远程)");
+            println!("next: 在终端运行 `rclone config` 添加云盘后重试。");
+            ExitCode::SUCCESS
+        }
+        Ok(remotes) => {
+            for remote in &remotes {
+                println!("{}:", display_text(remote));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!(
+                "status: 无法列出已配置的云盘({})。",
+                rclone_error_label(&error)
+            );
+            if matches!(error, RcloneError::NotFound) {
+                println!(
+                    "next: 安装 rclone >= 1.76.0(例如 `brew install rclone`),确认它在 PATH 中后重试。"
+                );
+            } else {
+                println!(
+                    "可能原因: rclone 配置不可读,或远程名包含空格、+、@ 等字符导致旧版解析失败。"
+                );
+                println!(
+                    "next: 运行 `rclone listremotes` 确认;修正后重试。Olyvo 未打印配置内容或 stderr。"
+                );
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_ls(client: &RcloneClient, args: &[String]) -> ExitCode {
+    let [raw] = args else {
+        return usage_error("ls", "<远程名:路径>", "ls drive:docs");
+    };
+    let path = match parse_path("路径", raw) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    match client.list_directory(&path) {
+        Ok(entries) if entries.is_empty() => {
+            println!("`{}` 为空(0 项)。", display_text(&path.to_string()));
+            ExitCode::SUCCESS
+        }
+        Ok(entries) => {
+            for item in &entries {
                 println!(
                     "{}  {:>12}  {}",
                     if item.is_dir { "DIR " } else { "FILE" },
                     item.bytes
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "-".into()),
-                    item.name
+                    display_text(&item.name)
                 );
             }
-        }
-        Some("plan-copy") => {
-            let source = CloudPath::parse(&args.next().ok_or("missing source")?)?;
-            let destination = CloudPath::parse(&args.next().ok_or("missing destination")?)?;
-            let plan = CopyPlan::new(source, destination)?;
-            println!("PREVIEW ONLY: {} -> {}", plan.source, plan.destination);
-            println!("No network transfer, file write, overwrite, or deletion has occurred.");
-            println!("Approval and transfer execution are intentionally not implemented in v0.1.");
-        }
-        Some("help") | Some("--help") | None => print_help(),
-        _ => {
-            print_help();
-            return Err("unsupported command".into());
-        }
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn run_doctor(client: &RcloneClient) -> ExitCode {
-    println!("Olyvo 只读环境检测");
-    let probe = client.probe();
-    match probe.status {
-        RcloneStatus::Ready => {
-            println!("rclone: {}", probe.version.as_deref().unwrap_or("未知版本"));
-            println!("已配置云盘: {}", probe.remotes.len());
-            println!("状态: 正常（未打印凭据，未修改任何文件）");
-            if probe.remotes.is_empty() {
-                println!("next: 尚未配置云盘，可在终端运行 rclone config 添加账号后重试。");
-            }
+            println!("共 {} 项。", entries.len());
             ExitCode::SUCCESS
         }
-        RcloneStatus::ExecutableMissing => {
-            println!("rclone: 未找到可执行文件");
-            println!("status: 未找到 rclone 可执行文件");
+        Err(error) => {
             println!(
-                "next: 安装 rclone >= 1.76.0(例如 `brew install rclone`,或参考 https://rclone.org/install/ )后重试。"
+                "status: 无法读取目录 `{}`({})。",
+                display_text(&path.to_string()),
+                rclone_error_label(&error)
             );
-            ExitCode::FAILURE
-        }
-        RcloneStatus::CommandFailed(code) => {
-            let code = match code {
-                Some(code) => code.to_string(),
-                None => "未知".to_owned(),
-            };
-            if let Some(version) = probe.version.as_deref() {
-                println!("rclone: {version}");
-            }
-            println!("status: rclone 命令执行失败(退出码 {code})");
-            println!("next: 运行 `rclone version` 与 `rclone config` 检查安装与凭据后重试。");
+            println!(
+                "可能原因: 目录不存在、远程未授权、网络不可用,或远程名含有旧版无法解析的字符。"
+            );
+            println!("{}", rclone_failure_hint(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Read-only copy preview: lists source and destination, then reuses the same
+/// `CopyPreview` invariants as the desktop. No copy command is ever invoked.
+fn run_plan_copy(client: &RcloneClient, args: &[String]) -> ExitCode {
+    let [source_arg, destination_arg] = args else {
+        return usage_error(
+            "plan-copy",
+            "<源目录> <目标目录>",
+            "plan-copy drive:docs s3:backup",
+        );
+    };
+    let source = match parse_path("源", source_arg) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    let destination = match parse_path("目标", destination_arg) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    if let Err(error) = CopyPlan::new(source.clone(), destination.clone()) {
+        return report_plan_error(&error);
+    }
+    let source_entries = match client.list_directory(&source) {
+        Ok(entries) => entries,
+        Err(error) => {
+            println!(
+                "status: 无法读取源目录 `{}`({})。",
+                display_text(&source.to_string()),
+                rclone_error_label(&error)
+            );
+            println!("提示: CLI 预览只支持目录;如果这是单个文件,请在桌面端选择该文件后复制。");
+            println!("{}", rclone_failure_hint(&error));
+            return ExitCode::FAILURE;
+        }
+    };
+    let destination_entries = match client.list_directory(&destination) {
+        Ok(entries) => entries,
+        Err(error) => {
+            println!(
+                "status: 无法读取目标目录 `{}`({})。",
+                display_text(&destination.to_string()),
+                rclone_error_label(&error)
+            );
+            println!("原因: 无法确认目标目录中的同名条目,因此不生成可能误导的预览。");
+            println!(
+                "next: 运行 `olyvo-cli ls {}` 检查目标目录后重试;未复制任何文件。",
+                display_text(&destination.to_string())
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let items: Vec<CopyPreviewItem> = source_entries
+        .iter()
+        .map(|entry| CopyPreviewItem {
+            name: entry.name.clone(),
+            is_dir: entry.is_dir,
+            bytes: entry.bytes,
+        })
+        .collect();
+    let existing_names: Vec<String> = destination_entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    let preview = match CopyPreview::new(source, destination, items, &existing_names) {
+        Ok(preview) => preview,
+        Err(error) => return report_preview_error(&error),
+    };
+    print_preview(&preview);
+    ExitCode::SUCCESS
+}
+
+fn print_preview(preview: &CopyPreview) {
+    println!(
+        "只读预览: {} -> {}",
+        display_text(&preview.source.to_string()),
+        display_text(&preview.destination.to_string())
+    );
+    println!("说明: 将源目录内容复制到目标目录(等价于 rclone copy 的只读预览);CLI 不执行复制。");
+    if preview.items.is_empty() {
+        println!("源目录为空,没有可复制的条目。");
+        println!("未复制、覆盖、删除或移动任何文件。");
+        return;
+    }
+    println!(
+        "源目录: {} 个文件 · {} 个文件夹",
+        preview.file_count(),
+        preview.folder_count()
+    );
+    match preview.total_bytes {
+        Some(bytes) => println!("已知总大小: {bytes} 字节"),
+        None => println!("已知总大小: 未知(含文件夹或存在未知大小的文件)"),
+    }
+    println!("策略: 同名条目跳过(等价于 --ignore-existing);不覆盖、不删除、不移动。");
+    if preview.has_conflicts() {
+        println!("冲突: {} 项(执行时将跳过)", preview.conflicts.len());
+        for name in preview.conflicts.iter().take(PREVIEW_ITEM_LIMIT) {
+            println!("  跳过  {}", display_text(name));
+        }
+        if preview.conflicts.len() > PREVIEW_ITEM_LIMIT {
+            println!(
+                "  … 其余 {} 项冲突未显示",
+                preview.conflicts.len() - PREVIEW_ITEM_LIMIT
+            );
+        }
+    } else {
+        println!("冲突: 0 项(目标目录中没有同名条目)");
+    }
+    println!("条目:");
+    for item in preview.items.iter().take(PREVIEW_ITEM_LIMIT) {
+        println!(
+            "  {}  {:>12}  {}{}",
+            if item.is_dir { "DIR " } else { "FILE" },
+            item.bytes
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".into()),
+            display_text(&item.name),
+            if preview.conflicts.binary_search(&item.name).is_ok() {
+                "  [同名,跳过]"
+            } else {
+                ""
+            }
+        );
+    }
+    if preview.items.len() > PREVIEW_ITEM_LIMIT {
+        println!(
+            "  … 其余 {} 项未显示",
+            preview.items.len() - PREVIEW_ITEM_LIMIT
+        );
+    }
+    println!("提示: 实际复制需在桌面端确认后执行;CLI 没有复制、删除或移动命令。");
+    println!("重试会重新确认,并继续跳过同名文件,不会覆盖。");
+}
+
+/// Rejections found before any listing: identical paths and a destination
+/// inside the source directory.
+fn report_plan_error(error: &DomainError) -> ExitCode {
+    let reason = match error {
+        DomainError::SameSourceAndDestination => "源和目标相同",
+        DomainError::RecursiveCopy => "目标位于源目录内部,递归复制不安全",
+        _ => "复制计划无效",
+    };
+    println!("status: 拒绝生成预览({reason})。");
+    println!("next: 选择源目录之外的另一个目标目录后重试;未复制、覆盖、删除或移动任何文件。");
+    ExitCode::FAILURE
+}
+
+/// Rejections found by `CopyPreview`: a destination that overlaps one of the
+/// selected folders would copy a directory into itself.
+fn report_preview_error(error: &DomainError) -> ExitCode {
+    let reason = match error {
+        DomainError::SameSourceAndDestination | DomainError::RecursiveCopy => {
+            "目标与源目录中的子目录重叠,会把目录复制到自身"
+        }
+        DomainError::InvalidPath => "条目名称无效,无法安全预览",
+        _ => "复制计划无效",
+    };
+    println!("status: 拒绝生成预览({reason})。");
+    println!("next: 选择源目录之外的另一个目标目录后重试;未复制、覆盖、删除或移动任何文件。");
+    ExitCode::FAILURE
 }
 
 /// Read-only view of the local copy journal, including interrupted runs.
-fn run_transfers() -> ExitCode {
-    println!("Olyvo 本地复制记录（只读）");
+fn run_transfers(args: &[String]) -> ExitCode {
+    if !expect_no_args("transfers", args) {
+        return ExitCode::FAILURE;
+    }
+    println!("Olyvo 本地复制记录(只读)");
     let Some(journal) = TransferJournal::open_default() else {
         println!("status: 无法定位本地数据目录(HOME / XDG_DATA_HOME / APPDATA 均未设置)");
         println!("next: 设置 HOME 后重试,或在桌面端查看传输记录。");
         return ExitCode::FAILURE;
     };
-    println!("日志文件: {}", journal.path().display());
+    println!(
+        "日志文件: {}",
+        display_text(&journal.path().display().to_string())
+    );
     let loaded = match journal.load() {
         Ok(loaded) => loaded,
         Err(error) => {
-            println!("status: 无法读取本地日志({error})");
-            println!("next: 检查该文件的读取权限后重试。");
+            let reason = match error.kind() {
+                std::io::ErrorKind::PermissionDenied => "权限不足",
+                _ => "文件无法读取(可能不是普通文件、被占用或已损坏)",
+            };
+            println!("status: 无法读取本地日志({reason})。");
+            println!(
+                "next: 检查该路径是否为普通文件、是否有读取权限;删除本地日志只会清除历史,不会影响云盘文件。"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -113,15 +409,27 @@ fn run_transfers() -> ExitCode {
     let records = loaded.records();
     if stats.skipped_lines > 0 {
         println!(
-            "提示: 有 {} 行记录无法解析,已跳过;其余记录仍然可用。",
+            "提示: 有 {} 行无法解析为记录(可能是写入中断或文件被修改),已跳过;其余记录仍然可用。",
             stats.skipped_lines
         );
     }
     if ignored > 0 {
-        println!("提示: 有 {ignored} 条记录内容不可信(例如路径无效),已忽略。");
+        println!(
+            "提示: 有 {ignored} 条事件无法归入可信记录(例如运行 ID 未知、路径无效或重复事件),已忽略;不影响其余记录。"
+        );
     }
     if records.is_empty() {
-        println!("记录: 0 条(还没有复制记录)。");
+        if stats.skipped_lines > 0 || ignored > 0 {
+            println!(
+                "记录: 0 条可用记录({} 行无法解析,{ignored} 条事件不可信)。",
+                stats.skipped_lines
+            );
+            println!(
+                "next: 若预期有复制记录,请检查日志是否被截断、修改或来自旧版本;无法解析的原始内容不会被打印。"
+            );
+        } else {
+            println!("记录: 0 条(还没有复制记录)。");
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -144,8 +452,8 @@ fn run_transfers() -> ExitCode {
             " [{}] {}  {} -> {}",
             record_state_label(record.state),
             elapsed_label(record.started_at, now),
-            record.source,
-            record.destination
+            display_text(&record.source.to_string()),
+            display_text(&record.destination.to_string())
         );
         println!(
             "         已复制 {copied} · 跳过 {skipped} · 失败 {failed} · 待处理 {pending}{}",
@@ -176,15 +484,205 @@ fn record_state_label(state: CopyRecordState) -> &'static str {
     }
 }
 
+/// Parses `rclone vX.Y.Z...` without a regex dependency.
+fn parse_version(line: &str) -> Option<(u64, u64, u64)> {
+    line.split_whitespace().find_map(|token| {
+        let token = token.strip_prefix('v').unwrap_or(token);
+        let mut parts = token.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch: String = parts
+            .next()?
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if patch.is_empty() {
+            return None;
+        }
+        Some((major, minor, patch.parse::<u64>().ok()?))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionCheck {
+    Supported,
+    TooOld,
+    Unparseable,
+}
+
+fn check_version(line: &str) -> VersionCheck {
+    match parse_version(line) {
+        Some(version) if version >= MIN_RCLONE => VersionCheck::Supported,
+        Some(_) => VersionCheck::TooOld,
+        None => VersionCheck::Unparseable,
+    }
+}
+
+/// Prints the version verdict and returns whether the version is supported.
+fn report_version_check(version_line: &str) -> bool {
+    match check_version(version_line) {
+        VersionCheck::Supported => {
+            println!("版本检查: 正常(要求 >= 1.76.0)");
+            true
+        }
+        VersionCheck::TooOld => {
+            println!("版本检查: 版本过低(要求 >= 1.76.0)");
+            println!(
+                "next: 升级 rclone 后重试(例如 `brew upgrade rclone`,或参考 https://rclone.org/downloads/ )。"
+            );
+            false
+        }
+        VersionCheck::Unparseable => {
+            println!("版本检查: 无法解析版本号,不能确认 >= 1.76.0");
+            println!("next: 运行 `rclone version` 确认版本;若这是包装脚本,请直接使用官方 rclone。");
+            false
+        }
+    }
+}
+
+fn needs_compatibility_note(remote: &str) -> bool {
+    remote
+        .chars()
+        .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')))
+}
+
+fn rclone_error_label(error: &RcloneError) -> String {
+    match error {
+        RcloneError::NotFound => "未找到 rclone 可执行文件".to_owned(),
+        RcloneError::CommandFailed(Some(code)) => format!("rclone 退出码 {code}"),
+        RcloneError::CommandFailed(None) => "rclone 命令失败(无退出码)".to_owned(),
+        RcloneError::Io(_) => "无法启动 rclone".to_owned(),
+        _ => "rclone 返回了无法使用的数据".to_owned(),
+    }
+}
+
+fn rclone_failure_hint(error: &RcloneError) -> &'static str {
+    match error {
+        RcloneError::NotFound => {
+            "next: 安装 rclone >= 1.76.0(见 https://rclone.org/install/ ),确认它在 PATH 中后重试。"
+        }
+        RcloneError::CommandFailed(_) => {
+            "next: 运行 `olyvo-cli doctor` 检查环境;确认路径存在、远程已授权且网络可用。"
+        }
+        RcloneError::Io(_) => "next: 确认 rclone 可执行且有执行权限。",
+        _ => "next: 运行 `olyvo-cli doctor` 检查 rclone 版本与远程名兼容性。",
+    }
+}
+
+fn parse_path(label: &str, raw: &str) -> Result<CloudPath, ExitCode> {
+    CloudPath::parse(raw).map_err(|error| {
+        let reason = match error {
+            DomainError::InvalidRemote => "远程名只能包含字母、数字、下划线、减号和点",
+            DomainError::InvalidPath => "路径不能以 / 或反斜杠开头,不能包含 . / .. 段或控制字符",
+            _ => "路径格式无效",
+        };
+        eprintln!(
+            "Olyvo: {label} `{}` 不是有效的云端路径({reason})。",
+            display_text(raw)
+        );
+        eprintln!(
+            "next: 使用 `远程名:路径` 形式(例如 `drive:docs`);运行 `olyvo-cli remotes` 查看可用远程名。"
+        );
+        ExitCode::FAILURE
+    })
+}
+
+fn expect_no_args(command: &str, args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    eprintln!(
+        "Olyvo: `{command}` 不接受额外参数(收到 {} 个)。",
+        args.len()
+    );
+    eprintln!("next: 运行 `olyvo-cli help` 查看该命令的用法。");
+    false
+}
+
+fn usage_error(command: &str, usage: &str, example: &str) -> ExitCode {
+    eprintln!("Olyvo: `{command}` 的参数不正确。");
+    eprintln!("用法: olyvo-cli {command} {usage}");
+    eprintln!("next: 例如 `olyvo-cli {example}`;运行 `olyvo-cli help` 查看全部只读命令。");
+    ExitCode::FAILURE
+}
+
+/// Escapes control characters and truncates untrusted names so rclone output
+/// cannot inject terminal escapes or flood the terminal.
+fn display_text(raw: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in raw.chars().enumerate() {
+        if index >= DISPLAY_CHAR_LIMIT {
+            out.push('…');
+            break;
+        }
+        out.push(if ch.is_control() { '?' } else { ch });
+    }
+    out
+}
+
 fn print_help() {
     println!("Olyvo — One space for every cloud\n");
-    println!("  olyvo-cli doctor          检测 rclone 环境(只读)");
-    println!("  olyvo-cli remotes         列出已配置的云盘");
-    println!("  olyvo-cli ls drive:folder 列出目录内容(只读)");
-    println!("  olyvo-cli plan-copy drive:foo s3:foo  预览复制计划");
-    println!("  olyvo-cli transfers       查看本地复制记录与中断任务(只读)");
-    println!("\n所有命令在 v0.1 中均只读:它们不写入云盘文件。");
+    println!("  olyvo-cli doctor                       检测 rclone 环境、版本与远程名兼容性(只读)");
+    println!("  olyvo-cli remotes                      列出已配置的云盘(只读)");
+    println!("  olyvo-cli ls <远程名:路径>              列出目录内容(只读)");
+    println!("  olyvo-cli plan-copy <源目录> <目标目录>  只读预览目录复制(同名跳过)");
+    println!("  olyvo-cli transfers                    查看本地复制记录与中断任务(只读)");
+    println!();
     println!(
-        "transfer records 读取的是本地日志(~/.local/share 或 Application Support 下的 Olyvo 目录)。"
+        "所有命令均只读:不复制、不覆盖、不删除、不移动云盘文件,也不打印 rclone 配置内容或 stderr。"
     );
+    println!("实际复制只能在桌面端通过确认对话框执行;重试会跳过同名文件,不会覆盖。");
+    println!(
+        "复制记录读取本地日志(macOS: ~/Library/Application Support/Olyvo;Linux: $XDG_DATA_HOME/olyvo)。"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        VersionCheck, check_version, display_text, needs_compatibility_note, parse_version,
+    };
+
+    #[test]
+    fn parses_release_versions() {
+        assert_eq!(parse_version("rclone v1.76.0"), Some((1, 76, 0)));
+        assert_eq!(parse_version("rclone v1.65.2-DEV"), Some((1, 65, 2)));
+        assert_eq!(parse_version("v2.0.1"), Some((2, 0, 1)));
+    }
+
+    #[test]
+    fn rejects_unparseable_versions() {
+        assert_eq!(parse_version("version"), None);
+        assert_eq!(parse_version("rclone v1.76"), None);
+        assert_eq!(parse_version("rclone v1.76.x"), None);
+    }
+
+    #[test]
+    fn checks_the_minimum_version() {
+        assert_eq!(check_version("rclone v1.76.0"), VersionCheck::Supported);
+        assert_eq!(
+            check_version("rclone v1.76.0-beta.7"),
+            VersionCheck::Supported
+        );
+        assert_eq!(check_version("rclone v1.75.9"), VersionCheck::TooOld);
+        assert_eq!(check_version("unknown"), VersionCheck::Unparseable);
+    }
+
+    #[test]
+    fn flags_legal_rclone_names_for_a_compatibility_note() {
+        assert!(!needs_compatibility_note("drive"));
+        assert!(!needs_compatibility_note("my_remote-1.bak"));
+        assert!(needs_compatibility_note("my drive"));
+        assert!(needs_compatibility_note("share+x"));
+        assert!(needs_compatibility_note("mail@host"));
+    }
+
+    #[test]
+    fn display_text_escapes_controls_and_truncates() {
+        assert_eq!(display_text("ok\u{1b}[31mred"), "ok?[31mred");
+        assert_eq!(display_text(&"a".repeat(200)).chars().count(), 200);
+        let truncated = display_text(&"a".repeat(201));
+        assert_eq!(truncated.chars().count(), 201);
+        assert!(truncated.ends_with('…'));
+    }
 }
