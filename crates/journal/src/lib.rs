@@ -261,26 +261,35 @@ pub struct JournalLoadStats {
 pub struct LoadedJournal {
     pub events: Vec<JournalEvent>,
     pub stats: JournalLoadStats,
+    /// Folded once at load time: the history UI calls `ignored_events()` and
+    /// `records()`, and folding a large run twice doubled the load cost.
+    folded: FoldedJournal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct FoldedJournal {
+    records: Vec<CopyRecord>,
+    stats: JournalFoldStats,
 }
 
 impl LoadedJournal {
     /// Folds the events into one record per copy run, in journal order.
     pub fn records(&self) -> Vec<CopyRecord> {
-        self.folded().0
+        self.folded.records.clone()
     }
 
     /// Records plus the fold counts (applied, ignored and duplicate events).
     pub fn folded(&self) -> (Vec<CopyRecord>, JournalFoldStats) {
-        fold_journal_with_stats(self.events.iter().cloned())
+        (self.folded.records.clone(), self.folded.stats)
     }
 
     /// Events that parsed as JSON but did not fold into a trustworthy record
-    /// (unknown run ids, inconsistent item lists, invalid paths, duplicates and
-    /// event types this build does not know). Reported so a partially usable
-    /// journal is never presented as complete.
+    /// (unknown run ids, inconsistent item lists, invalid paths and event types
+    /// this build does not know). Consistent duplicate checkpoints are counted
+    /// in `folded().1.duplicate_events` instead: a routine copy→verify pair is
+    /// not corruption and must not trigger this warning.
     pub fn ignored_events(&self) -> usize {
-        let (_, stats) = self.folded();
-        stats.ignored_events + self.stats.unknown_events
+        self.folded.stats.ignored_events + self.stats.unknown_events
     }
 }
 
@@ -419,12 +428,17 @@ impl TransferJournal {
             &mut unknown_events,
         )?;
         let event_count = events.len();
+        let (records, fold_stats) = fold_journal_with_stats(events.iter().cloned());
         Ok(LoadedJournal {
             events,
             stats: JournalLoadStats {
                 events: event_count,
                 skipped_lines,
                 unknown_events,
+            },
+            folded: FoldedJournal {
+                records,
+                stats: fold_stats,
             },
         })
     }
@@ -1106,11 +1120,19 @@ mod tests {
         let loaded = journal.load().unwrap();
         assert_eq!(loaded.stats.skipped_lines, 0);
         let (records, stats) = loaded.folded();
+        assert_eq!(records, loaded.records(), "folded() is the cached fold");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].item_checkpoints.len(), 1);
         assert_eq!(stats.duplicate_events, 1);
-        assert_eq!(stats.ignored_events, 1);
-        assert_eq!(loaded.ignored_events(), 1);
+        assert_eq!(
+            stats.ignored_events, 0,
+            "a consistent repeat is not untrustworthy"
+        );
+        assert_eq!(
+            loaded.ignored_events(),
+            0,
+            "routine duplicates must not trigger the unreadable-history warning"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

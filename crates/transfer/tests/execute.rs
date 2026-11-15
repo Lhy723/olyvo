@@ -193,6 +193,11 @@ fn execute_journals_before_the_first_write_and_records_terminal_state() {
 
     let loaded = journal.load().unwrap();
     assert_eq!(loaded.stats.skipped_lines, 0);
+    assert_eq!(
+        loaded.ignored_events(),
+        0,
+        "a healthy copy→verify run must not look untrustworthy"
+    );
     let records = loaded.records();
     assert_eq!(records.len(), 1);
     let record = &records[0];
@@ -216,6 +221,12 @@ fn execute_journals_before_the_first_write_and_records_terminal_state() {
         assert_eq!(checkpoint.verification, VerificationLevel::Size);
     }
     assert_eq!(outcome.checkpoint_failures, 0);
+    let raw = fs::read_to_string(journal.path()).unwrap();
+    assert_eq!(
+        raw.matches("\"event\":\"item_finished\"").count(),
+        4,
+        "two files x copy checkpoint + stronger verify checkpoint"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -343,7 +354,18 @@ fn crash_after_checkpoints_retries_only_unconfirmed_files() {
 
     let loaded = inner.load().unwrap();
     assert_eq!(loaded.stats.skipped_lines, 0);
-    let mut records = loaded.records();
+    let (mut records, fold_stats) = loaded.folded();
+    assert_eq!(
+        fold_stats.duplicate_events, 0,
+        "the engine must not write a checkpoint that adds no evidence"
+    );
+    assert_eq!(loaded.ignored_events(), 0);
+    let raw = fs::read_to_string(inner.path()).unwrap();
+    assert_eq!(
+        raw.matches("\"event\":\"item_finished\"").count(),
+        4,
+        "a (skipped), b (failed) and c (copied) with no redundant pair"
+    );
     assert_eq!(records.len(), 1);
     let record = records.remove(0);
     // No finished event reached disk: the run is interrupted even though its
@@ -858,8 +880,20 @@ fn empty_directories_are_created_and_verified() {
         outcome.manifest.empty_directories[0].relative_path,
         "docs/empty"
     );
+    let raw = fs::read_to_string(journal.path()).unwrap();
+    assert_eq!(
+        raw.matches("\"event\":\"item_finished\"").count(),
+        1,
+        "the verify pass must not repeat the created directory's checkpoint"
+    );
 
-    let records = journal.load().unwrap().records();
+    let loaded = journal.load().unwrap();
+    assert_eq!(
+        loaded.ignored_events(),
+        0,
+        "an empty directory's single checkpoint is not untrustworthy"
+    );
+    let records = loaded.records();
     assert_eq!(records[0].state, CopyRecordState::Completed);
     assert_eq!(records[0].items[0].status, CopyItemStatus::Copied);
 

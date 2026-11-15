@@ -10,7 +10,7 @@ use olyvo_domain::{
     CopyItemStatus, JournalEvent, TransferManifest, TransferState, VerificationLevel,
 };
 use olyvo_journal::TransferJournal;
-use std::{error::Error, fmt, io, time::SystemTime};
+use std::{collections::HashMap, error::Error, fmt, io, time::SystemTime};
 
 /// A journal append that failed after planning stopped being read-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,16 +148,21 @@ impl ApprovedTransfer {
     }
 }
 
-/// Buffers per-item checkpoint appends and remembers the first failure.
+/// Writes per-item checkpoints immediately and remembers the last evidence per
+/// path, so a routine copy→verify pair does not append an identical line (and
+/// its fsync) twice.
 ///
 /// A checkpoint is never allowed to turn into a completion claim: a failed
 /// append leaves the item without a checkpoint, and the in-memory outcome still
-/// comes from the copy/verify results.
+/// comes from the copy/verify results. The last-evidence map is only updated
+/// after a successful append, so a later verification can retry a failed copy
+/// checkpoint with stronger evidence.
 struct CheckpointWriter<'a, J: JournalSink + ?Sized> {
     journal: &'a J,
     run_id: &'a str,
     failures: usize,
     first_error: Option<JournalFailure>,
+    last_by_path: HashMap<String, (CopyItemStatus, VerificationLevel)>,
 }
 
 impl<'a, J: JournalSink + ?Sized> CheckpointWriter<'a, J> {
@@ -167,6 +172,7 @@ impl<'a, J: JournalSink + ?Sized> CheckpointWriter<'a, J> {
             run_id,
             failures: 0,
             first_error: None,
+            last_by_path: HashMap::new(),
         }
     }
 
@@ -176,6 +182,12 @@ impl<'a, J: JournalSink + ?Sized> CheckpointWriter<'a, J> {
         status: CopyItemStatus,
         verification: VerificationLevel,
     ) {
+        if let Some(&(last_status, last_verification)) = self.last_by_path.get(relative_path)
+            && last_status == status
+            && verification <= last_verification
+        {
+            return;
+        }
         let event = JournalEvent::item_finished(
             self.run_id,
             unix_seconds(SystemTime::now()),
@@ -183,10 +195,16 @@ impl<'a, J: JournalSink + ?Sized> CheckpointWriter<'a, J> {
             status,
             verification,
         );
-        if let Err(error) = self.journal.append(&event) {
-            self.failures += 1;
-            if self.first_error.is_none() {
-                self.first_error = Some(JournalFailure::from_io(error));
+        match self.journal.append(&event) {
+            Ok(()) => {
+                self.last_by_path
+                    .insert(relative_path.to_owned(), (status, verification));
+            }
+            Err(error) => {
+                self.failures += 1;
+                if self.first_error.is_none() {
+                    self.first_error = Some(JournalFailure::from_io(error));
+                }
             }
         }
     }

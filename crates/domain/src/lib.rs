@@ -2,7 +2,11 @@
 //! This crate must not import GPUI, rclone, HTTP clients, or SQLite.
 
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, error::Error, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
@@ -1132,12 +1136,14 @@ pub struct JournalFoldStats {
     /// Events applied to a record (one start, one terminal finish, and each
     /// checkpoint that updated or added a path).
     pub consumed_events: usize,
-    /// Recognised events that were not applied: events for unknown or already
-    /// finished runs, invalid starts/finishes and unusable checkpoints.
+    /// Recognised events that could not be trusted: events for unknown or
+    /// already finished runs, invalid starts/finishes, invalid paths, pending
+    /// status and post-terminal checkpoints. Consistent repeats are not
+    /// untrustworthy and are excluded.
     pub ignored_events: usize,
     /// Repeated starts, repeated terminal finishes and checkpoints that repeat
-    /// (or weakly re-report) existing evidence. They are counted once, never
-    /// applied twice.
+    /// or weakly re-report existing evidence. Counted once, never applied twice
+    /// and never treated as untrustworthy on their own.
     pub duplicate_events: usize,
 }
 
@@ -1158,6 +1164,10 @@ pub fn fold_journal_with_stats(
     events: impl IntoIterator<Item = JournalEvent>,
 ) -> (Vec<CopyRecord>, JournalFoldStats) {
     let mut records: Vec<CopyRecord> = Vec::new();
+    // Indexes keep the fold linear at the supported 200k-entry manifest size:
+    // one run-id -> record slot and one path -> checkpoint slot per record.
+    let mut run_index: HashMap<String, usize> = HashMap::new();
+    let mut checkpoint_index: Vec<HashMap<String, usize>> = Vec::new();
     let mut stats = JournalFoldStats::default();
     for event in events {
         match event {
@@ -1168,7 +1178,7 @@ pub fn fold_journal_with_stats(
                 destination,
                 items,
             } => {
-                if records.iter().any(|record| record.id == id) {
+                if run_index.contains_key(&id) {
                     stats.duplicate_events += 1;
                     stats.ignored_events += 1;
                     continue;
@@ -1177,10 +1187,13 @@ pub fn fold_journal_with_stats(
                     stats.ignored_events += 1;
                     continue;
                 }
-                let Some(record) = validated_record(id, at, &source, &destination, items) else {
+                let Some(record) = validated_record(id.clone(), at, &source, &destination, items)
+                else {
                     stats.ignored_events += 1;
                     continue;
                 };
+                run_index.insert(id, records.len());
+                checkpoint_index.push(HashMap::new());
                 records.push(record);
                 stats.consumed_events += 1;
             }
@@ -1191,10 +1204,11 @@ pub fn fold_journal_with_stats(
                 items,
                 verification_issues,
             } => {
-                let Some(record) = records.iter_mut().find(|record| record.id == id) else {
+                let Some(&record_index) = run_index.get(&id) else {
                     stats.ignored_events += 1;
                     continue;
                 };
+                let record = &mut records[record_index];
                 if record.finished_at.is_some() {
                     stats.duplicate_events += 1;
                     stats.ignored_events += 1;
@@ -1229,10 +1243,11 @@ pub fn fold_journal_with_stats(
                 status,
                 verification,
             } => {
-                let Some(record) = records.iter_mut().find(|record| record.id == id) else {
+                let Some(&record_index) = run_index.get(&id) else {
                     stats.ignored_events += 1;
                     continue;
                 };
+                let record = &mut records[record_index];
                 // A terminal record is final; a later checkpoint cannot revise
                 // it, so it is counted instead of trusted.
                 if record.finished_at.is_some() || status == CopyItemStatus::Pending {
@@ -1243,39 +1258,42 @@ pub fn fold_journal_with_stats(
                     stats.ignored_events += 1;
                     continue;
                 }
-                let checkpoint = ItemCheckpoint {
-                    relative_path: path,
-                    status,
-                    verification,
-                    at,
-                };
-                match record
-                    .item_checkpoints
-                    .iter_mut()
-                    .find(|existing| existing.relative_path == checkpoint.relative_path)
-                {
+                let checkpoints = &mut checkpoint_index[record_index];
+                match checkpoints.get(&path).copied() {
                     None => {
-                        record.item_checkpoints.push(checkpoint);
+                        let index = record.item_checkpoints.len();
+                        record.item_checkpoints.push(ItemCheckpoint {
+                            relative_path: path.clone(),
+                            status,
+                            verification,
+                            at,
+                        });
+                        checkpoints.insert(path, index);
                         stats.consumed_events += 1;
                     }
-                    Some(existing) => {
-                        if existing.status == checkpoint.status
-                            && existing.verification == checkpoint.verification
-                        {
-                            // An exact repeat is counted, not folded twice.
-                            stats.duplicate_events += 1;
-                            stats.ignored_events += 1;
-                        } else if existing.status == checkpoint.status
-                            && checkpoint.verification < existing.verification
-                        {
-                            // A later weaker check never downgrades the evidence.
-                            stats.duplicate_events += 1;
-                            stats.ignored_events += 1;
+                    Some(index) => {
+                        let existing = &mut record.item_checkpoints[index];
+                        if existing.status == status {
+                            if verification <= existing.verification {
+                                // A consistent or weaker re-report adds no
+                                // evidence: counted, but not untrustworthy and
+                                // never allowed to downgrade the record.
+                                stats.duplicate_events += 1;
+                            } else {
+                                existing.verification = verification;
+                                existing.at = at;
+                                stats.consumed_events += 1;
+                            }
                         } else {
                             // A copy checkpoint followed by its verification, or
                             // a verification that downgrades a copy to failed,
                             // is a revision: the latest known outcome wins.
-                            *existing = checkpoint;
+                            *existing = ItemCheckpoint {
+                                relative_path: path,
+                                status,
+                                verification,
+                                at,
+                            };
                             stats.consumed_events += 1;
                         }
                     }
@@ -2386,10 +2404,71 @@ mod tests {
             records[0].checkpoint("a.txt").unwrap().verification,
             VerificationLevel::Size
         );
+        // The exact repeat is counted, but it is consistent evidence and must
+        // not be reported as untrustworthy.
         assert_eq!(stats.duplicate_events, 1);
         // ghost, traversal, child-of-file, pending and late checkpoints.
-        assert_eq!(stats.ignored_events, 6);
+        assert_eq!(stats.ignored_events, 5);
         assert_eq!(stats.consumed_events, 3);
+    }
+
+    #[test]
+    fn journal_weaker_verification_does_not_downgrade_a_checkpoint() {
+        let (records, stats) = fold_journal_with_stats([
+            journal_started("run-1", 100),
+            JournalEvent::item_finished(
+                "run-1",
+                110,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Hash,
+            ),
+            // A later, weaker report is redundant and must not weaken evidence.
+            JournalEvent::item_finished(
+                "run-1",
+                111,
+                "a.txt",
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            ),
+        ]);
+        assert_eq!(records.len(), 1);
+        let checkpoint = records[0].checkpoint("a.txt").unwrap();
+        assert_eq!(checkpoint.verification, VerificationLevel::Hash);
+        assert_eq!(checkpoint.at, 110);
+        assert_eq!(stats.duplicate_events, 1);
+        assert_eq!(stats.ignored_events, 0);
+        assert_eq!(stats.consumed_events, 2);
+    }
+
+    #[test]
+    fn folding_twenty_thousand_checkpoints_stays_fast() {
+        let mut events = vec![journal_started("run-1", 100)];
+        events.extend((0..20_000).map(|index| {
+            JournalEvent::item_finished(
+                "run-1",
+                101,
+                format!("docs/file-{index:05}.txt"),
+                CopyItemStatus::Copied,
+                VerificationLevel::Size,
+            )
+        }));
+
+        let started = std::time::Instant::now();
+        let (records, stats) = fold_journal_with_stats(events);
+        let elapsed = started.elapsed();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].item_checkpoints.len(), 20_000);
+        assert_eq!(stats.consumed_events, 20_001);
+        assert_eq!(stats.ignored_events, 0);
+        assert_eq!(stats.duplicate_events, 0);
+        // A linear index is milliseconds here; the previous per-checkpoint
+        // linear scan measured ~1.9 s at this size.
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "20k-checkpoint fold took {elapsed:?}; expected indexed folding"
+        );
     }
 
     #[test]
