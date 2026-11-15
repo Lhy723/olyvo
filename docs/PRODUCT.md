@@ -1,62 +1,135 @@
-# Product requirement document (PRD) — Olyvo
+# Product — Olyvo
 
-## User problem
+> **Status: reset 2026-11-15.** Direction: **B — multi-cloud workbench, search first.** This document is the product contract for v1. ADR-0007 records the decision, the accepted costs and the rollback conditions. The repository still contains the 2026-11 bootstrap (browsing + copy-only); anything below is **not implemented** unless explicitly marked **implemented**. Do not cite this document as evidence that a feature exists.
 
-People store files across Google Drive, OneDrive, S3, NAS/WebDAV and other services. Finding one file requires remembering its location. Moving files across accounts involves downloads/uploads and uncertain progress. Existing UI often exposes transport jargon or unclear transfer state.
+## The problem
 
-## Product promise
+People keep files in several clouds at once. They usually remember a file's name, not which account holds it. Finding it means opening each service, guessing the folder, and repeating the search. Moving it elsewhere means downloading and re-uploading, with no reliable statement of what actually arrived. Most tools either expose transport jargon (remotes, buckets, config files) or hide the transfer state behind an indeterminate spinner.
 
-**Your clouds, one space.** Ordinary file browsing first; provider-specific complexity hidden until necessary. All changes auditable and reversible where the underlying provider allows.
+## Product identity (v1)
 
-## Personas
+**One search box across every cloud: find it, open it, or copy it — and know exactly what happened.**
 
-1. Everyday multi-cloud user (2–4 accounts): browse/search and copy small files.
-2. Creator/student (large photos/videos/documents): find, preview, organize, migrate with status.
-3. Power user with NAS/S3: durable queued transfers and sync rules.
+Olyvo is a local-first desktop workbench, not a two-pane FTP client. The primary surface is search and a single browsing space; the two-pane layout survives only as an optional advanced mode. Files stay in the user's own providers. Olyvo runs on the user's Mac and talks to providers through `rclone` subprocesses and first-party OAuth.
+
+Three properties define the product:
+
+1. **Find across accounts.** A filename search returns results grouped by account, with path, size and modification time, and never pretends an index is fresher than it is.
+2. **Act safely.** Opening and copying are explicit. Copy is preview → confirm → background execution → verification receipt. v1 never overwrites, deletes or moves.
+3. **Stay honest.** Progress, connection state, verification level and partial results are reported as they are. An incomplete transfer is never shown as complete.
+
+## Target users
+
+| Persona | Description | What they need | Why Olyvo |
+| --- | --- | --- | --- |
+| Knowledge worker (primary) | 2–4 cloud accounts, daily use, knows filenames but not locations | Find a file fast, open it, occasionally copy it to another account | Search-first home; grouped results; one-click open/copy |
+| Creator / student (secondary) | Large photos, videos and documents; periodic migrations | Move a folder between accounts with visible progress and a trustworthy receipt | Background transfer dock, per-item progress, interruption recovery, verification receipt |
+| Multi-cloud household (tertiary) | Personal Drive + work OneDrive + a NAS/WebDAV remote | Browse everything in one window without learning rclone | Imported rclone remotes, friendly names, unified browser |
+
+**Anti-personas (v1):** users who want a mounted cloud drive, bidirectional sync, backup rules, shared-team administration, or S3/FTP operations. Do not shape v1 around them.
 
 ## Jobs to be done
 
-- 'I know the filename, not the cloud account.' → global indexed search (Phase 2).
-- 'Move this folder from account A to B.' → drag/drop copy plan, review conflicts, verify result, optional cleanup (Phase 1/2).
-- 'Keep this folder backed up without duplicates.' → safe one-way backup policy with preview (later).
+1. **“I know the filename, not the account.”** Search every indexed account by filename; group by account; show path and recency. This is the core JTBD and the reason B was chosen over a copy-only product.
+2. **“Open it, or copy it there.”** Open/download with the system default app, or copy the result to another account through an explicit preview. The index is only a snapshot; the file is revalidated before any write.
+3. **“Tell me what actually happened.”** After an interruption, see which items were confirmed copied, which failed, which were skipped, and what verification was possible. Retry is explicit and never overwrites.
+4. **“Let me connect without a terminal.”** Add an account through an in-app OAuth flow, or import remotes the user already configured in rclone. Never show credential material.
 
 ## UX principles
 
-- Zero data loss: no silent overwrite or delete.
-- Three clicks or fewer for routine cross-cloud copy *after* account setup; validate by usability testing, not assumption.
-- Incomplete transfer must never be displayed as 'completed'.
-- Default to original file names/structure. Virtual collections do not move originals.
-- Permission and billing/API quota costs explained before onboarding when relevant.
+- **Zero silent loss.** No silent overwrite, delete, move or truncation. Every write starts from a preview that names the source, destination, items and conflict policy.
+- **Honest state.** Never show 100% before verification. Never say “connected” from local metadata alone — a live `rclone` probe decides. Never present a partial index as complete.
+- **Search is a snapshot.** Query results are local index data. Before opening a result, re-list the parent directory; before copying, revalidate name, kind and size. If the file changed, update the index and tell the user.
+- **Three actions for a browsed copy, four from search.** Browse: select → copy-to → confirm. Search: select result → copy-to → choose destination → confirm. State the extra action instead of hiding it. After account setup, no routine copy should require more.
+- **Privacy by default.** Indexing is off until the user opts in per account. Only filename metadata is stored; no contents, hashes, thumbnails or OCR. One action clears the index.
+- **Local first.** The index, journal and settings live on the user's machine. No Olyvo server, no telemetry, no upload of names or paths.
+- **Errors are actionable.** Every user-visible error states the object, the cause in plain language, what state was preserved, and the next step. Never show raw `rclone` stderr, exit codes alone, or “unknown error”.
+- **Keyboard and pointer are peers.** Every action has a menu/pointer path and a keyboard path. Drag and drop is an enhancement, not the only way to copy.
 
-## Scope
+## v1 scope (must ship)
 
-### Current bootstrap (implemented)
-- Native GPUI window.
-- Detect existing rclone remotes; two-pane browsing with history, filter, details and sorting.
-- Copy-only execution: confirmation dialog, exact items, skip-on-conflict, cancellation, destination verification.
-- Durable local journal (`transfers.jsonl`): written before the first remote write; interrupted runs are listed after restart and can be retried only through the confirmation dialog.
-- CLI (`doctor`, `remotes`, `ls`, `plan-copy`, `transfers`); domain and journal invariant tests.
+| Capability | v1 requirement | Acceptance evidence |
+| --- | --- | --- |
+| **Accounts and onboarding** | In-app OAuth for Google Drive (read-only), OneDrive and Dropbox; import existing rclone remotes; account health, re-auth and disconnect; no config contents shown | A non-technical tester connects two accounts without a terminal; revoked credentials show “re-authorize”, not “connected”; no token in UI, logs, journal or argv |
+| **Home** | Search field, recent files, account cards with live status, “continue where you left off” | Home renders in <300 ms after startup; account state comes from a live probe |
+| **Global filename search** | Opt-in local index; results grouped by account; path/size/modified; stale and partial badges; open, locate, copy-to, copy-path actions | Golden-set recall equals `LIKE`; p95 ≤120 ms at 1M rows warm; result actions revalidate first |
+| **Browse** | Single-window browser with breadcrumbs, history, sort, per-folder filter, multi-select, keyboard navigation; two-pane mode as an advanced toggle | 10k-row folder scrolls smoothly; switching modes preserves locations; no permanent empty inspector |
+| **Cross-cloud copy** | Preview with exact items, conflicts and verification level; default skip; background execution; per-item progress; cancel; retry; receipt | 1 GiB mixed folder copy does not block browsing; cancel confirms within 1 s and reaps the child; 0 silent overwrites in fault injection |
+| **Download / open** | Download to a temp directory, open with the system default app (Quick Look where available), show progress/cancellation and a receipt; no permanent local mirror | Opening a 100 MB file shows progress (determinate when bytes are reported, otherwise an explicit indeterminate state) and a clear temp-file location; failures are actionable |
+| **Transfer history** | Queue and history for running/interrupted/completed runs; retry only after reconfirmation; clear history | Interrupted runs are explained on first paint; retry never overwrites |
+| **Settings and diagnostics** | Accounts, indexing/privacy controls, theme (system/light/dark), data directory, rclone version, redacted diagnostic export, clear index/history | Indexing is off by default; clear leaves no recoverable filename data; export contains no names, paths or tokens |
+| **CLI (read-only)** | `doctor`, `remotes`, `ls`, `transfers`; `catalog status`/`search` planned | Exit codes and messages are actionable; no write command |
 
-### MVP target (not implemented)
-- Connect account wizard and provider capability indicators.
-- Two-pane browser with drag/drop, sort, selection, pagination and scalable virtual lists.
-- **Copy only** with explicit preview, no overwrite by default, progress, cancellation, restart recovery (done), checksums where supported (pending).
-- Safe task persistence and diagnostic logs with redaction.
+**Provider scopes in v1:** Google `drive.readonly`; OneDrive `Files.Read` + `Files.ReadWrite` + `offline_access` + `User.Read`; Dropbox `account_info.read` + `files.metadata.read` + `files.content.read` + `files.content.write`. No provider is granted delete, move or sharing scopes. **Google limitation:** OAuth is read-only, so copying *to* Google requires a separate write-scope approval; until then a Google destination must be an imported rclone remote. Do not describe “copy to any OAuth account” without this caveat.
 
-### Post-MVP
-- Cross-cloud full-text or filename search (index opt-in).
-- Favorites and recents across providers.
-- Sync/backup rules (not destructive mirror by default).
-- Mount/cloud drive, AI classification, duplicate detection (only after measured need).
+## Explicit non-goals for v1
 
-## Non-goals until after MVP
+These are **not** approved and must not appear as roadmap commitments without a new human decision:
 
-- Replacing provider sync clients or offering unlimited cloud storage.
-- Uploading data to Olyvo-owned servers.
-- Guaranteeing cloud-to-cloud server-side transfer: many providers require local relay.
-- Running rclone's privileged RC endpoint on public network interfaces.
-- Auto-deleting source after copy without explicit approval and verification.
+- **Upload** from the local disk to a cloud account.
+- **Delete, move, rename, or overwrite** of remote files. `rclone sync` (which can delete) remains forbidden.
+- **Sync, backup or bidirectional mirror rules**, including “delete orphaned” and scheduled jobs.
+- **Mounting** a provider as a macOS volume, Finder extension or File Provider.
+- **Sharing links, permissions, version history**, team/enterprise administration.
+- **AI classification, duplicate detection, photo organization**.
+- **A browsable local-disk location** (local disk is a v1.1 candidate; v1 only uses a temp directory for download/open).
+- **Multiple windows/tabs**; **Windows/Linux release** (protocol-level support is retained, GUI QA is macOS only).
+- **Telemetry, crash reporting, auto-update, paid services**.
+- **Bidirectional rclone RC**; never enable the RC server.
 
-## Release gate
+## Release gate (v1)
 
-A non-technical user successfully connects two test accounts, copies a 1 GiB mixed folder, interrupts and resumes, encounters a deliberate filename conflict, and can explain what actually happened. No silent data loss in fault injection tests.
+A release is shippable only when all of the following hold, verified on a real macOS build:
+
+1. **Onboarding:** 8 of 10 target users connect two accounts and complete a first search without help (usability test, not assumption).
+2. **Search trust:** on the fixed 200-name golden set, recall equals `LIKE`; on 1M synthetic rows, p95 ≤120 ms warm and p99 ≤300 ms; after browsing a folder, its index entries are fresh within 5 minutes; stale/partial states are visible.
+3. **Copy integrity:** a 1 GiB mixed folder copies with per-item progress at ≥1 Hz, browsing stays responsive, cancel reaps the child within 1 second, and fault injection produces 0 silent overwrites and 0 silent deletions.
+4. **Interruption:** killing the app during a copy produces an explained interrupted run on restart; retry re-confirms, skips confirmed items and never overwrites.
+5. **Verification honesty:** the receipt distinguishes “copied (unverified)”, “verified by size”, “verified by hash” and “skipped (same name)”, and explains when a provider cannot provide a hash.
+6. **Credential containment:** a sentinel token appears in no log, journal, settings file, UI string, argv or diagnostic export; the rclone child environment contains only a short-lived access token.
+7. **Index privacy:** indexing is off by default; the data directory is `0700` and database files `0600`; “clear index” leaves no recoverable filename rows in the database, WAL or SHM.
+8. **No unsupported destructive feature** ships under a different name.
+
+## B versus A: the accepted trade-off
+
+On 2026-11-15 the project owner chose **B** after reviewing S1 and S4, both of which recommended A first. This section records the cost; it does not reopen the decision (ADR-0007).
+
+| | A — cross-cloud mover (not chosen) | B — multi-cloud workbench (chosen) |
+| --- | --- | --- |
+| Primary job | Move a folder from A to B | Find a file by name, then open/copy |
+| Default surface | Two panes + transfer dock | Home/search + single browser + transfer dock |
+| Desktop rewrite estimate | 15–20 person-days | 25–35 person-days |
+| New v1 capabilities | none beyond the rewrite | catalog/search, home/recent, OAuth onboarding, download/open |
+| Ongoing cost | low | provider OAuth verification (Google restricted-scope review, annual re-verification), index freshness/trust work, signed-build/Keychain dependency, a larger UI surface |
+| Main risk | narrow market; contradicts the “one space” promise | index staleness/recall erodes trust; provider approval blocks onboarding |
+| Survey recommendation | S1/S4 recommended A first | chosen by the owner with the cost known |
+
+The person-day figures come from the 2026-11-15 architecture audit (S2, ±30%, single senior Rust/GPUI engineer). **They cover the desktop rewrite only and exclude catalog, OAuth, home/search and download/open.** Do not quote 25–35 as the total cost of B, and do not turn any estimate into a delivery date.
+
+**What B buys:** the core JTBD (“I know the filename, not the account”) actually exists in v1, and the product stops being a dual-pane transfer client wearing a cloud icon. **What B costs:** longer time to a usable release, two new trust-critical systems (index freshness, credential handling), and a hard dependency on provider OAuth approval and a signed macOS build.
+
+**Engineering rollback conditions** (not a product re-decision): if the catalog cannot meet the recall/latency/freshness gates after the C3 milestone, or OAuth is blocked by signing/provider verification at the O1/O2 gate, the fallback is an A-shaped release — import-only rclone remotes, browse + safe copy, search disabled behind a flag — while the catalog work continues. Invoking the fallback requires a new human decision recorded in `docs/DECISIONS.md`; it must not happen silently.
+
+## Success metrics (targets, not measured yet)
+
+| Metric | Target | Source of truth |
+| --- | --- | --- |
+| Search p95 (1M rows, warm) | ≤120 ms | `catalog_bench` |
+| Search p99 | ≤300 ms | `catalog_bench` |
+| Golden-set recall | 100% of `LIKE` results | catalog integration test |
+| Index freshness after browsing | ≤5 minutes | integration test with injected clock |
+| Sessions starting from search | ≥60% | opt-in local analytics only; **not approved**, so this stays a product hypothesis |
+| Search leading to an action | ≥30% | same |
+| Copy start from browse | ≤3 actions | usability observation |
+| Interrupted runs explained | 100% | fault-injection test |
+| Silent overwrite/delete | 0 | fault-injection test |
+
+Telemetry is not approved; the session metrics above are hypotheses for usability studies, not instrumentation requirements.
+
+## Current state (2026-11-15)
+
+The repository is a **browsing + copy-only bootstrap**, not a v1 implementation:
+
+- Implemented: native GPUI window; rclone detection; two-pane browsing with history/filter/sort/selection; copy-only execution with confirmation, skip-on-conflict, cancellation, destination presence/size verification; durable `transfers.jsonl` journal with interruption recovery and retry-after-confirmation; read-only CLI; 73 tests (domain 34, journal 9, rclone 14, desktop 16).
+- Partial and unsafe to build on: folder copy “completed/retry” is not trustworthy (P0-1); remote names containing spaces/`+`/`@` break the whole remote list (P0-2); the copy dialog can be closed while the task continues (P0-3); progress is nominal (P0-4); desktop has 3,822 production lines but only 586 test lines; CI does not run the journal or desktop tests; the data directory is created with the default umask.
+- Missing: in-app OAuth, catalog/search, home/recent, download/open, background transfer dock, multi-select, receipts, packaging/signing.

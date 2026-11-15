@@ -1,39 +1,140 @@
 # Roadmap and release gates
 
-## Phase 0 — Scaffold and verification (current)
+Direction: **B — multi-cloud workbench, search first** (ADR-0007). macOS first (ADR-0011), GPUI Kit retained with a rewritten shell (ADR-0008), in-app OAuth (ADR-0009), opt-in catalog (ADR-0010). Dates are not promises; estimates are labeled as estimates.
 
-- [x] Workspace and crates
-- [x] Read-only rclone CLI adapter with JSON parsing
-- [x] Domain invariants and unit tests
-- [x] GPUI Kit native explorer source with background listing
-- [x] Agent guidelines / architecture / security docs / CI config
-- [x] **Run cargo build/tests on an actual Rust environment**
-- [x] Screenshot QA on macOS
-- [x] Generate and commit `Cargo.lock` after dependency resolution
+## State at the reset (2026-11-15)
 
-## Phase 1 — First usable vertical slice
+| Area | State |
+| --- | --- |
+| Backend | `domain` + `journal` + `rclone-adapter` are clean and tested: 1,202 production lines / 1,412 test lines; 57 backend tests (domain 34, journal 9, rclone 14), 73 workspace tests including desktop 16. |
+| Desktop | 3,822 production lines / 586 test lines; two-pane browser, modal copy dialog, 280 px details, settings/help; `copy_plan.rs` owns planning, execution, verification, journaling and rendering. |
+| Copy | Copy-only with `--ignore-existing`, journal-before-write, interruption recovery, retry-after-confirmation. Folder completion/retry is not trustworthy; progress is nominal; the dialog owns the task. |
+| Catalog/search | Not implemented. `schemas/001` is a historical design; T06’s defaults were approved but no ADR/task existed before this reset. |
+| OAuth | Not implemented. Onboarding is terminal `rclone config` guidance. |
+| Packaging | Not implemented. No `.app`, entitlements, notarization or updater. |
+| Quality gates | `cargo test --workspace` passes locally, but CI runs only domain/rclone/CLI and only `cargo check` for desktop; journal/desktop tests are not in CI. |
 
-- [x] Rclone onboarding flow for existing remotes (first no OAuth automation)
-- [ ] Two-pane navigator with keyboard, drag and drop
-- [ ] Explicit copy preview with conflicts and confirmation
-- [x] Durable copy job + cancellation + verification (journal written before the first write)
-- [x] Recover from interruption / repeated command safely (interrupted runs are surfaced and retried only after re-confirmation)
-- [ ] Automatic resume of an interrupted run without user confirmation (deliberately not implemented)
+## Phase 0 — Reset (this change)
 
-## Phase 2 — One-space experience
+Docs reset, no code changes. Exit when the six surveys are reconciled into PRODUCT/DESIGN/ARCHITECTURE/DECISIONS/SECURITY/ROADMAP/TASKS/DEVELOPMENT/AGENTS and `python3 scripts/check_scaffold.py` passes. No feature claim.
 
-- [ ] Local SQLite index with provider-aware scan, metadata privacy controls
-- [ ] Unified global search with stale-result marker
-- [ ] Recent and favorites, virtual collections
-- [ ] Transfer queue & local notifications
+## Phase 1 — Foundation, P0 fixes and the transfer engine
 
-## Phase 3 — Distribution
+Goal: make the existing copy path trustworthy and move task ownership out of the UI before building new surfaces.
 
-- [ ] Signed macOS release; Windows and Linux QA
-- [ ] Account import wizard; least-scope OAuth where possible
-- [ ] Auto updates and crash reporting (opt-in)
-- [ ] Installer, migration and rollback story
+Tasks: **F1** transfer engine; **F2** adapter hardening; **F3** CI; **F4** data-directory permissions; **F5** journal hardening; **F6** desktop wiring for task ownership/progress.
 
-## Deferred
+Exit gate **G1**:
 
-- One-way sync / backup, mount, AI categorization, photo duplicate detection, source deletion/move. Never let these distract from safe basic copy.
+- All four P0s closed with tests: folder retry never skips a whole folder; remote names with spaces/`+`/`@` list correctly; closing a dialog cannot detach a running task; progress updates during the run (per-item, no fake percentage).
+- `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` run in CI, including journal and desktop; the macOS job runs tests, not only `cargo check`.
+- Data directory `0700`, journal/settings `0600`, verified by a `stat` test.
+- Fault injection: kill during copy, destination re-listing, conflict, unwritable journal → no untracked write, no silent overwrite/delete, actionable messages.
+- Per-file manifest and per-item journal events exist; a retried folder resumes unconfirmed files, not the folder as a unit.
+- No UI redesign yet; the existing dialog may remain as the approval surface, but the task survives it.
+
+Estimate reference: the architecture audit estimated the desktop rewrite at 25–35 person-days and A at 15–20; Phase 1 is the safety foundation, not the rewrite. No separate estimate is asserted here.
+
+## Phase 2 — Catalog and filename search (backend)
+
+Goal: a local, opt-in filename index that is fast enough and honest enough to be the product’s front door.
+
+Tasks: **C1** catalog crate, schema/migrations, grams, query builder, ranking; **C2** streaming scan, bounded refresh, stale/partial states, disconnect cleanup, clear, privacy and permission tests; **C3** search presentation (with Phase 4 shell) and performance/privacy acceptance.
+
+Exit gate **G2** (backend):
+
+- Migration 002 applies from an empty database and upgrades `user_version` transactionally with a `VACUUM INTO` backup.
+- Golden-set recall equals `LIKE` on the fixed 200-name fixture (Chinese 2/3-character, mixed, ASCII); `unicode61`/`trigram` alternatives would fail this test.
+- 1M synthetic rows: p95 ≤120 ms warm, p99 ≤300 ms, database ≤250 MB; 100k: p95 ≤40 ms, database ≤25 MB.
+- Index default off; no listing request before opt-in; per-account enable/disable; stale/partial markers; disconnect cleanup only after a successful probe; clear deletes DB/WAL/SHM and leaves no recoverable filename rows.
+- `olyvo-catalog` has no GPUI/rclone/network dependency; logs contain no query, filename or path; DB/WAL/SHM are `0600`.
+- Cancel scan ≤1 s; crash during scan becomes `partial` and does not delete rows; no automatic resume.
+
+User-facing search is not closed until **G4** (the shell and search UI exist). Do not claim a search feature from a backend benchmark.
+
+## Phase 3 — OAuth and account onboarding
+
+Goal: a non-technical user can add an account without a terminal, and no long-lived token is stored outside the Keychain. Provider scopes are minimal: Google read-only; OneDrive/Dropbox write only for copy destinations (pending approval).
+
+Tasks: **O1** signed-build + data-protection Keychain spike (approval-gated); **O2** `olyvo-oauth` (PKCE/loopback/exchange/refresh/revoke/provider configs); **O3** `olyvo-credentials` (store trait, Keychain, in-memory fake); **O4** managed-account env builder + absolute path/version + refresh-once; **O5** onboarding UI, account cards, re-auth and disconnect.
+
+Exit gate **G3**:
+
+- A signed `.app` reads/writes/deletes a data-protection Keychain item, with the required entitlement and no plaintext fallback. If this spike fails, stop OAuth and report; do not ship a token file.
+- PKCE S256 vector, state/Host/path rejection, loopback binding, timeout and CSP tests pass with mock HTTP.
+- A real disposable account completes authorize → probe → browse; refresh works; rotation persists the new refresh token; disconnect deletes locally and best-effort revokes.
+- Sentinel token appears in no log, journal, settings, catalog row, UI string, argv or diagnostic export; the child env has only the short-lived access token.
+- Re-auth/denied/network/quota/keychain-unavailable states each have an actionable message.
+- Non-macOS shows “not supported on this platform yet”, with no plaintext fallback.
+
+## Phase 4 — Single-window shell and information architecture
+
+Goal: replace the two-pane + modal-dialog shell with the search-first workbench, without regressing safety.
+
+Tasks: **U1** `SessionStore`/reducer/effects; **U2** window shell (sidebar, toolbar, routes, status bar, inspector/dock containers); **U3** Home + search UI + recent; **U4** Browse (single window, multi-select, keyboard, history, two-pane advanced); **U5** transfer dock + receipt surface; **U6** DnD spike and Chinese IME QA (enhancement, not release-blocking).
+
+Exit gate **G4**:
+
+- The default route is Home/Search; two panes are an explicit advanced mode; no permanent empty inspector.
+- 10k-row folder scrolls smoothly; navigation keeps path/selection; search results open/locate/copy with revalidation.
+- Copy starts in ≤3 actions from Browse and ≤4 from Search; a running copy does not block browsing; the dock survives route changes.
+- Keyboard map in `docs/DESIGN.md` is implemented and the help sheet is generated from it; no “coming soon” entries.
+- Chinese IME QA passes on the filter → results → copy preview → destination picker path (no stale candidate window).
+- DnD spike passes or is explicitly deferred; the keyboard path remains complete either way.
+- On-screen macOS QA with screenshots/observations; if screen recording is unavailable, the task stays open.
+
+## Phase 5 — Receipts, download/open, packaging and release QA
+
+Goal: a releasable macOS build whose receipt is as honest as its copy path.
+
+Tasks: **R1** capability-aware verification receipt + error template; **R2** download/open (temp, default app, progress, cleanup); **R3** packaging/signing/notarization/bundled rclone/version check/reproducible CI; **R4** release QA (usability, 1 GiB, fault injection, performance, privacy, accessibility); **R5** redacted diagnostics export.
+
+Exit gate **G5** = the PRODUCT release gate:
+
+1. 8/10 target users connect two accounts and complete a first search without help.
+2. Search trust metrics met (G2 + G4); stale/partial visible.
+3. 1 GiB mixed-folder copy with ≥1 Hz progress, responsive browsing, cancel ≤1 s, 0 silent overwrite/delete in fault injection.
+4. Interrupted run explained on first paint; retry re-confirms and never overwrites.
+5. Receipt distinguishes copied/unverified/size-verified/hash-verified/skipped and explains unavailable hashes.
+6. Credential containment sentinel tests pass.
+7. Index default off, permissions correct, clear leaves no recoverable rows.
+8. Signed/notarized app installs and launches on a clean macOS user account; bundled rclone version check passes.
+
+## Dependencies and allowed parallelism
+
+| Workstream | Depends on | Can run in parallel with |
+| --- | --- | --- |
+| F2 adapter hardening | — | F1, F3, F4 |
+| F1 transfer engine | F2 streaming/trait for end-to-end fixtures | F3, F4 |
+| F6 desktop wiring | F1 | F5 |
+| C1 catalog core | — (fixtures) | F1/F2 |
+| C2 scan lifecycle | C1, F2 streaming, F4 permissions | F6 |
+| O1 Keychain spike | human approvals 1/2/4 | C2 |
+| O2 OAuth crate | — (mock HTTP); integration needs O1 | O3 |
+| O3 credentials crate | O1 for real Keychain; fake tests independent | O2 |
+| O4 managed env | O2, O3, F2 absolute path | C2 |
+| O5 onboarding UI | O4, U2 shell | U3/U4 |
+| C3 search UI | C2, U2 | O5 |
+| U1/U2 shell | F1 (dock contract) | C2/O3 |
+| U3/U4/U5 | U1/U2, C2, F6 | O5 |
+| R1 receipt | F1, U5 | R2 |
+| R2 download/open | F2, U4 | R1 |
+| R3 packaging | O1, signing/rclone approvals | — |
+| R4 QA | G1–G4 | R5 |
+
+Rules: one task per branch/PR; no task may merge destructively or bypass a gate; if a gate fails, fix it rather than redefining the gate. The DnD spike (U6) must not block the keyboard baseline.
+
+## Explicitly deferred / not approved
+
+- Upload, delete, move, rename, overwrite; sync/backup/mirror; mount/Finder extension; sharing/version history.
+- “Keep both” auto-rename conflict policy (needs naming/case rules and tests).
+- Local disk as a browsable location (v1.1 candidate; v1 only downloads to temp).
+- Multi-window/tabs; Windows/Linux release and OAuth; telemetry/crash reporting/auto-update.
+- Indexing folder names, per-account path filters, simplified/traditional mapping, SQLCipher (each needs a decision/benchmark).
+- AI classification, duplicate detection, photo organization.
+
+## Estimate caveats
+
+- S2: A 15–20 person-days, B 25–35, C 45–65 (±30%, single senior Rust/GPUI engineer, desktop only, excludes new capabilities). Relative ~1x/1.8x/3.5x.
+- S3: stack scores 90.4 (Tauri) vs 73.6 (GPUI) pure; 80.3 vs 78.9 with migration cost; 80.7 vs 80.0 with DnD downgraded. These are judgments, not measurements.
+- S5/S6 give design and measured baselines, not schedules. Do not present any of these as a committed delivery date.

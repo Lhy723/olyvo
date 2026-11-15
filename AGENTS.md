@@ -1,42 +1,51 @@
 # Agent operating contract — Olyvo
 
-> **MUST READ before any edits.** Applies to omp/Oh My Pi, Codex, Claude Code, Cursor, and any autonomous coding agent.
+> **MUST READ before any edits.** Applies to omp/Oh My Pi, Codex, Claude Code, Cursor and any autonomous coding agent.
 
 ## Mission
 
-Build the best local-first desktop client for multiple cloud storage providers: one place, safe operations, a calm and fast native UX. The repo currently contains a **browsing + copy-only bootstrap** (copy skips conflicts and never overwrites/deletes/moves), not a finished product.
+Build a local-first **multi-cloud workbench** for macOS: one search box across the user's cloud accounts, a calm single-window browser, and a safe cross-cloud copy path whose results are verifiable. Direction B was chosen by the project owner on 2026-11-15 (ADR-0007); the repo still contains a two-pane copy-only bootstrap, not the target product.
+
+The backend (`crates/domain`, `crates/journal`, `crates/rclone-adapter`) is the most valuable asset and keeps its boundaries. The desktop shell and orchestration are being rewritten.
 
 ## Non-negotiables
 
-1. **Data safety first.** Do not implement delete, move, overwrite, or sync without a human-reviewed confirmation UI, dry run, conflict strategy, and replayable tests. `rclone sync` may DELETE files; forbidden in the initial milestones.
-2. **Credential isolation.** Do not print rclone config, tokens, secrets, stderr that may contain secrets, or mount RC externally. rclone RC is privileged; use read-only subprocesses first.
-3. **Never fake state.** Demo/test fixtures must be clearly labeled. All displayed connected remotes come from rclone, never hardcoded.
-4. **Small changes.** One Task ID per branch/PR. Prefer a minimal, complete vertical slice over new broad abstractions.
-5. **Respect boundaries.** `domain` cannot depend on gpui/rclone; `rclone-adapter` cannot import gpui; `desktop` orchestrates view state.
-6. **UX consistency.** Any user-visible error explains what happened and what to try. Do not bury errors in logs only.
-7. **Avoid ungrounded version upgrades.** GPUI Kit is pinned to `=0.9.0` for reproducibility. Verify docs/releases before changing versions. Commit a Cargo.lock after the first successful dependency resolution.
-8. **Environment honesty.** If tests cannot run, explicitly report why, which checks ran, and which remain unverified.
+1. **Data safety first.** Do not implement delete, move, overwrite or sync without a human-reviewed confirmation UI, dry run, conflict strategy, partial-artifact reporting and replayable tests. `rclone sync` may DELETE files; it is forbidden. v1 is copy-only; upload is not approved either.
+2. **Credential isolation.** Never print, log or persist tokens, secrets, config contents or stderr that may contain them. The UI holds no token. rclone gets only a short-lived access token in a cleared environment with `--config=`; refresh tokens live only in the Keychain and process memory. Never enable the rclone RC server or write `rclone.conf`.
+3. **Never fake state.** A displayed account is “connected” only after a live probe. Progress, verification level, index freshness and partial results must be reported honestly; an incomplete transfer is never “completed”. Demo/test fixtures must be labeled; remotes come from rclone/OAuth, never hardcoded.
+4. **Small changes.** One Task ID per branch/PR; prefer a minimal, complete vertical slice over new abstractions. Do not start a task whose dependency or human approval is missing.
+5. **Respect boundaries.** `domain` has no I/O/UI/rclone/SQLite. `journal` has no UI/rclone/network. `rclone-adapter` has no GPUI/Keychain. `catalog` has no GPUI/rclone/network. `oauth` has no GPUI/rclone. `credentials` has no plaintext fallback. Views in `desktop` do not call rclone/journal directly; the transfer task is owned by a service, not a dialog.
+6. **UX consistency.** Any user-visible error explains what happened, what state was preserved and what to try. No raw stderr, exit codes alone or “unknown error”. Do not bury errors in logs.
+7. **Pins and dependencies.** GPUI Kit stays `=0.9.0` until a separate approved upgrade task. Do not add direct dependencies without approval (HTTP/TLS, Security framework, SQLite, crypto, URL). A transitive entry in `Cargo.lock` is not approval.
+8. **Environment honesty.** If a test or GUI check cannot run, say why, which checks ran and which remain unverified. Never claim a window was observed when only the process/window list was checked.
+9. **Catalog privacy.** Opt-in only, default off; filename metadata only (no contents, hashes, thumbnails, OCR); local only; `0700`/`0600`; clear deletes DB/WAL/SHM; logs contain no query, filename or path.
+10. **No silent direction changes.** B, GPUI, macOS-first and OAuth are recorded decisions. Do not re-litigate them in code or docs; if an engineering gate fails, record the failure and escalate. Switching stack/transport/security architecture requires a new ADR and human approval.
 
 ## Agent workflow
 
-- Read `docs/PRODUCT.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/ROADMAP.md`, `docs/TASKS.md`.
-- Pick top unblocked task in `docs/TASKS.md`.
-- Describe a short plan and affected files; implement focused changes.
-- Run `cargo fmt --all -- --check`, `cargo test -p olyvo-domain -p olyvo-rclone`, `cargo clippy ...`, and `cargo check -p olyvo-desktop` if toolchain is available.
-- Add tests for boundary conditions and explain UX impact.
-- Update `docs/DECISIONS.md`, `docs/TASKS.md`, and `CHANGELOG.md` when behavior changes.
-- Request human approval before: destructive actions, new OAuth permissions, switching transport/security architecture, collecting telemetry, adding paid cloud services, or changing licensing.
+- Read `docs/PRODUCT.md`, `docs/ARCHITECTURE.md`, `docs/DESIGN.md`, `docs/SECURITY.md`, `docs/ROADMAP.md`, `docs/TASKS.md`, `docs/DEVELOPMENT.md` and the relevant ADRs before editing.
+- Pick the top unblocked task in `docs/TASKS.md`; do not skip a P0 or a gate.
+- State a short plan and the affected files before implementing.
+- Run at least `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and `python3 scripts/check_scaffold.py`.
+- Add tests for boundary conditions and explain the UX impact. Security work needs sentinel/permission tests; UI work needs on-screen evidence.
+- Update `docs/DECISIONS.md` (dated note/ADR), `docs/TASKS.md` and `CHANGELOG.md` when behavior or a decision changes.
+- Request human approval before: destructive actions, new OAuth scopes/providers, switching transport/security architecture, collecting telemetry, adding paid services, changing licensing, or adding the dependencies listed in `docs/DECISIONS.md`.
 
 ## Implementation notes
 
-- Use `gpui_kit::application().with_assets(...)`, `gpui_kit::init(cx)`, and `gpui_kit::open_window(...)` as documented by GPUI Kit 0.9.0.
-- Build UI from GPUI Kit components (Sidebar, DataTable, Alert, Button, Icon, Spinner, StatusBar, …) and read colors from `cx.theme()` tokens. No hardcoded hex colors, no hand-rolled replacements for components the Kit already provides. Persistent UI text uses `SharedString`; element IDs come from stable domain values, never mutable indices.
-- Never block the GPUI UI thread on subprocess IO. Use background tasks and generation guards.
-- `CloudPath` is a remote-relative path, not a local filesystem path.
-- Implement **copy then verify then optionally delete** for future moves, never direct remote-to-remote destructive rename by default.
-- Journal invariant: the `started` transfer record is flushed to disk **before** the first remote write; if it cannot be written, the copy must not start. Never auto-resume an interrupted run — surface it and retry only through the confirmation dialog.
-- Unit tests live in files that must not `use super::*` under a Kit glob import (GPUI's re-exported `test` macro shadows `#[test]`); put such tests in their own module file with explicit imports.
-- Provider capability differences must be explicit (`server_side_copy`, hash availability, timestamps, case sensitivity, versioning).
+- Use `gpui_kit::application().with_assets(...)`, `gpui_kit::init(cx)` and `gpui_kit::open_window(...)` as documented by GPUI Kit 0.9.0.
+- Build UI from GPUI Kit components (Sidebar, DataTable, Alert, Button, Icon, Spinner, StatusBar, Dock, Dialog/Sheet, Resizable) and read colors from `cx.theme()` tokens. No hardcoded hex, no hand-rolled replacements for components the Kit provides. Persistent text uses `SharedString`; element IDs come from stable domain values, never mutable indices.
+- The target shell is a single-window, search-first IA: Home/Search, Browse (single window; two panes as an advanced toggle), optional Inspector, bottom Transfer dock. Do not reintroduce modal-only copy or a permanent empty details column. See `docs/DESIGN.md`.
+- Never block the GPUI UI thread on subprocess, SQLite or file IO. Use background effects, request IDs and generation guards; no per-view generation counters once `SessionStore` exists.
+- `CloudPath` is remote-relative, never a local filesystem path. Remote-name rules are separate from path rules (rclone allows spaces, `+`, `@`; Olyvo-generated names use `[a-z0-9_]`).
+- Transfer pipeline: plan (expand folders to a per-file manifest) → approve → persist `started` + fsync **before the first remote write** → execute with per-item events → verify per file → journal `finished` → retry only after reconfirmation. Never auto-resume; never skip a whole folder as the retry unit.
+- Copy argv is `copy`/`copyto` with `--ignore-existing`; no sync/delete/move/purge; no shell; null stdio for copy. Cancellation kills **and reaps** the child.
+- Journal wire tokens are pinned; new events/fields are additive and old builds must drop unknown events. Journal/settings contain no credentials, sizes or contents.
+- OAuth: PKCE S256 + state + 127.0.0.1 loopback + system browser; refresh token only in the data-protection Keychain; access token only in memory and the child env; refresh 10 minutes before expiry; single-flight; Microsoft rotates, Google/Dropbox keep the old token if none is returned; `invalid_grant` → re-authorize.
+- Catalog: SQLite FTS5 + application-level CJK bigram + contentless-delete; NFKC/lowercase; ASCII prefix terms; quoted bigram phrases for CJK; bounded `LIKE` fallback; bm25 candidates re-ranked in Rust; no FTS syntax interpolation. Migrations live in `crates/catalog/migrations/`; `schemas/001` is historical.
+- Provider capabilities (`server_side_copy`, hash availability, timestamps, case sensitivity, versioning) must be explicit; never infer “verified” from a successful copy.
+- Unit tests in files that glob-import the Kit must not `use super::*` (GPUI's re-exported `test` macro shadows `#[test]`); put them in a separate module with explicit imports.
+- DnD is an enhancement gated by a spike; the keyboard/“Copy to…” path is the baseline. Chinese IME QA covers filter → results → preview → destination picker.
 
 ## Commands
 
@@ -48,8 +57,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p olyvo-cli -- doctor
 cargo run -p olyvo-cli -- transfers
 cargo run -p olyvo-desktop
+# planned: cargo test -p olyvo-transfer -p olyvo-catalog -p olyvo-oauth -p olyvo-credentials
+# planned: cargo bench -p olyvo-catalog
 ```
+
+CI must run the workspace tests (including journal/desktop) and workspace clippy; a macOS-only `cargo check` is not sufficient. Do not merge with a red test that covers the change.
 
 ## Definition of Done
 
-A change is done only if acceptance criteria and tests pass, docs match code, no secrets leaked, and GUI behavior was actually observed on a real supported OS when UI changed. Never claim a UI was visually verified if it was not.
+A change is done only if acceptance criteria and tests pass, docs match code, no secrets leak, and GUI behavior was actually observed on a real supported OS when UI changed. For security work, the sentinel and permission tests pass. For docs, `check_scaffold.py` passes and no stale assertion remains. Never claim a UI or a credential control was verified when it was not.

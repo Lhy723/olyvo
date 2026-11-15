@@ -1,46 +1,171 @@
-# Security / privacy / data loss contract
+# Security / privacy / data-loss contract
 
-This is a file-management product. The biggest failure is not a crash: it is silently corrupting or deleting user data.
+This is a file-management product. The biggest failure is not a crash: it is silently corrupting, exposing or deleting user data.
 
-## Current state
+Status: contract for the 2026-11-15 reset (ADRs 0007–0011). “Planned” means designed but **not implemented**. Do not describe a planned control as present.
+
+## Threat model and boundary
+
+Olyvo protects:
+
+- **Remote file data** from silent overwrite, deletion or truncation by Olyvo.
+- **Long-lived refresh tokens** from disk theft, other apps and other users, by storing them only in the macOS data-protection Keychain.
+- **Short-lived access tokens** by minimizing their lifetime and scope and never putting them in argv, logs, the journal or the UI.
+- **Filename metadata** in the catalog by local-only storage, opt-in defaults, restrictive permissions and one-action deletion.
+
+Olyvo does **not** protect against a compromised same-user session. A malicious process running as the user can read Olyvo's memory, attach to it, or read a child’s environment (`ps -E` works for same-user processes). Keychain protects data at rest and isolates other apps/users; it does not make a live process invulnerable. Crash dumps and swap are a residual risk that cannot be fully controlled from the app. Do not overpromise “the token cannot leak”.
+
+## Current state (2026-11-15)
 
 Copy-only writes are wired (T05 + T05b): the desktop can copy selected items into the other pane. Copy uses `rclone copy`/`copyto` with `--ignore-existing` only — it never overwrites, deletes or moves; every execution starts from a confirmation dialog that lists exact source/target/items and the skip policy; the job is cancellable and verified by destination presence/size.
 
-Every run is journaled to `transfers.jsonl` in the per-user data directory (macOS `~/Library/Application Support/Olyvo`, Linux `$XDG_DATA_HOME/olyvo`, Windows `%APPDATA%\Olyvo`):
+Every run is journaled to `transfers.jsonl` in the per-user data directory:
 
 - A `started` record is flushed to disk **before** the first remote write. If it cannot be written, the copy does not start — no untracked remote write is allowed.
 - A `finished` record carries the terminal state, per-item status and verification issues.
 - The journal holds names, item kinds and statuses only: no contents, sizes, credentials or rclone output. It is plain text readable by the local user; deleting it only clears the history.
-- A run that ends without a `finished` record (crash, force quit, power loss) is shown as 已中断 after restart. Retrying reopens the confirmation dialog and still never overwrites, so an interrupted run cannot cause a clobber.
+- A run that ends without a `finished` record (crash, force quit, power loss) is shown as 已中断 after restart. Retrying reopens the confirmation dialog and still never overwrites.
 - Unparseable or untrustworthy records are counted and skipped; a partial journal never blocks the readable remainder.
 
-The CLI stays read-only: `plan-copy` prints an immutable preview and `transfers` reads the local journal. No OAuth tokens are stored in Olyvo.
+**No credential storage is implemented today.** The approved design (ADR-0009) stores refresh tokens only in the macOS data-protection Keychain; access tokens exist only in process memory. Until that code lands, Olyvo relies on the user's existing rclone configuration and never reads or copies it.
+
+Known defects/gaps that must not be mistaken for compliance:
+
+- The data directory and `transfers.jsonl` are created with the default umask (`0755`/`0644`); target is `0700`/`0600` (task F4).
+- Folder copy completion/retry is not trustworthy (P0-1); cancellation does not report partial artifacts; progress is nominal (P0-4).
+- CI does not run the journal or desktop tests (journal-before-write, conflict skipping), so a regression can merge unnoticed.
+- Hash verification is not implemented; “verified” currently means presence/kind/known size only and must be described that way.
+
+## Token model (planned, ADR-0009)
+
+### Storage
+
+- **Refresh token + metadata only** in the macOS data-protection Keychain: `kSecClassGenericPassword`, service `com.olyvo.credentials`, account `<provider>:<account_id>`, `kSecUseDataProtectionKeychain=true`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, not synchronizable, default access group, no biometric access control in v1.
+- **No access token at rest.** It is refreshed into memory 10 minutes before expiry; there is no “1-hour copy” in the Keychain.
+- Value is versioned JSON (`schema:1`, provider, stable account id, email for display, refresh token, scopes, client id, provider extras, timestamps). OneDrive extras include `drive_id`/`drive_type`; Google/Dropbox keep their client id.
+- Write path: `SecItemUpdate`, then `SecItemAdd` on `errSecItemNotFound`, update on duplicate. Read with `kSecMatchLimitOne` + `kSecReturnData`; list accounts with attributes only. Delete is idempotent on `errSecItemNotFound`.
+- **No plaintext fallback, ever.** `errSecMissingEntitlement` (unsigned or unbundled build) or an unavailable Keychain fails the account flow with “install the signed build / this system cannot store credentials securely”. Do not write a token file, environment file or settings entry.
+- Non-macOS platforms return “not supported on this platform yet” until a platform credential store (DPAPI/libsecret) is approved. No temporary plaintext store.
+
+### Injection into rclone
+
+Only the **short-lived access token** crosses into the child process:
+
+```
+argv: <absolute-rclone> <subcommand> <source> <dest> --ignore-existing --stats=0 --config=
+env:  PATH=/usr/bin:/bin  HOME=<user home>  TMPDIR=<tmp>
+      RCLONE_CONFIG_OLYVO_<P>_<ID>_TYPE=drive|onedrive|dropbox
+      RCLONE_CONFIG_OLYVO_<P>_<ID>_TOKEN={"access_token":"…","token_type":"Bearer","expiry":"<RFC3339>"}
+      RCLONE_CONFIG_OLYVO_<P>_<ID>_CLIENT_ID=<public client id>
+      RCLONE_CONFIG_OLYVO_<P>_<ID>_CLIENT_SECRET=<Google only; non-secret by design>
+      RCLONE_CONFIG_OLYVO_<P>_<ID>_DRIVE_ID=<OneDrive only>
+      RCLONE_CONFIG_OLYVO_<P>_<ID>_DRIVE_TYPE=<OneDrive only>
+```
+
+Rules:
+
+- `env_clear()` then an explicit allowlist. Never inherit `RCLONE_CONFIG_PASS`, arbitrary `RCLONE_*` variables or the user's remotes.
+- `--config=` (empty) or `--config /dev/null` makes rclone's config memory-only; the child sees only the env-defined managed remote. Never pass `--config <path>` to a file containing managed tokens.
+- Use a real expiry (now + `expires_in` − 60 s). A fake far-future expiry produces opaque 401s after real expiry.
+- No refresh token, no client secret for Microsoft/Dropbox, no token in argv. Google's desktop `client_secret` is not treated as a security boundary.
+- Absolute rclone path in release builds, bundled and signed, with a `>=1.76.0` version check. Development `PATH` use is allowed only with a warning; a hijacked rclone inherits the access token.
+- Never parse stderr. Copy stdout/stderr are null; probe commands read stdout only. Error classification uses exit code + local token state, not stderr text.
+- Never invoke `rclone config create/update`, `rclone authorize`, or the RC server on the user's behalf. The RC API is equivalent to shell access; `config/dump` exposes credentials; it is excluded.
+
+### Refresh, rotation, revocation
+
+- Single-flight refresh per account; no two background tasks may rotate the same refresh token.
+- Persist the new refresh token **before** using the new access token. Microsoft always rotates; Google/Dropbox keep the previous value if the response omits one. If the Keychain write fails, keep the new token in memory for the current operation and tell the user “credentials could not be saved; you may need to sign in again” — never silently drop a rotated token.
+- `invalid_grant` / `access_denied` → “needs re-authorization”; do not loop. Network errors are retryable. Missing scope names the disabled capability. Expired access token → refresh once, then re-authorize.
+- Disconnect: delete the Keychain entry first, then best-effort revoke (Google `POST /revoke` with the token in the body; Dropbox `POST /2/auth/token/revoke`; Microsoft has no confirmed per-app revoke endpoint — delete locally and link the user to the provider's privacy page). Then delete account metadata and its index rows. Uninstalling does not remove Keychain items; the UI/README says so.
+- Re-authorization that returns a different stable account id creates a new account; it must never overwrite another account's credential.
+
+### Logging and memory hygiene
+
+- `SecretString` (`Debug`/`Display` → `<redacted>`, no `Clone`/`Serialize`, `expose()` only at the boundary, `zeroize` on drop) is the only way to carry a token.
+- Never log request/response bodies, headers, `Authorization`, token JSON, environment dumps, `Command` debug output, or full stderr. Never `{:?}` a credential struct.
+- No token, email or account id in the journal, `settings.txt`, catalog rows or UI strings beyond the account display model. Remote names are opaque; emails never enter remote names or paths, because journal paths persist.
+- Panic hook prints only the location, not the payload; `setrlimit(RLIMIT_CORE, 0)` best-effort on Unix. Crash reports are residual risk.
+- UI view-model test: construct a sentinel token, render every account/search/transfer surface, assert no rendered string contains the sentinel.
+
+## Catalog privacy (planned, ADR-0010)
+
+- **Default off**, globally and per account. No listing request is made for an account before the user opts in and confirms the privacy note.
+- **Metadata only:** remote-relative path (name derived from basename), kind, size, modified time, indexed time, generation. No contents, hashes, MIME, thumbnails, OCR, query history or annotations.
+- **Local only:** `olyvo-catalog` has no network dependency (`cargo tree` must show no HTTP/TLS); no telemetry, no crash reporting, no third-party sharing. Paths are treated as sensitive.
+- **Permissions:** data directory `0700`; create `catalog.sqlite3` with `0600` before SQLite opens it, so `-wal`/`-shm` are `0600`; chmod existing files on open. The journal’s current `0755`/`0644` behavior must not be copied.
+- **Logs:** only counts, durations and a `CatalogErrorKind`; never query text, filenames, paths or rclone stderr. CLI output is aggregate only; a diagnostic export is explicit, redacted and reviewed.
+- **Clear:** “clear index” deletes `catalog.sqlite3`, `-wal` and `-shm` and recreates an empty `0600` database. A mere `DELETE` + checkpoint leaves recoverable pages even with `secure_delete=ON`; if deletion of the files fails, report the path/permission/holder and do not claim the data is gone.
+- **Disconnect cleanup** runs only after a successful probe confirms the remote no longer exists; never clean up when rclone is missing or the probe failed.
+- **Encryption:** v1 uses plain SQLite + `0600` + FileVault guidance. SQLCipher (`bundled-sqlcipher`, key in Keychain via `PRAGMA key`, `AfterFirstUnlockThisDeviceOnly`) requires a separate ADR, benchmark and locked-screen UX check before any public release. **Do not market the index as encrypted until that exists.**
+- Limits: 250k entries/account, 500 MB database, 15-minute scan; hitting a limit shows “partial index”, never “complete”.
+
+## Data directory permissions
+
+| Object | Required | Current |
+| --- | --- | --- |
+| Data directory (`~/Library/Application Support/Olyvo/` etc.) | `0700` | created with default umask (`0755`) |
+| `transfers.jsonl` | `0600` | default (`0644`) |
+| `settings.txt` | `0600` | default |
+| `catalog.sqlite3`/`-wal`/`-shm` | `0600` | planned |
+| Temp download files | user-private temp dir, cleaned explicitly | planned |
+
+Implement one shared `ensure_data_dir()` that creates the directory with `0700`, opens files with `0600`, and corrects existing modes on Unix. Add a permission test that inspects `stat` after a fresh run.
+
+## OAuth approval gate
+
+No real provider client IDs, redirect URIs, secrets, consent-screen submissions or production OAuth traffic may be added until a human records approval for:
+
+1. **Google scope** — read-only `drive.readonly` (restricted) in v1; `drive`/`drive.file` are separate decisions. Approval includes accepting verification, annual re-verification and public homepage/privacy policy requirements.
+2. **OneDrive/Dropbox scopes** — minimal write scopes (`Files.ReadWrite`, `files.content.write`) are requested only for copy destinations; if read-only is preferred, those destinations fall back to imported rclone remotes. No delete/move/share scopes.
+3. **Signing/distribution** — Developer ID + notarization (default) vs Mac App Store/App Sandbox; the data-protection Keychain needs a provisioning-profile entitlement and an app bundle.
+4. **New dependencies** — HTTP/TLS client, `security-framework`/`core-foundation`, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite`.
+5. **Brand/privacy policy** — required for provider review and for a truthful consent screen.
+6. **Biometrics and cross-platform OAuth** — defaults are off/disabled; changing either is a new decision.
+
+The consent screen must state: what is read, what is written (only files the user explicitly copies; Google is read-only in v1), where the token is stored, how to disconnect, and that Olyvo has no server. Scope minimization is mandatory; requesting a broader scope than the feature uses is a review finding. OneDrive/Dropbox write scopes (`Files.ReadWrite`, `files.content.write`) exist only to support the copy destination; no delete/move/share scopes are requested.
 
 ## Mandatory before any write support
 
-1. Human approval for exact source, destination, operation, overwrite policy.
-2. Explicit conflict resolution: skip / rename / overwrite with versioned backup where possible. Default skip.
-3. Copy-first, verify size/hash where backend supports it, report unverifiable cases; never promise bit-perfect integrity if hashes unavailable.
-4. Persist transfer job before execution. Expose retry and cancellation with partial-file reporting. — *Satisfied 2026-11-15 (T05b): started record flushed before the first write; retry re-confirms and never overwrites. Hash verification remains future work.*
-5. Do not hide quota, bandwidth, API limits, or egress costs.
-6. Reject absolute/traversal paths and prevent destructive sync root mistakes.
-7. End-to-end tests with fake provider and fault injection: network drop, interrupted upload, same names, truncated output, quota exceeded, revoked access.
+1. Human approval for exact source, destination, operation and overwrite policy.
+2. Explicit conflict resolution: skip / rename / overwrite with versioned backup where possible. Default skip. v1 has skip only; “keep both” needs naming/case rules and tests.
+3. Copy-first, verify size/hash where the backend supports it, report unverifiable cases; never promise bit-perfect integrity without hashes.
+4. Persist the job **before** execution; expose retry and cancellation with partial-file reporting.
+   - **Satisfied:** `started` is flushed before the first write; retry re-confirms and never overwrites; cancellation kills and reaps the child.
+   - **Not satisfied:** partial artifacts are not yet reported in the summary; folder completion/retry is not trustworthy (P0-1); per-file journaling is planned. Do not claim this item is fully met.
+5. Do not hide quota, bandwidth, API limits or egress costs. The catalog’s first scan must warn about extra listing calls; copy previews must state when a provider cannot report size/hash.
+6. Reject absolute/traversal paths and prevent destructive sync-root mistakes.
+7. End-to-end tests with a fake provider and fault injection: network drop, interrupted upload, same names, truncated output, quota exceeded, revoked access, kill during copy.
+8. Any future delete/move/overwrite/sync requires a separate human-approved design with dry run, confirmation UI, conflict strategy, rollback/trash story and replayable tests. `rclone sync` (which can delete) remains forbidden.
 
-## Credentials
+## rclone process hardening
 
-- rclone owns configuration. Existing plain-text rclone config may contain credentials; we do not copy or log it.
-- Prefer `rclone config encryption` or platform-specific protected credential storage in a future guided onboarding; evaluate usability/security tradeoffs.
-- Do not log args containing tokens. Do not surface full subprocess stderr by default.
-- Never bind rclone RC to 0.0.0.0 or publish its port. The RC API can perform host-file operations and invoke commands as the rclone user. If needed, use strong auth, loopback-only, short lifetime, and review.
+- Argument vectors only; never a shell.
+- Absolute executable in release; version check; no user-supplied path in managed mode.
+- Clear environment + allowlist; memory-only config; no RC; no config dump; no `config` subcommand.
+- Null stdio for copy; stdout-only for probes; typed errors; no stderr in the UI or logs.
+- Cancellation kills **and reaps** the child; no orphan process may continue after the UI says “cancelled”.
+- Bundled rclone is signed and version-pinned; upgrades run the env-injection regression tests.
 
-## Index and privacy
+## Supply chain and reporting
 
-Metadata such as filenames can be sensitive. SQLite local encrypted database and metadata-only opt-in indexing must be designed before implementation; regular SQLite is **not encrypted by default**.
+- Pin GPUI Kit to `=0.9.0`; 0.9.1 contains a dependency security upgrade and is pending a separate approval/task.
+- Audit direct and native dependencies; record licenses; do not add telemetry/crash SDKs.
+- Do not send remote names, paths, filenames, tokens or usage data anywhere without explicit opt-in (telemetry is not approved).
+- Provide a responsible vulnerability-reporting route before public launch.
+- Do not publish official installers before the brand/trademark and signing decisions are recorded (ADR-0004).
 
-## Permissions
+## Security test checklist
 
-Keep cloud OAuth scopes minimal and provider-specific. Google Drive verification may be required for sensitive/restricted scopes; do not ship production OAuth without reviewing the provider policy.
-
-## Dependency and reporting
-
-Pin GPUI Kit to `=0.9.0` initially and audit native dependencies. Do not send remote names, paths, auth tokens or telemetry to any service without opt-in. Provide a responsible vulnerability reporting route before public launch.
+- [ ] Sentinel token appears in no log, journal, settings, catalog row, UI string, argv or diagnostic export.
+- [ ] Child env contains only the allowlist + the generated `RCLONE_CONFIG_OLYVO_*`; no inherited `RCLONE_CONFIG_PASS`, no user remotes, no refresh token.
+- [ ] `--config=` present; copy stdio null; probe reads stdout only.
+- [ ] PKCE S256 RFC 7636 vector; state mismatch, duplicate callback, wrong path and wrong Host are rejected; listener binds `127.0.0.1` only; timeout closes it.
+- [ ] Token endpoint errors keep only an error code; no body/Authorization in `Debug`/logs.
+- [ ] Refresh rotation: new token persisted before use; missing refresh token does not overwrite the old one; `invalid_grant` maps to re-authorize.
+- [ ] Keychain attributes asserted (`kSecUseDataProtectionKeychain`, `AfterFirstUnlockThisDeviceOnly`, non-synchronizable, default group); duplicate account updates; delete is idempotent; two accounts isolated; missing entitlement fails without a file.
+- [ ] Data directory `0700`, files `0600`; catalog DB/WAL/SHM `0600`; clear leaves no recoverable rows.
+- [ ] Catalog has no network/rclone/GPUI dependencies; logs contain no query/path/filename.
+- [ ] Fault injection: kill during copy, rclone exit codes, invalid JSON, DB lock/corruption/disk full, permission denied, revoked token, quota error → no silent overwrite/delete, actionable message.
+- [ ] `ps -E` check: a running managed child has an access token and no refresh token.
+- [ ] Crash smoke: `kill -9` the child; best-effort check that no sentinel appears in `~/Library/Logs/DiagnosticReports` (manual, system-policy dependent).
