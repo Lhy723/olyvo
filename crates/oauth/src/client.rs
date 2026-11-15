@@ -1,9 +1,9 @@
 use std::time::{Duration, SystemTime};
 
 use crate::{
-    AuthorizationGrant, BrowserOpener, CompletedAuthorization, HttpResponse, HttpTransport,
-    OAuthError, PendingAuthorization, ProviderConfig, ProviderErrorCode, RefreshedTokenSet,
-    Revocation, SecretString, TransportError, json,
+    AUTHORIZATION_TIMEOUT, AuthorizationGrant, BrowserOpener, CompletedAuthorization, HttpResponse,
+    HttpTransport, OAuthError, PendingAuthorization, ProviderConfig, ProviderErrorCode,
+    RefreshedTokenSet, Revocation, SecretString, TransportError, json,
 };
 
 /// The largest access or refresh token Olyvo accepts from a provider.
@@ -44,11 +44,22 @@ impl<T: HttpTransport> OAuthClient<T> {
     }
 
     /// Runs the whole loopback flow: PKCE, state, listener, browser, callback,
-    /// and the authorization-code exchange.
+    /// and the authorization-code exchange, with the five-minute authorization
+    /// timeout from ADR-0009.
     ///
-    /// Blocks the calling thread for up to `timeout`. Never call it on a UI
+    /// Blocks the calling thread for up to five minutes. Never call it on a UI
     /// thread.
     pub fn authorize<B: BrowserOpener>(
+        &self,
+        config: &ProviderConfig,
+        browser: &B,
+    ) -> Result<AuthorizationGrant, OAuthError> {
+        self.authorize_with_timeout(config, browser, AUTHORIZATION_TIMEOUT)
+    }
+
+    /// [`Self::authorize`] with an explicit timeout; tests and tightly scoped
+    /// UI flows use this so a failure does not take five minutes to surface.
+    pub fn authorize_with_timeout<B: BrowserOpener>(
         &self,
         config: &ProviderConfig,
         browser: &B,

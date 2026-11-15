@@ -948,7 +948,7 @@ mod tests {
         let client = OAuthClient::new(transport.clone());
 
         let grant = client
-            .authorize(&config(), &browser, Duration::from_secs(2))
+            .authorize_with_timeout(&config(), &browser, Duration::from_secs(2))
             .unwrap();
         assert_eq!(grant.provider(), Provider::Google);
         assert!(grant.refresh_token().is_none());
