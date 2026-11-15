@@ -22,7 +22,7 @@ const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_CODE_BYTES: usize = 8 * 1024;
 
-const SUCCESS_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Olyvo</title></head><body><h1>Signed in</h1><p>Olyvo received the sign-in response. You can close this window and return to the app.</p></body></html>";
+const SUCCESS_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Olyvo</title></head><body><h1>Sign-in received</h1><p>Olyvo received the sign-in response and is finishing the connection. You can close this window and return to the app.</p></body></html>";
 const DENIED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Olyvo</title></head><body><h1>Sign-in cancelled</h1><p>Olyvo did not receive access. You can close this window and try again from the app.</p></body></html>";
 const REJECTED_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Olyvo</title></head><body><h1>Sign-in response rejected</h1><p>This response did not match the request Olyvo made. You can close this window and try again from the app.</p></body></html>";
 const NOT_FOUND_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Olyvo</title></head><body><h1>Not found</h1></body></html>";

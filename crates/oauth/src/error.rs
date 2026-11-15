@@ -132,8 +132,8 @@ impl fmt::Display for OAuthError {
                  again",
             ),
             Self::AuthorizationTimeout => f.write_str(
-                "no sign-in response arrived within 5 minutes; nothing was connected — start the \
-                 sign-in again",
+                "no sign-in response arrived before the authorization timeout; nothing was \
+                 connected — start the sign-in again",
             ),
             Self::StateMismatch => f.write_str(
                 "a sign-in response did not match this request and was rejected; nothing was \

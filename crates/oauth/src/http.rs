@@ -76,7 +76,8 @@ pub trait HttpTransport: Send + Sync {
 /// Blocking HTTPS client over rustls (no OpenSSL).
 ///
 /// Configuration is deliberately strict: no redirects (a redirect could move
-/// a token request to another origin), no proxies from the environment, and a
+/// a token request to another origin), no proxy at all (including
+/// `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY` inherited by ureq by default), and a
 /// bounded body.
 pub struct UreqTransport {
     agent: ureq::Agent,
@@ -88,15 +89,24 @@ impl UreqTransport {
     }
 
     pub fn with_timeout(timeout: Duration) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build();
         Self {
-            agent: config.into(),
+            agent: agent_config(timeout).into(),
         }
     }
+}
+
+/// Builds the strict agent configuration.
+///
+/// `ureq::Config::default()` inherits `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`
+/// from the environment; token and revoke requests carry bearer credentials,
+/// so the path must be fixed and never selected by the process environment.
+fn agent_config(timeout: Duration) -> ureq::config::Config {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
 }
 
 impl Default for UreqTransport {
@@ -164,6 +174,17 @@ mod tests {
     #[test]
     fn transport_constructs_without_network_access() {
         let _transport = UreqTransport::with_timeout(Duration::from_millis(50));
+    }
+
+    #[test]
+    fn environment_proxies_and_redirects_are_disabled() {
+        let config = agent_config(Duration::from_secs(30));
+        assert!(
+            config.proxy().is_none(),
+            "ureq must not inherit ALL_PROXY/HTTPS_PROXY/HTTP_PROXY"
+        );
+        assert_eq!(config.max_redirects(), 0);
+        assert!(!config.http_status_as_error());
     }
 
     #[test]
