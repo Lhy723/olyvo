@@ -4397,6 +4397,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "olyvo-credentials"
+version = "0.1.0"
+dependencies = [
+ "core-foundation 0.10.1",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "olyvo-desktop"
 version = "0.1.0"
 dependencies = [
@@ -4419,6 +4430,15 @@ name = "olyvo-journal"
 version = "0.1.0"
 dependencies = [
  "olyvo-domain",
+ "serde_json",
+]
+
+[[package]]
+name = "olyvo-oauth-spike"
+version = "0.1.0"
+dependencies = [
+ "olyvo-credentials",
+ "rand 0.9.5",
  "serde_json",
 ]
 
