@@ -82,6 +82,12 @@ impl CredentialStore for MemoryStore {
         attributes.sort_by(|left, right| left.key.cmp(&right.key));
         Ok(attributes)
     }
+
+    fn probe_write(&self) -> Result<(), CredentialError> {
+        // An in-memory map is always writable here; the probe must not create
+        // an account and must not touch any file.
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +178,41 @@ mod tests {
     }
 
     #[test]
+    fn the_same_account_id_on_two_providers_is_isolated() {
+        let store = MemoryStore::new();
+        let google = CredentialKey::new(Provider::Google, "acct-1").unwrap();
+        let one_drive = CredentialKey::new(Provider::OneDrive, "acct-1").unwrap();
+        store.save(record(google.clone(), "google-token")).unwrap();
+        store
+            .save(record(one_drive.clone(), "onedrive-token"))
+            .unwrap();
+
+        assert_eq!(
+            store
+                .load(&google)
+                .unwrap()
+                .unwrap()
+                .refresh_token()
+                .expose(),
+            "google-token"
+        );
+        assert_eq!(
+            store
+                .load(&one_drive)
+                .unwrap()
+                .unwrap()
+                .refresh_token()
+                .expose(),
+            "onedrive-token"
+        );
+        assert_eq!(store.len(), 2);
+
+        store.delete(&google).unwrap();
+        assert!(store.load(&google).unwrap().is_none());
+        assert!(store.load(&one_drive).unwrap().is_some());
+    }
+
+    #[test]
     fn list_returns_attributes_only_in_stable_order() {
         let store = MemoryStore::new();
         store.save(record(key("b"), "token-b")).unwrap();
@@ -186,7 +227,23 @@ mod tests {
     }
 
     #[test]
-    fn fake_store_writes_no_files() {
+    fn probe_write_is_inert_and_serves_as_the_onboarding_gate() {
+        let store = MemoryStore::new();
+        store.probe_write().unwrap();
+        assert!(store.is_empty(), "a probe must not create an account");
+        assert!(store.list().unwrap().is_empty());
+
+        store.save(record(key("acct-1"), "token-1")).unwrap();
+        store.probe_write().unwrap();
+        assert_eq!(
+            store.len(),
+            1,
+            "a probe must not add or remove real accounts"
+        );
+    }
+
+    #[test]
+    fn fake_store_performs_no_file_io() {
         let dir = std::env::temp_dir().join(format!(
             "olyvo-credentials-fake-{}-{}",
             std::process::id(),
@@ -199,10 +256,12 @@ mod tests {
 
         let store = MemoryStore::new();
         let key = key("acct-1");
+        store.probe_write().unwrap();
         store.save(record(key.clone(), "token-1")).unwrap();
         store.load(&key).unwrap();
         store.list().unwrap();
         store.delete(&key).unwrap();
+        store.probe_write().unwrap();
 
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir(&dir).unwrap();

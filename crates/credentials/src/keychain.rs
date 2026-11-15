@@ -1,4 +1,9 @@
-use std::{ffi::c_void, ptr};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use core_foundation::{
     array::CFArray,
@@ -35,6 +40,12 @@ unsafe extern "C" {
     static kSecAttrAccessible: CFStringRef;
     static kSecMatchLimitOne: CFStringRef;
 }
+
+/// The write probe lives under a separate service so a crash between add and
+/// delete can never surface as a fake account in [`CredentialStore::list`].
+const PROBE_SERVICE_SUFFIX: &str = ".write-probe";
+const PROBE_VALUE: &[u8] = b"olyvo-credentials-write-probe";
+static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// macOS data-protection Keychain store.
 ///
@@ -91,12 +102,17 @@ impl KeychainStore {
         self.parse_item_attributes(&dict)
     }
 
-    fn identity_query(&self, key: &CredentialKey) -> Result<SecurityDict, CredentialError> {
-        if self.service.is_empty() || self.service.chars().any(char::is_control) {
+    fn validate_service(service: &str) -> Result<(), CredentialError> {
+        if service.is_empty() || service.chars().any(char::is_control) {
             return Err(CredentialError::InvalidArgument(
                 "Keychain service name must be non-empty and contain no control characters",
             ));
         }
+        Ok(())
+    }
+
+    fn identity_query(&self, key: &CredentialKey) -> Result<SecurityDict, CredentialError> {
+        Self::validate_service(&self.service)?;
         let mut query = new_dict();
         add_sys(&mut query, unsafe { kSecClass }, unsafe {
             kSecClassGenericPassword
@@ -105,6 +121,44 @@ impl KeychainStore {
         add_str(&mut query, unsafe { kSecAttrAccount }, &key.account());
         add_bool(&mut query, unsafe { kSecUseDataProtectionKeychain }, true);
         Ok(query)
+    }
+
+    /// Attributes-only list query. `kSecReturnData` is deliberately absent:
+    /// listing must never ask the Keychain for the refresh token.
+    fn list_query(&self) -> Result<SecurityDict, CredentialError> {
+        Self::validate_service(&self.service)?;
+        let mut query = new_dict();
+        add_sys(&mut query, unsafe { kSecClass }, unsafe {
+            kSecClassGenericPassword
+        });
+        add_str(&mut query, unsafe { kSecAttrService }, &self.service);
+        add_bool(&mut query, unsafe { kSecUseDataProtectionKeychain }, true);
+        add_bool(&mut query, unsafe { kSecReturnAttributes }, true);
+        add_sys(&mut query, unsafe { kSecMatchLimit }, unsafe {
+            kSecMatchLimitAll
+        });
+        Ok(query)
+    }
+
+    fn probe_store(&self) -> Result<Self, CredentialError> {
+        Self::validate_service(&self.service)?;
+        let service = format!("{}{}", self.service, PROBE_SERVICE_SUFFIX);
+        Self::validate_service(&service)?;
+        Ok(Self { service })
+    }
+
+    fn probe_key() -> Result<CredentialKey, CredentialError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let counter = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // The provider is irrelevant: the probe item lives in a service that
+        // list never queries. The account id only has to be unique/valid.
+        CredentialKey::new(
+            Provider::Google,
+            format!("probe-{}-{nanos}-{counter}", std::process::id()),
+        )
     }
 
     fn add_dictionary(
@@ -215,11 +269,9 @@ impl CredentialStore for KeychainStore {
 
         let mut result: CFTypeRef = ptr::null();
         let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
-        if status == errSecItemNotFound {
-            return Ok(None);
-        }
-        if status != errSecSuccess {
-            return Err(from_os_status(status));
+        match classify_load_status(status)? {
+            LoadStatus::NotFound => return Ok(None),
+            LoadStatus::Found => {}
         }
         if result.is_null() {
             return Err(CredentialError::InvalidRecord(
@@ -248,16 +300,7 @@ impl CredentialStore for KeychainStore {
     }
 
     fn list(&self) -> Result<Vec<CredentialAttributes>, CredentialError> {
-        let mut query = new_dict();
-        add_sys(&mut query, unsafe { kSecClass }, unsafe {
-            kSecClassGenericPassword
-        });
-        add_str(&mut query, unsafe { kSecAttrService }, &self.service);
-        add_bool(&mut query, unsafe { kSecUseDataProtectionKeychain }, true);
-        add_bool(&mut query, unsafe { kSecReturnAttributes }, true);
-        add_sys(&mut query, unsafe { kSecMatchLimit }, unsafe {
-            kSecMatchLimitAll
-        });
+        let query = self.list_query()?;
 
         let mut result: CFTypeRef = ptr::null();
         let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
@@ -299,6 +342,50 @@ impl CredentialStore for KeychainStore {
         }
         items.sort_by(|left, right| left.key.cmp(&right.key));
         Ok(items)
+    }
+
+    fn probe_write(&self) -> Result<(), CredentialError> {
+        // Add and delete a disposable, non-secret item so onboarding learns
+        // whether this process may persist credentials before the browser
+        // flow starts. The probe uses a separate service and a unique account,
+        // so it can never be listed as a managed account.
+        let store = self.probe_store()?;
+        let key = Self::probe_key()?;
+
+        let add = store.add_dictionary(&key, PROBE_VALUE)?;
+        let add_status = unsafe { SecItemAdd(add.as_concrete_TypeRef(), ptr::null_mut()) };
+        if add_status != errSecSuccess {
+            return Err(from_os_status(add_status));
+        }
+
+        let delete = store.identity_query(&key)?;
+        let delete_status = unsafe { SecItemDelete(delete.as_concrete_TypeRef()) };
+        if delete_status == errSecSuccess || delete_status == errSecItemNotFound {
+            Ok(())
+        } else {
+            Err(from_os_status(delete_status))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadStatus {
+    Found,
+    NotFound,
+}
+
+/// Maps a `SecItemCopyMatching` status for a single account.
+///
+/// Only `errSecItemNotFound` means “no entry”. A missing entitlement, locked
+/// Keychain or unavailable store stays an error so a caller can never report
+/// a blocked environment as a signed-out account.
+fn classify_load_status(status: i32) -> Result<LoadStatus, CredentialError> {
+    if status == errSecSuccess {
+        Ok(LoadStatus::Found)
+    } else if status == errSecItemNotFound {
+        Ok(LoadStatus::NotFound)
+    } else {
+        Err(from_os_status(status))
     }
 }
 
@@ -435,10 +522,122 @@ mod tests {
     #[test]
     fn service_name_is_validated_before_any_keychain_call() {
         let store = KeychainStore::with_service("");
-        assert!(matches!(
+        for error in [
             store.load(&key()).unwrap_err(),
-            CredentialError::InvalidArgument(_)
-        ));
+            store.list().unwrap_err(),
+            store.probe_write().unwrap_err(),
+        ] {
+            assert!(matches!(error, CredentialError::InvalidArgument(_)));
+        }
+    }
+
+    #[test]
+    fn list_query_requests_attributes_but_never_the_secret() {
+        let store = KeychainStore::with_service(DEFAULT_SERVICE);
+        let query = store.list_query().unwrap();
+        let read = unsafe { SecurityReadDict::wrap_under_get_rule(query.as_concrete_TypeRef()) };
+
+        assert_eq!(
+            string_attr(&read, unsafe { kSecAttrService }).as_deref(),
+            Some(DEFAULT_SERVICE)
+        );
+        assert_eq!(
+            bool_attr(&read, unsafe { kSecReturnAttributes }),
+            Some(true)
+        );
+        assert_eq!(
+            bool_attr(&read, unsafe { kSecReturnData }),
+            None,
+            "list must never request the refresh-token data"
+        );
+        assert_eq!(
+            bool_attr(&read, unsafe { kSecUseDataProtectionKeychain }),
+            Some(true)
+        );
+
+        let class = string_attr(&read, unsafe { kSecClass }).unwrap();
+        assert_eq!(CFString::new(&class), unsafe {
+            CFString::wrap_under_get_rule(kSecClassGenericPassword)
+        });
+        let limit = string_attr(&read, unsafe { kSecMatchLimit }).unwrap();
+        let expected_limit = unsafe { CFString::wrap_under_get_rule(kSecMatchLimitAll) };
+        assert_eq!(limit, expected_limit.to_string());
+        assert!(
+            read.find(unsafe { kSecAttrAccount }.to_void()).is_none(),
+            "list must not narrow to one account"
+        );
+    }
+
+    #[test]
+    fn load_status_distinguishes_missing_from_entitlement_failures() {
+        assert_eq!(
+            classify_load_status(errSecSuccess).unwrap(),
+            LoadStatus::Found
+        );
+        assert_eq!(
+            classify_load_status(errSecItemNotFound).unwrap(),
+            LoadStatus::NotFound
+        );
+        for (status, expected) in [
+            (
+                crate::error::ERR_SEC_MISSING_ENTITLEMENT,
+                CredentialError::MissingEntitlement,
+            ),
+            (
+                crate::error::ERR_SEC_NOT_AVAILABLE,
+                CredentialError::NotAvailable,
+            ),
+            (
+                crate::error::ERR_SEC_INTERACTION_NOT_ALLOWED,
+                CredentialError::InteractionNotAllowed,
+            ),
+            (
+                crate::error::ERR_SEC_AUTH_FAILED,
+                CredentialError::AuthFailed,
+            ),
+        ] {
+            assert_eq!(classify_load_status(status).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn probe_uses_a_separate_service_and_unique_accounts() {
+        let store = KeychainStore::with_service("com.olyvo.credentials.test");
+        let probe = store.probe_store().unwrap();
+        assert_eq!(
+            probe.service(),
+            "com.olyvo.credentials.test.write-probe",
+            "probe items must never appear in the managed-account service"
+        );
+
+        let first = KeychainStore::probe_key().unwrap();
+        let second = KeychainStore::probe_key().unwrap();
+        assert_ne!(first, second);
+        assert!(first.account().starts_with("google:probe-"));
+        assert!(!first.account_id().contains(':'));
+    }
+
+    #[test]
+    fn key_from_account_rejects_items_outside_the_managed_namespace() {
+        assert_eq!(
+            key_from_account("google:acct-1").unwrap(),
+            CredentialKey::new(Provider::Google, "acct-1").unwrap()
+        );
+        for account in [
+            "acct-1",
+            "unknown:acct-1",
+            "google:",
+            "google:a:b",
+            "google:a\nb",
+        ] {
+            assert!(
+                matches!(
+                    key_from_account(account),
+                    Err(CredentialError::InvalidRecord(_))
+                ),
+                "account {account:?} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -448,35 +647,49 @@ mod tests {
         let store = KeychainStore::with_service(service.clone());
         let key = CredentialKey::new(Provider::Google, format!("acct-{suffix}")).unwrap();
 
-        let result = store.save(record(key.clone(), SENTINEL));
-        match result {
+        match store.probe_write() {
             Ok(()) => {}
             Err(error) if error.is_blocked() => {
                 let message = error.to_string();
                 assert!(!message.contains(SENTINEL));
-                if matches!(error, CredentialError::MissingEntitlement) {
+                if error.is_missing_entitlement() {
                     assert!(message.contains("provisioning profile"));
                     assert_eq!(error.status_code(), Some(-34018));
                 }
                 match store.load(&key) {
                     Ok(None) => {}
                     Err(load_error) if load_error.is_blocked() => {}
-                    other => panic!("unexpected load after a blocked save: {other:?}"),
+                    other => panic!("unexpected load after a blocked probe: {other:?}"),
+                }
+                match store.save(record(key.clone(), SENTINEL)) {
+                    Err(save_error) if save_error.is_blocked() => {}
+                    other => panic!("unexpected save after a blocked probe: {other:?}"),
                 }
                 match store.delete(&key) {
                     Ok(()) => {}
                     Err(delete_error) if delete_error.is_blocked() => {}
-                    other => panic!("unexpected delete after a blocked save: {other:?}"),
+                    other => panic!("unexpected delete after a blocked probe: {other:?}"),
                 }
                 return;
             }
-            Err(error) => panic!("unexpected Keychain error: {error}"),
+            Err(error) => panic!("unexpected write-probe error: {error}"),
         }
+
+        assert!(
+            store.list().unwrap().is_empty(),
+            "the write probe must not create a managed account"
+        );
+        assert_eq!(
+            store.inspect(&key).unwrap_err(),
+            CredentialError::ItemNotFound,
+            "the test account must not exist before save"
+        );
 
         let cleanup = DeleteOnDrop {
             store: &store,
             key: key.clone(),
         };
+        store.save(record(key.clone(), SENTINEL)).unwrap();
         let loaded = store.load(&key).unwrap().unwrap();
         assert_eq!(loaded.refresh_token().expose(), SENTINEL);
         assert!(!format!("{loaded:?}").contains(SENTINEL));
@@ -494,6 +707,10 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].key, key);
         assert_eq!(listed[0].service, service);
+        assert!(
+            !format!("{listed:?}").contains(SENTINEL),
+            "list attributes must never carry the refresh token"
+        );
 
         let second = CredentialRecord::new(
             key.clone(),
@@ -547,6 +764,12 @@ mod tests {
             "sentinel-keychain-token-2"
         );
         assert_eq!(store.list().unwrap().len(), 2);
+        store.probe_write().unwrap();
+        assert_eq!(
+            store.list().unwrap().len(),
+            2,
+            "a write probe with real accounts present must not change list"
+        );
 
         store.delete(&key).unwrap();
         store.delete(&key).unwrap();

@@ -53,4 +53,8 @@ impl CredentialStore for KeychainStore {
     fn list(&self) -> Result<Vec<CredentialAttributes>, CredentialError> {
         Err(CredentialError::UnsupportedPlatform)
     }
+
+    fn probe_write(&self) -> Result<(), CredentialError> {
+        Err(CredentialError::UnsupportedPlatform)
+    }
 }
