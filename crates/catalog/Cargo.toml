@@ -1,0 +1,11 @@
+[package]
+name = "olyvo-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local, opt-in filename metadata catalog (SQLite FTS5) with no network or provider coupling"
+
+[dependencies]
+rusqlite.workspace = true
+unicode-normalization.workspace = true

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "apps/desktop",
     "apps/cli",
+    "crates/catalog",
     "crates/domain",
     "crates/journal",
     "crates/rclone-adapter",
@@ -17,9 +18,12 @@ authors = ["Olyvo Contributors"]
 license = "MIT"
 
 [workspace.dependencies]
+olyvo-catalog = { path = "crates/catalog" }
 olyvo-domain = { path = "crates/domain" }
 olyvo-journal = { path = "crates/journal" }
 olyvo-rclone = { path = "crates/rclone-adapter" }
 olyvo-transfer = { path = "crates/transfer" }
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+unicode-normalization = "=0.1.26"

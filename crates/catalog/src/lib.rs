@@ -1,0 +1,52 @@
+//! Local, opt-in filename metadata catalog.
+//!
+//! `olyvo-catalog` owns the SQLite/FTS5 schema, the application-level NFKC +
+//! CJK bigram grammar, the query builder, the bounded scan/refresh state
+//! machine and the local index lifecycle. It never lists remotes itself: the
+//! caller injects a [`ListingSource`] (W4B wires the rclone adapter), so this
+//! crate has no network, rclone or GPUI dependency.
+//!
+//! Privacy defaults are enforced here, not only in the UI:
+//!
+//! - global indexing and every account are off by default; a scan before both
+//!   opt-ins returns [`CatalogErrorKind::NotOptedIn`] without touching the
+//!   source;
+//! - only filename metadata is stored (remote-relative path, kind, size,
+//!   modification time, indexed time, generation) — no content, MIME, hash or
+//!   thumbnails;
+//! - the data directory is `0700`, the database is pre-created `0600` before
+//!   SQLite opens it, and existing files are corrected on open;
+//! - scan/report types contain counts and enum tokens only, so they can be
+//!   logged without leaking queries, filenames or paths;
+//! - [`Catalog::clear`] deletes the database, `-wal` and `-shm` and recreates
+//!   an empty `0600` database.
+//!
+//! [`Catalog::open`] expects the Olyvo data directory; platform path discovery
+//! and the shared `ensure_data_dir()` helper belong to the composition root
+//! (W1B/M9), not to this crate.
+
+mod db;
+mod error;
+mod grams;
+mod listing;
+mod scan;
+mod search;
+
+pub use db::{APPLICATION_ID, Catalog, SCHEMA_VERSION};
+pub use error::{CatalogError, CatalogErrorKind};
+pub use grams::{NameGrams, NormalizedQuery, normalize};
+pub use listing::{
+    CancelToken, EntryFlow, ListedEntry, ListingSource, ProbeOutcome, ScanLimits, ScanRequest,
+};
+pub use scan::{
+    AccountSnapshot, AccountStatus, IndexStats, IndexedEntry, PruneReport, RefreshOptions,
+    RefreshReport, ScanLimit, ScanReport, ScanStatus,
+};
+pub use search::{
+    MAX_RESULTS, RankTier, STALE_ACCOUNT_AGE_SECS, SearchHit, SearchOptions, SearchResponse,
+};
+
+/// Canonical file name of the catalog database inside the data directory.
+pub const DATABASE_FILE_NAME: &str = "catalog.sqlite3";
+/// Suffixes SQLite may create next to the database; clear must remove them too.
+pub const DATABASE_SIDECAR_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
