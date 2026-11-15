@@ -4,30 +4,29 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); merged-wave status refreshed 2026-11-16. The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
-## Current state (2026-11-16, main `bcc4a75`)
+## Current state (2026-11-16, main `268d003`)
 
-- **Works:** native GPUI window; rclone detection; two-pane browse with history/filter/sort/selection; copy-only execution with confirmation, skip-on-conflict, cancellation, presence/size verification; durable `transfers.jsonl` with interruption recovery and retry-after-confirmation; read-only CLI. **290 tests pass** on main `bcc4a75` with `cargo test --workspace` (catalog 54, cli 38, credentials 37, desktop 16, domain 39, journal 30, oauth-spike 13, rclone 45, transfer 18; 1 ignored 1M benchmark).
-- **Merged backend, not yet wired to the app:** `olyvo-transfer` (per-file manifest, plan/approve/execute/verify/retry), `olyvo-catalog` (SQLite FTS5 + CJK bigram + scan lifecycle) and `olyvo-credentials` (macOS data-protection Keychain store, 37 tests). `apps/oauth-spike` is a non-shipping proof of concept. The desktop still uses the dialog-owned copy path in `apps/desktop/src/copy_plan.rs` and calls none of these crates; the CLI has no `catalog` command; no production OAuth protocol crate is on main.
-- **Not trustworthy in the app:** folder copy completion/retry (P0-1 — the engine fixes it, W3 has not wired it); task ownership during a copy (P0-3); progress (P0-4). Remote names with spaces/`+`/`@` (P0-2) are fixed in the adapter.
-- **Missing:** search UI, OAuth onboarding (the `crates/oauth` protocol crate exists only on the M17 branch), home/recent, download/open, background transfer dock, receipts, multi-select, packaging/signing; catalog↔adapter wiring (M19, in review, not merged); per-item journal events (M15, in progress).
-- **Quality gaps:** the Ubuntu CI job omits transfer/catalog/credentials/oauth-spike (the macOS job runs the full workspace); catalog uses crate-local `0700`/`0600` helpers; `settings.txt` still follows the umask; the desktop is still the pre-reset shell. The real-hardware Keychain probe is **BLOCKED (`-34018`)**; only the in-memory store and argument/attribute tests are green.
+- **Works:** native GPUI window; rclone detection; two-pane browse with history/filter/sort/selection; copy-only execution with confirmation, skip-on-conflict, cancellation, presence/size verification; durable `transfers.jsonl` with interruption recovery and retry-after-confirmation; read-only CLI. **433 tests pass** on main `268d003` with `cargo test --workspace` (catalog 54, catalog-rclone 36, cli 38, credentials 37, desktop 16, domain 44, journal 36, oauth 68, oauth-spike 13, rclone 69, transfer 22; 1 ignored 1M benchmark).
+- **Merged backend, not yet wired to the app:** `olyvo-transfer` (per-file manifest, per-item checkpoints, plan/approve/execute/verify/retry), `olyvo-catalog` + `olyvo-catalog-rclone` (SQLite FTS5 + real streaming listing bridge), `olyvo-credentials` (Keychain store), `olyvo-oauth` (protocol crate) and the adapter’s managed-account env builder. `apps/oauth-spike` is a non-shipping proof of concept. The desktop still uses the dialog-owned copy path in `apps/desktop/src/copy_plan.rs` and calls none of these services; the CLI has no OAuth or catalog command.
+- **Not trustworthy in the app:** folder copy completion/retry (P0-1 — the engine now has per-item checkpoints, but W3 has not wired it); task ownership during a copy (P0-3); progress (P0-4). Remote names with spaces/`+`/`@` (P0-2) are fixed in the adapter.
+- **Missing:** O5 onboarding UI, search UI, home/recent, download/open, background transfer dock, receipts, multi-select, packaging/signing; W3 desktop wiring. The only build mission still in progress is M11/W5A (shell/session store/browse); M16 (this docs branch) is in review.
+- **Quality gaps:** the Ubuntu CI job omits transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike (the macOS job runs the full workspace); catalog uses crate-local `0700`/`0600` helpers; `settings.txt` still follows the umask; the desktop is still the pre-reset shell. The real-hardware Keychain probe is **BLOCKED (`-34018`)**; managed copy only targets managed remotes (imported destinations are a gap); catalog can only address managed `olyvo_` remote names until the domain remote grammar accepts imported names.
 
 ### Merged waves (2026-11-16)
 
 | Wave | Mission | Status | Evidence on main |
 | --- | --- | --- | --- |
-| W1A — adapter hardening | M8 | **merged** | `olyvo-rclone` 45 tests: remote names parsed independently of `CloudPath` (spaces/`+`/`@`/Unicode), malformed rows counted, timeouts/cancel, streaming `lsjson -R` with 64 KiB line cap and truncated-stream rejection, typed errors, absolute path/version checks; copy argv unchanged. |
-| W1B — journal + CI | M9 | **merged** | `olyvo-journal` 30 tests: format header, legacy read, 1 MiB rotation with 2 retained segments and active-run carry-over, exclusive `.lock` flock, `0700`/`0600` + chmod existing, parent-directory fsync; CI jobs `headless` and `mac-workspace`. |
-| W1C — CLI diagnostics | M14 | **merged** | `olyvo-cli` 38 tests: exit codes, Chinese actionable messages, no config/stderr/token output, version and remote-name warnings, `plan-copy` reuses the real `CopyPreview`. |
-| W2 — transfer engine | M10 | **merged** | `olyvo-transfer` 18 tests: per-file manifest, explicit approve, `started` before the first write, per-file verification, folder retry, empty directories, cancellation, capability-aware hash; `RemoteBackend` has no overwrite/delete/move/sync method. |
-| W4 — catalog core + scan | M12 | **merged** | `olyvo-catalog` 54 tests + 1 ignored 1M benchmark: migration 002, FTS5 contentless, CJK bigram + bounded `LIKE`, opt-in scan/refresh/stale/partial/disconnect cleanup/clear, `0700`/`0600`. |
-| W6 — OAuth signing/Keychain spike | M13 | **merged** `82ca2b2` | `crates/credentials` (data-protection Keychain store, no plaintext fallback) + `apps/oauth-spike` (signing/Keychain/rclone probes). Real-machine result: **signing BLOCKED** (no provisioning profile), **Keychain BLOCKED `-34018`**, rclone env probe PASS. 13 spike tests; 23 credentials tests at merge, 37 after O3. This is not production OAuth. |
-| O3 — credentials productionization | M18 | **merged** `bcc4a75` | `olyvo-credentials` 37 tests: onboarding `probe_write` gate, `list` returns attributes only (no secret), `load` maps only `errSecItemNotFound` to `Ok(None)`, schema 1 is closed (unknown fields/versions rejected), no file/env fallback. Live Keychain roundtrip still BLOCKED. |
+| W1A — adapter hardening | M8 | **merged** | Adapter argv/timeouts/streaming/name parsing; `olyvo-rclone` now has 69 tests including O4. Remote names parse independently of `CloudPath` (spaces/`+`/`@`/Unicode), malformed rows counted, 64 KiB stream lines, truncated-stream rejection; copy argv unchanged. |
+| W1B — journal + CI | M9 | **merged** | `olyvo-journal` 36 tests after W2B: format header, legacy read, 1 MiB rotation with 2 retained segments and checkpoint carry-over, exclusive `.lock` flock, `0700`/`0600`, parent fsync. |
+| W1C — CLI diagnostics | M14 | **merged** | `olyvo-cli` 38 tests: exit codes, Chinese actionable messages, no config/stderr/token output, version/name warnings, `plan-copy` reuses `CopyPreview`. |
+| W2 + W2B — transfer engine + per-item journal | M10, M15 | **merged** (`a4433d9` for W2B) | `olyvo-transfer` 22 tests: per-file manifest, explicit approve, `started` before the first write, per-item `item_finished` checkpoints, per-file verification/retry, empty dirs, cancellation, capability-aware hash. `domain` 44 / `journal` 36 tests cover checkpoint fold, duplicate vs ignored semantics and the 20k-checkpoint regression; format v1 is unchanged. |
+| W4 + W4B — catalog + adapter bridge | M12, M19 | **merged** (`718c834` for W4B) | `olyvo-catalog` 54 tests + 1 ignored 1M benchmark; `olyvo-catalog-rclone` 36 tests (8 unit + 19 shell-shim source + 9 catalog integration) implements `ListingSource` over the adapter stream. Adapter `--no-mimetype`/`--files-only` remain an efficiency follow-up; catalog can only address managed `olyvo_` names (imported names with spaces/`+`/`@` fail `CloudPath`). |
+| W6 — OAuth signing/Keychain spike | M13 | **merged** `82ca2b2` | `crates/credentials` + `apps/oauth-spike`. Real machine: **signing BLOCKED**, **Keychain BLOCKED `-34018`**, rclone env probe PASS. 13 spike tests. |
+| O2 — OAuth protocol crate | M17 | **merged** `76a6b83` | `crates/oauth` 68 tests: provider configs, PKCE S256/state/loopback/CSP, exchange/refresh/revoke, Microsoft rotation and Google/Dropbox retention, offline mock HTTP; own redacting `SecretString`; no credentials/GPUI/rclone dependency. No real accounts. |
+| O3 — credentials productionization | M18 | **merged** `bcc4a75` | `olyvo-credentials` 37 tests: `probe_write` gate, attributes-only `list`, closed schema 1, no file/env fallback. Live Keychain roundtrip still BLOCKED. |
+| O4 — managed-account env builder | M20 | **merged** `268d003` | Adapter 69 tests total (24 new): `ManagedEnvBuilder` cleared env + exactly `PATH`/`HOME`/`TMPDIR` + generated `RCLONE_CONFIG_OLYVO_*`; token JSON only `access_token`/`token_type`/`expiry`; `--config=`; absolute rclone; typed expiry; no refresh token or MS/Dropbox client secret. **Gap:** managed copy only targets managed remotes in the session; an imported rclone destination is rejected. |
 | W5A — shell/session store | M11 | **in progress** | Branch not merged; the shell on main is still the two-pane dialog UI. |
-| W2B — per-item journal events | M15 | **in progress** | Not merged; reviewer verdict `p2-2items` / fix-then-merge. P2-1: healthy copy→verify pairs emit duplicate checkpoints that the fold reports as untrusted; P2-2: per-item fold is O(paths²). Main journals `started`/`finished` only. |
-| O2 — OAuth protocol crate | M17 | **in progress, not merged** | `crates/oauth` exists on the M17 branch (PKCE/loopback/exchange/refresh/revoke + mock HTTP), not on main; no real accounts or provider registrations. |
-| W3 — desktop task ownership | — | **not started** | Depends on W2 (merged) and W5A (in progress). |
-| W4B — catalog adapter wiring | M19 | **completed on branch, in review, not merged** | `crates/catalog-rclone` implements the catalog `ListingSource` over the adapter stream; 36 tests on the branch. Depends on M17 for the shared workspace. Adds no UI. |
+| W3 — desktop task ownership | — | **not started** | Depends on W2/W2B (merged) and W5A (in progress). |
 
 ## P0 — close before building new surfaces
 
@@ -61,15 +60,15 @@ Evidence: `run_copy` returns once after the whole run; `apply_copy_results` upda
 
 Acceptance: progress updates at ≥1 Hz during a run; per-item `N/M` always; bytes/total when known; speed/ETA only from a trustworthy source, otherwise explicitly indeterminate; no fake 100% before verification; cancellation confirms only after the child is killed and reaped; browsing remains usable during a copy. The minimum is a close-to-background path (P0-3) or a non-modal progress surface; the full dock is U5. Phase 1 may keep the existing dialog as the approval surface only if it can be dismissed without detaching the task.
 
-**Update 2026-11-16: still open in the app.** The engine returns per-file statuses and verification levels, but the desktop does not consume them, and the engine emits no per-item journal events yet (W2B/M15). No progress-rate, bytes/ETA or dock claim may be made until W3/W2B.
+**Update 2026-11-16: still open in the app.** The engine now returns per-file statuses/verification levels and journals per-item `item_finished` checkpoints, but the desktop does not consume them and still reports once per run. No progress-rate, bytes/ETA or dock claim may be made until W3.
 
 ## Cross-cutting gaps
 
 ### G-CI — CI does not run the safety tests
 
-Status 2026-11-16: **closed for the workspace on macOS.** `.github/workflows/ci.yml` has two jobs: `headless` (Ubuntu: scaffold, fmt, `cargo test -p olyvo-domain -p olyvo-journal -p olyvo-rclone -p olyvo-cli`, clippy for those crates) and `mac-workspace` (macOS: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`). The journal, desktop and credentials tests run in the macOS job; a journal-order or rotation failure fails the build.
+Status 2026-11-16: **closed for the workspace on macOS.** `.github/workflows/ci.yml` has two jobs: `headless` (Ubuntu: scaffold, fmt, `cargo test -p olyvo-domain -p olyvo-journal -p olyvo-rclone -p olyvo-cli`, clippy for those crates) and `mac-workspace` (macOS: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`). The journal, desktop, adapter (including managed env tests), credentials and OAuth tests run in the macOS job; a journal-order or rotation failure fails the build.
 
-Remaining gap: the Ubuntu job does not run `olyvo-transfer`, `olyvo-catalog`, `olyvo-credentials` or the `olyvo-oauth-spike` binary, although most of that code is platform-neutral; they run only on the macOS job. The credentials live-Keychain test tolerates a blocked environment and needs no account; a real roundtrip remains BLOCKED (`-34018`). No real accounts or network OAuth.
+Remaining gap: the Ubuntu job does not run `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials`, `olyvo-oauth` or the `olyvo-oauth-spike` binary, although most of that code is platform-neutral; they run only on the macOS job. The credentials live-Keychain test tolerates a blocked environment and needs no account; a real roundtrip remains BLOCKED (`-34018`). No real accounts or network OAuth.
 
 ### G-DATA — Data directory permissions follow the umask
 
@@ -93,7 +92,7 @@ Scope: new `crates/transfer`; domain gains a per-file manifest/item model and ve
 
 Acceptance: plan expands folders; approval is explicit; `started` is persisted before the first write; execute emits per-item events and reaps a cancelled child; verify is per file; retry re-lists the destination and retries only unconfirmed files; no auto-resume; tests cover half-copied folders, conflict, cancellation, journal failure, corrupt journal and a backend error; no overwrite/delete/move/sync argv.
 
-Status 2026-11-16: **merged as `crates/transfer` (W2/M10), partial acceptance.** Delivered: manifest/folder expansion, `TransferPlan::approve`, `started` before the first write, per-file verification, `retry_plan`, empty directories, cancellation, fake backend, 18 tests. Not delivered: per-item journal events (W2B/M15 is in progress on a branch with reviewer verdict `p2-2items` / fix-then-merge — duplicate checkpoints are reported as untrusted and the fold is O(paths²); main still journals only `started`/`finished`) and desktop/CLI wiring (W3, W4B). Depends: F2 for streaming listings in end-to-end fixtures; can start with a fake backend.
+Status 2026-11-16: **merged as `crates/transfer` (W2/M10 + W2B/M15, `a4433d9`), engine acceptance complete.** Delivered: manifest/folder expansion, `TransferPlan::approve`, `started` before the first write, additive per-item `item_finished` checkpoints (path/status/verification/time only), per-file verification, `retry_plan`, empty directories, cancellation, fake backend, 22 tests. `domain` folds checkpoints with a linear index (20k regression), counts consistent repeats as `duplicate_events` rather than untrusted `ignored_events`, and only `Finished` completes a run; a checkpoint append failure is reported in `checkpoint_failures`/`journal_error` and never fabricates completion. Not delivered: desktop/CLI wiring (W3). Format version stays 1; old builds drop `item_finished` as unknown.
 
 ### F2 — Adapter hardening
 
@@ -101,7 +100,7 @@ Scope: separate remote-name parsing (P0-2); timeouts and cancellation for probe/
 
 Acceptance: tests for space/`+`/`@` remote names, malformed rows, timeout, cancel mid-stream, huge line, invalid JSON, exit codes; existing 14 adapter tests still pass; no shell, no RC, no config write; `check_scaffold.py` still passes.
 
-Status 2026-11-16: **merged (W1A/M8).** `olyvo-rclone` now has 45 tests, including legal/Unicode remote names, malformed-row counting, bounded timeouts, mid-stream cancellation, 64 KiB line handling, truncated-stream rejection and argv assertions. Copy remains `copy`/`copyto` with `--ignore-existing`; no shell, RC or config write.
+Status 2026-11-16: **merged (W1A/M8), extended by O4/M20.** `olyvo-rclone` has 69 tests, including legal/Unicode remote names, malformed-row counting, bounded timeouts, mid-stream cancellation, 64 KiB line handling, truncated-stream rejection, argv assertions, and the managed-account env builder (cleared env + allowlist, short-lived access token, no refresh token, `--config=`). Copy remains `copy`/`copyto` with `--ignore-existing`; no shell, RC or config write.
 
 ### F3 — CI workspace tests
 
@@ -145,7 +144,7 @@ Scope: streaming consumption through the adapter; opt-in global/per account; fir
 
 Acceptance: no listing before opt-in; cancel ≤1 s; failure/crash deletes nothing; `partial` at startup; empty directory removes only direct children; a failed refresh deletes nothing; disconnect cleanup only when confirmed; clear leaves no recoverable rows; permission test; no network in logs/deps. Performance as G2.
 
-Status 2026-11-16: **merged backend (W4/M12) with a fake `ListingSource`; the adapter bridge is M19, completed on its branch and in review, not merged.** Tests cover no listing before opt-in, generation cleanup only on `Complete`, failed/cancelled/limited scans deleting nothing, refresh failure/limit behavior, startup `running`→`partial`, disconnect cleanup only on `ProbeOutcome::Missing`, and clear removing DB/WAL/SHM and backups. M19’s `crates/catalog-rclone` implements the streaming `ListingSource` with 36 branch tests; no CLI `catalog status` command is on main.
+Status 2026-11-16: **merged backend (W4/M12) and bridge (W4B/M19, `718c834`).** Tests cover no listing before opt-in, generation cleanup only on `Complete`, failed/cancelled/limited scans deleting nothing, refresh failure/limit behavior, startup `running`→`partial`, disconnect cleanup only on `ProbeOutcome::Missing`, and clear removing DB/WAL/SHM and backups. `crates/catalog-rclone` implements the streaming `ListingSource` with 36 tests. Remaining limitations: no CLI `catalog status`; the adapter argv does not yet add `--no-mimetype`/`--files-only` (follow-up, not a correctness gate); catalog can only address managed `olyvo_` names because `CloudPath` still rejects imported names with spaces/`+`/`@`/non-ASCII.
 
 ### C3 — Search presentation and acceptance
 
@@ -153,13 +152,13 @@ Scope: search route/field/results grouped by account, stale/partial banner, resu
 
 Acceptance: p95 ≤120 ms at 1M warm in the UI path; first results ≤200 ms after 150 ms debounce; query cancellation ≤100 ms; every action revalidates; no filename/path in logs; screenshot QA; Chinese 2-character queries work.
 
-Status 2026-11-16: **not started.** Backend depends on C2 (merged) and the shell on U2/M11 (in progress). It also needs W4B before the UI can scan real remotes.
+Status 2026-11-16: **not started.** Backend and bridge are merged; the shell (U2/M11) is in progress. The 1M benchmark remains an ignored test and was not re-run in this docs pass.
 
 **T06 is folded into C1–C3.** Its approved defaults (off by default, filename metadata only, local SQLite, one-click clear, no contents, ADR before implementation) are binding acceptance criteria, not a separate task. ADR-0010 records them.
 
 ## Phase 3 — OAuth and accounts
 
-Provider scopes, the signing spike (O1) and the minimal dependency set were **approved on 2026-11-15** (recorded in `docs/DECISIONS.md`). **O1 and O3 are merged; O2 is in progress on M17; O4/O5 follow their dependencies.** Distribution channel/MAS, Google write, SQLCipher, changing biometrics/non-macOS OAuth and telemetry remain unapproved.
+Provider scopes, the signing spike (O1) and the minimal dependency set were **approved on 2026-11-15** (recorded in `docs/DECISIONS.md`). **O1, O2, O3 and O4 are merged; O5 is not started.** Distribution channel/MAS, Google write, SQLCipher, changing biometrics/non-macOS OAuth and telemetry remain unapproved.
 
 ### O1 — Signed-build + Keychain spike
 
@@ -171,7 +170,7 @@ Status 2026-11-16: **merged `82ca2b2` (M13).** `crates/credentials` and `apps/oa
 
 PKCE S256, state, loopback 127.0.0.1:0, 5-minute timeout, Host/state/path checks, CSP, token exchange/refresh/revoke, provider configs and scopes, error mapping. Mock HTTP tests incl. RFC 7636 vector; no real credentials in tests. Acceptance: no token in `Debug`/logs; refresh rotation semantics; `invalid_grant` → re-auth; revoke requests correct.
 
-Status 2026-11-16: **in progress on M17, not merged.** `crates/oauth` exists on the branch (PKCE/loopback/exchange/refresh/revoke, provider configs, mock HTTP) but not on main; no real accounts or provider registrations. It defines its own redacting `SecretString` and does not depend on `olyvo-credentials` (the caller converts at the boundary).
+Status 2026-11-16: **merged `76a6b83` (M17).** `crates/oauth` has 68 tests: provider configs and scopes, PKCE S256 + 256-bit `state`, one-shot `127.0.0.1:0` loopback with 5-minute timeout/Host/state/path checks/CSP, exchange/refresh/revoke, Microsoft rotation and Google/Dropbox retention, `invalid_grant` → re-auth. It defines its own redacting `SecretString`, does not depend on `olyvo-credentials`/rclone/GPUI, and tests are offline (mock HTTP). No real accounts or provider registrations; O5 wiring is not built.
 
 ### O3 — `olyvo-credentials`
 
@@ -183,9 +182,13 @@ Status 2026-11-16: **merged `bcc4a75` (M18).** `olyvo-credentials` has 37 tests.
 
 Adapter builds a cleared env + allowlist, `RCLONE_CONFIG_OLYVO_<P>_<ID>_*`, real expiry, `--config=`, absolute path/version; refresh-once on expiry; only the short-lived access token is a bearer credential; Google’s public desktop `client_secret` may be present because rclone requires it; no refresh token and no Microsoft/Dropbox client secret; argv/env assertions with a shell shim; existing copy/list behavior unchanged.
 
+Status 2026-11-16: **merged `268d003` (M20).** `olyvo-rclone` has 69 tests (24 new). `ManagedEnvBuilder` clears the environment and emits exactly `PATH`/`HOME`/`TMPDIR` plus generated `RCLONE_CONFIG_OLYVO_<P>_<ID>_*`; the token JSON contains only `access_token`/`token_type`/`expiry` (caller expiry minus 60 s); `--config=` and an absolute rclone path are required; missing/expired tokens return typed errors before spawn; the adapter never refreshes and cannot represent a refresh token. Google’s public `client_secret` is the only client secret accepted; Microsoft/Dropbox secrets are refused. **Gap:** managed copy only targets managed remotes in the session; an imported rclone destination is rejected (`NotInSession`), and imported destinations are not yet supported.
+
 ### O5 — Onboarding UI
 
 Provider chooser, consent copy (read scopes vs write scopes: copy destination only; Google read-only; OneDrive/Dropbox write scopes technically permit delete/move, but Olyvo enforces no delete/move/overwrite in code/argv, not scope), waiting state, account cards (provider, display name, live status, scope summary), re-auth, disconnect, error states; no token in view models (sentinel test); on-screen QA. Depends O4 and U2.
+
+Status 2026-11-16: **not started.** O2/O3/O4 are merged, but there is no onboarding UI and the real Keychain path is still blocked (`-34018`).
 
 ## Phase 4 — Single-window shell
 
@@ -249,7 +252,7 @@ No task may start a still-unapproved capability. Provider write scopes beyond th
 
 ## Suggested next wave (build missions, no code in this reset)
 
-These are the first build missions after this documentation reset. Each has a disjoint primary scope, a reviewable diff and verifiable acceptance. **Status 2026-11-16 on main `bcc4a75`: W1A, W1B, W1C, W2, W4, W6 and O3 are merged; W2B (M15) is in progress with two P2 findings; O2 (M17) and W5A (M11) are in progress; W4B (M19) is completed on its branch and in review, not merged; W3 has not started.**
+These are the first build missions after this documentation reset. Each has a disjoint primary scope, a reviewable diff and verifiable acceptance. **Status 2026-11-16 on main `268d003`: W1A, W1B, W1C, W2+W2B, W4+W4B, W6, O2, O3 and O4 are merged; W5A/M11 is the only build mission still in progress; W3 has not started; M16 (this docs branch) is in review.**
 
 ### W1 — Foundation hardening (F2 + F3 + F4, optionally F5)
 
@@ -257,7 +260,7 @@ These are the first build missions after this documentation reset. Each has a di
 - **Deliverable:** P0-2 remote names; timeouts/cancel/streaming listing; typed errors; CI runs workspace tests/clippy incl. journal/desktop; `0700`/`0600` data dir; permission and remote-name regression tests.
 - **Acceptance:** new tests for space/`+`/`@` names, timeout/cancel, permissions; CI demonstrates a failing journal-before-write test fails the build; no UI redesign.
 - **Depends:** none. **Blocks:** W2/W3 (end-to-end), W4 (streaming/permissions).
-- **Status:** merged as W1A/M8 + W1B/M9 (+ W1C/M14 for CLI diagnostics). Adapter 45 tests, journal 30, CLI 38.
+- **Status:** merged as W1A/M8 + W1B/M9 (+ W1C/M14 for CLI diagnostics). Adapter 69 tests (including O4), journal 36, CLI 38.
 
 ### W2 — Transfer engine (F1)
 
@@ -265,21 +268,21 @@ These are the first build missions after this documentation reset. Each has a di
 - **Deliverable:** per-file manifest, per-item journal events, engine API with fake backend, folder retry and per-file verification tests.
 - **Acceptance:** half-copied folder retry test; journal-before-first-write; cancellation kill+reap; no overwrite/delete/move argv; `cargo test --workspace`.
 - **Depends:** W1 for streaming; can start with a fake backend in parallel.
-- **Status:** merged as M10 with 18 tests; **per-item journal events are the remaining W2B/M15 slice and are not merged.**
+- **Status:** merged as M10 + W2B/M15 (`a4433d9`) with 22 tests; per-item checkpoint acceptance is included.
 
 ### W2B — Per-item journal events (F1 remainder)
 
 - **Scope:** additive `crates/domain` journal event or checkpoint type, `crates/transfer` emission after each copy/verify, tests; no change to the pinned `started`/`finished` wire semantics; no sizes/contents/credentials.
 - **Deliverable:** a crash between per-item appends keeps confirmed files; old builds drop unknown events; a per-item append failure never fabricates completion.
 - **Acceptance:** crash/interruption fold test; retry only unconfirmed files; missing/corrupt/unknown per-item events do not claim completion; rotation/version compatibility; cancellation/duplicate-event tests.
-- **Depends:** W2 (merged). **Status:** in progress as M15, not merged. Reviewer verdict round 1 is `p2-2items` / fix-then-merge: (P2-1) healthy copy→verify pairs emit duplicate checkpoints that the fold reports as untrusted (a false “部分记录无法读取” warning), and (P2-2) the per-item fold is O(paths²) against a 200k-entry manifest limit. Main still journals only `started`/`finished`.
+- **Depends:** W2 (merged). **Status:** **merged `a4433d9` (M15).** `item_finished` is additive under format v1 (id/at/path/status/verification); `CheckpointWriter` suppresses routine duplicate evidence; the fold counts consistent/weaker repeats as `duplicate_events`, reserves `ignored_events` for unknown runs/paths/pending/post-terminal checkpoints, and indexes checkpoints for linear folding (20k regression). A checkpoint append failure is reported and never fabricates completion. 22 transfer, 44 domain and 36 journal tests on main.
 
 ### W3 — Desktop task ownership and progress (F6)
 
 - **Scope:** `apps/desktop` service/reducer wiring, dialog close paths, progress subscription; no new routes.
 - **Deliverable:** closing the dialog does not detach the task; progress at ≥1 Hz; cancel/retry still safe.
 - **Acceptance:** unit tests for the service boundary; on-screen close/cancel/retry; no regression in the 16 desktop tests; P0-1/P0-3/P0-4 close only with on-screen evidence.
-- **Depends:** W2 (merged) and W5A/M11 (in progress). **Status:** not started.
+- **Depends:** W2/W2B (merged) and W5A/M11 (in progress). **Status:** not started.
 
 ### W4 — Catalog core and scan (C1 + C2)
 
@@ -287,7 +290,7 @@ These are the first build missions after this documentation reset. Each has a di
 - **Deliverable:** opt-in scan, refresh, stale/partial, disconnect cleanup, clear, permissions, golden recall and 1M benchmark.
 - **Acceptance:** G2; no network/rclone/GPUI deps; `0600`/`0700`; crash/cancel deletes nothing; test-only benchmark.
 - **Depends:** W1 (streaming/permissions). **Blocks:** C3.
-- **Status:** merged as M12 with 54 tests + 1 ignored benchmark; adapter wiring and CLI status are split into W4B.
+- **Status:** merged as M12 with 54 tests + 1 ignored benchmark; the bridge is W4B/M19 (merged).
 
 ### W4B — Catalog adapter wiring and read-only status
 
@@ -295,7 +298,7 @@ These are the first build missions after this documentation reset. Each has a di
 - **Deliverable:** real streaming scan/refresh through the adapter with cancellation, typed errors and no raw stderr; `clear` reachable from the CLI; a live probe maps to `Present`/`Missing` only on success.
 - **Acceptance:** fake- and shim-based integration tests; no listing before opt-in; cancel kills and reaps; malformed rows counted, not fatal; `check_scaffold.py` green; no filename/path/query in logs.
 - **Depends:** W4 (merged) and W1A streaming (merged). **Blocks:** C3 and any real-account catalog QA.
-- **Status:** **completed on the M19 branch, in review, not merged.** `crates/catalog-rclone` implements the bridge with 36 tests (8 unit + 19 shell-shim source + 9 catalog integration); the branch depends on M17 for the shared workspace. It does **not** add the CLI `catalog status`; that remains a follow-up. No UI change.
+- **Status:** **merged `718c834` (M19).** `crates/catalog-rclone` implements the bridge with 36 tests (8 unit + 19 shell-shim source + 9 catalog integration). It does **not** add the CLI `catalog status`; that remains a follow-up. Adapter `--no-mimetype`/`--files-only` is an efficiency follow-up; catalog can only address managed `olyvo_` names, so imported names with spaces/`+`/`@`/non-ASCII return `InvalidAccount`.
 
 ### W5 — Shell skeleton, Home and Browse (U1 + U2 + U4 partial)
 
@@ -313,26 +316,38 @@ These are the first build missions after this documentation reset. Each has a di
 - **Depends:** approvals 1/2/4 — recorded 2026-11-15. **Blocks:** O2–O5.
 - **Status:** **merged `82ca2b2` (M13).** `crates/credentials` and `apps/oauth-spike` are on main; 13 spike tests, 23 credentials tests at merge. Real-machine result: signing BLOCKED (no provisioning profile), Keychain BLOCKED (`-34018`), rclone env probe PASS. Merged artifacts are not a working Keychain; the entitlement/distribution decision is still pending.
 
+### O2 — OAuth protocol crate (M17)
+
+- **Scope:** `crates/oauth` PKCE/loopback/exchange/refresh/revoke, provider configs, mock HTTP; no credential storage, UI or real accounts.
+- **Deliverable:** protocol-only crate with redacting token types and a caller-persisted refresh token.
+- **Status:** **merged `76a6b83` (M17).** 68 tests; Microsoft rotation/Google-Dropbox retention and `invalid_grant` → re-auth are covered offline; no `olyvo-credentials` dependency.
+
 ### O3 — Credentials productionization (M18)
 
 - **Scope:** `crates/credentials` schema/list/probe hardening; no production OAuth or UI.
 - **Deliverable:** `probe_write` onboarding gate, attributes-only `list`, closed schema 1, no file/env fallback.
 - **Status:** **merged `bcc4a75` (M18).** 37 credentials tests on main; live Keychain roundtrip still BLOCKED (`-34018`).
 
-Later waves (not next): O2 then O4/O5; C3/U3/U5 after W5; R1/R2 after U5; R3/R4 after G1–G4 and the signing/rclone approvals. O3 is already merged (M18).
+### O4 — Managed-account env builder (M20)
+
+- **Scope:** adapter data-only managed account/env builder; no Keychain/OAuth/credentials dependency.
+- **Deliverable:** cleared env + allowlist, generated `RCLONE_CONFIG_OLYVO_*`, short-lived access token, `--config=`, absolute rclone; no refresh token.
+- **Status:** **merged `268d003` (M20).** Adapter 69 tests (24 new). Managed copy only targets managed remotes in the session; imported destinations are a gap.
+
+Later waves (not next): O5 onboarding UI; C3/U3/U5 after W5; R1/R2 after U5; R3/R4 after G1–G4 and the signing/rclone approvals. O1–O4 are merged.
 
 ## Docs follow-ups gated on open missions (2026-11-16)
 
 These are deliberately **not** written as delivered until the owning branch merges and its tests run on main:
 
-1. **M11/W5A (shell/session store/browse):** update `docs/ARCHITECTURE.md` → “Desktop state ownership” (it still describes the target), `docs/TASKS.md` U1/U2/U4 and P0-3, `docs/DESIGN.md` if the observed shell differs, and `CHANGELOG.md`; add screenshot evidence or state that no on-screen observation was possible.
-2. **M15/W2B (per-item journal events):** the branch adds `item_finished` and folds it, but reviewer round 1 is `p2-2items` (duplicate checkpoints reported as untrusted; O(paths²) fold). When the fixes merge, add an ADR-0006 addendum with the new wire token(s) and failure policy, update ARCHITECTURE “Journal evolution”, TASKS F1/W2B, and CHANGELOG. Until then, main journals only `started`/`finished`.
-3. **M17/O2 (`crates/oauth`):** update ADR-0009, ARCHITECTURE OAuth, TASKS O2/O4/O5, the dependency record (base64/sha2/ureq/url/rand/zeroize on the branch, not on main) and CHANGELOG when merged. The branch has no real accounts or provider registrations; do not claim OAuth works.
-4. **M19/W4B (`crates/catalog-rclone`):** completed on branch, in review, not merged. When merged, update ARCHITECTURE listing/catalog lifecycle, TASKS C2/C3, DEVELOPMENT, and CHANGELOG; the branch has 36 tests but no CLI `catalog status`.
-5. **W3 (desktop ownership/progress):** close P0-1/P0-3/P0-4 only after the service wiring and an on-screen close/cancel/retry check; update DESIGN/TASKS/CHANGELOG with the observed behavior.
-6. **C3 and the 1M benchmark:** the 1M benchmark is an ignored test and was not re-run in the 2026-11-16 docs passes. Re-run `cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture` before repeating M12's numbers; C3 must add the p95/UI-path evidence and query-cancellation test.
-7. **CI gap:** extend the Ubuntu `headless` job to the portable crates (`olyvo-transfer`, `olyvo-catalog`, `olyvo-credentials`) and the `olyvo-oauth-spike` binary, or add a separate portable job. The desktop build stays macOS-only.
-8. **Live Keychain:** the O1/M13 and O3/M18 code is merged, but no signed build with a provisioning profile has round-tripped a data-protection Keychain item (`-34018`). Do not claim credential storage is end-to-end verified until that run succeeds.
+1. **M11/W5A (shell/session store/browse):** the only build mission still in progress. Update `docs/ARCHITECTURE.md` → “Desktop state ownership”, `docs/TASKS.md` U1/U2/U4 and P0-3, `docs/DESIGN.md` if the observed shell differs, and `CHANGELOG.md`; add screenshot evidence or state that no on-screen observation was possible.
+2. **W3 (desktop ownership/progress):** close P0-1/P0-3/P0-4 only after the service wiring and an on-screen close/cancel/retry check; update DESIGN/TASKS/CHANGELOG with the observed behavior.
+3. **O5 (onboarding UI):** wire `olyvo-oauth` + `olyvo-credentials` + the managed env builder into the desktop; record that a signed build/entitlement is required before any Keychain claim.
+4. **C3 and the 1M benchmark:** the 1M benchmark is an ignored test and was not re-run in the 2026-11-16 docs passes. Re-run `cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture` before repeating M12's numbers; C3 must add the p95/UI-path evidence and query-cancellation test.
+5. **CI gap:** extend the Ubuntu `headless` job to the portable crates (`olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials`, `olyvo-oauth`) and the `olyvo-oauth-spike` binary, or add a separate portable job. The desktop build stays macOS-only.
+6. **Live Keychain:** the O1/M13 and O3/M18 code is merged, but no signed build with a provisioning profile has round-tripped a data-protection Keychain item (`-34018`). Do not claim credential storage is end-to-end verified until that run succeeds.
+7. **Imported destinations:** managed rclone copies target only managed remotes in the session; `ManagedRclone::copy_item` rejects imported rclone destinations. Catalog can also only address managed `olyvo_` names until the domain remote-name grammar accepts imported names. Record the supported path rather than implying imported-destination parity.
+8. **Adapter flags:** `--no-mimetype`/`--files-only` are an efficiency follow-up for the catalog stream; the current bridge filters directory rows in `catalog-rclone` and does not change adapter argv.
 
 ## Historical record (pre-reset, 2026-11-08 → 2026-11-15)
 

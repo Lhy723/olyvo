@@ -23,6 +23,7 @@ Every run is journaled to `transfers.jsonl` in the per-user data directory:
 
 - A `started` record is flushed to disk **before** the first remote write. If it cannot be written, the copy does not start — no untracked remote write is allowed.
 - A `finished` record carries the terminal state, per-item status and verification issues.
+- Per-item `item_finished` checkpoints are additive under format v1 and carry only destination-relative path, status, verification level and time. They never complete a run; only `finished` does. Consistent repeats are counted as duplicates, not as untrusted records.
 - The journal holds names, item kinds and statuses only: no contents, sizes, credentials or rclone output. It is plain text readable by the local user; deleting it only clears the history.
 - A run that ends without a `finished` record (crash, force quit, power loss) is shown as 已中断 after restart. Retrying reopens the confirmation dialog and still never overwrites.
 - Unparseable or untrustworthy records are counted and skipped; a partial journal never blocks the readable remainder.
@@ -33,11 +34,12 @@ Known defects/gaps that must not be mistaken for compliance:
 
 - The journal directory, `transfers.jsonl`, rotated segments and `.lock` are `0700`/`0600` (W1B, implemented). `settings.txt` is still written with `fs::write` and follows the umask; F4 is partially open.
 - Folder copy completion/retry is not trustworthy **in the app** (P0-1): the `olyvo-transfer` engine implements per-file manifests, verification and folder retry, but the desktop still uses the dialog-owned path. Cancellation does not report partial artifacts in the app; progress is nominal (P0-4).
-- CI now runs the journal, desktop and credentials tests on the macOS `mac-workspace` job; the Ubuntu `headless` job still omits `olyvo-transfer`/`olyvo-catalog`/`olyvo-credentials`/`olyvo-oauth-spike`.
+- CI now runs the journal, desktop, adapter, credentials and OAuth tests on the macOS `mac-workspace` job; the Ubuntu `headless` job still omits `olyvo-transfer`/`olyvo-catalog`/`olyvo-catalog-rclone`/`olyvo-credentials`/`olyvo-oauth`/`olyvo-oauth-spike`.
 - Hash verification is implemented in the engine when the backend advertises a hash, but the desktop receipt still means presence/kind/known size only; do not describe the app as hash-verified.
-- The Keychain protocol path is unverified on real hardware (`-34018`); the production OAuth protocol crate (`crates/oauth`) is not on main.
+- The Keychain path is unverified on real hardware (`-34018`); the protocol crate is on main but there is no onboarding UI (O5).
+- Managed copy only targets managed remotes in the session; an imported rclone destination is rejected. Catalog can only address managed `olyvo_` names until the domain remote-name grammar accepts imported names.
 
-## Token model (storage implemented, ADR-0009; protocol not on main)
+## Token model (storage/protocol implemented, ADR-0009; onboarding not)
 
 ### Storage
 
@@ -51,6 +53,8 @@ Known defects/gaps that must not be mistaken for compliance:
 ### Injection into rclone
 
 The only **bearer credential** that crosses into the child process is the short-lived access token. Google’s public desktop `client_secret` may also be present because rclone’s Drive backend requires it; it is not a bearer credential and is not treated as a security boundary. Microsoft/Dropbox client secrets and every refresh token never enter the child environment or argv.
+
+This is implemented in `crates/rclone-adapter/src/managed.rs` (O4/M20): `ManagedEnvBuilder` clears the environment and emits exactly `PATH`/`HOME`/`TMPDIR` plus generated `RCLONE_CONFIG_OLYVO_*`; the token JSON contains only `access_token`/`token_type`/`expiry`; missing or soon-expiring tokens return typed errors before spawn; the adapter has no refresh code and cannot represent a refresh token; Google is the only provider whose optional public desktop client secret is accepted. Managed copy targets only managed remotes in the session; imported rclone destinations are a gap. Adapter tests 69 (24 new) cover the exact env, token-free argv and no config-file writes.
 
 ```
 argv: <absolute-rclone> <subcommand> <source> <dest> --ignore-existing --stats=0 --config=

@@ -13,7 +13,8 @@ required = [
     'apps/oauth-spike/src/main.rs',
     'crates/domain/src/lib.rs', 'crates/journal/src/lib.rs',
     'crates/rclone-adapter/src/lib.rs', 'crates/transfer/src/lib.rs',
-    'crates/catalog/src/lib.rs', 'crates/credentials/src/lib.rs',
+    'crates/catalog/src/lib.rs', 'crates/catalog-rclone/src/lib.rs',
+    'crates/credentials/src/lib.rs', 'crates/oauth/src/lib.rs',
 ]
 for f in required:
     if not (ROOT / f).exists():
@@ -56,9 +57,11 @@ def source_text(member):
     return '\n'.join(chunks)
 
 
-def check_crate(member, forbidden_deps, forbidden_patterns):
-    """Check a crate if it exists; a planned crate is not required to be present."""
+def check_crate(member, forbidden_deps, forbidden_patterns, required=False):
+    """Check a crate; required crates fail the script when their manifest is gone."""
     if not (ROOT / member / 'Cargo.toml').exists():
+        if required:
+            errors.append(f'missing required crate: {member}')
         return
     for dependency in sorted(cargo_dependencies(member) & forbidden_deps):
         errors.append(f'{member} must not depend on {dependency}')
@@ -82,6 +85,7 @@ check_crate(
     UI_DEPS | NETWORK_DEPS | {'olyvo-rclone'},
     ['use gpui', 'use olyvo_rclone', 'use std::net', 'use std::process',
      'Command::new(', 'TcpStream', 'UdpSocket'],
+    required=True,
 )
 
 # Transfer: remote work must go through the RemoteBackend trait. No UI toolkit,
@@ -90,6 +94,7 @@ check_crate(
     'crates/transfer',
     UI_DEPS | NETWORK_DEPS | {'olyvo-rclone', 'rusqlite'},
     ['use gpui', 'use olyvo_rclone', 'std::process::Command', 'Command::new('],
+    required=True,
 )
 
 # Credentials: no plaintext fallback. It may not depend on a file or database
@@ -99,23 +104,26 @@ check_crate(
     UI_DEPS | NETWORK_DEPS | FILE_STORAGE_DEPS | {'olyvo-rclone'},
     ['use gpui', 'use olyvo_rclone', 'use rusqlite', 'use std::fs',
      'fs::write', 'File::create', 'OpenOptions'],
+    required=True,
 )
 
-# OAuth (M17 branch): a protocol crate. No UI toolkit, rclone client, SQLite or
-# credential-store dependency; its HTTP client is explicitly allowed.
+# OAuth: a protocol crate. No UI toolkit, rclone client, SQLite or
+# credential-store dependency; its approved HTTP client is explicitly allowed.
 check_crate(
     'crates/oauth',
     UI_DEPS | {'olyvo-rclone', 'rusqlite', 'olyvo-credentials'},
     ['use gpui', 'use olyvo_rclone', 'use olyvo_credentials'],
+    required=True,
 )
 
-# Catalog adapter bridge (M19 branch): the composition crate is the only place
-# that may know both catalog and rclone, but it is not a network/UI/SQLite layer.
+# Catalog adapter bridge: the composition crate is the only place that may know
+# both catalog and rclone, but it is not a network/UI/SQLite layer.
 check_crate(
     'crates/catalog-rclone',
     UI_DEPS | NETWORK_DEPS | {'rusqlite'},
     ['use gpui', 'use rusqlite', 'use std::net', 'std::process::Command',
      'Command::new(', 'TcpStream', 'UdpSocket'],
+    required=True,
 )
 
 desktop = (ROOT / 'apps/desktop/src/main.rs').read_text()

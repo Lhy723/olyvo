@@ -12,15 +12,15 @@ This file replaces the original 2026-11-08 “paste into omp” bootstrap prompt
 
 ## Update 2026-11-16 — first merged backend waves
 
-- **Merged on main `bcc4a75`:** adapter hardening (W1A/M8), journal + CI (W1B/M9), CLI diagnostics (W1C/M14), the transfer engine (W2/M10), catalog core/scan (W4/M12), the OAuth/Keychain spike with the credentials crate (W6/M13, `82ca2b2`) and credentials productionization (O3/M18, `bcc4a75`). `cargo test --workspace` runs **290 tests** and ignores 1 benchmark: catalog 54, cli 38, credentials 37, desktop 16, domain 39, journal 30, oauth-spike 13, rclone 45, transfer 18.
-- **In progress / not on main:** W5A shell/session store (M11) and O2 `crates/oauth` (M17) are in progress; W2B per-item journal events (M15) is in progress with reviewer verdict `p2-2items` (duplicate checkpoint false warning; O(paths²) fold); W4B catalog bridge (M19) is completed on its branch and in review; W3 (desktop task ownership) has not started.
-- **Still the old app:** the desktop uses the dialog-owned copy path and the journal directly; it does **not** call `olyvo-transfer`, `olyvo-catalog` or `olyvo-credentials`. P0-1 (folder completion/retry), P0-3 (task ownership) and P0-4 (progress) remain open in the app. P0-2 is fixed in the adapter.
-- **Credentials/OAuth:** `crates/credentials` is merged with a data-protection Keychain store, `probe_write`, attributes-only `list`, closed schema 1 and no plaintext fallback. The real-machine Keychain is **BLOCKED (`-34018`)** without a provisioning profile; the rclone env probe passed. There is no production OAuth protocol crate or onboarding UI on main.
-- **Known partial:** `settings.txt` still follows the umask (F4 partially open); the Ubuntu CI job does not run transfer/catalog/credentials/oauth-spike; the 1M benchmark was not re-run by the docs passes.
+- **Merged on main `268d003`:** adapter hardening (W1A/M8), journal + CI (W1B/M9), CLI diagnostics (W1C/M14), the transfer engine + per-item checkpoints (W2/M10, W2B/M15 `a4433d9`), catalog core + bridge (W4/M12, W4B/M19 `718c834`), the OAuth/Keychain spike (W6/M13 `82ca2b2`), the OAuth protocol crate (O2/M17 `76a6b83`), credentials productionization (O3/M18 `bcc4a75`) and the managed-account env builder (O4/M20 `268d003`). `cargo test --workspace` runs **433 tests** and ignores 1 benchmark: catalog 54, catalog-rclone 36, cli 38, credentials 37, desktop 16, domain 44, journal 36, oauth 68, oauth-spike 13, rclone 69, transfer 22.
+- **In progress:** W5A shell/session store (M11) is the only build mission still in progress; W3 (desktop task ownership) has not started. M16 (this docs branch) is in review.
+- **Still the old app:** the desktop uses the dialog-owned copy path and the journal directly; it does **not** call `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` or `olyvo-oauth`. P0-1 (folder completion/retry), P0-3 (task ownership) and P0-4 (progress) remain open in the app. P0-2 is fixed in the adapter.
+- **Credentials/OAuth:** `crates/credentials` (Keychain store, `probe_write`, attributes-only `list`, closed schema 1, no plaintext fallback), `crates/oauth` (68 tests), the managed env builder and `apps/oauth-spike` are merged. The real-machine Keychain is **BLOCKED (`-34018`)** without a provisioning profile; the rclone env probe passed. No onboarding UI (O5) or real account flow exists; managed copy only targets managed remotes (imported destinations are a gap).
+- **Known partial:** `settings.txt` still follows the umask (F4 partially open); the Ubuntu CI job does not run transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike; the 1M benchmark was not re-run by the docs passes.
 
 ## Current state in one paragraph
 
-The backend is no longer just `domain`/`journal`/`rclone-adapter`: `olyvo-transfer` has a tested per-file manifest/execute/verify/retry engine, `olyvo-catalog` has a tested SQLite FTS5 schema/CJK bigram search/safe scan lifecycle, and `olyvo-credentials` has a tested Keychain store with no plaintext fallback. None is wired to the desktop, so the app still plans, copies, verifies and journals through `apps/desktop/src/copy_plan.rs` with a dialog-owned task. The shell is still the pre-reset two-pane UI; W5A (M11) is rewriting it on a branch. The production OAuth protocol crate (`crates/oauth`) is only on the M17 branch; the Keychain path is blocked on real hardware without an entitlement. Use `docs/TASKS.md` for the current wave table and the docs follow-ups gated on open missions.
+The backend is no longer just `domain`/`journal`/`rclone-adapter`: `olyvo-transfer` has a tested per-file manifest/execute/verify/retry engine with per-item checkpoints, `olyvo-catalog` + `olyvo-catalog-rclone` have a tested FTS5/bigram index and streaming bridge, `olyvo-credentials` has a tested Keychain store with no plaintext fallback, `olyvo-oauth` has a tested protocol crate, and the adapter has a managed-account env builder. None is wired to the desktop, so the app still plans, copies, verifies and journals through `apps/desktop/src/copy_plan.rs` with a dialog-owned task. The shell is still the pre-reset two-pane UI; W5A (M11) is rewriting it on a branch and is the only build mission still in progress. The Keychain path is blocked on real hardware (`-34018`) without an entitlement. Use `docs/TASKS.md` for the current wave table and the docs follow-ups gated on open missions.
 
 ## Read order
 
@@ -37,13 +37,12 @@ The backend is no longer just `domain`/`journal`/`rclone-adapter`: `olyvo-transf
 
 Do not start with a new UI. The wave order in `docs/TASKS.md` → “Suggested next wave” is now:
 
-- **W1** foundation hardening — **merged** (W1A/M8, W1B/M9 + W1C/M14). Adapter 45, journal 30, CLI 38 tests.
-- **W2** transfer engine — **merged** (W2/M10, 18 tests); **W2B** per-item journal events is in progress (M15) with two P2 findings.
-- **W3** desktop task ownership/progress (P0-3/P0-4 wiring) — **not started**; depends on W2 and W5A.
-- **W4** catalog core/scan — **merged** (W4/M12, 54 tests + ignored benchmark); **W4B** adapter bridge (M19) is completed on its branch and in review, not merged; no CLI `catalog status` yet.
-- **W5** shell skeleton/Home/Browse — **in progress** as W5A/M11.
-- **W6** signed-build + Keychain spike — **merged `82ca2b2`** with `crates/credentials`; O3 productionization **merged `bcc4a75`**. Real-machine Keychain is still BLOCKED (`-34018`); distribution/MAS remains undecided.
-- **O2** `crates/oauth` — **in progress** on the M17 branch, not on main.
+- **W1** foundation hardening — **merged** (W1A/M8, W1B/M9 + W1C/M14). Adapter 69 (incl. O4), journal 36, CLI 38 tests.
+- **W2 + W2B** transfer engine + per-item checkpoints — **merged** (W2/M10, W2B/M15 `a4433d9`); 22 transfer/44 domain/36 journal tests.
+- **W3** desktop task ownership/progress (P0-3/P0-4 wiring) — **not started**; depends on W2/W2B and W5A.
+- **W4 + W4B** catalog core + bridge — **merged** (W4/M12, W4B/M19 `718c834`); 54 catalog + 36 bridge tests; no CLI `catalog status` yet.
+- **W5** shell skeleton/Home/Browse — **in progress** as W5A/M11; the only build mission still open.
+- **W6 + O2/O3/O4** — **merged**: W6 `82ca2b2`, O2 `76a6b83`, O3 `bcc4a75`, O4 `268d003`. Real-machine Keychain is still BLOCKED (`-34018`); distribution/MAS remains undecided; O5 is not started.
 
 Each mission must be independently reviewable, with the acceptance listed there. OAuth spike approvals are recorded; distribution/MAS, Google write, SQLCipher and changing biometrics/cross-platform defaults remain unapproved. Do not start a task whose dependency is open, and do not treat a branch report as a merge.
 
@@ -59,4 +58,4 @@ Each mission must be independently reviewable, with the acceptance listed there.
 
 ## Verification baseline
 
-On main `bcc4a75` (2026-11-16), `cargo test --workspace` passes 290 tests and ignores 1 benchmark: catalog 54, cli 38, credentials 37, desktop 16, domain 39, journal 30, oauth-spike 13, rclone 45, transfer 18. The 2026-11-15 reset baseline was 73 tests on `620cef2` (domain 34, journal 9, rclone 14, desktop 16). CI now has `headless` (domain/journal/rclone/cli) and `mac-workspace` (`cargo test --workspace` + workspace clippy); the Ubuntu job still omits transfer/catalog/credentials/oauth-spike. The 2026-11-16 docs passes changed docs and `scripts/check_scaffold.py` only; no GUI, account, OAuth flow or 1M benchmark was run, and no real Keychain roundtrip succeeded.
+On main `268d003` (2026-11-16), `cargo test --workspace` passes 433 tests and ignores 1 benchmark: catalog 54, catalog-rclone 36, cli 38, credentials 37, desktop 16, domain 44, journal 36, oauth 68, oauth-spike 13, rclone 69, transfer 22. The 2026-11-15 reset baseline was 73 tests on `620cef2` (domain 34, journal 9, rclone 14, desktop 16). CI now has `headless` (domain/journal/rclone/cli) and `mac-workspace` (`cargo test --workspace` + workspace clippy); the Ubuntu job still omits transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike. The 2026-11-16 docs passes changed docs and `scripts/check_scaffold.py` only; no GUI, account, OAuth flow or 1M benchmark was run, and no real Keychain roundtrip succeeded.

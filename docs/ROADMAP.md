@@ -16,17 +16,17 @@ Direction: **B — multi-cloud workbench, search first** (ADR-0007). macOS first
 
 ## State after the first merged waves (2026-11-16)
 
-| Area | State on main `bcc4a75` |
+| Area | State on main `268d003` |
 | --- | --- |
-| Backend | `domain`, `journal`, `rclone-adapter` plus `olyvo-transfer`, `olyvo-catalog` and `olyvo-credentials`; **290 workspace tests** (catalog 54, cli 38, credentials 37, desktop 16, domain 39, journal 30, oauth-spike 13, rclone 45, transfer 18) + 1 ignored benchmark. |
-| Adapter | Remote-name parsing independent of `CloudPath` (spaces/`+`/`@`/Unicode), bounded timeouts/cancel, streaming `lsjson -R`, typed errors (W1A/M8). |
-| Copy | The app still uses the dialog-owned path; `olyvo-transfer` implements per-file manifest/execute/verify/retry but is **not wired** (W3). P0-1/P0-3/P0-4 open in the app; P0-2 fixed. |
-| Catalog/search | Backend implemented (W4/M12): migration 002, FTS5 bigram, opt-in scan/refresh/clear, permissions; the bridge is M19, in review, not merged; no CLI command or UI. |
-| Journal | Format header, 1 MiB rotation + 2 segments, flock, `0700`/`0600`, parent fsync (W1B/M9); per-item events W2B/M15 is in progress with two P2 findings. |
+| Backend | `domain`, `journal`, `rclone-adapter` plus `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth`; **433 workspace tests** (catalog 54, catalog-rclone 36, cli 38, credentials 37, desktop 16, domain 44, journal 36, oauth 68, oauth-spike 13, rclone 69, transfer 22) + 1 ignored benchmark. |
+| Adapter | Remote-name parsing independent of `CloudPath` (spaces/`+`/`@`/Unicode), bounded timeouts/cancel, streaming `lsjson -R`, typed errors (W1A/M8); managed env builder with allowlist/short-lived token (O4/M20), 69 adapter tests. |
+| Copy | The app still uses the dialog-owned path; `olyvo-transfer` implements per-file manifest/execute/verify/retry with per-item checkpoints but is **not wired** (W3). P0-1/P0-3/P0-4 open in the app; P0-2 fixed. |
+| Catalog/search | Backend + `catalog-rclone` bridge implemented (W4/M12, W4B/M19); no CLI command or UI. Adapter `--no-mimetype`/`--files-only` follow-up; imported remote names are not addressable. |
+| Journal | Format header, 1 MiB rotation + 2 segments, flock, `0700`/`0600`, parent fsync (W1B/M9); `item_finished` checkpoints, duplicate/ignored semantics and 20k linear-fold regression (W2B/M15). |
 | Credentials | Implemented (W6/M13 + O3/M18): Keychain store, `probe_write`, attributes-only `list`, closed schema 1, no plaintext fallback; 37 tests. Live Keychain **BLOCKED (`-34018`)** without a provisioning profile. |
-| OAuth | `apps/oauth-spike` (13 tests) is on main and reports signing/Keychain BLOCKED, rclone env PASS. `crates/oauth` is only on the M17 branch; no production flow or onboarding. |
-| CI | `headless` (Ubuntu: domain/journal/rclone/cli) + `mac-workspace` (full workspace); transfer/catalog/credentials/oauth-spike are not on the Ubuntu job yet. |
-| Partial | `settings.txt` still follows the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs passes; the Keychain has no successful real roundtrip. |
+| OAuth | `crates/oauth` protocol implemented (68 tests) and `apps/oauth-spike` (13 tests) on main; no onboarding UI (O5), real accounts or provider registrations. |
+| CI | `headless` (Ubuntu: domain/journal/rclone/cli) + `mac-workspace` (full workspace); transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike are not on the Ubuntu job yet. |
+| Partial | `settings.txt` still follows the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs passes; the Keychain has no successful real roundtrip; managed copy/imported destinations are a gap. |
 
 ## Phase 0 — Reset (this change)
 
@@ -47,7 +47,7 @@ Exit gate **G1**:
 - Per-file manifest and per-item journal events exist; a retried folder resumes unconfirmed files, not the folder as a unit.
 - No UI redesign yet; the existing dialog may remain as the approval surface, but the task survives it.
 
-Status 2026-11-16: **not met.** P0-2 is fixed in the adapter and the per-file engine plus journal hardening exist, but the desktop is not wired (W3), per-item journal events are pending (W2B/M15), and `settings.txt` still follows the umask. G1 stays open until those land with on-screen evidence.
+Status 2026-11-16: **not met.** P0-2 is fixed in the adapter; the per-file engine, per-item checkpoints, journal hardening and CI workspace tests exist. The desktop is not wired (W3), and `settings.txt` still follows the umask. G1 stays open until W3 lands with on-screen evidence.
 
 Estimate reference: the architecture audit estimated the desktop rewrite at 25–35 person-days and A at 15–20; Phase 1 is the safety foundation, not the rewrite. No separate estimate is asserted here.
 
@@ -66,13 +66,13 @@ Exit gate **G2** (backend):
 - `olyvo-catalog` has no GPUI/rclone/network dependency; logs contain no query, filename or path; DB/WAL/SHM are `0600`.
 - Cancel scan ≤1 s; crash during scan becomes `partial` and does not delete rows; no automatic resume.
 
-Status 2026-11-16: **backend goals met per M12; not independently re-run.** 54 tests cover migration/permissions/scan lifecycle/golden recall, and M12 reported the 1M targets (scan 61,743 rows/s, DB 154.6 MiB, p95 24.0–93.5 ms, cancel 0.12 ms). The 1M benchmark is not in CI and was not re-run by the 2026-11-16 docs pass. The adapter bridge (W4B) and search UI (C3) remain open.
+Status 2026-11-16: **backend goals met per M12; not independently re-run.** 54 catalog tests plus 36 catalog-rclone bridge tests cover migration/permissions/scan lifecycle/golden recall/streaming/cancel; M12 reported the 1M targets (scan 61,743 rows/s, DB 154.6 MiB, p95 24.0–93.5 ms, cancel 0.12 ms). The 1M benchmark is not in CI and was not re-run by the 2026-11-16 docs passes. The bridge is merged; the search UI (C3), CLI `catalog status`, adapter `--no-mimetype`/`--files-only` and imported-name addressing remain open.
 
 User-facing search is not closed until **G4** (the shell and search UI exist). Do not claim a search feature from a backend benchmark.
 
 ## Phase 3 — OAuth and account onboarding
 
-Goal: a non-technical user can add an account without a terminal, and no long-lived token is stored outside the Keychain. Provider scopes are minimal: Google read-only; OneDrive/Dropbox write only for copy destinations (approved 2026-11-15; these are broad write scopes that technically permit delete/move, so the no-delete/no-move guarantee is enforced by argv/code, not scope). **Provider scopes, the signing spike (O1) and minimal dependencies were approved on 2026-11-15. O1 can start; O2/O3/O4/O5 follow their dependencies. Distribution channel/MAS, Google write, SQLCipher, changing biometrics/non-macOS OAuth and telemetry remain unapproved.**
+Goal: a non-technical user can add an account without a terminal, and no long-lived token is stored outside the Keychain. Provider scopes are minimal: Google read-only; OneDrive/Dropbox write only for copy destinations (approved 2026-11-15; these are broad write scopes that technically permit delete/move, so the no-delete/no-move guarantee is enforced by argv/code, not scope). **Provider scopes, the signing spike (O1) and minimal dependencies were approved on 2026-11-15. O1, O2, O3 and O4 are merged; O5 remains. Distribution channel/MAS, Google write, SQLCipher, changing biometrics/non-macOS OAuth and telemetry remain unapproved.**
 
 Tasks: **O1** signed-build + data-protection Keychain spike (approval-gated); **O2** `olyvo-oauth` (PKCE/loopback/exchange/refresh/revoke/provider configs); **O3** `olyvo-credentials` (store trait, Keychain, in-memory fake); **O4** managed-account env builder + absolute path/version + refresh-once; **O5** onboarding UI, account cards, re-auth and disconnect.
 
@@ -85,7 +85,7 @@ Exit gate **G3**:
 - Re-auth/denied/network/quota/keychain-unavailable states each have an actionable message.
 - Non-macOS shows “not supported on this platform yet”, with no plaintext fallback.
 
-Status 2026-11-16: **not met.** `crates/credentials` is merged (W6/M13 + O3/M18) with 37 tests, but the real-hardware Keychain returns `-34018` without a provisioning profile, so no signed-build roundtrip is verified. `apps/oauth-spike` reports signing BLOCKED, Keychain BLOCKED and rclone env PASS. The production OAuth protocol crate is only on the M17 branch, and there is no onboarding UI or real-account flow. G3 stays open.
+Status 2026-11-16: **not met.** `crates/credentials` (37 tests), `crates/oauth` (68 tests) and the adapter managed env builder (69 adapter tests) are merged, but the real-hardware Keychain returns `-34018` without a provisioning profile, so no signed-build roundtrip is verified. `apps/oauth-spike` reports signing BLOCKED, Keychain BLOCKED and rclone env PASS. There is no onboarding UI (O5) or real-account flow, and managed copy only targets managed remotes (imported destinations are a gap). G3 stays open.
 
 ## Phase 4 — Single-window shell and information architecture
 

@@ -14,7 +14,7 @@ Reviewed 2026-11-15 for the product/architecture reset. These are pin decisions 
 - `unicode-normalization` 0.1.26 (catalog NFKC) — https://docs.rs/unicode-normalization/0.1.26/ ; license `(MIT OR Apache-2.0) AND Unicode-3.0`
 - SQLCipher (deferred) — `rusqlite` `bundled-sqlcipher`; decision and benchmark required before public release.
 
-## OAuth and credentials (credentials implemented; OAuth protocol on the M17 branch; ADR-0009)
+## OAuth and credentials (implemented; ADR-0009)
 
 - Google Identity, native app: https://developers.google.com/identity/protocols/oauth2/native-app
 - Google Drive scopes (restricted/sensitive): https://developers.google.com/workspace/drive/api/guides/api-specific-auth
