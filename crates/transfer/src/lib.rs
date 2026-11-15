@@ -7,10 +7,12 @@
 //! capability, so the engine cannot even express those requests.
 //!
 //! A run is journaled through the existing [`olyvo_journal::TransferJournal`]:
-//! the `started` event is flushed before the first remote write, and the
-//! `finished` event carries the terminal state and per-root status. Per-item
-//! journal events are a later additive step; the engine already keeps every
-//! file in [`olyvo_domain::TransferManifest`] for that seam.
+//! the `started` event is flushed before the first remote write, each resolved
+//! file or empty directory appends an additive per-item checkpoint, and the
+//! `finished` event carries the terminal state and per-root status. A failed
+//! checkpoint is reported but never treated as completion; `started` and
+//! `finished` remain the mandatory gates, and a retry still re-lists and
+//! verifies the destination.
 //!
 //! This crate must not depend on GPUI, rclone or any concrete provider client.
 
@@ -23,7 +25,9 @@ pub use backend::{
     BackendCapabilities, BackendError, BackendErrorKind, CancelToken, CopyOutcome,
     DirectoryOutcome, HashKind, RemoteBackend, RemoteObject,
 };
-pub use engine::{JournalFailure, TransferOutcome, VerificationReport, verify_manifest};
+pub use engine::{
+    JournalFailure, JournalSink, TransferOutcome, VerificationReport, verify_manifest,
+};
 pub use issue::{IssueReason, TransferIssue};
 pub use plan::{ApprovedTransfer, PlanError, PlanOptions, TransferPlan, plan, retry_plan};
 
