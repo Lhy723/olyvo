@@ -353,7 +353,9 @@ impl RcloneClient {
     /// but progressing listing is not cut off. Cancellation is checked at least
     /// every 50 ms and before every row; a cancelled or timed-out child is
     /// killed and reaped before this returns. A non-zero exit status is an error
-    /// even if some rows were already delivered.
+    /// even if some rows were already delivered, and so is a stream that ends
+    /// without both the opening `[` and the closing `]`: a truncated scan is
+    /// never reported as a complete one.
     pub fn stream_recursive_listing<F>(
         &self,
         path: &CloudPath,
@@ -416,7 +418,7 @@ impl RcloneClient {
                     if !status.success() {
                         return Err(RcloneFailure::CommandFailed(status.code()));
                     }
-                    if !state.saw_open {
+                    if !state.saw_open || !state.closed {
                         return Err(RcloneFailure::InvalidResponse);
                     }
                     return Ok(summary);
@@ -456,7 +458,9 @@ pub struct RcloneProbe {
 /// One row from a recursive `lsjson -R` listing.
 ///
 /// `path` is the remote-relative path including the name, exactly as rclone
-/// reported it. Directories carry no byte count (`Size` is `-1`).
+/// reported it. Directories always carry no byte count: some backends report a
+/// non-negative `Size` for them, and that number is discarded rather than
+/// exposed as if it were file content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecursiveEntry {
     pub path: String,
@@ -607,6 +611,30 @@ mod tests {
         assert_eq!(result[0].bytes, None);
         assert_eq!(result[1].bytes, Some(42));
         assert_eq!(result[1].mime_type.as_deref(), Some("text/plain"));
+    }
+
+    #[test]
+    fn directories_never_carry_bytes() {
+        // Real rclone (v1.76.0, local backend) reports a non-negative Size for
+        // directories. Both parse paths must discard it.
+        let sample = r#"[{"Name":"local-dir","IsDir":true,"Size":96},{"Name":"remote-dir","IsDir":true,"Size":-1},{"Name":"file.txt","IsDir":false,"Size":42}]"#;
+        let entries = parse::parse_entries(sample).unwrap();
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].bytes, None);
+        assert!(entries[1].is_dir);
+        assert_eq!(entries[1].bytes, None);
+        assert_eq!(entries[2].bytes, Some(42));
+
+        let dir =
+            parse::parse_recursive_entry(r#"{"Path":"sub","Name":"sub","IsDir":true,"Size":96}"#)
+                .unwrap();
+        assert!(dir.is_dir);
+        assert_eq!(dir.bytes, None);
+        let file = parse::parse_recursive_entry(
+            r#"{"Path":"sub/a.txt","Name":"a.txt","IsDir":false,"Size":7}"#,
+        )
+        .unwrap();
+        assert_eq!(file.bytes, Some(7));
     }
 
     #[test]
@@ -964,7 +992,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stream_recursive_listing_yields_entries_and_preserves_argv() {
-        let output = "[\n{\"Path\":\"a.txt\",\"Name\":\"a.txt\",\"Size\":1,\"MimeType\":\"text/plain\",\"IsDir\":false},\n{\"Path\":\"sub\",\"Name\":\"sub\",\"Size\":-1,\"IsDir\":true},\n{\"Path\":\"sub/b.txt\",\"Name\":\"b.txt\",\"Size\":2,\"IsDir\":false}\n]";
+        let output = "[\n{\"Path\":\"a.txt\",\"Name\":\"a.txt\",\"Size\":1,\"MimeType\":\"text/plain\",\"IsDir\":false},\n{\"Path\":\"sub\",\"Name\":\"sub\",\"Size\":96,\"IsDir\":true},\n{\"Path\":\"sub/b.txt\",\"Name\":\"b.txt\",\"Size\":2,\"IsDir\":false}\n]";
         let (client, script, args_file) = copy_script("stream-ok", &stream_body(output, 0));
         let path = CloudPath::parse("drive:my folder/file name.txt").unwrap();
         let cancel = AtomicBool::new(false);
@@ -1104,6 +1132,59 @@ mod tests {
     fn stream_recursive_listing_rejects_output_without_array_envelope() {
         let (client, script, args_file) =
             copy_script("stream-no-array", &stream_body("not an array", 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let result = client.stream_recursive_listing(
+            &path,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |_entry| {},
+        );
+        assert!(matches!(result, Err(RcloneFailure::InvalidResponse)));
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_accepts_empty_directory() {
+        // Real rclone emits `[\n]\n` for an empty directory.
+        let (client, script, args_file) = copy_script("stream-empty-dir", &stream_body("[\n]", 0));
+        let path = CloudPath::parse("drive:empty").unwrap();
+        let summary = client
+            .stream_recursive_listing(
+                &path,
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+                |_entry| {},
+            )
+            .unwrap();
+        assert_eq!(summary, StreamSummary::default());
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_rejects_truncated_stream_after_rows() {
+        // The closing `]` never arrives; without the envelope check this would
+        // look like a complete one-row scan.
+        let output = "[\n{\"Path\":\"a\",\"Name\":\"a\",\"IsDir\":false,\"Size\":1}";
+        let (client, script, args_file) = copy_script("stream-truncated", &stream_body(output, 0));
+        let path = CloudPath::parse("drive:root").unwrap();
+        let mut seen = 0_usize;
+        let result = client.stream_recursive_listing(
+            &path,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |_entry| seen += 1,
+        );
+        assert!(matches!(result, Err(RcloneFailure::InvalidResponse)));
+        assert_eq!(seen, 1);
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_rejects_only_opening_bracket() {
+        let (client, script, args_file) = copy_script("stream-open-only", &stream_body("[", 0));
         let path = CloudPath::parse("drive:root").unwrap();
         let result = client.stream_recursive_listing(
             &path,

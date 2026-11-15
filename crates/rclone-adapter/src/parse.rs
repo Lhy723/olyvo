@@ -123,7 +123,15 @@ pub(crate) struct RcloneJsonEntry {
 }
 
 impl RcloneJsonEntry {
+    /// Byte count for files only.
+    ///
+    /// Some rclone backends (the local backend, for example) report a
+    /// non-negative `Size` for directories, so `IsDir` always wins: a directory
+    /// never carries bytes.
     fn bytes(&self) -> Option<u64> {
+        if self.is_dir {
+            return None;
+        }
         self.size.and_then(|size| u64::try_from(size).ok())
     }
 }
