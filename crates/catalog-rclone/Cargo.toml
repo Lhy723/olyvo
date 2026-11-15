@@ -1,0 +1,12 @@
+[package]
+name = "olyvo-catalog-rclone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Composition crate wiring the rclone streaming adapter into the catalog ListingSource trait"
+
+[dependencies]
+olyvo-catalog.workspace = true
+olyvo-domain.workspace = true
+olyvo-rclone.workspace = true

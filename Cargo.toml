@@ -5,6 +5,7 @@ members = [
     "apps/cli",
     "apps/oauth-spike",
     "crates/catalog",
+    "crates/catalog-rclone",
     "crates/credentials",
     "crates/domain",
     "crates/journal",
@@ -22,6 +23,7 @@ license = "MIT"
 
 [workspace.dependencies]
 olyvo-catalog = { path = "crates/catalog" }
+olyvo-catalog-rclone = { path = "crates/catalog-rclone" }
 olyvo-credentials = { path = "crates/credentials" }
 olyvo-domain = { path = "crates/domain" }
 olyvo-journal = { path = "crates/journal" }

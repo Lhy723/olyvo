@@ -4388,6 +4388,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "olyvo-catalog-rclone"
+version = "0.1.0"
+dependencies = [
+ "olyvo-catalog",
+ "olyvo-domain",
+ "olyvo-rclone",
+]
+
+[[package]]
 name = "olyvo-cli"
 version = "0.1.0"
 dependencies = [
