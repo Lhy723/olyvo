@@ -1,6 +1,6 @@
-//! Safe copy dialog. It previews the exact items, runs a non-overwriting copy
-//! through the rclone adapter, verifies the destination and appends a compact
-//! journal line. File contents and credentials are never recorded.
+//! Safe copy dialog. It previews the exact items, journals the run before the
+//! first remote write, copies without overwriting, verifies the destination and
+//! journals the outcome. File contents and credentials are never recorded.
 
 use crate::ui::human_bytes;
 use gpui_kit::assets::IconName;
@@ -16,11 +16,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{
     CloudEntry, CloudPath, CopyItemStatus, CopyJob, CopyPreview, CopyPreviewItem, DomainError,
-    TransferState,
+    JournalEvent, TransferState,
 };
+use olyvo_journal::TransferJournal;
 use olyvo_rclone::{CopyOutcome, CopyRequest, RcloneClient, RcloneError};
 use std::{
-    io::Write as _,
     rc::Rc,
     sync::{
         Arc,
@@ -41,6 +41,121 @@ enum PlanState {
 /// Called once when a copy job reaches a terminal state.
 type FinishedCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Unique, sortable run id for the local journal: unix seconds + nanoseconds.
+pub(crate) fn new_run_id(now: SystemTime) -> String {
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(duration) => format!("{}-{:09}", duration.as_secs(), duration.subsec_nanos()),
+        Err(_) => "0-000000000".to_owned(),
+    }
+}
+
+pub(crate) fn unix_seconds(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// Result of the background copy pass.
+pub(crate) struct CopyRun {
+    pub outcomes: Vec<(usize, Option<Result<CopyOutcome, RcloneError>>)>,
+    /// Set when the run could not be journaled; no remote write happened then.
+    pub journal_error: Option<SharedString>,
+}
+
+/// Runs one approved copy plan.
+///
+/// The durable journal entry is written **before** the first remote write: a
+/// copy that cannot be recorded locally does not start at all. Items whose
+/// names already exist at the destination are skipped before touching the
+/// adapter, because `rclone copy` would merge a conflicting directory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_copy(
+    client: &RcloneClient,
+    source: &CloudPath,
+    destination: &CloudPath,
+    items: &[(String, bool)],
+    conflicts: &[String],
+    cancel: &AtomicBool,
+    journal: Option<(&TransferJournal, &str)>,
+    started_at: u64,
+) -> CopyRun {
+    let Some((journal, run_id)) = journal else {
+        return CopyRun {
+            outcomes: Vec::new(),
+            journal_error: Some(SharedString::from(
+                "无法定位本地数据目录，本次复制没有开始（不会在没有本地记录的情况下写入云端）。",
+            )),
+        };
+    };
+    let started = JournalEvent::started(run_id, started_at, source, destination, items);
+    if let Err(error) = journal.append(&started) {
+        return CopyRun {
+            outcomes: Vec::new(),
+            journal_error: Some(SharedString::from(format!(
+                "无法写入本地传输记录（{error}）。为避免没有记录的操作，本次复制没有开始。"
+            ))),
+        };
+    }
+
+    let mut outcomes = Vec::with_capacity(items.len());
+    for (index, (name, is_dir)) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        // Same-name items are skipped before touching the adapter.
+        // `rclone copy` would merge a conflicting directory's contents,
+        // which must not happen under the default skip policy.
+        if skip_due_to_conflict(name, conflicts) {
+            outcomes.push((index, None));
+            continue;
+        }
+        let result = match (source.join(name), destination.join(name)) {
+            (Ok(item_source), Ok(item_destination)) => {
+                let request = CopyRequest {
+                    source: item_source,
+                    destination: item_destination,
+                    is_dir: *is_dir,
+                };
+                client.copy_item(&request, cancel)
+            }
+            // Item names were validated when the preview was built.
+            _ => Err(RcloneError::InvalidResponse),
+        };
+        outcomes.push((index, Some(result)));
+    }
+
+    CopyRun {
+        outcomes,
+        journal_error: None,
+    }
+}
+
+/// Journals the terminal outcome of a run. Returns a message when it could not
+/// be persisted, so the dialog can say the copy ran but is not in the log.
+pub(crate) fn journal_finished(
+    journal: Option<&TransferJournal>,
+    job_id: Option<&str>,
+    job: &CopyJob,
+    verification_issues: &[String],
+) -> Option<SharedString> {
+    let (Some(journal), Some(job_id)) = (journal, job_id) else {
+        return Some(SharedString::from(
+            "无法定位本地数据目录，复制结果没有写入本地记录。",
+        ));
+    };
+    let event = JournalEvent::finished(
+        job_id,
+        unix_seconds(SystemTime::now()),
+        job.state,
+        &job.items,
+        verification_issues.to_vec(),
+    );
+    journal.append(&event).err().map(|error| {
+        SharedString::from(format!(
+            "复制结果未能写入本地传输记录（{error}）。复制本身已经执行，请核对目标位置。"
+        ))
+    })
+}
+
 /// Builds the preview off the UI thread after listing the destination directory
 /// to detect name conflicts, then owns the approved copy job and its progress.
 struct CopyPlanState {
@@ -58,6 +173,9 @@ struct CopyPlanState {
     action_error: Option<SharedString>,
     verification_issues: Vec<String>,
     on_finished: FinishedCallback,
+    journal: Option<TransferJournal>,
+    job_id: Option<String>,
+    journal_error: Option<SharedString>,
 }
 
 impl CopyPlanState {
@@ -68,6 +186,7 @@ impl CopyPlanState {
         destination: CloudPath,
         items: Vec<CopyPreviewItem>,
         on_finished: FinishedCallback,
+        journal: Option<TransferJournal>,
     ) -> Self {
         let mut this = Self {
             source,
@@ -84,6 +203,9 @@ impl CopyPlanState {
             action_error: None,
             verification_issues: Vec::new(),
             on_finished,
+            journal,
+            job_id: None,
+            journal_error: None,
         };
         this.start_listing(cx);
         this
@@ -168,6 +290,7 @@ impl CopyPlanState {
         }
 
         self.action_error = None;
+        self.journal_error = None;
         self.verification_issues.clear();
         self.conflicts = preview.conflicts.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -175,6 +298,9 @@ impl CopyPlanState {
         self.cancelling = false;
         self.finished = false;
         self.job = Some(job);
+        let job_id = new_run_id(SystemTime::now());
+        let started_at = unix_seconds(SystemTime::now());
+        self.job_id = Some(job_id.clone());
         cx.notify();
 
         let source = preview.source.clone();
@@ -186,51 +312,31 @@ impl CopyPlanState {
             .collect();
         let conflicts = preview.conflicts.clone();
         let cancel = self.cancel.clone();
+        let journal = self.journal.clone();
         let work = cx.background_spawn(async move {
             let client = RcloneClient::new();
-            let mut outcomes = Vec::with_capacity(items.len());
-            for (index, (name, is_dir)) in items.into_iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                // Same-name items are skipped before touching the adapter.
-                // `rclone copy` would merge a conflicting directory's contents,
-                // which must not happen under the default skip policy.
-                if skip_due_to_conflict(&name, &conflicts) {
-                    outcomes.push((index, None));
-                    continue;
-                }
-                let result = match (source.join(&name), destination.join(&name)) {
-                    (Ok(item_source), Ok(item_destination)) => {
-                        let request = CopyRequest {
-                            source: item_source,
-                            destination: item_destination,
-                            is_dir,
-                        };
-                        client.copy_item(&request, &cancel)
-                    }
-                    // Item names were validated when the preview was built.
-                    _ => Err(RcloneError::InvalidResponse),
-                };
-                outcomes.push((index, Some(result)));
-            }
-            outcomes
+            let journal = journal.as_ref().map(|journal| (journal, job_id.as_str()));
+            run_copy(
+                &client,
+                &source,
+                &destination,
+                &items,
+                &conflicts,
+                &cancel,
+                journal,
+                started_at,
+            )
         });
         cx.spawn(async move |this, cx| {
-            let outcomes = work.await;
+            let run = work.await;
             let _ = this.update_in(cx, |state, window, cx| {
-                state.apply_copy_results(outcomes, window, cx);
+                state.apply_copy_results(run, window, cx);
             });
         })
         .detach();
     }
 
-    fn apply_copy_results(
-        &mut self,
-        outcomes: Vec<(usize, Option<Result<CopyOutcome, RcloneError>>)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_copy_results(&mut self, run: CopyRun, window: &mut Window, cx: &mut Context<Self>) {
         if self.finished {
             return;
         }
@@ -241,8 +347,17 @@ impl CopyPlanState {
             return;
         }
 
+        // A run that could not be recorded locally never touched the remote;
+        // report it as failed instead of pretending nothing happened.
+        if let Some(message) = run.journal_error {
+            self.journal_error = Some(message);
+            let _ = job.fail();
+            self.finish_terminal(window, cx);
+            return;
+        }
+
         let mut cancelled = self.cancel.load(Ordering::Relaxed);
-        for (index, result) in outcomes {
+        for (index, result) in run.outcomes {
             match result {
                 None => {
                     let _ = job.mark_skipped(index);
@@ -385,8 +500,16 @@ impl CopyPlanState {
         self.running = false;
         self.cancelling = false;
         self.finished = true;
-        if let Some(job) = self.job.as_ref() {
-            append_journal(job);
+        if let Some(job) = self.job.as_ref()
+            && self.journal_error.is_none()
+            && let Some(message) = journal_finished(
+                self.journal.as_ref(),
+                self.job_id.as_deref(),
+                job,
+                &self.verification_issues,
+            )
+        {
+            self.journal_error = Some(message);
         }
         (self.on_finished)(window, cx);
         cx.notify();
@@ -436,6 +559,12 @@ impl Render for CopyPlanState {
         if let Some(message) = &self.action_error {
             body = body.child(
                 Alert::error("copy-plan-action-error", message.clone()).title("无法开始复制"),
+            );
+        }
+
+        if let Some(message) = &self.journal_error {
+            body = body.child(
+                Alert::warning("copy-plan-journal-error", message.clone()).title("本地传输记录"),
             );
         }
 
@@ -855,40 +984,6 @@ fn job_counts(job: &CopyJob) -> (usize, usize, usize) {
     (copied, skipped, failed)
 }
 
-/// Best-effort local audit trail. Never contains contents or credentials.
-fn append_journal(job: &CopyJob) {
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let directory = std::path::PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("Olyvo");
-    if std::fs::create_dir_all(&directory).is_err() {
-        return;
-    }
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(directory.join("jobs.log"))
-    else {
-        return;
-    };
-
-    let (copied, skipped, failed) = job_counts(job);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let _ = writeln!(
-        file,
-        "{timestamp}\tcopy\tsource={}\tdestination={}\ttotal={}\tcopied={copied}\tskipped={skipped}\tfailed={failed}\tstate={:?}",
-        job.source,
-        job.destination,
-        job.items.len(),
-        job.state
-    );
-}
-
 fn item_source_path(source: &CloudPath, name: &str) -> SharedString {
     match source.join(name) {
         Ok(path) => SharedString::from(path.to_string()),
@@ -922,11 +1017,12 @@ pub fn open_copy_plan(
     source: CloudPath,
     destination: CloudPath,
     items: Vec<CopyPreviewItem>,
+    journal: Option<TransferJournal>,
     on_finished: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let on_finished: FinishedCallback = Rc::new(on_finished);
-    let state =
-        cx.new(|cx| CopyPlanState::new(window, cx, source, destination, items, on_finished));
+    let state = cx
+        .new(|cx| CopyPlanState::new(window, cx, source, destination, items, on_finished, journal));
     let footer = cx.new(|cx| CopyPlanFooter::new(state.clone(), cx));
     window.open_dialog(cx, move |dialog, _window, _cx| {
         dialog
@@ -945,7 +1041,18 @@ fn skip_due_to_conflict(name: &str, conflicts: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::skip_due_to_conflict;
+    use super::{journal_finished, new_run_id, run_copy, skip_due_to_conflict};
+    use olyvo_domain::{
+        CloudPath, CopyItemStatus, CopyJob, CopyJobItem, JournalEvent, TransferState,
+    };
+    use olyvo_journal::TransferJournal;
+    use olyvo_rclone::{CopyOutcome, RcloneClient};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicBool, AtomicU32, Ordering},
+        time::{Duration, UNIX_EPOCH},
+    };
 
     #[test]
     fn conflicts_are_skipped_before_copying() {
@@ -954,5 +1061,302 @@ mod tests {
         assert!(skip_due_to_conflict("readme.txt", &conflicts));
         assert!(!skip_due_to_conflict("new.txt", &conflicts));
         assert!(!skip_due_to_conflict("Docs", &conflicts));
+    }
+
+    #[test]
+    fn run_ids_are_unique_and_sortable() {
+        let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let first = new_run_id(base);
+        let second = new_run_id(base + Duration::from_nanos(1));
+        assert_eq!(first, "1700000000-000000000");
+        assert_eq!(second, "1700000000-000000001");
+        assert!(first < second, "same-second ids must still sort");
+        assert_ne!(new_run_id(base), new_run_id(base + Duration::from_secs(1)));
+        // A clock before the epoch must not panic.
+        assert_eq!(
+            new_run_id(UNIX_EPOCH - Duration::from_secs(1)),
+            "0-000000000"
+        );
+    }
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "olyvo-copy-plan-{}-{name}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Records the exact argument vector and a snapshot of the journal as it
+    /// looked when the copy command ran.
+    #[cfg(unix)]
+    fn shim_client(dir: &Path, journal: &Path) -> RcloneClient {
+        use std::os::unix::fs::PermissionsExt;
+        let args = dir.join("args.txt");
+        let snapshot = dir.join("journal-at-copy.txt");
+        let script = dir.join("rclone");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\ncat '{journal}' > '{snapshot}' 2>/dev/null || true\nexit 0\n",
+            args = args.display(),
+            journal = journal.display(),
+            snapshot = snapshot.display()
+        );
+        fs::write(&script, body).unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        RcloneClient::with_executable(script)
+    }
+
+    fn paths() -> (CloudPath, CloudPath) {
+        (
+            CloudPath::parse("drive:Projects").unwrap(),
+            CloudPath::parse("backup:Projects").unwrap(),
+        )
+    }
+
+    fn items(names: &[&str]) -> Vec<(String, bool)> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), false))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_is_written_before_the_first_remote_write() {
+        let dir = temp_dir("journal-first");
+        let journal_path = dir.join("transfers.jsonl");
+        let journal = TransferJournal::new(&journal_path);
+        let client = shim_client(&dir, &journal_path);
+        let (source, destination) = paths();
+        let items = items(&["a.txt"]);
+
+        let run = run_copy(
+            &client,
+            &source,
+            &destination,
+            &items,
+            &[],
+            &AtomicBool::new(false),
+            Some((&journal, "run-1")),
+            1_700_000_000,
+        );
+
+        assert!(run.journal_error.is_none());
+        assert_eq!(run.outcomes.len(), 1);
+        assert!(matches!(run.outcomes[0].1, Some(Ok(CopyOutcome::Copied))));
+
+        // The shim snapshot proves the record existed *while* the copy ran.
+        let at_copy = fs::read_to_string(dir.join("journal-at-copy.txt")).unwrap();
+        assert!(at_copy.contains("\"event\":\"started\""));
+        assert!(at_copy.contains("run-1"));
+        assert!(at_copy.contains("drive:Projects"));
+
+        // ...and the record survives afterwards as an interrupted run.
+        let loaded = journal.load().unwrap();
+        assert_eq!(loaded.stats.events, 1);
+        let records = loaded.records();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].is_interrupted());
+        assert!(records[0].is_resumable());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_journal_blocks_the_copy_entirely() {
+        let dir = temp_dir("blocked-journal");
+        // A file where the journal's parent directory should be makes the
+        // append fail deterministically.
+        let blocker = dir.join("blocked");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let journal = TransferJournal::new(blocker.join("transfers.jsonl"));
+        let client = shim_client(&dir, &dir.join("unused.jsonl"));
+        let (source, destination) = paths();
+        let items = items(&["a.txt"]);
+
+        let run = run_copy(
+            &client,
+            &source,
+            &destination,
+            &items,
+            &[],
+            &AtomicBool::new(false),
+            Some((&journal, "run-1")),
+            1_700_000_000,
+        );
+
+        let message = run.journal_error.expect("journal failure is reported");
+        assert!(message.contains("本次复制没有开始"));
+        assert!(run.outcomes.is_empty());
+        // Nothing reached the remote: the shim never ran.
+        assert!(!dir.join("args.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_journal_location_blocks_the_copy_entirely() {
+        let dir = temp_dir("no-journal");
+        let client = shim_client(&dir, &dir.join("unused.jsonl"));
+        let (source, destination) = paths();
+        let items = items(&["a.txt"]);
+
+        let run = run_copy(
+            &client,
+            &source,
+            &destination,
+            &items,
+            &[],
+            &AtomicBool::new(false),
+            None,
+            1_700_000_000,
+        );
+
+        let message = run.journal_error.expect("missing journal is reported");
+        assert!(message.contains("无法定位本地数据目录"));
+        assert!(run.outcomes.is_empty());
+        assert!(!dir.join("args.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflicting_items_are_skipped_without_calling_the_adapter() {
+        let dir = temp_dir("conflicts");
+        let journal_path = dir.join("transfers.jsonl");
+        let journal = TransferJournal::new(&journal_path);
+        let client = shim_client(&dir, &journal_path);
+        let (source, destination) = paths();
+        let items = items(&["a.txt", "b.txt"]);
+        let conflicts = vec!["a.txt".to_owned()];
+
+        let run = run_copy(
+            &client,
+            &source,
+            &destination,
+            &items,
+            &conflicts,
+            &AtomicBool::new(false),
+            Some((&journal, "run-1")),
+            1_700_000_000,
+        );
+
+        assert!(run.journal_error.is_none());
+        assert_eq!(run.outcomes.len(), 2);
+        assert!(run.outcomes[0].1.is_none(), "conflict is skipped");
+        assert!(matches!(run.outcomes[1].1, Some(Ok(CopyOutcome::Copied))));
+
+        // Only the non-conflicting item reached rclone.
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert!(args.contains("backup:Projects/b.txt"));
+        assert!(!args.contains("a.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_cancelled_run_journals_but_copies_nothing() {
+        let dir = temp_dir("precancelled");
+        let journal_path = dir.join("transfers.jsonl");
+        let journal = TransferJournal::new(&journal_path);
+        let client = shim_client(&dir, &journal_path);
+        let (source, destination) = paths();
+        let items = items(&["a.txt"]);
+
+        let run = run_copy(
+            &client,
+            &source,
+            &destination,
+            &items,
+            &[],
+            &AtomicBool::new(true),
+            Some((&journal, "run-1")),
+            1_700_000_000,
+        );
+
+        assert!(run.journal_error.is_none());
+        assert!(run.outcomes.is_empty());
+        assert!(!dir.join("args.txt").exists());
+        // The start is still recorded so the app can explain the interruption.
+        assert_eq!(journal.load().unwrap().stats.events, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finished_outcome_is_appended_to_the_journal() {
+        let dir = temp_dir("finished");
+        let journal = TransferJournal::new(dir.join("transfers.jsonl"));
+        let (source, destination) = paths();
+        let mut job = CopyJob::new(
+            source,
+            destination,
+            vec![CopyJobItem {
+                name: "a.txt".to_owned(),
+                is_dir: false,
+                status: CopyItemStatus::Pending,
+            }],
+        )
+        .unwrap();
+        // Mirror the dialog: the started record exists, then the outcome is
+        // written when the job reaches a terminal state.
+        let started = JournalEvent::started(
+            "run-1",
+            1_700_000_000,
+            &job.source,
+            &job.destination,
+            &[("a.txt".to_owned(), false)],
+        );
+        journal.append(&started).unwrap();
+
+        job.approve().unwrap();
+        job.queue().unwrap();
+        job.start().unwrap();
+        job.mark_copied(0).unwrap();
+        job.begin_verifying().unwrap();
+        job.finish().unwrap();
+
+        let error = journal_finished(Some(&journal), Some("run-1"), &job, &[]);
+        assert!(error.is_none());
+
+        let records = journal.load().unwrap().records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, olyvo_domain::CopyRecordState::Completed);
+        assert_eq!(
+            records[0].finished_at,
+            Some(super::unix_seconds(std::time::SystemTime::now()))
+        );
+        assert_eq!(records[0].counts(), (1, 0, 0, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finished_outcome_reports_a_missing_journal() {
+        let (source, destination) = paths();
+        let mut job = CopyJob::new(
+            source,
+            destination,
+            vec![CopyJobItem {
+                name: "a.txt".to_owned(),
+                is_dir: false,
+                status: CopyItemStatus::Pending,
+            }],
+        )
+        .unwrap();
+        job.approve().unwrap();
+        job.queue().unwrap();
+        job.start().unwrap();
+        job.fail().unwrap();
+
+        let error = journal_finished(None, Some("run-1"), &job, &[]);
+        assert!(error.is_some());
+        assert!(error.unwrap().contains("没有写入本地记录"));
+        assert_eq!(job.state, TransferState::Failed);
     }
 }

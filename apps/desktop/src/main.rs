@@ -9,6 +9,9 @@ pub mod explorer;
 mod help;
 mod preview;
 mod settings;
+mod transfers;
+#[cfg(test)]
+mod transfers_tests;
 mod ui;
 
 use app::OlyvoApp;

@@ -36,14 +36,15 @@ Follow GPUI Kit platform prerequisites at https://gpui-kit.com/docs/getting-star
 ```bash
 rclone version
 rclone config
-cargo test -p olyvo-domain -p olyvo-rclone
+cargo test --workspace
 cargo run -p olyvo-cli -- doctor
 cargo run -p olyvo-cli -- remotes
 cargo run -p olyvo-cli -- ls mydrive:
+cargo run -p olyvo-cli -- transfers   # read-only view of the local copy journal
 cargo run -p olyvo-desktop
 ```
 
-Only the desktop copy action writes: it copies the selected items into the other pane with `--ignore-existing` (same-name files are skipped, never overwritten) and never deletes or moves anything. Every copy is confirmed in a dialog first and journaled locally. rclone's own `config` is an external interactive configuration command and may modify its own settings.
+Only the desktop copy action writes: it copies the selected items into the other pane with `--ignore-existing` (same-name files are skipped, never overwritten) and never deletes or moves anything. Every copy is confirmed in a dialog first, its `started` record is flushed to `transfers.jsonl` before the first remote write, and the terminal state is journaled afterwards. rclone's own `config` is an external interactive configuration command and may modify its own settings.
 
 ## CI and release hygiene
 
@@ -58,3 +59,22 @@ Only the desktop copy action writes: it copies the selected items into the other
 - No configured remotes: `rclone config` then refresh the sidebar.
 - GPUI compilation error: check Rust toolchain, native libraries, GPUI Kit pinned version, and compare the official Kit example.
 - GUI shows an error after account selection: run the equivalent `rclone lsjson --max-depth 1 remote:` directly with a **test** account; avoid sharing unredacted output or logs.
+
+## Local data
+
+Olyvo keeps a small local state directory, resolved per platform by `olyvo_journal::default_data_dir()`:
+
+| Path | Contents |
+| --- | --- |
+| `transfers.jsonl` | append-only copy journal: run ids, paths, item names/kinds/statuses, timestamps. No contents or credentials. |
+| `settings.txt` | theme mode only. |
+
+Delete the directory to reset the UI settings and copy history; nothing on any remote changes.
+
+## Test and verification notes
+
+- `cargo test --workspace` covers domain invariants, the journal (format, folding, corruption), the rclone adapter (argument vectors, exit codes, cancellation) and desktop logic (journal-before-write ordering via a shell shim, retry previews, labels). It needs no accounts and no network.
+- The copy-ordering test uses a temporary shell shim in place of `rclone` (`RcloneClient::with_executable`), so it works on any machine with `/bin/sh`.
+- Known pitfall: files that glob-import the Kit (`use gpui_kit::*;`) must not host a `mod tests` with a `use super::*;` — GPUI's re-exported `test` macro then shadows `#[test]` and the compiler reports a recursion limit error. Put such tests in their own module file with explicit imports (see `apps/desktop/src/transfers_tests.rs`).
+- Enabling `gpui-kit/test-support` (for headless UI tests) currently fails dependency resolution: `gpui-fast v0.1.13` requires `taffy =0.15.0` while the pinned `gpui-pre 0.3.11` resolves `taffy 0.15.1`, so the resolver reports a conflict. Re-check this after a GPUI Kit/GPUI release before attempting headless UI tests again; do not downgrade taffy for the app merely to run tests.
+- GUI verification still needs a human or a machine with screen-recording permission. In sessions without it, report the window as present (CoreGraphics window list) but do not claim the UI content was observed.

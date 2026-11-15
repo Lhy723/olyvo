@@ -34,6 +34,8 @@ Build the best local-first desktop client for multiple cloud storage providers: 
 - Never block the GPUI UI thread on subprocess IO. Use background tasks and generation guards.
 - `CloudPath` is a remote-relative path, not a local filesystem path.
 - Implement **copy then verify then optionally delete** for future moves, never direct remote-to-remote destructive rename by default.
+- Journal invariant: the `started` transfer record is flushed to disk **before** the first remote write; if it cannot be written, the copy must not start. Never auto-resume an interrupted run — surface it and retry only through the confirmation dialog.
+- Unit tests live in files that must not `use super::*` under a Kit glob import (GPUI's re-exported `test` macro shadows `#[test]`); put such tests in their own module file with explicit imports.
 - Provider capability differences must be explicit (`server_side_copy`, hash availability, timestamps, case sensitivity, versioning).
 
 ## Commands
@@ -41,8 +43,10 @@ Build the best local-first desktop client for multiple cloud storage providers: 
 ```bash
 python3 scripts/check_scaffold.py
 cargo fmt --all -- --check
-cargo test -p olyvo-domain -p olyvo-rclone
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p olyvo-cli -- doctor
+cargo run -p olyvo-cli -- transfers
 cargo run -p olyvo-desktop
 ```
 

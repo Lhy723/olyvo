@@ -1,4 +1,5 @@
-use olyvo_domain::{CloudPath, CopyPlan};
+use olyvo_domain::{CloudPath, CopyPlan, CopyRecordState};
+use olyvo_journal::{TransferJournal, elapsed_label};
 use olyvo_rclone::{RcloneClient, RcloneStatus};
 use std::error::Error;
 use std::process::ExitCode;
@@ -18,6 +19,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let client = RcloneClient::new();
     match args.next().as_deref() {
         Some("doctor") => return Ok(run_doctor(&client)),
+        Some("transfers") => return Ok(run_transfers()),
         Some("remotes") => {
             for remote in client.list_remotes()? {
                 println!("{remote}:");
@@ -89,11 +91,100 @@ fn run_doctor(client: &RcloneClient) -> ExitCode {
     }
 }
 
+/// Read-only view of the local copy journal, including interrupted runs.
+fn run_transfers() -> ExitCode {
+    println!("Olyvo 本地复制记录（只读）");
+    let Some(journal) = TransferJournal::open_default() else {
+        println!("status: 无法定位本地数据目录(HOME / XDG_DATA_HOME / APPDATA 均未设置)");
+        println!("next: 设置 HOME 后重试,或在桌面端查看传输记录。");
+        return ExitCode::FAILURE;
+    };
+    println!("日志文件: {}", journal.path().display());
+    let loaded = match journal.load() {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            println!("status: 无法读取本地日志({error})");
+            println!("next: 检查该文件的读取权限后重试。");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stats = loaded.stats;
+    let ignored = loaded.ignored_events();
+    let records = loaded.records();
+    if stats.skipped_lines > 0 {
+        println!(
+            "提示: 有 {} 行记录无法解析,已跳过;其余记录仍然可用。",
+            stats.skipped_lines
+        );
+    }
+    if ignored > 0 {
+        println!("提示: 有 {ignored} 条记录内容不可信(例如路径无效),已忽略。");
+    }
+    if records.is_empty() {
+        println!("记录: 0 条(还没有复制记录)。");
+        return ExitCode::SUCCESS;
+    }
+
+    let interrupted = records
+        .iter()
+        .filter(|record| record.is_interrupted())
+        .count();
+    let resumable = records
+        .iter()
+        .filter(|record| record.is_resumable())
+        .count();
+    println!("记录: {} 条(其中 {interrupted} 条中断)", records.len());
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    for record in records.iter().rev().take(20) {
+        let (copied, skipped, failed, pending) = record.counts();
+        println!(
+            " [{}] {}  {} -> {}",
+            record_state_label(record.state),
+            elapsed_label(record.started_at, now),
+            record.source,
+            record.destination
+        );
+        println!(
+            "         已复制 {copied} · 跳过 {skipped} · 失败 {failed} · 待处理 {pending}{}",
+            if record.is_resumable() {
+                " · 可重试"
+            } else {
+                ""
+            }
+        );
+    }
+    if records.len() > 20 {
+        println!("(仅显示最近 20 条,共 {} 条)", records.len());
+    }
+    if resumable > 0 {
+        println!(
+            "next: {resumable} 条记录可以在桌面端「传输记录」中重试;重试会跳过同名文件,不会覆盖。"
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn record_state_label(state: CopyRecordState) -> &'static str {
+    match state {
+        CopyRecordState::Completed => "已完成",
+        CopyRecordState::Failed => "未完成",
+        CopyRecordState::Cancelled => "已取消",
+        CopyRecordState::Interrupted => "已中断",
+    }
+}
+
 fn print_help() {
     println!("Olyvo — One space for every cloud\n");
     println!("  olyvo-cli doctor          检测 rclone 环境(只读)");
     println!("  olyvo-cli remotes         列出已配置的云盘");
     println!("  olyvo-cli ls drive:folder 列出目录内容(只读)");
     println!("  olyvo-cli plan-copy drive:foo s3:foo  预览复制计划");
-    println!("\n所有命令在 v0.1 中均为只读。");
+    println!("  olyvo-cli transfers       查看本地复制记录与中断任务(只读)");
+    println!("\n所有命令在 v0.1 中均只读:它们不写入云盘文件。");
+    println!(
+        "transfer records 读取的是本地日志(~/.local/share 或 Application Support 下的 Olyvo 目录)。"
+    );
 }

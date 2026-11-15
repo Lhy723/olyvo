@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 olyvo-domain.workspace = true
+olyvo-journal.workspace = true
 olyvo-rclone.workspace = true

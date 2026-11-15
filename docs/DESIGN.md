@@ -5,7 +5,7 @@ Target: calm, native, useful. Not an FTP client UI with a cloud icon.
 ## Information architecture
 
 Sidebar: unified home, locations (per provider), favorites (future), transfers (future), settings.
-Center: files and folders with breadcrumbs, virtualized rows and sorting (future).
+Center: files and folders with breadcrumbs, virtualized rows and sorting (done).
 Inspector: selected file metadata, source/provider, path, available operations (future).
 Bottom: transfer queue with explicit status (future).
 
@@ -28,6 +28,6 @@ Initial palette: deep navy backgrounds, warm off-white text, restrained teal for
 2. Unified home (recent, favorites and search).
 3. Two-pane cross-cloud file manager.
 4. Transfer approval diff: source, target, collisions, estimated cost.
-5. Transfer center with recoverable error states.
+5. Transfer center with recoverable error states. *(Bootstrap: 传输记录 dialog lists runs with state and counts, offers 重试 through the confirmation dialog, and a dismissible banner announces interrupted runs. A real queue with progress and per-item retry is future work.)*
 
 Require screenshot QA on macOS/Windows/Linux before closing any user-facing task.

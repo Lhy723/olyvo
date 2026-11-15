@@ -9,12 +9,13 @@ flowchart LR
     A --> R[rclone CLI subprocess]
     R --> S[User-managed cloud providers]
     I[SQLite catalog - future] -.-> U
-    Q[Durable transfer queue - future] -.-> A
+    J[Local transfer journal] <--> A
 ```
 
 ## Package map
 
 - `crates/domain`: `CloudPath`, `CloudEntry`, `CopyPlan`, transfer state invariants. No I/O.
+- `crates/journal`: append-only JSON transfer journal and platform data-directory resolution. No GPUI, no rclone, no network; only local file IO.
 - `crates/rclone-adapter`: read-only `rclone listremotes` / `lsjson` wrappers plus copy-only `copy`/`copyto` with `--ignore-existing` (never overwrite/delete/move). No `sh -c`, no RC server, no config dumps.
 - `apps/cli`: smoke tests and user-friendly diagnostic commands.
 - `apps/desktop`: GPUI Kit 0.9.0 native UI. Async processes on background executor; generation tokens discard stale results.
@@ -32,6 +33,17 @@ Its backend ecosystem is more valuable than reimplementing individual service SD
 4. Adapter executes `rclone lsjson --max-depth 1 remote:path` as an argument vector without shell.
 5. Adapter validates JSON and returns a typed list.
 6. UI discards stale results using an increasing generation counter and re-renders.
+
+## Lifecycle: copy run and journal (implemented)
+
+1. The copy dialog lists exact source/target/items and conflicts; that dialog is the approval step.
+2. On 开始复制 the desktop writes `{"event":"started",…}` to `transfers.jsonl` and flushes it **before** any remote write; a journal failure aborts the run with an explanation.
+3. Each item is copied with `--ignore-existing`; same-name items — files *and* folded directories — are skipped before the adapter is called.
+4. The destination is listed and compared (name, kind, size when known).
+5. The terminal state is journaled as `{"event":"finished",…}`.
+6. On startup the journal is folded: a started run without a finished event is shown as 已中断 with a dismissible banner, the 传输记录 dialog lists runs, and 重试 reopens the confirmation dialog for the items that were not confirmed copied.
+
+A crashed run may still have copied items; retrying is safe because it never overwrites, and the dialog re-lists the destination before anything runs.
 
 ## Future transfer lifecycle (not implemented)
 
