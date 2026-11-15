@@ -6,6 +6,7 @@
 
 use crate::RcloneFailure;
 use std::{
+    ffi::OsString,
     io::{self, BufRead, BufReader, Read},
     path::Path,
     process::{Child, ChildStdout, Command, ExitStatus, Stdio},
@@ -43,20 +44,51 @@ enum CaptureRead {
     Io(io::Error),
 }
 
-pub(crate) fn spawn(executable: &Path, args: &[&str]) -> Result<Child, RcloneFailure> {
-    Command::new(executable)
+/// Spawn with either the inherited environment (`None`) or a cleared
+/// environment populated exactly from `env` (`Some`).
+pub(crate) fn spawn_with_env(
+    executable: &Path,
+    args: &[&str],
+    env: Option<&[(OsString, OsString)]>,
+) -> Result<Child, RcloneFailure> {
+    let mut command = Command::new(executable);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                RcloneFailure::NotFound
-            } else {
-                RcloneFailure::Io(err)
-            }
-        })
+        .stderr(Stdio::null());
+    if let Some(env) = env {
+        command
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (name, value)));
+    }
+    command.spawn().map_err(spawn_error)
+}
+
+/// Spawn with all three standard streams null. Copy commands never expose
+/// stdout or stderr because either may contain paths or credentials.
+pub(crate) fn spawn_null_stdio_with_env(
+    executable: &Path,
+    args: &[&str],
+    env: &[(OsString, OsString)],
+) -> Result<Child, RcloneFailure> {
+    let mut command = Command::new(executable);
+    command
+        .args(args)
+        .env_clear()
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.spawn().map_err(spawn_error)
+}
+
+fn spawn_error(err: io::Error) -> RcloneFailure {
+    if err.kind() == io::ErrorKind::NotFound {
+        RcloneFailure::NotFound
+    } else {
+        RcloneFailure::Io(err)
+    }
 }
 
 pub(crate) fn kill_and_reap(child: &mut Child) {
@@ -103,10 +135,23 @@ pub(crate) fn run_capture(
     cancel: &AtomicBool,
     limit: usize,
 ) -> Result<Vec<u8>, RcloneFailure> {
+    run_capture_with_env(executable, args, None, timeout, cancel, limit)
+}
+
+/// Like [`run_capture`], but with either the inherited environment (`None`) or
+/// a cleared environment populated exactly from `env` (`Some`).
+pub(crate) fn run_capture_with_env(
+    executable: &Path,
+    args: &[&str],
+    env: Option<&[(OsString, OsString)]>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    limit: usize,
+) -> Result<Vec<u8>, RcloneFailure> {
     if cancel.load(Ordering::Relaxed) {
         return Err(RcloneFailure::Cancelled);
     }
-    let mut child = spawn(executable, args)?;
+    let mut child = spawn_with_env(executable, args, env)?;
     let stdout = child.stdout.take().ok_or(RcloneFailure::InvalidResponse)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = thread::spawn(move || {
