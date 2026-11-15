@@ -1,0 +1,393 @@
+//! Database open/migration/permission layer.
+//!
+//! The catalog database is always a single file in a caller-supplied data
+//! directory. The directory is `0700`, the file is pre-created `0600` before
+//! SQLite opens it (so WAL/SHM inherit the mode), and existing modes are
+//! corrected on every open. Migrations run in a transaction and an upgrade from
+//! a non-empty older schema takes a `VACUUM INTO` backup first.
+
+use crate::{CatalogError, CatalogErrorKind, DATABASE_FILE_NAME, DATABASE_SIDECAR_SUFFIXES};
+use rusqlite::{Connection, OpenFlags, params};
+use std::{
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MIGRATION_002: &str = include_str!("../migrations/002_catalog.sql");
+const BACKUP_PREFIX: &str = "catalog.sqlite3.backup-";
+
+/// SQLite `application_id` written into the database header. ASCII `OLYV`.
+pub const APPLICATION_ID: i64 = 0x4F4C_5956;
+/// Catalog schema version stored in `PRAGMA user_version`.
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// One catalog handle with a write connection and a read-only connection.
+///
+/// `rusqlite::Connection` is not `Sync`, so the handle is intended to live on
+/// one background worker; the UI must never open the database on its render
+/// thread.
+pub struct Catalog {
+    data_dir: PathBuf,
+    database: PathBuf,
+    write: Connection,
+    read: Connection,
+}
+
+impl Catalog {
+    /// Opens (or creates) the catalog in `data_dir`, runs migrations and marks
+    /// interrupted scans as partial.
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, CatalogError> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        ensure_private_dir(&data_dir)?;
+        let database = data_dir.join(DATABASE_FILE_NAME);
+        precreate_private_file(&database)?;
+
+        let mut write = open_connection(&database)?;
+        configure_write(&write)?;
+        validate_and_migrate(&mut write, &database)?;
+
+        let read = open_connection(&database)?;
+        configure_read(&read)?;
+        harden_sidecars(&database);
+
+        let mut catalog = Self {
+            data_dir,
+            database,
+            write,
+            read,
+        };
+        catalog.recover_interrupted_scans()?;
+        Ok(catalog)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn database_path(&self) -> &Path {
+        &self.database
+    }
+
+    pub(crate) fn write(&self) -> &Connection {
+        &self.write
+    }
+
+    pub(crate) fn write_mut(&mut self) -> &mut Connection {
+        &mut self.write
+    }
+
+    pub(crate) fn read(&self) -> &Connection {
+        &self.read
+    }
+
+    /// Deletes the database, WAL, SHM and migration backups, then recreates an
+    /// empty database with the default-off opt-in.
+    ///
+    /// If any file cannot be deleted the error lists its fixed name and the
+    /// caller must not claim the data is gone.
+    pub fn clear(self) -> Result<Self, CatalogError> {
+        let data_dir = self.data_dir.clone();
+        drop(self);
+
+        let database = data_dir.join(DATABASE_FILE_NAME);
+        let mut remaining: Vec<&'static str> = Vec::new();
+
+        remove_if_present(&database, DATABASE_FILE_NAME, &mut remaining);
+        for suffix in DATABASE_SIDECAR_SUFFIXES {
+            let path = with_suffix(&database, suffix);
+            remove_if_present(&path, sidecar_name(suffix), &mut remaining);
+        }
+        // Rollback journals can appear after a failed transaction; they also
+        // contain index pages and must not survive a clear.
+        remove_if_present(
+            &with_suffix(&database, "-journal"),
+            "catalog.sqlite3-journal",
+            &mut remaining,
+        );
+
+        // Migration backups contain the same filename metadata. Privacy wins
+        // over the migration safety net once the user asks for a clear.
+        match fs::read_dir(&data_dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with(BACKUP_PREFIX)
+                        && entry.path().is_file()
+                        && fs::remove_file(entry.path()).is_err()
+                    {
+                        remaining.push("catalog.sqlite3.backup-*");
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => remaining.push("catalog.sqlite3.backup-*"),
+        }
+
+        if !remaining.is_empty() {
+            remaining.sort_unstable();
+            remaining.dedup();
+            return Err(CatalogError::clear_failed(remaining));
+        }
+
+        Self::open(data_dir)
+    }
+
+    pub(crate) fn checkpoint(&self) {
+        // A reader may make TRUNCATE a no-op; the WAL is still bounded by the
+        // autocheckpoint setting. Never fail a completed scan for this.
+        let _ = self.write.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
+fn open_connection(database: &Path) -> Result<Connection, CatalogError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_URI;
+    Connection::open_with_flags(database, flags).map_err(CatalogError::from)
+}
+
+fn configure_write(connection: &Connection) -> Result<(), CatalogError> {
+    connection.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA secure_delete = ON;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA wal_autocheckpoint = 1000;
+         PRAGMA cache_size = -32768;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    Ok(())
+}
+
+fn configure_read(connection: &Connection) -> Result<(), CatalogError> {
+    connection.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA query_only = ON;",
+    )?;
+    Ok(())
+}
+
+fn validate_and_migrate(connection: &mut Connection, database: &Path) -> Result<(), CatalogError> {
+    let application_id: i64 =
+        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let user_version: i64 =
+        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+
+    if application_id != 0 && application_id != APPLICATION_ID {
+        return Err(CatalogError::new(CatalogErrorKind::Schema));
+    }
+    if user_version > SCHEMA_VERSION {
+        return Err(CatalogError::new(CatalogErrorKind::UnsupportedVersion));
+    }
+    if application_id == APPLICATION_ID && user_version == 0 {
+        return Err(CatalogError::new(CatalogErrorKind::Schema));
+    }
+
+    if user_version == 0 {
+        if has_user_schema(connection)? {
+            return Err(CatalogError::new(CatalogErrorKind::Schema));
+        }
+        apply_migration(connection)?;
+        return Ok(());
+    }
+
+    if application_id != APPLICATION_ID {
+        return Err(CatalogError::new(CatalogErrorKind::Schema));
+    }
+    if user_version < SCHEMA_VERSION {
+        backup_before_upgrade(connection, database, user_version)?;
+        apply_migration(connection)?;
+    }
+    Ok(())
+}
+
+fn has_user_schema(connection: &Connection) -> Result<bool, CatalogError> {
+    let count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type IN ('table', 'view', 'index', 'trigger')
+           AND name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn apply_migration(connection: &mut Connection) -> Result<(), CatalogError> {
+    let transaction = connection.transaction()?;
+    transaction.execute_batch(MIGRATION_002)?;
+    transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn backup_before_upgrade(
+    connection: &Connection,
+    database: &Path,
+    from_version: i64,
+) -> Result<PathBuf, CatalogError> {
+    let stamp = now_unix();
+    let mut attempt = 0_u32;
+    let backup = loop {
+        let candidate = database.with_file_name(format!(
+            "catalog.sqlite3.backup-v{from_version}-{stamp}-{attempt}"
+        ));
+        if !candidate.exists() {
+            break candidate;
+        }
+        attempt = attempt.saturating_add(1);
+    };
+    // VACUUM INTO refuses an existing target, so the file cannot be
+    // pre-created with 0600. It is created inside the 0700 directory and its
+    // mode is tightened immediately below.
+    let backup_text = backup.to_string_lossy().into_owned();
+    connection.execute("VACUUM INTO ?1", params![backup_text])?;
+    harden_private_file(&backup)?;
+    Ok(backup)
+}
+
+/// Creates the data directory if needed and forces mode `0700` on Unix.
+pub(crate) fn ensure_private_dir(directory: &Path) -> Result<(), CatalogError> {
+    fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn precreate_private_file(path: &Path) -> Result<(), CatalogError> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    drop(file);
+    harden_private_file(path)?;
+    Ok(())
+}
+
+fn harden_private_file(path: &Path) -> Result<(), CatalogError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn harden_sidecars(database: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in DATABASE_SIDECAR_SUFFIXES {
+            let path = with_suffix(database, suffix);
+            if path.exists()
+                && let Ok(metadata) = fs::metadata(&path)
+                && metadata.permissions().mode() & 0o777 != 0o600
+            {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    let _ = database;
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn sidecar_name(suffix: &str) -> &'static str {
+    match suffix {
+        "-wal" => "catalog.sqlite3-wal",
+        "-shm" => "catalog.sqlite3-shm",
+        _ => "catalog.sqlite3-sidecar",
+    }
+}
+
+fn remove_if_present(path: &Path, name: &'static str, remaining: &mut Vec<&'static str>) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => remaining.push(name),
+    }
+}
+
+pub(crate) fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema_sql() -> String {
+        MIGRATION_002
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase()
+    }
+
+    #[test]
+    fn migration_uses_contentless_delete_without_detail_column() {
+        let sql = schema_sql();
+        assert!(sql.contains("contentless_delete = 1"));
+        assert!(!sql.contains("detail"));
+        assert!(!sql.contains("columnsize"));
+        assert!(sql.contains("content = ''"));
+        assert!(sql.contains("create virtual table entries_fts"));
+        assert_eq!(APPLICATION_ID, 0x4F4C_5956);
+        assert_eq!(SCHEMA_VERSION, 2);
+    }
+
+    #[test]
+    fn schema_stores_no_content_or_raw_display_name_column() {
+        let sql = schema_sql();
+        for forbidden in ["content_hash", "mime", "thumbnail"] {
+            assert!(
+                !sql.contains(forbidden),
+                "migration must not add {forbidden}"
+            );
+        }
+        for line in sql.lines() {
+            let column = line.split_whitespace().next().unwrap_or("");
+            assert_ne!(column, "name", "raw display name must not be duplicated");
+        }
+        assert!(sql.contains("normalized_name text"));
+    }
+
+    #[test]
+    fn bundled_sqlite_is_new_enough_for_the_adr_floor() {
+        let version = rusqlite::version();
+        let parts: Vec<u32> = version
+            .split('.')
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        let parsed = (
+            parts.first().copied().unwrap_or(0),
+            parts.get(1).copied().unwrap_or(0),
+            parts.get(2).copied().unwrap_or(0),
+        );
+        assert!(
+            parsed >= (3, 51, 3),
+            "bundled SQLite {version} is below the ADR-0010 floor 3.51.3 \
+             (contentless_delete needs 3.43+; 3.51.3 contains the WAL-reset fix)"
+        );
+    }
+}
