@@ -1,13 +1,19 @@
 //! Safe rclone command adapter.
 //! Copy-only, non-overwriting mutations; no shell; no raw secrets in errors.
 
+mod managed;
 mod parse;
 mod process;
 
+pub use managed::{
+    ManagedAccessToken, ManagedAccount, ManagedEnvBuilder, ManagedEnvironment, ManagedError,
+    ManagedProbe, ManagedProvider, ManagedRclone,
+};
 use olyvo_domain::{CloudEntry, CloudPath};
 pub use parse::{MINIMUM_RCLONE_VERSION, RcloneVersion, RemoteListing, parse_remote_listing};
 use std::{
     error::Error,
+    ffi::OsString,
     fmt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -24,7 +30,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum bytes in one physical `lsjson -R` line, excluding the newline.
 pub const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
 
-const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum RcloneError {
@@ -361,68 +367,89 @@ impl RcloneClient {
         path: &CloudPath,
         timeout: Duration,
         cancel: &AtomicBool,
-        mut on_entry: F,
+        on_entry: F,
     ) -> Result<StreamSummary, RcloneFailure>
     where
         F: FnMut(RecursiveEntry),
     {
+        let target = path.as_rclone_arg();
+        stream_recursive_listing_with_env(
+            &self.executable,
+            &["lsjson", "-R", target.as_str()],
+            None,
+            timeout,
+            cancel,
+            on_entry,
+        )
+    }
+}
+
+pub(crate) fn stream_recursive_listing_with_env<F>(
+    executable: &Path,
+    args: &[&str],
+    env: Option<&[(OsString, OsString)]>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    mut on_entry: F,
+) -> Result<StreamSummary, RcloneFailure>
+where
+    F: FnMut(RecursiveEntry),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RcloneFailure::Cancelled);
+    }
+    let mut child = process::spawn_with_env(executable, args, env)?;
+    let Some(stdout) = child.stdout.take() else {
+        process::kill_and_reap(&mut child);
+        return Err(RcloneFailure::InvalidResponse);
+    };
+    let (lines, reader) = process::spawn_line_reader(stdout, MAX_STREAM_LINE_BYTES);
+    let mut summary = StreamSummary::default();
+    let mut state = StreamState::default();
+    let mut last_activity = Instant::now();
+
+    loop {
         if cancel.load(Ordering::Relaxed) {
+            process::kill_and_reap(&mut child);
+            drop(lines);
+            let _ = reader.join();
             return Err(RcloneFailure::Cancelled);
         }
-        let target = path.as_rclone_arg();
-        let mut child = process::spawn(&self.executable, &["lsjson", "-R", target.as_str()])?;
-        let Some(stdout) = child.stdout.take() else {
-            process::kill_and_reap(&mut child);
-            return Err(RcloneFailure::InvalidResponse);
-        };
-        let (lines, reader) = process::spawn_line_reader(stdout, MAX_STREAM_LINE_BYTES);
-        let mut summary = StreamSummary::default();
-        let mut state = StreamState::default();
-        let mut last_activity = Instant::now();
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
+        match lines.recv_timeout(process::STREAM_POLL_INTERVAL) {
+            Ok(process::StreamEvent::Line(line)) => {
+                last_activity = Instant::now();
+                state.consume(&line, &mut summary, &mut on_entry);
+            }
+            Ok(process::StreamEvent::TooLong) => {
+                last_activity = Instant::now();
+                summary.skipped_lines += 1;
+            }
+            Ok(process::StreamEvent::Failed(err)) => {
                 process::kill_and_reap(&mut child);
                 drop(lines);
                 let _ = reader.join();
-                return Err(RcloneFailure::Cancelled);
+                return Err(RcloneFailure::Io(err));
             }
-            match lines.recv_timeout(process::STREAM_POLL_INTERVAL) {
-                Ok(process::StreamEvent::Line(line)) => {
-                    last_activity = Instant::now();
-                    state.consume(&line, &mut summary, &mut on_entry);
-                }
-                Ok(process::StreamEvent::TooLong) => {
-                    last_activity = Instant::now();
-                    summary.skipped_lines += 1;
-                }
-                Ok(process::StreamEvent::Failed(err)) => {
+            Err(RecvTimeoutError::Timeout) => {
+                if last_activity.elapsed() >= timeout {
                     process::kill_and_reap(&mut child);
                     drop(lines);
                     let _ = reader.join();
-                    return Err(RcloneFailure::Io(err));
+                    return Err(RcloneFailure::TimedOut { after: timeout });
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if last_activity.elapsed() >= timeout {
-                        process::kill_and_reap(&mut child);
-                        drop(lines);
-                        let _ = reader.join();
-                        return Err(RcloneFailure::TimedOut { after: timeout });
-                    }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let status = process::wait_bounded(&mut child, timeout, cancel);
+                drop(lines);
+                let _ = reader.join();
+                let status = status?;
+                if !status.success() {
+                    return Err(RcloneFailure::CommandFailed(status.code()));
                 }
-                Err(RecvTimeoutError::Disconnected) => {
-                    let status = process::wait_bounded(&mut child, timeout, cancel);
-                    drop(lines);
-                    let _ = reader.join();
-                    let status = status?;
-                    if !status.success() {
-                        return Err(RcloneFailure::CommandFailed(status.code()));
-                    }
-                    if !state.saw_open || !state.closed {
-                        return Err(RcloneFailure::InvalidResponse);
-                    }
-                    return Ok(summary);
+                if !state.saw_open || !state.closed {
+                    return Err(RcloneFailure::InvalidResponse);
                 }
+                return Ok(summary);
             }
         }
     }
