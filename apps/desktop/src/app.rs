@@ -34,7 +34,9 @@ use olyvo_domain::CloudPath;
 use olyvo_journal::TransferJournal;
 
 /// Width of the right-hand inspector when open.
-const INSPECTOR_WIDTH: Pixels = px(260.);
+const INSPECTOR_WIDTH: Pixels = px(300.);
+/// DESIGN.md layout: sidebar 220 px, main content min 480 px.
+const SIDEBAR_WIDTH: Pixels = px(220.);
 
 pub(crate) struct OlyvoApp {
     store: Entity<SessionStore>,
@@ -270,6 +272,7 @@ impl OlyvoApp {
             crate::store::connection_label(self.store.read(cx).state().connection(), cx);
 
         Sidebar::new("olyvo-sidebar")
+            .w(SIDEBAR_WIDTH)
             .collapsible(false)
             .header(
                 v_flex()
@@ -1350,20 +1353,29 @@ impl OlyvoApp {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (status, visible, total, selected, loading) = {
+        let (connection, remote_count, selected, snapshot, loading) = {
             let state = self.store.read(cx).state();
             (
-                state.status_text(),
-                state.active().rows_count(),
-                state.active().total_count(),
+                state.connection().clone(),
+                state.remotes().len(),
                 state.active().selection().len(),
-                state.active().is_loading(),
+                state.transfer_snapshot().clone(),
+                state.connection() == &Connection::Probing || state.active().is_loading(),
             )
         };
-        let counts = if visible == total {
-            format!("{total} 个项目")
+        let connection_text = match connection {
+            Connection::Probing => SharedString::from("正在检测本地 rclone ..."),
+            Connection::Ready => SharedString::from(format!("已连接 {remote_count} 个存储位置")),
+            Connection::MissingRclone => SharedString::from("未检测到 rclone"),
+            Connection::Broken(_) => SharedString::from("rclone 暂不可用"),
+            Connection::NoRemotes => SharedString::from("尚未配置任何云盘"),
+        };
+        let transfer_text = if snapshot.interrupted > 0 {
+            SharedString::from(format!("{} 个中断任务", snapshot.interrupted))
+        } else if snapshot.total > 0 {
+            SharedString::from(format!("{} 条传输记录", snapshot.total))
         } else {
-            format!("{visible} / {total} 个项目")
+            SharedString::from("无活动传输")
         };
         StatusBar::new()
             .left(
@@ -1372,7 +1384,7 @@ impl OlyvoApp {
                     .gap_2()
                     .items_center()
                     .when(loading, |this| this.child(Spinner::new().small()))
-                    .child(div().min_w_0().truncate().child(status)),
+                    .child(div().min_w_0().truncate().child(connection_text)),
             )
             .right(
                 h_flex()
@@ -1381,7 +1393,7 @@ impl OlyvoApp {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(counts),
+                            .child(transfer_text),
                     )
                     .when(selected > 0, |this| {
                         this.child(
@@ -1506,6 +1518,64 @@ impl OlyvoApp {
         self.dispatch(Command::SetActivePane(PaneId::Secondary), cx);
         self.focus_pane(PaneId::Secondary, window, cx);
     }
+
+    fn on_action_go_home(
+        &mut self,
+        _: &crate::GoHome,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::SetRoute(Route::Home), cx);
+    }
+
+    fn on_action_go_browse(
+        &mut self,
+        _: &crate::GoBrowse,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::SetRoute(Route::Browse), cx);
+    }
+
+    fn on_action_go_search(
+        &mut self,
+        _: &crate::GoSearch,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::SetRoute(Route::Search), cx);
+    }
+
+    fn on_action_open_settings(
+        &mut self,
+        _: &crate::OpenSettings,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::SetRoute(Route::Settings), cx);
+    }
+
+    fn on_action_toggle_dock(
+        &mut self,
+        _: &crate::ToggleDock,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::ToggleDock, cx);
+    }
+
+    fn on_action_focus_filter(
+        &mut self,
+        _: &crate::FocusFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).state().route() != Route::Browse {
+            self.dispatch(Command::SetRoute(Route::Browse), cx);
+        }
+        let pane = self.active_pane(cx);
+        self.browse[pane.index()].update(cx, |pane, cx| pane.focus_filter(window, cx));
+    }
 }
 
 impl Render for OlyvoApp {
@@ -1519,6 +1589,12 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_focus_primary))
             .on_action(cx.listener(Self::on_action_focus_secondary))
             .on_action(cx.listener(Self::on_action_toggle_inspector))
+            .on_action(cx.listener(Self::on_action_toggle_dock))
+            .on_action(cx.listener(Self::on_action_go_home))
+            .on_action(cx.listener(Self::on_action_go_browse))
+            .on_action(cx.listener(Self::on_action_go_search))
+            .on_action(cx.listener(Self::on_action_open_settings))
+            .on_action(cx.listener(Self::on_action_focus_filter))
             .child(self.render_sidebar(cx))
             .child(
                 v_flex()

@@ -31,6 +31,12 @@ actions!(
         NavigateForward,
         RefreshRemotes,
         ToggleInspector,
+        ToggleDock,
+        GoHome,
+        GoBrowse,
+        GoSearch,
+        OpenSettings,
+        FocusFilter,
         FocusPrimaryPane,
         FocusSecondaryPane
     ]
@@ -40,27 +46,29 @@ fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
         Theme::change(load_theme_mode(), None, cx);
-        let refresh_keystroke = if cx.platform_info().is_mac() {
-            "cmd-r"
-        } else {
-            "ctrl-r"
-        };
-        let inspector_keystroke = if cx.platform_info().is_mac() {
-            "cmd-i"
-        } else {
-            "ctrl-i"
-        };
+        let is_mac = cx.platform_info().is_mac();
+        // DESIGN.md keyboard map: routes keep Cmd-1/2/3; pane focus uses
+        // Cmd-Option-1/2 so the two maps never collide.
+        let route_keys = route_keystrokes(is_mac);
+        let (refresh, inspector, back, forward, settings, dock, filter) = shell_keystrokes(is_mac);
+        let (focus_primary, focus_secondary) = pane_focus_keystrokes(is_mac);
         cx.bind_keys([
             KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("backspace", NavigateUp, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("alt-left", NavigateBack, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("alt-right", NavigateForward, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new(refresh_keystroke, RefreshRemotes, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new(inspector_keystroke, ToggleInspector, None),
-            KeyBinding::new("cmd-1", FocusPrimaryPane, None),
-            KeyBinding::new("cmd-2", FocusSecondaryPane, None),
-            KeyBinding::new("ctrl-1", FocusPrimaryPane, None),
-            KeyBinding::new("ctrl-2", FocusSecondaryPane, None),
+            KeyBinding::new(back, NavigateBack, None),
+            KeyBinding::new(forward, NavigateForward, None),
+            KeyBinding::new(refresh, RefreshRemotes, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(inspector, ToggleInspector, None),
+            KeyBinding::new(dock, ToggleDock, None),
+            KeyBinding::new(filter, FocusFilter, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(settings, OpenSettings, None),
+            KeyBinding::new(route_keys[0], GoHome, None),
+            KeyBinding::new(route_keys[1], GoBrowse, None),
+            KeyBinding::new(route_keys[2], GoSearch, None),
+            KeyBinding::new(focus_primary, FocusPrimaryPane, None),
+            KeyBinding::new(focus_secondary, FocusSecondaryPane, None),
         ]);
         let prefs = settings::load_ui_prefs();
         let options = WindowOptions {
@@ -85,4 +93,71 @@ fn main() {
         .expect("Failed to create Olyvo window");
         cx.activate(true);
     });
+}
+
+type ShellKeystrokes = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+fn route_keystrokes(is_mac: bool) -> [&'static str; 3] {
+    if is_mac {
+        ["cmd-1", "cmd-2", "cmd-3"]
+    } else {
+        ["ctrl-1", "ctrl-2", "ctrl-3"]
+    }
+}
+
+fn shell_keystrokes(is_mac: bool) -> ShellKeystrokes {
+    if is_mac {
+        (
+            "cmd-r", "cmd-i", "cmd-[", "cmd-]", "cmd-,", "cmd-j", "cmd-f",
+        )
+    } else {
+        (
+            "ctrl-r", "ctrl-i", "ctrl-[", "ctrl-]", "ctrl-,", "ctrl-j", "ctrl-f",
+        )
+    }
+}
+
+fn pane_focus_keystrokes(is_mac: bool) -> (&'static str, &'static str) {
+    if is_mac {
+        ("cmd-alt-1", "cmd-alt-2")
+    } else {
+        ("ctrl-alt-1", "ctrl-alt-2")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
+    // shadow the standard `#[test]` attribute with GPUI's test macro.
+    use super::{pane_focus_keystrokes, route_keystrokes, shell_keystrokes};
+    use gpui_kit::Keystroke;
+
+    #[test]
+    fn every_registered_shortcut_parses() {
+        for is_mac in [true, false] {
+            for raw in route_keystrokes(is_mac) {
+                assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+            }
+            let (refresh, inspector, back, forward, settings, dock, filter) =
+                shell_keystrokes(is_mac);
+            for raw in [refresh, inspector, back, forward, settings, dock, filter] {
+                assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+            }
+            let (primary, secondary) = pane_focus_keystrokes(is_mac);
+            for raw in [primary, secondary] {
+                assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+            }
+        }
+        for raw in ["enter", "backspace", "alt-left", "alt-right"] {
+            assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+        }
+    }
 }

@@ -696,34 +696,38 @@ fn size_key(entry: &CloudEntry) -> u64 {
 }
 
 fn sort_entries(entries: &mut [CloudEntry], sort: Sort) {
-    match (sort.column, sort.direction) {
-        (SortColumn::Name, SortDirection::Ascending) => {
-            entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
-        }
-        (SortColumn::Name, SortDirection::Descending) => {
-            entries.sort_by_cached_key(|entry| std::cmp::Reverse(entry.name.to_lowercase()));
-        }
-        (SortColumn::Size, direction) => entries.sort_by(|a, b| {
-            let ordering = size_key(a).cmp(&size_key(b));
-            let ordering = match direction {
-                SortDirection::Ascending => ordering,
-                SortDirection::Descending => ordering.reverse(),
-            };
-            ordering.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        }),
-        (SortColumn::Modified, direction) => entries.sort_by(|a, b| {
-            let ordering = a
-                .modified_at
-                .as_deref()
-                .unwrap_or("")
-                .cmp(b.modified_at.as_deref().unwrap_or(""));
-            let ordering = match direction {
-                SortDirection::Ascending => ordering,
-                SortDirection::Descending => ordering.reverse(),
-            };
-            ordering.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        }),
-    }
+    entries.sort_by(|a, b| {
+        // DESIGN.md: folders sort first by default, then the chosen column.
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| match (sort.column, sort.direction) {
+                (SortColumn::Name, SortDirection::Ascending) => {
+                    a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                }
+                (SortColumn::Name, SortDirection::Descending) => {
+                    b.name.to_lowercase().cmp(&a.name.to_lowercase())
+                }
+                (SortColumn::Size, direction) => {
+                    let ordering = size_key(a).cmp(&size_key(b));
+                    match direction {
+                        SortDirection::Ascending => ordering,
+                        SortDirection::Descending => ordering.reverse(),
+                    }
+                }
+                (SortColumn::Modified, direction) => {
+                    let ordering = a
+                        .modified_at
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.modified_at.as_deref().unwrap_or(""));
+                    match direction {
+                        SortDirection::Ascending => ordering,
+                        SortDirection::Descending => ordering.reverse(),
+                    }
+                }
+            })
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
 }
 
 /// What the copy dialog needs, resolved from the session by a narrow adapter.
@@ -855,16 +859,6 @@ impl SessionState {
     pub fn interrupted_banner(&self) -> Option<&TransferSnapshot> {
         (self.transfer_snapshot.interrupted > 0 && !self.interrupted_dismissed)
             .then_some(&self.transfer_snapshot)
-    }
-
-    pub fn status_text(&self) -> String {
-        match &self.connection {
-            Connection::Probing => "正在检测本地 rclone ...".to_owned(),
-            Connection::MissingRclone => "未检测到 rclone".to_owned(),
-            Connection::Broken(_) => "rclone 命令执行失败".to_owned(),
-            Connection::NoRemotes => "尚未配置任何云盘".to_owned(),
-            Connection::Ready => self.active().status().to_owned(),
-        }
     }
 
     /// Whether the active pane can offer "copy to the other pane" right now.
@@ -1492,6 +1486,38 @@ mod tests {
     }
 
     #[test]
+    fn folders_sort_first_for_name_size_and_modified() {
+        let (mut session, _) = loaded_session(vec![
+            entry("b.txt", false, Some(20)),
+            entry("zeta", true, None),
+            entry("a.txt", false, Some(10)),
+            entry("alpha", true, None),
+        ]);
+        assert_eq!(
+            names(&session, PaneId::Primary),
+            vec!["alpha", "zeta", "a.txt", "b.txt"]
+        );
+
+        session.apply(Command::SortBy {
+            pane: PaneId::Primary,
+            column: SortColumn::Size,
+        });
+        assert_eq!(
+            names(&session, PaneId::Primary),
+            vec!["alpha", "zeta", "a.txt", "b.txt"]
+        );
+
+        session.apply(Command::SortBy {
+            pane: PaneId::Primary,
+            column: SortColumn::Modified,
+        });
+        assert_eq!(
+            names(&session, PaneId::Primary),
+            vec!["alpha", "zeta", "a.txt", "b.txt"]
+        );
+    }
+
+    #[test]
     fn keyboard_navigation_moves_and_extends_the_selection() {
         let (mut session, _) = loaded_session(synthetic_entries(30));
         session.apply(Command::SortBy {
@@ -1684,8 +1710,10 @@ mod tests {
         assert_eq!(selection.source.to_string(), "drive:Projects");
         assert_eq!(selection.destination.to_string(), "backup:Projects");
         assert_eq!(selection.items.len(), 2);
-        assert_eq!(selection.items[0].name, "a.txt");
-        assert!(selection.items[1].is_dir);
+        assert_eq!(selection.items[0].name, "docs");
+        assert!(selection.items[0].is_dir);
+        assert_eq!(selection.items[1].name, "a.txt");
+        assert!(!selection.items[1].is_dir);
 
         session.apply(Command::Navigate {
             pane: PaneId::Secondary,

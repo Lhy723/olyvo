@@ -89,6 +89,11 @@ impl BrowsePane {
         self.focus_handle.focus(window, cx);
     }
 
+    /// Cmd-F: put the caret in this pane's filter field.
+    pub(crate) fn focus_filter(&self, window: &mut Window, cx: &mut App) {
+        self.filter.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
     fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
         self.store
             .update(cx, |store, cx| store.dispatch(command, cx));
@@ -311,21 +316,29 @@ impl BrowsePane {
 
         breadcrumb = breadcrumb.child(div().flex_1());
 
+        let show_filter = pane.location().is_none()
+            || !pane.filter().is_empty()
+            || pane.total_count() > 0
+            || pane.is_loading()
+            || pane.error().is_some();
+
         v_flex()
             .w_full()
             .flex_shrink_0()
             .border_b_1()
             .border_color(theme.border)
             .child(breadcrumb)
-            .child(
-                h_flex().w_full().px_3().pb_2().gap_2().child(
-                    Input::new(&self.filter).small().cleanable(true).prefix(
-                        Icon::new(IconName::Search)
-                            .xsmall()
-                            .text_color(theme.muted_foreground),
+            .when(show_filter, |this| {
+                this.child(
+                    h_flex().w_full().px_3().pb_2().gap_2().child(
+                        Input::new(&self.filter).small().cleanable(true).prefix(
+                            Icon::new(IconName::Search)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        ),
                     ),
-                ),
-            )
+                )
+            })
             .into_any_element()
     }
 
@@ -513,6 +526,7 @@ impl BrowsePane {
                         }
                         elements
                     })
+                    .size_full()
                     .track_scroll(&scroll),
                 ),
             )

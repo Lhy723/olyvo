@@ -10,9 +10,18 @@ use gpui_kit::*;
 pub fn open_help(window: &mut Window, cx: &mut App) {
     let is_mac = cx.platform_info().is_mac();
     let (refresh, focus_primary, focus_secondary, inspector, select_all) = if is_mac {
-        ("Cmd-R", "Cmd-1", "Cmd-2", "Cmd-I", "Cmd-A")
+        ("Cmd-R", "Cmd-Option-1", "Cmd-Option-2", "Cmd-I", "Cmd-A")
     } else {
-        ("Ctrl-R", "Ctrl-1", "Ctrl-2", "Ctrl-I", "Ctrl-A")
+        ("Ctrl-R", "Ctrl-Alt-1", "Ctrl-Alt-2", "Ctrl-I", "Ctrl-A")
+    };
+    let (home, browse, search, filter, dock, settings, back, forward) = if is_mac {
+        (
+            "Cmd-1", "Cmd-2", "Cmd-3", "Cmd-F", "Cmd-J", "Cmd-,", "Cmd-[", "Cmd-]",
+        )
+    } else {
+        (
+            "Ctrl-1", "Ctrl-2", "Ctrl-3", "Ctrl-F", "Ctrl-J", "Ctrl-,", "Ctrl-[", "Ctrl-]",
+        )
     };
     window.open_dialog(cx, move |dialog, _window, cx| {
         dialog
@@ -25,9 +34,13 @@ pub fn open_help(window: &mut Window, cx: &mut App) {
                     .child(section_title("当前可用", cx))
                     .child(shortcut_row("打开/进入文件夹", "Enter", true, cx))
                     .child(shortcut_row("返回上一级", "Backspace", true, cx))
-                    .child(shortcut_row("后退", "Alt-Left", true, cx))
-                    .child(shortcut_row("前进", "Alt-Right", true, cx))
+                    .child(shortcut_row("后退（也可用 Alt-Left）", back, true, cx))
+                    .child(shortcut_row("前进（也可用 Alt-Right）", forward, true, cx))
                     .child(shortcut_row("刷新当前文件夹", refresh, true, cx))
+                    .child(shortcut_row("首页", home, true, cx))
+                    .child(shortcut_row("浏览", browse, true, cx))
+                    .child(shortcut_row("搜索", search, true, cx))
+                    .child(shortcut_row("打开设置", settings, true, cx))
                     .child(shortcut_row("聚焦主窗格", focus_primary, true, cx))
                     .child(shortcut_row(
                         "进入双栏并聚焦目标窗格",
@@ -36,6 +49,7 @@ pub fn open_help(window: &mut Window, cx: &mut App) {
                         cx,
                     ))
                     .child(shortcut_row("显示/隐藏详情", inspector, true, cx))
+                    .child(shortcut_row("展开/收起传输栏", dock, true, cx))
                     .child(shortcut_row(
                         "多选（点击/Cmd 或 Ctrl 点击/Shift 点击）",
                         "Cmd/Ctrl、Shift",
@@ -55,7 +69,7 @@ pub fn open_help(window: &mut Window, cx: &mut App) {
                         true,
                         cx,
                     ))
-                    .child(shortcut_row("过滤当前文件夹", "点击过滤框输入", true, cx))
+                    .child(shortcut_row("过滤当前文件夹", filter, true, cx))
                     .child(shortcut_row("传输记录", "底部传输栏「记录」", true, cx))
                     .child(section_title("即将支持", cx))
                     .child(shortcut_row("全局搜索", "Cmd-K / Ctrl-K", false, cx))
