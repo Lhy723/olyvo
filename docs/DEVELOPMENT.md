@@ -155,7 +155,7 @@ Credentials are **not files**: `olyvo-credentials` stores the refresh token and 
 - GUI shows an error after account selection: run the equivalent `rclone lsjson --max-depth 1 remote:` with a **test** account; never share unredacted output or logs.
 - Catalog `NotOptedIn`: enabling the database is not enough; both global indexing and the account flag must be on. The bridge is on main; the UI toggle is C3.
 - Catalog `InvalidAccount` for an imported remote name with spaces/`+`/`@`/non-ASCII: `CloudPath` still rejects those names, so only managed `olyvo_<provider>_<id>` names are addressable. Do not rename the user’s remote as a workaround; this is a domain-name grammar follow-up.
-- Managed copy to an imported rclone destination: rejected by `ManagedRclone` (`NotInSession`); managed copy only targets managed remotes in the session.
+- Managed copy to an imported rclone destination: rejected by `ManagedRclone` with `ManagedError::UnknownRemote`; managed copy only targets managed remotes in the session.
 - Catalog `UnsupportedVersion`/`Schema`: the file was written by a newer schema or is not an Olyvo catalog. Do not delete a user’s file automatically; report the path and ask.
 - Credentials `UnsupportedSchema`: a newer or older schema number was found; the store rejects it instead of guessing. Do not delete the Keychain item automatically; report it and require an explicit migration.
 

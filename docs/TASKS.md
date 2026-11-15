@@ -118,7 +118,7 @@ Status 2026-11-16: **merged for the journal (W1B/M9); partially open.** The jour
 
 Scope: size rotation/retention, single-writer lock, format version, parent-directory fsync after create, append atomicity, corrupt-line policy, concurrency test. Acceptance: a torn append never corrupts the readable prefix; rotation keeps the latest complete runs; two processes do not interleave partial lines; old journals still fold.
 
-Status 2026-11-16: **merged (W1B/M9).** Format header `{"olyvo_journal":1}` with legacy journals still folded; 1 MiB rotation keeping two segments; runs without `Finished` are carried into the new current file before rotation; append takes an exclusive `flock` on a sibling `.lock`; parent directory is fsynced after create/rotate; a torn tail line is skipped and terminated by the next append. 30 journal tests.
+Status 2026-11-16: **merged (W1B/M9).** Format header `{"olyvo_journal":1}` with legacy journals still folded; 1 MiB rotation keeping two segments; runs without `Finished` are carried into the new current file before rotation; append takes an exclusive `flock` on a sibling `.lock`; parent directory is fsynced after create/rotate; a torn tail line is skipped and terminated by the next append. 30 journal tests at W1B merge (36 after W2B).
 
 ### F6 — Desktop task ownership and progress wiring
 
@@ -182,7 +182,7 @@ Status 2026-11-16: **merged `bcc4a75` (M18).** `olyvo-credentials` has 37 tests.
 
 Adapter builds a cleared env + allowlist, `RCLONE_CONFIG_OLYVO_<P>_<ID>_*`, real expiry, `--config=`, absolute path/version; refresh-once on expiry; only the short-lived access token is a bearer credential; Google’s public desktop `client_secret` may be present because rclone requires it; no refresh token and no Microsoft/Dropbox client secret; argv/env assertions with a shell shim; existing copy/list behavior unchanged.
 
-Status 2026-11-16: **merged `268d003` (M20).** `olyvo-rclone` has 69 tests (24 new). `ManagedEnvBuilder` clears the environment and emits exactly `PATH`/`HOME`/`TMPDIR` plus generated `RCLONE_CONFIG_OLYVO_<P>_<ID>_*`; the token JSON contains only `access_token`/`token_type`/`expiry` (caller expiry minus 60 s); `--config=` and an absolute rclone path are required; missing/expired tokens return typed errors before spawn; the adapter never refreshes and cannot represent a refresh token. Google’s public `client_secret` is the only client secret accepted; Microsoft/Dropbox secrets are refused. **Gap:** managed copy only targets managed remotes in the session; an imported rclone destination is rejected (`NotInSession`), and imported destinations are not yet supported.
+Status 2026-11-16: **merged `268d003` (M20).** `olyvo-rclone` has 69 tests (24 new). `ManagedEnvBuilder` clears the environment and emits exactly `PATH`/`HOME`/`TMPDIR` plus generated `RCLONE_CONFIG_OLYVO_<P>_<ID>_*`; the token JSON contains only `access_token`/`token_type`/`expiry` (caller expiry minus 60 s); `--config=` and an absolute rclone path are required; missing/expired tokens return typed errors before spawn; the adapter never refreshes and cannot represent a refresh token. Google’s public `client_secret` is the only client secret accepted; Microsoft/Dropbox secrets are refused. **Gap:** managed copy only targets managed remotes in the session; an imported rclone destination is rejected (`ManagedError::UnknownRemote`), and imported destinations are not yet supported.
 
 ### O5 — Onboarding UI
 

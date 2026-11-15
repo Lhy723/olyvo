@@ -145,8 +145,8 @@ The consent screen must state: what is read, what is written (only files the use
 2. Explicit conflict resolution: skip / rename / overwrite with versioned backup where possible. Default skip. v1 has skip only; “keep both” needs naming/case rules and tests.
 3. Copy-first, verify size/hash where the backend supports it, report unverifiable cases; never promise bit-perfect integrity without hashes.
 4. Persist the job **before** execution; expose retry and cancellation with partial-file reporting.
-   - **Satisfied in the engine:** `started` is flushed before the first write; `retry_plan` re-confirms and never overwrites; the backend contract requires cancellation to kill and reap the child; per-file verification and engine-level folder retry are tested (18 transfer tests).
-   - **Not satisfied in the app:** the desktop still uses the dialog-owned path; partial artifacts are not reported in the summary; per-item journal events are pending (W2B/M15); folder completion/retry is not trustworthy in the app (P0-1). Do not claim this item is fully met.
+   - **Satisfied in the engine:** `started` is flushed before the first write; per-item `item_finished` checkpoints are implemented and merged (W2B/M15, `a4433d9`); `retry_plan` re-confirms and never overwrites; the backend contract requires cancellation to kill and reap the child; per-file verification and engine-level folder retry are tested (22 transfer tests).
+   - **Not satisfied in the app:** the desktop still uses the dialog-owned path; partial artifacts are not reported in the summary; the desktop does not consume the per-item checkpoints until W3; folder completion/retry is not trustworthy in the app (P0-1). Do not claim this item is fully met.
 5. Do not hide quota, bandwidth, API limits or egress costs. The catalog’s first scan must warn about extra listing calls; copy previews must state when a provider cannot report size/hash.
 6. Reject absolute/traversal paths and prevent destructive sync-root mistakes.
 7. End-to-end tests with a fake provider and fault injection: network drop, interrupted upload, same names, truncated output, quota exceeded, revoked access, kill during copy.

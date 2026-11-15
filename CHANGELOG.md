@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — 2026-11-16 (D2 review fixes)
+
+- **P2 corrections:** `docs/SECURITY.md` now records `item_finished` as implemented/merged (W2B/M15, `a4433d9`) with 22 transfer tests and notes the desktop does not consume checkpoints until W3; `docs/TASKS.md` and `docs/DEVELOPMENT.md` now name the real `ManagedError::UnknownRemote` instead of the previously documented nonexistent error name; `docs/TASKS.md` marks the 30 journal tests as the W1B merge count (36 after W2B); `docs/DECISIONS.md` tightens the `ignored_events` wording (repeated `started`/terminal `finished` also count as ignored; checkpoint repeats are duplicates only).
+- **Scaffold blind spots fixed:** `scripts/check_scaffold.py` now merges top-level and `[target.'cfg(...)'.dependencies]` tables, and strips only a trailing `#[cfg(test)] mod tests` block instead of truncating at the first `#[cfg(test)]`; a built-in self-check covers both regressions.
+- **README/AGENTS refreshed to main `268d003`:** 433 tests, all backend crates implemented, `headless` + `mac-workspace` CI, journal 36 tests, catalog/catalog-rclone/oauth/credentials/transfer implemented, journal/catalog `0700`/`0600`, `settings.txt` still umask. No GUI/OAuth/Keychain/1M-benchmark claim; M11/W5A is still in progress and not merged.
+- **Verification:** `python3 scripts/check_scaffold.py` PASS; `cargo fmt --all -- --check` clean; `cargo test --workspace` 433 passed, 1 ignored; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+
 ## Unreleased — 2026-11-16 (M15/M17/M19/M20 merged; final docs status)
 
 - **Per-item journal events (W2B/M15, merged `a4433d9`).** Added the additive `item_finished` event (id/at/destination-relative path/status/verification only; format v1 unchanged), per-item checkpoints after each resolved copy/verify step, and a `CheckpointWriter` that suppresses identical/weaker repeats. The fold now indexes checkpoints (linear, with a 20k regression), counts consistent/weaker repeats as `duplicate_events` instead of untrusted `ignored_events`, keeps `ignored_events` for unknown runs/paths/pending/post-terminal checkpoints, and only a terminal `finished` completes a run. A checkpoint append failure is reported in `checkpoint_failures`/`journal_error` and never fabricates completion. `olyvo-transfer` 22 tests, `domain` 44, `journal` 36.

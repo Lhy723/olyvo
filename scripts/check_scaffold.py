@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline structural checks, not a substitute for cargo compile/tests."""
 from pathlib import Path
-import json, sys, tomllib
+import json, re, sys, tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 errors = []
@@ -39,22 +39,103 @@ for crate_dir in sorted((ROOT / 'crates').iterdir()):
             errors.append('crate not declared in workspace members: ' + relative)
 
 
-def cargo_dependencies(member):
-    cargo = tomllib.loads((ROOT / member / 'Cargo.toml').read_text())
+_DEPENDENCY_KEYS = ('dependencies', 'dev-dependencies', 'build-dependencies')
+
+
+def dependency_names(cargo):
+    """Top-level and target-specific dependency tables, as direct names."""
     names = set()
-    for key in ('dependencies', 'dev-dependencies', 'build-dependencies'):
-        names.update(cargo.get(key, {}))
+    for key in _DEPENDENCY_KEYS:
+        table = cargo.get(key, {})
+        if isinstance(table, dict):
+            names.update(table)
+    targets = cargo.get('target', {})
+    if isinstance(targets, dict):
+        for target in targets.values():
+            if not isinstance(target, dict):
+                continue
+            for key in _DEPENDENCY_KEYS:
+                table = target.get(key, {})
+                if isinstance(table, dict):
+                    names.update(table)
     return names
 
 
+def cargo_dependencies(member):
+    return dependency_names(tomllib.loads((ROOT / member / 'Cargo.toml').read_text()))
+
+
+_TEST_MODULE_RE = re.compile(
+    r'(?m)^[ \t]*#\[cfg\(test\)\][ \t]*\r?\n'
+    r'[ \t]*(?:#\[[^\n]*\][ \t]*\r?\n[ \t]*)*'
+    r'(?:pub\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{'
+)
+
+
+def strip_trailing_test_module(text):
+    """Drop a trailing `#[cfg(test)] mod tests {…}` block only.
+
+    Inline `#[cfg(test)] fn` helpers and production code after them must stay
+    visible to the import checks. A test module that is not at EOF is kept.
+    """
+    for match in reversed(list(_TEST_MODULE_RE.finditer(text))):
+        brace = text.find('{', match.start())
+        depth = 0
+        end = None
+        for index in range(brace, len(text)):
+            character = text[index]
+            if character == '{':
+                depth += 1
+            elif character == '}':
+                depth -= 1
+                if depth == 0:
+                    end = index + 1
+                    break
+        if end is None or text[end:].strip():
+            continue
+        return text[:match.start()].rstrip() + '\n'
+    return text
+
+
 def source_text(member):
-    """Production source only: a `#[cfg(test)]` block may use files/processes."""
+    """Production source only; trailing test modules may use files/processes."""
     source = ROOT / member / 'src'
     chunks = []
     for path in sorted(source.rglob('*.rs')):
         text = path.read_text(errors='replace')
-        chunks.append(text.split('#[cfg(test)]', 1)[0])
+        chunks.append(strip_trailing_test_module(text))
     return '\n'.join(chunks)
+
+
+def scaffold_self_check():
+    """Regression for the two blind spots the docs review found."""
+    sample_cargo = {
+        'dependencies': {'serde': '1'},
+        'target': {
+            'cfg(unix)': {'dependencies': {'rusqlite': '0.41'}},
+            'cfg(target_os = "macos")': {
+                'build-dependencies': {'dirs': '6'},
+            },
+        },
+    }
+    if dependency_names(sample_cargo) != {'serde', 'rusqlite', 'dirs'}:
+        errors.append('scaffold self-check: target-specific dependencies are not merged')
+    sample_source = (
+        'fn before() {}\n'
+        '#[cfg(test)]\nfn inline_helper() {}\n'
+        'fn after() {}\n'
+        '#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n'
+    )
+    stripped = strip_trailing_test_module(sample_source)
+    if (
+        'fn after()' not in stripped
+        or 'fn inline_helper()' not in stripped
+        or 'mod tests' in stripped
+    ):
+        errors.append('scaffold self-check: trailing test module stripping is wrong')
+
+
+scaffold_self_check()
 
 
 def check_crate(member, forbidden_deps, forbidden_patterns, required=False):
