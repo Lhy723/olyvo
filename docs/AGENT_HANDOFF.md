@@ -34,9 +34,9 @@ Do not start with a new UI. The first wave is in `docs/TASKS.md` → “Suggeste
 - **W3** desktop task ownership/progress (P0-3/P0-4 wiring) after W2.
 - **W4** catalog core/scan (`olyvo-catalog`) after W1.
 - **W5** shell skeleton/Home/Browse after W3.
-- **W6** signed-build + Keychain spike, **only after** human approvals.
+- **W6** signed-build + Keychain spike — **approvals 1/2/4 were recorded 2026-11-15**; distribution/MAS remains undecided.
 
-Each mission must be independently reviewable, with the acceptance listed there. Do not start OAuth work before the approvals in `docs/DECISIONS.md`; do not start a task whose dependency is open.
+Each mission must be independently reviewable, with the acceptance listed there. OAuth spike approvals are recorded; distribution/MAS, Google write, SQLCipher and changing biometrics/cross-platform defaults remain unapproved. Do not start a task whose dependency is open.
 
 ## Hard rules
 

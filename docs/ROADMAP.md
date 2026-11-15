@@ -9,7 +9,7 @@ Direction: **B — multi-cloud workbench, search first** (ADR-0007). macOS first
 | Backend | `domain` + `journal` + `rclone-adapter` are clean and tested: 1,202 production lines / 1,412 test lines; 57 backend tests (domain 34, journal 9, rclone 14), 73 workspace tests including desktop 16. |
 | Desktop | 3,822 production lines / 586 test lines; two-pane browser, modal copy dialog, 280 px details, settings/help; `copy_plan.rs` owns planning, execution, verification, journaling and rendering. |
 | Copy | Copy-only with `--ignore-existing`, journal-before-write, interruption recovery, retry-after-confirmation. Folder completion/retry is not trustworthy; progress is nominal; the dialog owns the task. |
-| Catalog/search | Not implemented. `schemas/001` is a historical design; T06’s defaults were approved but no ADR/task existed before this reset. |
+| Catalog/search | Not implemented. `schemas/001` is a historical design; T06’s defaults were approved on 2026-11-15, but no catalog implementation task or ADR existed before this reset (ADR-0010 and C1–C3 now record them). |
 | OAuth | Not implemented. Onboarding is terminal `rclone config` guidance. |
 | Packaging | Not implemented. No `.app`, entitlements, notarization or updater. |
 | Quality gates | `cargo test --workspace` passes locally, but CI runs only domain/rclone/CLI and only `cargo check` for desktop; journal/desktop tests are not in CI. |
@@ -54,7 +54,7 @@ User-facing search is not closed until **G4** (the shell and search UI exist). D
 
 ## Phase 3 — OAuth and account onboarding
 
-Goal: a non-technical user can add an account without a terminal, and no long-lived token is stored outside the Keychain. Provider scopes are minimal: Google read-only; OneDrive/Dropbox write only for copy destinations (pending approval).
+Goal: a non-technical user can add an account without a terminal, and no long-lived token is stored outside the Keychain. Provider scopes are minimal: Google read-only; OneDrive/Dropbox write only for copy destinations (approved 2026-11-15; these are broad write scopes that technically permit delete/move, so the no-delete/no-move guarantee is enforced by argv/code, not scope). **Provider scopes, the signing spike (O1) and minimal dependencies were approved on 2026-11-15. O1 can start; O2/O3/O4/O5 follow their dependencies. Distribution channel/MAS, Google write, SQLCipher, changing biometrics/non-macOS OAuth and telemetry remain unapproved.**
 
 Tasks: **O1** signed-build + data-protection Keychain spike (approval-gated); **O2** `olyvo-oauth` (PKCE/loopback/exchange/refresh/revoke/provider configs); **O3** `olyvo-credentials` (store trait, Keychain, in-memory fake); **O4** managed-account env builder + absolute path/version + refresh-once; **O5** onboarding UI, account cards, re-auth and disconnect.
 
@@ -63,7 +63,7 @@ Exit gate **G3**:
 - A signed `.app` reads/writes/deletes a data-protection Keychain item, with the required entitlement and no plaintext fallback. If this spike fails, stop OAuth and report; do not ship a token file.
 - PKCE S256 vector, state/Host/path rejection, loopback binding, timeout and CSP tests pass with mock HTTP.
 - A real disposable account completes authorize → probe → browse; refresh works; rotation persists the new refresh token; disconnect deletes locally and best-effort revokes.
-- Sentinel token appears in no log, journal, settings, catalog row, UI string, argv or diagnostic export; the child env has only the short-lived access token.
+- Sentinel token appears in no log, journal, settings, catalog row, UI string, argv or diagnostic export; the only bearer credential in the child env is the short-lived access token; Google’s public desktop `client_secret` may be present because rclone requires it; no refresh token or Microsoft/Dropbox client secret.
 - Re-auth/denied/network/quota/keychain-unavailable states each have an actionable message.
 - Non-macOS shows “not supported on this platform yet”, with no plaintext fallback.
 
@@ -71,7 +71,7 @@ Exit gate **G3**:
 
 Goal: replace the two-pane + modal-dialog shell with the search-first workbench, without regressing safety.
 
-Tasks: **U1** `SessionStore`/reducer/effects; **U2** window shell (sidebar, toolbar, routes, status bar, inspector/dock containers); **U3** Home + search UI + recent; **U4** Browse (single window, multi-select, keyboard, history, two-pane advanced); **U5** transfer dock + receipt surface; **U6** DnD spike and Chinese IME QA (enhancement, not release-blocking).
+Tasks: **U1** `SessionStore`/reducer/effects; **U2** window shell (sidebar, toolbar, routes, status bar, inspector/dock containers); **U3** Home + search UI + recent; **U4** Browse (single window, multi-select, keyboard, history, two-pane advanced); **U5** transfer dock + receipt surface; **U6** DnD spike (enhancement, not release-blocking) and Chinese IME QA (mandatory for G4/release).
 
 Exit gate **G4**:
 
@@ -89,16 +89,18 @@ Goal: a releasable macOS build whose receipt is as honest as its copy path.
 
 Tasks: **R1** capability-aware verification receipt + error template; **R2** download/open (temp, default app, progress, cleanup); **R3** packaging/signing/notarization/bundled rclone/version check/reproducible CI; **R4** release QA (usability, 1 GiB, fault injection, performance, privacy, accessibility); **R5** redacted diagnostics export.
 
-Exit gate **G5** = the PRODUCT release gate:
+Exit gate **G5** is the canonical PRODUCT release gate (the same gate, not a second list):
 
-1. 8/10 target users connect two accounts and complete a first search without help.
-2. Search trust metrics met (G2 + G4); stale/partial visible.
-3. 1 GiB mixed-folder copy with ≥1 Hz progress, responsive browsing, cancel ≤1 s, 0 silent overwrite/delete in fault injection.
-4. Interrupted run explained on first paint; retry re-confirms and never overwrites.
-5. Receipt distinguishes copied/unverified/size-verified/hash-verified/skipped and explains unavailable hashes.
-6. Credential containment sentinel tests pass.
-7. Index default off, permissions correct, clear leaves no recoverable rows.
-8. Signed/notarized app installs and launches on a clean macOS user account; bundled rclone version check passes.
+1. **Onboarding:** 8 of 10 target users connect two accounts and complete a first search without help (usability test, not assumption).
+2. **Search trust:** on the fixed 200-name golden set, recall equals `LIKE`; on 1M synthetic rows, p95 ≤120 ms warm and p99 ≤300 ms; after browsing a folder, its index entries are fresh within 5 minutes; stale/partial states are visible.
+3. **Copy integrity:** a 1 GiB mixed folder copies with per-item progress at ≥1 Hz, browsing stays responsive, cancel reaps the child within 1 second, and fault injection produces 0 silent overwrites and 0 silent deletions.
+4. **Interruption:** killing the app during a copy produces an explained interrupted run on restart; retry re-confirms, skips confirmed items and never overwrites.
+5. **Verification honesty:** the receipt distinguishes “copied (unverified)”, “verified by size”, “verified by hash” and “skipped (same name)”, and explains when a provider cannot provide a hash.
+6. **Credential containment:** a sentinel token appears in no log, journal, settings file, UI string, argv or diagnostic export; the only bearer credential in the rclone child environment is a short-lived access token; no refresh token or Microsoft/Dropbox client secret is present; Google’s public desktop `client_secret` may be present because rclone requires it and is not treated as a bearer credential.
+7. **Index privacy:** indexing is off by default; the data directory is `0700` and database files `0600`; “clear index” leaves no recoverable filename rows in the database, WAL or SHM.
+8. **Packaging:** a signed, notarized app installs and launches on a clean macOS user account; the bundled rclone passes the `>=1.76.0` version check.
+9. **Chinese input:** IME QA passes on the filter → results → copy preview → destination picker path; no stale Pinyin candidate window remains after focus transfer.
+10. **No unsupported destructive feature** ships under a different name.
 
 ## Dependencies and allowed parallelism
 
@@ -109,9 +111,9 @@ Exit gate **G5** = the PRODUCT release gate:
 | F6 desktop wiring | F1 | F5 |
 | C1 catalog core | — (fixtures) | F1/F2 |
 | C2 scan lifecycle | C1, F2 streaming, F4 permissions | F6 |
-| O1 Keychain spike | human approvals 1/2/4 | C2 |
-| O2 OAuth crate | — (mock HTTP); integration needs O1 | O3 |
-| O3 credentials crate | O1 for real Keychain; fake tests independent | O2 |
+| O1 Keychain spike | approvals recorded 2026-11-15 (provider scopes, signing spike, minimal deps) | C2 |
+| O2 OAuth crate | approvals recorded; mock HTTP; integration needs O1 | O3 |
+| O3 credentials crate | approvals recorded; O1 for real Keychain; fake tests | O2 |
 | O4 managed env | O2, O3, F2 absolute path | C2 |
 | O5 onboarding UI | O4, U2 shell | U3/U4 |
 | C3 search UI | C2, U2 | O5 |
@@ -119,10 +121,10 @@ Exit gate **G5** = the PRODUCT release gate:
 | U3/U4/U5 | U1/U2, C2, F6 | O5 |
 | R1 receipt | F1, U5 | R2 |
 | R2 download/open | F2, U4 | R1 |
-| R3 packaging | O1, signing/rclone approvals | — |
+| R3 packaging | O1, distribution/rclone approvals | — |
 | R4 QA | G1–G4 | R5 |
 
-Rules: one task per branch/PR; no task may merge destructively or bypass a gate; if a gate fails, fix it rather than redefining the gate. The DnD spike (U6) must not block the keyboard baseline.
+Rules: one task per branch/PR; no task may merge destructively or bypass a gate; if a gate fails, fix it rather than redefining the gate. The DnD spike (U6) must not block the keyboard baseline; IME QA is mandatory for G4.
 
 ## Explicitly deferred / not approved
 

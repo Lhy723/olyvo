@@ -113,7 +113,7 @@ Acceptance: p95 ≤120 ms at 1M warm in the UI path; first results ≤200 ms aft
 
 ## Phase 3 — OAuth and accounts
 
-All O1–O5 tasks are blocked until the provider-scope, signing/distribution and new-dependency approvals in `docs/DECISIONS.md` are recorded with a date.
+Provider scopes, the signing spike (O1) and the minimal dependency set were **approved on 2026-11-15** (recorded in `docs/DECISIONS.md`). O1 can start; O2/O3/O4/O5 follow their dependencies. Distribution channel/MAS, Google write, SQLCipher, changing biometrics/non-macOS OAuth and telemetry remain unapproved.
 
 ### O1 — Signed-build + Keychain spike
 
@@ -129,11 +129,11 @@ Store trait, macOS Keychain implementation (using `olyvo-domain::SecretString`),
 
 ### O4 — Managed-account env builder
 
-Adapter builds a cleared env + allowlist, `RCLONE_CONFIG_OLYVO_<P>_<ID>_*`, real expiry, `--config=`, absolute path/version; refresh-once on expiry; no refresh token/client secret; argv/env assertions with a shell shim; existing copy/list behavior unchanged.
+Adapter builds a cleared env + allowlist, `RCLONE_CONFIG_OLYVO_<P>_<ID>_*`, real expiry, `--config=`, absolute path/version; refresh-once on expiry; only the short-lived access token is a bearer credential; Google’s public desktop `client_secret` may be present because rclone requires it; no refresh token and no Microsoft/Dropbox client secret; argv/env assertions with a shell shim; existing copy/list behavior unchanged.
 
 ### O5 — Onboarding UI
 
-Provider chooser, consent copy (read scopes vs write scopes: copy destination only; Google read-only), waiting state, account cards (provider, display name, live status, scope summary), re-auth, disconnect, error states; no token in view models (sentinel test); on-screen QA. Depends O4 and U2.
+Provider chooser, consent copy (read scopes vs write scopes: copy destination only; Google read-only; OneDrive/Dropbox write scopes technically permit delete/move, but Olyvo enforces no delete/move/overwrite in code/argv, not scope), waiting state, account cards (provider, display name, live status, scope summary), re-auth, disconnect, error states; no token in view models (sentinel test); on-screen QA. Depends O4 and U2.
 
 ## Phase 4 — Single-window shell
 
@@ -159,7 +159,7 @@ Non-modal dock rows with source/destination, state, progress, bytes/speed/ETA wh
 
 ### U6 — DnD spike and Chinese IME QA
 
-1–2 week spike: 3 selected rows to the other pane, folder row/empty-space hit testing, cancel/escape, multi-select preserved. If it passes, add DnD as an enhancement; if not, record the deferral and keep the keyboard path. IME QA: filter → results → preview → destination picker; no stale Pinyin candidate window. Not release-blocking for the keyboard baseline.
+1–2 week spike: 3 selected rows to the other pane, folder row/empty-space hit testing, cancel/escape, multi-select preserved. If it passes, add DnD as an enhancement; if not, record the deferral and keep the keyboard path. IME QA: filter → results → preview → destination picker; no stale Pinyin candidate window. **DnD is not release-blocking for the keyboard baseline; IME QA is mandatory for G4 and release.**
 
 ## Phase 5 — Receipts, download/open, packaging, release QA
 
@@ -185,16 +185,13 @@ User-triggered export with counts, versions, error kinds and timings; no filenam
 
 ## Human approval gates
 
-Detailed defaults and impacts are in `docs/DECISIONS.md` → “Pending human approvals”. Summary:
+Detailed status is in `docs/DECISIONS.md` → “Human approvals: recorded and pending”.
 
-1. Provider scopes (Google read-only; OneDrive/Dropbox copy-destination write scopes or read-only fallback).
-2. Signing/distribution (Developer ID + notarization vs Mac App Store + App Sandbox).
-3. SQLCipher timing (v1 plain SQLite + `0600` vs SQLCipher from the first public build).
-4. New dependencies (HTTP/TLS, Security framework, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite`).
-5. Biometrics (default off).
-6. Cross-platform OAuth (default disabled, no plaintext fallback).
+**Approved 2026-11-15:** provider scopes (Google `drive.readonly`; OneDrive/Dropbox copy-destination write; delete/move forbidden by code/argv, not scope); signing spike O1 (distribution channel and Developer ID vs MAS/App Sandbox are **not** decided); v1 plain SQLite + `0700`/`0600` + FileVault + opt-in; minimal dependency set (HTTP/TLS, Security framework, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite` bundled); biometrics off; non-macOS OAuth disabled with no plaintext fallback.
 
-No task in O1–O5, R3 or any provider write scope beyond the approved copy-destination scope may start before the applicable approval is recorded. Telemetry, “keep both”, upload/delete/move/overwrite/sync remain unapproved.
+**Still unapproved:** Google write scopes; MAS/App Sandbox distribution; SQLCipher; changing biometrics or cross-platform OAuth defaults; GPUI Kit 0.9.1; rclone bundling/signing; brand/privacy/domain; telemetry; “keep both”; local-disk location; upload/delete/move/overwrite/sync.
+
+No task may start a still-unapproved capability. Provider write scopes beyond the approved copy-destination set (Google write) remain blocked.
 
 ## Suggested next wave (build missions, no code in this reset)
 
@@ -240,9 +237,9 @@ These are the first six build missions after this documentation reset. Each has 
 - **Scope:** packaging spike + `crates/credentials` proof-of-concept; no production client IDs, no real accounts.
 - **Deliverable:** signed `.app`, entitlements, Keychain roundtrip, `--config=` env-token probe, written runbook.
 - **Acceptance:** Keychain attributes verified; no token file; disposable alias probe; report explicitly if the entitlement/Keychain is unavailable.
-- **Depends:** human approvals 1, 2, 4. **Blocks:** O2–O5.
+- **Depends:** approvals 1/2/4 — recorded 2026-11-15. **Blocks:** O2–O5.
 
-Later waves (not next): O2/O3 in parallel, then O4/O5; C3/U3/U5 after W5; R1/R2 after U5; R3/R4 after G1–G4 and the signing/rclone approvals.
+Later waves (not next): with approvals 1/2/4 recorded, O2/O3 in parallel, then O4/O5; C3/U3/U5 after W5; R1/R2 after U5; R3/R4 after G1–G4 and the signing/rclone approvals.
 
 ## Historical record (pre-reset, 2026-11-08 → 2026-11-15)
 

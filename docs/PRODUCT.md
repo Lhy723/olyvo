@@ -58,9 +58,9 @@ Three properties define the product:
 | **Download / open** | Download to a temp directory, open with the system default app (Quick Look where available), show progress/cancellation and a receipt; no permanent local mirror | Opening a 100 MB file shows progress (determinate when bytes are reported, otherwise an explicit indeterminate state) and a clear temp-file location; failures are actionable |
 | **Transfer history** | Queue and history for running/interrupted/completed runs; retry only after reconfirmation; clear history | Interrupted runs are explained on first paint; retry never overwrites |
 | **Settings and diagnostics** | Accounts, indexing/privacy controls, theme (system/light/dark), data directory, rclone version, redacted diagnostic export, clear index/history | Indexing is off by default; clear leaves no recoverable filename data; export contains no names, paths or tokens |
-| **CLI (read-only)** | `doctor`, `remotes`, `ls`, `transfers`; `catalog status`/`search` planned | Exit codes and messages are actionable; no write command |
+| **CLI (read-only)** | `doctor`, `remotes`, `ls`, `plan-copy`, `transfers`; `catalog status`/`search` planned | Exit codes and messages are actionable; no write command (`plan-copy` prints a preview only) |
 
-**Provider scopes in v1:** Google `drive.readonly`; OneDrive `Files.Read` + `Files.ReadWrite` + `offline_access` + `User.Read`; Dropbox `account_info.read` + `files.metadata.read` + `files.content.read` + `files.content.write`. No provider is granted delete, move or sharing scopes. **Google limitation:** OAuth is read-only, so copying *to* Google requires a separate write-scope approval; until then a Google destination must be an imported rclone remote. Do not describe “copy to any OAuth account” without this caveat.
+**Provider scopes in v1:** Google `drive.readonly`; OneDrive `Files.Read` + `Files.ReadWrite` + `offline_access` + `User.Read`; Dropbox `account_info.read` + `files.metadata.read` + `files.content.read` + `files.content.write`. No separate delete, move or sharing scopes are requested. **`Files.ReadWrite` and `files.content.write` are broad write scopes that technically permit delete/move.** Olyvo requests them only to write copied files; the no-delete/no-move/no-overwrite guarantee is enforced by Olyvo’s argv and code (`copy`/`copyto`, `--ignore-existing`, no `sync`/`delete`/`move`/`purge`, conflict skip before the adapter), **not by OAuth scope**. **Approved 2026-11-15:** Google read-only plus OneDrive/Dropbox copy-destination write scopes; **Google write scopes remain unapproved**. If scope-level containment is required, use read-only scopes and imported rclone remotes for copy destinations. **Google limitation:** OAuth is read-only, so copying *to* Google requires a separate write-scope approval; until then a Google destination must be an imported rclone remote. Do not describe “copy to any OAuth account” without this caveat.
 
 ## Explicit non-goals for v1
 
@@ -79,16 +79,18 @@ These are **not** approved and must not appear as roadmap commitments without a 
 
 ## Release gate (v1)
 
-A release is shippable only when all of the following hold, verified on a real macOS build:
+This is the canonical release gate; `docs/ROADMAP.md` G5 must match it item for item. A release is shippable only when all of the following hold, verified on a real macOS build:
 
 1. **Onboarding:** 8 of 10 target users connect two accounts and complete a first search without help (usability test, not assumption).
 2. **Search trust:** on the fixed 200-name golden set, recall equals `LIKE`; on 1M synthetic rows, p95 ≤120 ms warm and p99 ≤300 ms; after browsing a folder, its index entries are fresh within 5 minutes; stale/partial states are visible.
 3. **Copy integrity:** a 1 GiB mixed folder copies with per-item progress at ≥1 Hz, browsing stays responsive, cancel reaps the child within 1 second, and fault injection produces 0 silent overwrites and 0 silent deletions.
 4. **Interruption:** killing the app during a copy produces an explained interrupted run on restart; retry re-confirms, skips confirmed items and never overwrites.
 5. **Verification honesty:** the receipt distinguishes “copied (unverified)”, “verified by size”, “verified by hash” and “skipped (same name)”, and explains when a provider cannot provide a hash.
-6. **Credential containment:** a sentinel token appears in no log, journal, settings file, UI string, argv or diagnostic export; the rclone child environment contains only a short-lived access token.
+6. **Credential containment:** a sentinel token appears in no log, journal, settings file, UI string, argv or diagnostic export; the only bearer credential in the rclone child environment is a short-lived access token; no refresh token or Microsoft/Dropbox client secret is present; Google’s public desktop `client_secret` may be present because rclone requires it and is not treated as a bearer credential.
 7. **Index privacy:** indexing is off by default; the data directory is `0700` and database files `0600`; “clear index” leaves no recoverable filename rows in the database, WAL or SHM.
-8. **No unsupported destructive feature** ships under a different name.
+8. **Packaging:** a signed, notarized app installs and launches on a clean macOS user account; the bundled rclone passes the `>=1.76.0` version check.
+9. **Chinese input:** IME QA passes on the filter → results → copy preview → destination picker path; no stale Pinyin candidate window remains after focus transfer.
+10. **No unsupported destructive feature** ships under a different name.
 
 ## B versus A: the accepted trade-off
 

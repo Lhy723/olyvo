@@ -96,11 +96,11 @@ Merging while a test that covers the change is red is not allowed. If a test can
 
 1. Never print tokens, request/response bodies, `Authorization` headers, environment dumps or rclone stderr. Use `SecretString` (`Debug` → `<redacted>`), never `{:?}` a credential.
 2. The UI holds account IDs, never tokens. Do not put a token in a view model, `SharedString`, journal, settings, catalog row or test snapshot.
-3. Managed rclone calls use `env_clear()` + a whitelist, `--config=`, an absolute executable in release, and only a short-lived access token. No refresh token, no client secret for Microsoft/Dropbox, no token in argv.
+3. Managed rclone calls use `env_clear()` + a whitelist, `--config=`, an absolute executable in release, and only a short-lived access token as the bearer credential. Google’s public desktop `client_secret` may be present because rclone requires it; no refresh token, no Microsoft/Dropbox client secret, and no bearer token in argv.
 4. Never write `rclone.conf`, call `rclone config create/update`, `rclone authorize`, or enable RC. RC is equivalent to shell access.
 5. Catalog: opt-in only, metadata only, no content/hash/thumbnail, no network dependency, `0700`/`0600`, clear deletes DB/WAL/SHM, logs contain no query/filename/path.
 6. Data directory: use the shared `ensure_data_dir()` (`0700`/`0600`); do not copy the old default-umask pattern.
-7. New dependencies need approval (see `docs/DECISIONS.md`). A crate being present transitively in `Cargo.lock` is not approval.
+7. New dependencies need approval (see `docs/DECISIONS.md`; the minimal set was approved 2026-11-15, additional packages are not). A crate being present transitively in `Cargo.lock` is not approval.
 8. Add a sentinel-token test for every surface that could render or persist account data.
 
 ## Testing notes

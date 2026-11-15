@@ -92,7 +92,7 @@ Name, human-readable type (“PDF document”, “Folder”, “Image”), size,
 ### Onboarding
 
 1. Choose provider (Google Drive, OneDrive, Dropbox) or “Import existing rclone remotes”.
-2. Explain the scope in plain language before the browser opens: what Olyvo will read, what it may write (only files the user explicitly copies; Google is read-only in v1), what it will never do, and where the token is stored (macOS Keychain).
+2. Explain the scope in plain language before the browser opens: what Olyvo will read, what it may write (only files the user explicitly copies; Google is read-only in v1; OneDrive/Dropbox write scopes technically permit delete/move, but Olyvo enforces no delete/move/overwrite in code/argv, not scope), what it will never do, and where the refresh token is stored (macOS Keychain; access tokens are only in memory and the managed child environment).
 3. Open the system browser (PKCE + loopback); show a waiting state with “Cancel”.
 4. On return: exchange token, probe the account, show the account card. On failure: one actionable error (denied, expired, network, keychain unavailable).
 5. Offer “Add another account” and “Start searching”.
@@ -105,7 +105,8 @@ Action = a deliberate click/keypress that changes state, excluding typing the qu
 
 | Journey | Steps | Count |
 | --- | --- | --- |
-| Find a file by name | Cmd-K → type → click result (or ↓ Enter) | 3 (including the search open) |
+| Find a file by name — click | Cmd-K → type → click result | 2 (including the search open) |
+| Find a file by name — keyboard | Cmd-K → type → ↓ → Enter | 3 (including the search open) |
 | Open a found file | search → select → Enter (downloads to temp, opens default app) | 1 after selection |
 | Copy a search result | select → Copy to… → choose recent target or picker → confirm preview | 4 |
 | Copy from Browse | select (multi) → Copy to… → confirm preview | 3 |
@@ -181,7 +182,7 @@ Forbidden: “Unknown error”, a bare exit code, a log-only message, or a disab
 ## Trust and verification
 
 - Conflict policy is visible before the copy starts; default is skip. Overwrite, delete and move do not exist in v1. “Keep both” (auto-rename) is not v1; it needs cross-provider case-sensitivity rules and tests first.
-- Receipt status vocabulary is fixed: `copied — unverified`, `verified — size`, `verified — SHA-256`, `skipped — same name`, `failed — reason`.
+- Receipt status vocabulary is fixed: `copied — unverified`, `verified — size`, `verified — SHA-256`, `skipped — same name`, `failed — reason`. v1 receipts use SHA-256 when available; MD5 is a capability flag only and is never shown as a receipt verification level.
 - If a provider does not expose hashes, say so: “This provider does not provide a hash; verified by size only.” Never print a generic “verified”.
 - The “never overwrites or deletes” statement appears once, at the preview decision point. Do not repeat it in every status bar.
 - The journal invariant stays: `started` is flushed before the first remote write; an interrupted run is surfaced, never auto-resumed; retry always re-confirms.

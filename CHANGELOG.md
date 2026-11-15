@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — 2026-11-15 (review fixes and recorded human approvals)
+
+- **Review fixes:** PRODUCT and ROADMAP G5 are now the same 10-item canonical release gate (packaging, Chinese IME and no-destructive conditions included). OAuth child-env wording is consistent: only the short-lived access token is a bearer credential; Google’s public desktop `client_secret` may be present because rclone requires it; Microsoft/Dropbox client secrets and every refresh token never enter the child environment or argv. OneDrive `Files.ReadWrite` and Dropbox `files.content.write` are documented as broad write scopes that technically permit delete/move, with the no-delete/no-move/no-overwrite guarantee enforced by argv/code, not scope. ROADMAP/TASKS OAuth gating, IME vs DnD status, T06 history, `plan-copy`, MD5 capability-only and search action counts are aligned.
+- **Recorded 2026-11-15 human approvals:** provider scopes (Google read-only; OneDrive/Dropbox copy-destination write; Google write still unapproved); signed-build/Keychain spike O1 (distribution/MAS still undecided); v1 plain SQLite + `0700`/`0600` + FileVault + opt-in (SQLCipher pending); minimal dependency set; biometrics off; non-macOS OAuth disabled with no plaintext fallback. Still unapproved: Google write, MAS/App Sandbox, SQLCipher, changing biometrics/cross-platform defaults, GPUI Kit 0.9.1, rclone bundling/signing, brand/privacy/domain, telemetry, “keep both”, local-disk location.
+- **Docs only; no code changes.** Verification: `python3 scripts/check_scaffold.py` PASS, `cargo fmt --all -- --check` clean, `cargo test --workspace` 73 passed (domain 34, journal 9, rclone 14, desktop 16), `git diff --check` clean, relative links 0 broken, PRODUCT/ROADMAP canonical gate comparison identical.
+
 ## Unreleased — 2026-11-15 (product and architecture reset docs, D1/M7)
 
 - **Direction reset:** the project owner chose **B — a search-first multi-cloud workbench** over the surveys' recommended A (cross-cloud mover). ADR-0007 records the decision, the accepted costs (desktop rewrite 25–35 person-days vs 15–20; catalog/OAuth/home/download additional and unestimated; Google restricted-scope verification; index-trust and signed-build dependencies) and the engineering fallback conditions. The decision is not reopened by these docs.
@@ -21,7 +27,7 @@
 - Tests: 73 green with `cargo test --workspace` (domain 34, journal 9, rclone 14, desktop 16). A shell-shim test snapshots the journal file *while* the copy command runs, proving the record exists before the remote write; other tests prove an unwritable or missing journal produces zero adapter calls, and that conflicting items never reach the adapter.
 - Verified: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `python3 scripts/check_scaffold.py` (now also checks the journal crate boundary); `olyvo-cli transfers` against a mixed-quality journal in an isolated `HOME` (1 已完成, 1 已中断 · 可重试, 1 行无法解析, 1 条内容不可信); the desktop binary boots with an interrupted record and shows an on-screen window (CoreGraphics window list).
 - **Not verified:** the new dialog/banner content was not visually inspected — this session has no macOS screen-recording permission, so no screenshot or UI-content claim is made; a human should confirm the 传输记录 dialog, banner and 重试 flow on screen.
-- Deferred: hash verification when the backend provides it, an automatic resume queue (intentionally absent), and the transfer-queue UI beyond the record list. T06 (SQLite index + search) stays blocked on the human approval gate for local-indexing defaults.
+- Deferred: hash verification when the backend provides it, an automatic resume queue (intentionally absent), and the transfer-queue UI beyond the record list. T06 (SQLite index + search) was blocked on the human approval gate for local-indexing defaults at the time of this entry. **Update 2026-11-15: the defaults were approved later the same day and T06 is folded into C1–C3 (ADR-0010).**
 
 ## 0.1.0 — 2026-11-10 (safe copy execution, T05)
 

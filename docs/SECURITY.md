@@ -27,7 +27,7 @@ Every run is journaled to `transfers.jsonl` in the per-user data directory:
 - A run that ends without a `finished` record (crash, force quit, power loss) is shown as 已中断 after restart. Retrying reopens the confirmation dialog and still never overwrites.
 - Unparseable or untrustworthy records are counted and skipped; a partial journal never blocks the readable remainder.
 
-**No credential storage is implemented today.** The approved design (ADR-0009) stores refresh tokens only in the macOS data-protection Keychain; access tokens exist only in process memory. Until that code lands, Olyvo relies on the user's existing rclone configuration and never reads or copies it.
+**No credential storage is implemented today.** The approved design (ADR-0009) stores refresh tokens only in the macOS data-protection Keychain; access tokens exist only in process memory and the managed child environment and are never persisted. Until that code lands, Olyvo relies on the user's existing rclone configuration and never reads or copies it.
 
 Known defects/gaps that must not be mistaken for compliance:
 
@@ -49,7 +49,7 @@ Known defects/gaps that must not be mistaken for compliance:
 
 ### Injection into rclone
 
-Only the **short-lived access token** crosses into the child process:
+The only **bearer credential** that crosses into the child process is the short-lived access token. Google’s public desktop `client_secret` may also be present because rclone’s Drive backend requires it; it is not a bearer credential and is not treated as a security boundary. Microsoft/Dropbox client secrets and every refresh token never enter the child environment or argv.
 
 ```
 argv: <absolute-rclone> <subcommand> <source> <dest> --ignore-existing --stats=0 --config=
@@ -67,7 +67,7 @@ Rules:
 - `env_clear()` then an explicit allowlist. Never inherit `RCLONE_CONFIG_PASS`, arbitrary `RCLONE_*` variables or the user's remotes.
 - `--config=` (empty) or `--config /dev/null` makes rclone's config memory-only; the child sees only the env-defined managed remote. Never pass `--config <path>` to a file containing managed tokens.
 - Use a real expiry (now + `expires_in` − 60 s). A fake far-future expiry produces opaque 401s after real expiry.
-- No refresh token, no client secret for Microsoft/Dropbox, no token in argv. Google's desktop `client_secret` is not treated as a security boundary.
+- No refresh token, no Microsoft/Dropbox client secret, and no bearer token in argv. Google’s public desktop `client_secret` may be present because rclone’s Drive backend requires it; it is not a bearer credential and is not treated as a security boundary.
 - Absolute rclone path in release builds, bundled and signed, with a `>=1.76.0` version check. Development `PATH` use is allowed only with a warning; a hijacked rclone inherits the access token.
 - Never parse stderr. Copy stdout/stderr are null; probe commands read stdout only. Error classification uses exit code + local token state, not stderr text.
 - Never invoke `rclone config create/update`, `rclone authorize`, or the RC server on the user's behalf. The RC API is equivalent to shell access; `config/dump` exposes credentials; it is excluded.
@@ -97,7 +97,7 @@ Rules:
 - **Logs:** only counts, durations and a `CatalogErrorKind`; never query text, filenames, paths or rclone stderr. CLI output is aggregate only; a diagnostic export is explicit, redacted and reviewed.
 - **Clear:** “clear index” deletes `catalog.sqlite3`, `-wal` and `-shm` and recreates an empty `0600` database. A mere `DELETE` + checkpoint leaves recoverable pages even with `secure_delete=ON`; if deletion of the files fails, report the path/permission/holder and do not claim the data is gone.
 - **Disconnect cleanup** runs only after a successful probe confirms the remote no longer exists; never clean up when rclone is missing or the probe failed.
-- **Encryption:** v1 uses plain SQLite + `0600` + FileVault guidance. SQLCipher (`bundled-sqlcipher`, key in Keychain via `PRAGMA key`, `AfterFirstUnlockThisDeviceOnly`) requires a separate ADR, benchmark and locked-screen UX check before any public release. **Do not market the index as encrypted until that exists.**
+- **Encryption:** **approved 2026-11-15:** v1 uses plain SQLite + directory `0700`/files `0600` + FileVault guidance + opt-in. SQLCipher (`bundled-sqlcipher`, key in Keychain via `PRAGMA key`, `AfterFirstUnlockThisDeviceOnly`) remains pending and requires a separate ADR, benchmark and locked-screen UX check before any public release. **Do not market the index as encrypted until that exists.**
 - Limits: 250k entries/account, 500 MB database, 15-minute scan; hitting a limit shows “partial index”, never “complete”.
 
 ## Data directory permissions
@@ -114,16 +114,24 @@ Implement one shared `ensure_data_dir()` that creates the directory with `0700`,
 
 ## OAuth approval gate
 
-No real provider client IDs, redirect URIs, secrets, consent-screen submissions or production OAuth traffic may be added until a human records approval for:
+**Approved on 2026-11-15** (recorded in `docs/DECISIONS.md`):
 
-1. **Google scope** — read-only `drive.readonly` (restricted) in v1; `drive`/`drive.file` are separate decisions. Approval includes accepting verification, annual re-verification and public homepage/privacy policy requirements.
-2. **OneDrive/Dropbox scopes** — minimal write scopes (`Files.ReadWrite`, `files.content.write`) are requested only for copy destinations; if read-only is preferred, those destinations fall back to imported rclone remotes. No delete/move/share scopes.
-3. **Signing/distribution** — Developer ID + notarization (default) vs Mac App Store/App Sandbox; the data-protection Keychain needs a provisioning-profile entitlement and an app bundle.
-4. **New dependencies** — HTTP/TLS client, `security-framework`/`core-foundation`, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite`.
-5. **Brand/privacy policy** — required for provider review and for a truthful consent screen.
-6. **Biometrics and cross-platform OAuth** — defaults are off/disabled; changing either is a new decision.
+- **Provider scopes:** Google `drive.readonly` (restricted) for read-only browsing; OneDrive `Files.ReadWrite` and Dropbox `files.content.write` only for copy destinations. These are broad write scopes that technically permit delete/move; Olyvo forbids delete/move/overwrite in argv/code, not via scope. No separate sharing scope is requested.
+- **Signing spike (O1):** proceed with a signed-build/Keychain spike. The distribution channel and the Developer ID vs MAS/App Sandbox choice are **not** decided.
+- **Minimal dependency set:** HTTP/TLS client, `security-framework`/`core-foundation`, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite` (bundled).
+- **Defaults:** biometrics off; non-macOS OAuth disabled with no plaintext fallback.
 
-The consent screen must state: what is read, what is written (only files the user explicitly copies; Google is read-only in v1), where the token is stored, how to disconnect, and that Olyvo has no server. Scope minimization is mandatory; requesting a broader scope than the feature uses is a review finding. OneDrive/Dropbox write scopes (`Files.ReadWrite`, `files.content.write`) exist only to support the copy destination; no delete/move/share scopes are requested.
+**Still pending / must not be implemented without a new decision:**
+
+- Google write scopes (`drive`/`drive.file`); copying *to* Google uses an imported rclone remote.
+- Distribution channel / MAS vs Developer ID; decide after O1.
+- SQLCipher (separate ADR + benchmark; no encryption claim until implemented and verified).
+- Changing the biometrics or cross-platform OAuth defaults.
+- Brand/privacy policy/domain, rclone bundling/signing, telemetry, “keep both”, local-disk location.
+
+Development client IDs for the approved scope set may be created, but production OAuth submission still requires the brand/privacy/verification work and Google’s restricted-scope review. No real credentials belong in tests.
+
+The consent screen must state: what is read, what is written (only files the user explicitly copies; Google is read-only in v1), where the token is stored, how to disconnect, and that Olyvo has no server. Scope minimization is mandatory; requesting a broader scope than the feature uses is a review finding. OneDrive/Dropbox write scopes (`Files.ReadWrite`, `files.content.write`) exist only to support the copy destination; they are broad scopes that technically permit delete/move, and Olyvo enforces no delete/move/overwrite in its code and argv, not in the scope. No separate sharing scope is requested.
 
 ## Mandatory before any write support
 
