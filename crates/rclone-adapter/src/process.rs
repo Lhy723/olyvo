@@ -1,0 +1,295 @@
+//! Bounded subprocess execution: no shell, piped stdout, null stdin/stderr.
+//!
+//! Every wait is bounded by a deadline and a cooperative cancellation flag so a
+//! hung rclone cannot block a background task forever. Child output is never
+//! logged, and stderr is discarded at the pipe level: no caller can surface it.
+
+use crate::RcloneFailure;
+use std::{
+    io::{self, BufRead, BufReader, Read},
+    path::Path,
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+pub(crate) enum LineRead {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+pub(crate) enum StreamEvent {
+    Line(Vec<u8>),
+    TooLong,
+    Failed(io::Error),
+}
+
+enum Capture {
+    Data(Vec<u8>),
+    TooLarge,
+    Failed(io::Error),
+}
+
+enum CaptureRead {
+    TooLarge,
+    Io(io::Error),
+}
+
+pub(crate) fn spawn(executable: &Path, args: &[&str]) -> Result<Child, RcloneFailure> {
+    Command::new(executable)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                RcloneFailure::NotFound
+            } else {
+                RcloneFailure::Io(err)
+            }
+        })
+}
+
+pub(crate) fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Poll a child until it exits, the deadline passes, or cancellation is set.
+pub(crate) fn wait_bounded(
+    child: &mut Child,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<ExitStatus, RcloneFailure> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(err) => {
+                kill_and_reap(child);
+                return Err(RcloneFailure::Io(err));
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            kill_and_reap(child);
+            return Err(RcloneFailure::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            kill_and_reap(child);
+            return Err(RcloneFailure::TimedOut { after: timeout });
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Run one command, capturing at most `limit` bytes of stdout.
+///
+/// The whole command is bounded by `timeout`. On timeout or cancellation the
+/// child is killed, reaped and its output reader joined before returning.
+pub(crate) fn run_capture(
+    executable: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    limit: usize,
+) -> Result<Vec<u8>, RcloneFailure> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RcloneFailure::Cancelled);
+    }
+    let mut child = spawn(executable, args)?;
+    let stdout = child.stdout.take().ok_or(RcloneFailure::InvalidResponse)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut data = Vec::new();
+        match read_capture(&mut reader, &mut data, limit) {
+            Ok(()) => {
+                let _ = tx.send(Capture::Data(data));
+            }
+            Err(CaptureRead::TooLarge) => {
+                let _ = tx.send(Capture::TooLarge);
+            }
+            Err(CaptureRead::Io(err)) => {
+                let _ = tx.send(Capture::Failed(err));
+            }
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut status: Option<ExitStatus> = None;
+    let mut captured: Option<Capture> = None;
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exit)) => status = Some(exit),
+                Ok(None) => {}
+                Err(err) => {
+                    kill_and_reap(&mut child);
+                    drop(rx);
+                    let _ = reader.join();
+                    return Err(RcloneFailure::Io(err));
+                }
+            }
+        }
+        if captured.is_none() {
+            match rx.try_recv() {
+                Ok(result) => captured = Some(result),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    captured = Some(Capture::Failed(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "rclone output reader stopped",
+                    )));
+                }
+            }
+        }
+        if let Some(exit) = status
+            && let Some(result) = captured.take()
+        {
+            let _ = reader.join();
+            return match result {
+                Capture::Data(data) if exit.success() => Ok(data),
+                Capture::Data(_) => Err(RcloneFailure::CommandFailed(exit.code())),
+                Capture::TooLarge => Err(RcloneFailure::OutputTooLarge { limit }),
+                Capture::Failed(err) => Err(RcloneFailure::Io(err)),
+            };
+        }
+        if matches!(&captured, Some(Capture::TooLarge)) {
+            kill_and_reap(&mut child);
+            drop(rx);
+            let _ = reader.join();
+            return Err(RcloneFailure::OutputTooLarge { limit });
+        }
+        if matches!(&captured, Some(Capture::Failed(_))) {
+            let Some(Capture::Failed(err)) = captured.take() else {
+                unreachable!();
+            };
+            kill_and_reap(&mut child);
+            drop(rx);
+            let _ = reader.join();
+            return Err(RcloneFailure::Io(err));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            kill_and_reap(&mut child);
+            drop(rx);
+            let _ = reader.join();
+            return Err(RcloneFailure::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            kill_and_reap(&mut child);
+            drop(rx);
+            let _ = reader.join();
+            return Err(RcloneFailure::TimedOut { after: timeout });
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn read_capture(
+    reader: &mut impl Read,
+    data: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), CaptureRead> {
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => {
+                if data.len().saturating_add(read) > limit {
+                    return Err(CaptureRead::TooLarge);
+                }
+                data.extend_from_slice(&buffer[..read]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CaptureRead::Io(err)),
+        }
+    }
+}
+
+/// Read one newline-terminated line without ever buffering more than `limit`
+/// bytes of it. Overlong lines are drained and reported as [`LineRead::TooLong`].
+pub(crate) fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<LineRead> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if too_long {
+                Ok(LineRead::TooLong)
+            } else if line.is_empty() {
+                Ok(LineRead::Eof)
+            } else {
+                Ok(LineRead::Line(line))
+            };
+        }
+        if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
+            if !too_long {
+                if line.len().saturating_add(newline) > limit {
+                    too_long = true;
+                } else {
+                    line.extend_from_slice(&available[..newline]);
+                }
+            }
+            reader.consume(newline + 1);
+            return if too_long {
+                Ok(LineRead::TooLong)
+            } else {
+                Ok(LineRead::Line(line))
+            };
+        }
+        if !too_long {
+            if line.len().saturating_add(available.len()) > limit {
+                too_long = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(available);
+            }
+        }
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+}
+
+/// Start a thread that forwards every stdout line (or overlong-line marker).
+pub(crate) fn spawn_line_reader(
+    stdout: ChildStdout,
+    limit: usize,
+) -> (mpsc::Receiver<StreamEvent>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match read_bounded_line(&mut reader, limit) {
+                Ok(LineRead::Eof) => break,
+                Ok(LineRead::Line(line)) => {
+                    if tx.send(StreamEvent::Line(line)).is_err() {
+                        break;
+                    }
+                }
+                Ok(LineRead::TooLong) => {
+                    if tx.send(StreamEvent::TooLong).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(StreamEvent::Failed(err));
+                    break;
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
+/// Poll interval used by streaming loops when waiting for the next line.
+pub(crate) const STREAM_POLL_INTERVAL: Duration = CANCEL_POLL_INTERVAL;
