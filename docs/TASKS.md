@@ -48,9 +48,11 @@ Tests: 73 total green (`cargo test --workspace`) — domain 34 (8 new journal te
 
 Deferred: hash verification, automatic resume across restarts (deliberate — retry always re-confirms), and a transfer-queue UI beyond the record list.
 
-## T06 — SQLite catalog and unified search (blocked by T03)
+## T06 — SQLite catalog and unified search (unblocked 2026-11-15; approval recorded)
 
 **Acceptance:** opt-in index of only filename metadata, provider + path, timestamps, bounded refresh; FTS5 queries; account disconnect cleanup; stale result indicators and no leak of contents.
+
+**Approval (2026-11-15, project owner):** proceed with the default data-retention design — indexing **off by default**, filename metadata only (name, provider, path, kind, size, modified time), local SQLite database, one-click 清除索引, and an ADR recording the privacy/encryption tradeoff before implementation. Do not index file contents. Do not turn indexing on for a user without an explicit action.
 
 ## T07 — Packaging, signing, QA (blocked by T05)
 
@@ -60,5 +62,5 @@ Deferred: hash verification, automatic resume across restarts (deliberate — re
 
 - OAuth permissions and user account access patterns.
 - Any destructive operation, copy overwrite behavior, move/source cleanup.
-- Data retention/indexing/telemetry defaults (blocks T06: the local index must be designed and approved before implementation).
+- Data retention/indexing/telemetry defaults (blocks T06) — **approved 2026-11-15** for the default design above; still requires an ADR before implementation, and any telemetry remains unapproved.
 - Release branding, trademark, commercial licensing and signing.
