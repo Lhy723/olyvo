@@ -72,6 +72,11 @@ Costs: one journal read at startup, two fsyncs per copy run, and an on-disk form
 
 Update 2026-11-15: the per-file manifest work (ADR-0007 / Phase 1) adds per-item completion events so a crash preserves confirmed files; the event format must remain additive and old builds must drop unknown events. The data directory and journal file are currently created with the default umask (`0755`/`0644`); target is `0700`/`0600` (task F4). The plain-text journal is metadata and can be deleted, which clears the history.
 
+### Addendum 2026-11-16: hardening merged, per-item events still in progress
+
+- **Journal hardening is implemented (W1B/M9):** new journals start with `{"olyvo_journal":1}`; pre-header journals still fold as legacy; a newer header is refused. Rotation at 1 MiB keeps two retained segments and carries active runs into the new current file; appends take an exclusive `flock` on a sibling `.lock`; the directory and all journal/lock files are `0700`/`0600` (existing modes corrected); the parent directory is fsynced after create/rotate. This supersedes the “current default umask” sentence in the 2026-11-15 update.
+- **Per-item events are not merged.** W2B/M15 is in progress on a branch with reviewer verdict `p2-2items` / fix-then-merge: (P2-1) healthy copy→verify pairs emit duplicate checkpoints that the fold currently counts as untrusted, which would surface a false “部分记录无法读取” warning; (P2-2) the per-item fold is O(paths²) against a 200k-entry manifest limit. Main `bcc4a75` still writes only `started`/`finished`; the wire tokens and format version are unchanged. When the fixes merge, this ADR must gain the `item_finished` token/fields, the fold and failure policy, and a note that old builds drop unknown events rather than corrupting a fold. Do not describe per-item journaling as implemented until then.
+
 ## ADR-0007: Product direction B — search-first multi-cloud workbench
 
 Date: 2026-11-15. Status: accepted (project owner).
@@ -157,6 +162,13 @@ Rejected alternatives:
 
 Consequences: three provider integrations, Google restricted-scope verification and annual review, an unknown Dropbox production-review process, a signed-build/entitlement dependency, per-provider refresh/rotation/revocation maintenance, and a ~1-hour exposure window for the access token to same-user processes. Keychain protects at-rest data and other apps/users, not a compromised same-user session. Non-macOS platforms are unsupported until a platform credential store exists (ADR-0011).
 
+### Addendum 2026-11-16: W6 spike and O3 credentials merged; O2 not on main
+
+- **Merged `82ca2b2` (M13/W6):** `crates/credentials` and `apps/oauth-spike` are on main. The store implements the data-protection Keychain path (`kSecUseDataProtectionKeychain`, `AfterFirstUnlockThisDeviceOnly`, non-synchronizable, default access group) with no plaintext fallback; the spike contains the signing/Keychain/rclone probes and runbook. 13 spike tests; credentials tests 23 at merge.
+- **Merged `bcc4a75` (M18/O3):** `olyvo-credentials` has 37 tests. `probe_write()` is the onboarding gate (add+delete a disposable non-secret item under `<service>.write-probe`); `list()` is attributes-only and never returns the secret; `load()` maps only `errSecItemNotFound` to `Ok(None)`; schema 1 is closed (unknown fields and unknown/older schema numbers are rejected before payload parsing); the fake is in-memory and writes no files. The crate owns its own zeroizing `SecretString` and does not depend on `olyvo-domain`.
+- **The real-hardware result is negative:** on 2026-11-15 this Mac produced `signing BLOCKED` (Apple Development identity, no provisioning profile), `keychain BLOCKED` (`SecItemAdd` + `kSecUseDataProtectionKeychain` → `errSecMissingEntitlement -34018`), and `rclone env PASS` (v1.76.0, `--config=`, cleared six-variable env, no config file). The merge is **not** a verified Keychain roundtrip; a signed build with a matching profile must run the probe and save/load/delete before any “Keychain works” claim.
+- **O2 is not on main:** `crates/oauth` exists only on the M17 branch (PKCE/loopback/exchange/refresh/revoke, provider configs, mock HTTP). It does not depend on `olyvo-credentials`; the caller converts and persists at the boundary. No real accounts or provider registrations exist. O4/O5 remain unstarted, and the desktop has no OAuth UI.
+
 ## ADR-0010: Catalog — SQLite FTS5 + app-layer CJK bigram, opt-in
 
 Date: 2026-11-15. Status: accepted (design); T06’s default-retention approval was recorded on 2026-11-15. **Approved 2026-11-15:** v1 uses plain SQLite + directory `0700`/files `0600` + FileVault guidance + opt-in. **SQLCipher remains pending** and needs a separate ADR and benchmark before a public release; do not claim encryption until implemented and verified.
@@ -205,35 +217,41 @@ Decision: v1 ships and is QA’d on macOS only. Crates and protocols remain plat
 
 Consequences: signing/notarization is a macOS problem; the data-protection Keychain and OAuth loopback listener are macOS-first; Windows/Linux OAuth is disabled by approved default (2026-11-15) with “not supported on this platform yet” and no plaintext fallback. Enabling it or adding a plaintext fallback requires a new decision and a platform credential store. Do not advertise Windows/Linux support. If cross-platform becomes a hard requirement, run a stack spike before committing to GPUI Kit packaging (ADR-0008).
 
-## Dependency record after the first merged waves (2026-11-16)
+## Dependency record after the merged waves (2026-11-16)
 
 This note records what is actually pinned and used, not what was planned. A transitive entry in `Cargo.lock` is not approval, and a branch pin is not a merge.
 
-On main `95268a2` (W1A/W1B/W1C/W2/W4 merged):
+On main `bcc4a75` (W1A/W1B/W1C/W2/W4/W6/O3 merged):
 
 | Direct dependency | Pin | Used by | License | Status |
 | --- | --- | --- | --- | --- |
-| `serde` / `serde_json` | `1` (workspace) | domain, journal, rclone, desktop, cli | MIT/Apache-2.0 | pre-existing |
+| `serde` / `serde_json` | `1` (workspace; lock `serde 1.0.229`, `serde_json 1.0.154`) | domain, journal, rclone, desktop, cli, credentials, oauth-spike | MIT/Apache-2.0 | pre-existing |
 | `rusqlite` (`bundled`) | `=0.41.1` | catalog | MIT | **approved** 2026-11-15 (SQLite family) |
 | `unicode-normalization` | `=0.1.26` | catalog | `(MIT OR Apache-2.0) AND Unicode-3.0` | **approved** 2026-11-15 after M12’s clarify request; needed for the ADR-0010 NFKC rule; pure Rust, no build script, transitive `tinyvec 1.13.3` |
+| `security-framework-sys` | `2.17` (lock `2.17.0`), feature `OSX_10_15` | credentials (macOS only) | MIT OR Apache-2.0 | **approved** Security-framework family; W6/M13 merged `82ca2b2` |
+| `core-foundation` | `0.10` (lock `0.10.1`) | credentials (macOS only) | MIT OR Apache-2.0 | **approved** Security-framework family; W6/M13 merged `82ca2b2` |
+| `zeroize` | `1` (lock `1.9.1`) | credentials | Apache-2.0 OR MIT | **approved** 2026-11-15 (crypto family); now a direct credentials dependency |
+| `rand` | `0.9` (lock `0.9.5`) | oauth-spike | MIT OR Apache-2.0 | **approved** 2026-11-15; now direct in the spike |
 | `gpui-kit` | `=0.9.0` | desktop | see upstream | pinned by ADR-0001; no change |
 
 `rusqlite 0.41.1` bundles **SQLite 3.54.1** through `libsqlite3-sys 0.39.1`; a catalog unit test rejects a bundled build older than 3.51.3 (the WAL-reset race fix). The normal macOS tree for `olyvo-catalog` is those two direct crates plus MIT/Apache-2.0/Zlib transitive crates (`bitflags`, `fallible-iterator`, `fallible-streaming-iterator`, `hashlink` → `hashbrown` → `foldhash` (Zlib), `smallvec`, `tinyvec`); target-only `sqlite-wasm-rs`/`vcpkg` are not in it. `cargo tree -p olyvo-catalog -e normal` is a review check; `scripts/check_scaffold.py` now rejects network/TLS/rclone/GPUI dependencies or imports there.
 
-Branch-only pins (W6/M13, **not on main**, do not describe as merged): `security-framework-sys = "2.17"` (feature `OSX_10_15`), `core-foundation = "0.10"`, `zeroize = "1"`, `rand = "0.9"`. They are within the approved Security-framework/crypto families and the W6 spike was approved to use them; `security-framework 3.7.0`, `core-foundation 0.9.4/0.10.1`, `zeroize 1.9.1` and several `rand` versions already exist in `Cargo.lock` as transitive dependencies of GPUI Kit and others — that is not approval of a direct dependency. When M13 merges, this table must be updated with the exact versions and licenses (`security-framework-sys 2.17.0`, `core-foundation 0.10.1`, `zeroize 1.9.1`, `rand 0.9.5` per the W6 branch report).
+The credentials crate uses **`security-framework-sys` directly** (raw `SecItem*` FFI with `OSX_10_15`); `security-framework 3.7.0` remains a transitive dependency of GPUI Kit and is not a direct credentials dependency. `crates/credentials` does **not** depend on `olyvo-domain`; it owns its own zeroizing `SecretString`.
 
-Not approved and not present as direct dependencies: HTTP/TLS clients (there is no OAuth HTTP code on main), SQLCipher, any telemetry/crash-reporting crate, and any rclone bundling change. Adding one needs the approval from the table below.
+Branch-only, **not on main** (do not describe as merged): M17/O2 adds `crates/oauth` with `base64 0.22.1`, `sha2 0.10.9`, `url 2.5.8`, `ureq 3.5.2` (default features off, rustls only, no redirects/proxy) plus the existing `rand`/`zeroize`; `ureq` is not in main’s `Cargo.lock`. M19/W4B adds the `olyvo-catalog-rclone` workspace crate depending only on `olyvo-catalog`, `olyvo-domain` and `olyvo-rclone` (no new external dependency). Both are within the approved dependency families; neither is on main.
+
+Not approved and not present as direct dependencies: SQLCipher, any telemetry/crash-reporting crate, and any rclone bundling change. Adding one needs the approval from the table below.
 
 ## Human approvals: recorded and pending
 
 On 2026-11-15 the project owner recorded the approvals below. **Approved** items no longer block their tasks; **pending** items remain unapproved and must not be implemented. The table is the status source of truth; do not read an “approved” default as approval of a broader change.
 
-| # | Decision | Status (2026-11-15) | Still unapproved / impact |
+| # | Decision | Status (2026-11-15, updated 2026-11-16) | Still unapproved / impact |
 | --- | --- | --- | --- |
 | 1 | **Provider scopes** — Google Drive, OneDrive, Dropbox | **Approved:** Google `drive.readonly` (restricted) only; OneDrive `Files.ReadWrite` and Dropbox `files.content.write` only for copy destinations. These are broad write scopes that technically permit delete/move; Olyvo forbids delete/move/overwrite in argv/code, not via scope. **Not approved:** Google write scopes (`drive`/`drive.file`) — copying to Google still uses an imported rclone remote. | Google verification/annual re-verification, homepage/privacy policy/authorized domains, possible security assessment; broader scopes expand review and privacy surface |
-| 2 | **Signing and distribution** — Developer ID + notarized `.app` vs Mac App Store + App Sandbox | **Partially approved:** proceed with the signed-build/Keychain spike (O1). **Not approved:** the distribution channel and the Developer ID vs MAS/App Sandbox choice; decide after the O1 spike. | DP Keychain entitlement/provisioning, OAuth loopback listener, child-process network access, $99/year account, update channel; MAS adds sandbox constraints and review |
+| 2 | **Signing and distribution** — Developer ID + notarized `.app` vs Mac App Store + App Sandbox | **Partially approved:** proceed with the signed-build/Keychain spike (O1). O1 ran and merged (`82ca2b2`), but signing/Keychain were **BLOCKED** without a provisioning profile (`-34018`). **Not approved:** the distribution channel and the Developer ID vs MAS/App Sandbox choice; still decide after a successful signed-build run. | DP Keychain entitlement/provisioning, OAuth loopback listener, child-process network access, $99/year account, update channel; MAS adds sandbox constraints and review |
 | 3 | **SQLCipher timing** — plain SQLite + `0600` + FileVault vs SQLCipher | **Approved for v1:** plain SQLite + directory `0700`/files `0600` + FileVault guidance + opt-in. **Not approved:** SQLCipher implementation; requires a separate ADR and benchmark before a public release. Do not claim encryption until implemented and verified. | Key stored in Keychain, scan while locked, performance, migration via `sqlcipher_export` |
-| 4 | **New direct dependencies** — HTTP/TLS, Security framework, crypto/encoding, SQLite | **Approved:** minimal pinned set — HTTP/TLS client (`ureq`/`reqwest` + rustls), `security-framework`/`core-foundation`, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite` (bundled), and `unicode-normalization` (added 2026-11-15 for the ADR-0010 NFKC rule; see the dependency record above). **Not approved:** additional dependencies beyond this set. | Supply chain, licenses, native build requirements, CI time; a transitive crate in `Cargo.lock` is not approval. `unicode-normalization 0.1.26` carries `(MIT OR Apache-2.0) AND Unicode-3.0` |
+| 4 | **New direct dependencies** — HTTP/TLS, Security framework, crypto/encoding, SQLite | **Approved:** minimal pinned set — HTTP/TLS client (`ureq`/`reqwest` + rustls), Security framework (`security-framework`/`core-foundation`; credentials uses `security-framework-sys` directly), `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite` (bundled), and `unicode-normalization` (added 2026-11-15 for the ADR-0010 NFKC rule; see the dependency record above). **W6 direct pins now on main:** `security-framework-sys 2.17.0`, `core-foundation 0.10.1`, `zeroize 1.9.1`, `rand 0.9.5`; M17’s `ureq`/`base64`/`sha2`/`url` are branch-only. **Not approved:** additional dependencies beyond this set. | Supply chain, licenses, native build requirements, CI time; a transitive crate in `Cargo.lock` is not approval. `unicode-normalization 0.1.26` carries `(MIT OR Apache-2.0) AND Unicode-3.0` |
 | 5 | **Biometrics** — none vs optional “require Touch ID on launch” | **Approved default:** none in v1. **Not approved:** enabling a Touch ID requirement; that is a future decision. | `kSecAccessControlUserPresence`, locked-screen refresh failures, extra UX and test matrix |
 | 6 | **Cross-platform OAuth** — disabled vs implemented (DPAPI/libsecret) | **Approved default:** disabled with an explicit “not supported on this platform yet” and no plaintext fallback. **Not approved:** implementing Windows/Linux OAuth or any plaintext fallback. | Windows/Linux usability, credential-store work |
 | 7 | **GPUI Kit 0.9.1 upgrade** (secondary, recorded by S3) | **Pending.** | Dependency security fix; separate task after release notes and test re-run; do not fold into a feature PR |

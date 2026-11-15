@@ -16,16 +16,17 @@ Direction: **B — multi-cloud workbench, search first** (ADR-0007). macOS first
 
 ## State after the first merged waves (2026-11-16)
 
-| Area | State on main `95268a2` |
+| Area | State on main `bcc4a75` |
 | --- | --- |
-| Backend | `domain`, `journal`, `rclone-adapter` plus the new `olyvo-transfer` and `olyvo-catalog`; **240 workspace tests** (catalog 54, cli 38, desktop 16, domain 39, journal 30, rclone 45, transfer 18) + 1 ignored benchmark. |
+| Backend | `domain`, `journal`, `rclone-adapter` plus `olyvo-transfer`, `olyvo-catalog` and `olyvo-credentials`; **290 workspace tests** (catalog 54, cli 38, credentials 37, desktop 16, domain 39, journal 30, oauth-spike 13, rclone 45, transfer 18) + 1 ignored benchmark. |
 | Adapter | Remote-name parsing independent of `CloudPath` (spaces/`+`/`@`/Unicode), bounded timeouts/cancel, streaming `lsjson -R`, typed errors (W1A/M8). |
 | Copy | The app still uses the dialog-owned path; `olyvo-transfer` implements per-file manifest/execute/verify/retry but is **not wired** (W3). P0-1/P0-3/P0-4 open in the app; P0-2 fixed. |
-| Catalog/search | Backend implemented (W4/M12): migration 002, FTS5 bigram, opt-in scan/refresh/clear, permissions; **no adapter bridge, CLI command or UI** (W4B/C3). |
-| Journal | Format header, 1 MiB rotation + 2 segments, flock, `0700`/`0600`, parent fsync (W1B/M9); per-item events pending W2B/M15. |
-| OAuth | Not on main; the M13 spike branch reports completed (signing/Keychain blocked without a profile/entitlement) but is not merged. |
-| CI | `headless` (Ubuntu: domain/journal/rclone/cli) + `mac-workspace` (full workspace); transfer/catalog are not on the Ubuntu job yet. |
-| Partial | `settings.txt` still follows the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs pass. |
+| Catalog/search | Backend implemented (W4/M12): migration 002, FTS5 bigram, opt-in scan/refresh/clear, permissions; the bridge is M19, in review, not merged; no CLI command or UI. |
+| Journal | Format header, 1 MiB rotation + 2 segments, flock, `0700`/`0600`, parent fsync (W1B/M9); per-item events W2B/M15 is in progress with two P2 findings. |
+| Credentials | Implemented (W6/M13 + O3/M18): Keychain store, `probe_write`, attributes-only `list`, closed schema 1, no plaintext fallback; 37 tests. Live Keychain **BLOCKED (`-34018`)** without a provisioning profile. |
+| OAuth | `apps/oauth-spike` (13 tests) is on main and reports signing/Keychain BLOCKED, rclone env PASS. `crates/oauth` is only on the M17 branch; no production flow or onboarding. |
+| CI | `headless` (Ubuntu: domain/journal/rclone/cli) + `mac-workspace` (full workspace); transfer/catalog/credentials/oauth-spike are not on the Ubuntu job yet. |
+| Partial | `settings.txt` still follows the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs passes; the Keychain has no successful real roundtrip. |
 
 ## Phase 0 — Reset (this change)
 
@@ -84,7 +85,7 @@ Exit gate **G3**:
 - Re-auth/denied/network/quota/keychain-unavailable states each have an actionable message.
 - Non-macOS shows “not supported on this platform yet”, with no plaintext fallback.
 
-Status 2026-11-16: **not met.** The M13 W6 spike branch reports signing blocked without a provisioning profile and the Keychain API blocked with `-34018` without the entitlement; it is not merged. Main has no `olyvo-oauth` or `olyvo-credentials` crate, so none of G3 is verified.
+Status 2026-11-16: **not met.** `crates/credentials` is merged (W6/M13 + O3/M18) with 37 tests, but the real-hardware Keychain returns `-34018` without a provisioning profile, so no signed-build roundtrip is verified. `apps/oauth-spike` reports signing BLOCKED, Keychain BLOCKED and rclone env PASS. The production OAuth protocol crate is only on the M17 branch, and there is no onboarding UI or real-account flow. G3 stays open.
 
 ## Phase 4 — Single-window shell and information architecture
 

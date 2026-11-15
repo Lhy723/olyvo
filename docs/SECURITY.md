@@ -27,23 +27,24 @@ Every run is journaled to `transfers.jsonl` in the per-user data directory:
 - A run that ends without a `finished` record (crash, force quit, power loss) is shown as 已中断 after restart. Retrying reopens the confirmation dialog and still never overwrites.
 - Unparseable or untrustworthy records are counted and skipped; a partial journal never blocks the readable remainder.
 
-**No credential storage is implemented today.** The approved design (ADR-0009) stores refresh tokens only in the macOS data-protection Keychain; access tokens exist only in process memory and the managed child environment and are never persisted. Until that code lands, Olyvo relies on the user's existing rclone configuration and never reads or copies it.
+**Credential storage is implemented (W6/M13 + O3/M18); the live Keychain path is not verified.** `crates/credentials` stores refresh tokens only in the macOS data-protection Keychain; access tokens exist only in process memory and the managed child environment and are never persisted. On this Mac a real `SecItemAdd` with `kSecUseDataProtectionKeychain=true` returns `errSecMissingEntitlement (-34018)` without a provisioning profile; the in-memory fake, attribute/query construction and schema tests pass. Onboarding must gate on `probe_write()` and must not claim credential storage works until a signed build round-trips.
 
 Known defects/gaps that must not be mistaken for compliance:
 
 - The journal directory, `transfers.jsonl`, rotated segments and `.lock` are `0700`/`0600` (W1B, implemented). `settings.txt` is still written with `fs::write` and follows the umask; F4 is partially open.
 - Folder copy completion/retry is not trustworthy **in the app** (P0-1): the `olyvo-transfer` engine implements per-file manifests, verification and folder retry, but the desktop still uses the dialog-owned path. Cancellation does not report partial artifacts in the app; progress is nominal (P0-4).
-- CI now runs the journal and desktop tests on the macOS `mac-workspace` job; the Ubuntu `headless` job still omits `olyvo-transfer`/`olyvo-catalog`.
+- CI now runs the journal, desktop and credentials tests on the macOS `mac-workspace` job; the Ubuntu `headless` job still omits `olyvo-transfer`/`olyvo-catalog`/`olyvo-credentials`/`olyvo-oauth-spike`.
 - Hash verification is implemented in the engine when the backend advertises a hash, but the desktop receipt still means presence/kind/known size only; do not describe the app as hash-verified.
+- The Keychain protocol path is unverified on real hardware (`-34018`); the production OAuth protocol crate (`crates/oauth`) is not on main.
 
-## Token model (planned, ADR-0009)
+## Token model (storage implemented, ADR-0009; protocol not on main)
 
 ### Storage
 
 - **Refresh token + metadata only** in the macOS data-protection Keychain: `kSecClassGenericPassword`, service `com.olyvo.credentials`, account `<provider>:<account_id>`, `kSecUseDataProtectionKeychain=true`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, not synchronizable, default access group, no biometric access control in v1.
 - **No access token at rest.** It is refreshed into memory 10 minutes before expiry; there is no “1-hour copy” in the Keychain.
-- Value is versioned JSON (`schema:1`, provider, stable account id, email for display, refresh token, scopes, client id, provider extras, timestamps). OneDrive extras include `drive_id`/`drive_type`; Google/Dropbox keep their client id.
-- Write path: `SecItemUpdate`, then `SecItemAdd` on `errSecItemNotFound`, update on duplicate. Read with `kSecMatchLimitOne` + `kSecReturnData`; list accounts with attributes only. Delete is idempotent on `errSecItemNotFound`.
+- Value is versioned JSON (`schema:1`, provider, stable account id, email for display, refresh token, scopes, client id, provider extras, timestamps). OneDrive extras include `drive_id`/`drive_type`; Google/Dropbox keep their client id. Schema 1 is **closed**: unknown fields and unknown/older schema numbers are rejected before payload parsing; a future layout needs a schema bump and explicit migration.
+- Write path: `SecItemUpdate`, then `SecItemAdd` on `errSecItemNotFound`, update on duplicate. `probe_write()` add+deletes a disposable non-secret item under `<service>.write-probe` before the browser flow. Read with `kSecMatchLimitOne` + `kSecReturnData`; `list` requests attributes only and never the secret. Delete is idempotent on `errSecItemNotFound`.
 - **No plaintext fallback, ever.** `errSecMissingEntitlement` (unsigned or unbundled build) or an unavailable Keychain fails the account flow with “install the signed build / this system cannot store credentials securely”. Do not write a token file, environment file or settings entry.
 - Non-macOS platforms return “not supported on this platform yet” until a platform credential store (DPAPI/libsecret) is approved. No temporary plaintext store.
 
@@ -118,8 +119,8 @@ Implemented: `olyvo_journal::ensure_data_dir()` creates the directory with `0700
 **Approved on 2026-11-15** (recorded in `docs/DECISIONS.md`):
 
 - **Provider scopes:** Google `drive.readonly` (restricted) for read-only browsing; OneDrive `Files.ReadWrite` and Dropbox `files.content.write` only for copy destinations. These are broad write scopes that technically permit delete/move; Olyvo forbids delete/move/overwrite in argv/code, not via scope. No separate sharing scope is requested.
-- **Signing spike (O1):** proceed with a signed-build/Keychain spike. The distribution channel and the Developer ID vs MAS/App Sandbox choice are **not** decided.
-- **Minimal dependency set:** HTTP/TLS client, `security-framework`/`core-foundation`, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite` (bundled).
+- **Signing spike (O1):** proceed with a signed-build/Keychain spike. It ran and merged (`82ca2b2`), but signing and Keychain were **BLOCKED** without a provisioning profile (`-34018`); the distribution channel and the Developer ID vs MAS/App Sandbox choice are **not** decided.
+- **Minimal dependency set:** HTTP/TLS client, `security-framework`/`core-foundation`, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite` (bundled), `unicode-normalization`; the W6 direct pins (`security-framework-sys 2.17.0`, `core-foundation 0.10.1`, `zeroize 1.9.1`, `rand 0.9.5`) are on main.
 - **Defaults:** biometrics off; non-macOS OAuth disabled with no plaintext fallback.
 
 **Still pending / must not be implemented without a new decision:**

@@ -4,13 +4,13 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); merged-wave status refreshed 2026-11-16. The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
-## Current state (2026-11-16)
+## Current state (2026-11-16, main `bcc4a75`)
 
-- **Works:** native GPUI window; rclone detection; two-pane browse with history/filter/sort/selection; copy-only execution with confirmation, skip-on-conflict, cancellation, presence/size verification; durable `transfers.jsonl` with interruption recovery and retry-after-confirmation; read-only CLI. **240 tests pass** on main `95268a2` with `cargo test --workspace` (catalog 54, cli 38, desktop 16, domain 39, journal 30, rclone 45, transfer 18; 1 ignored 1M benchmark).
-- **Merged backend, not yet wired to the app:** `olyvo-transfer` (per-file manifest, plan/approve/execute/verify/retry) and `olyvo-catalog` (SQLite FTS5 + CJK bigram + scan lifecycle). The desktop still uses the dialog-owned copy path in `apps/desktop/src/copy_plan.rs` and calls neither crate; the CLI has no `catalog` command. The catalog has no adapter bridge yet (W4B).
+- **Works:** native GPUI window; rclone detection; two-pane browse with history/filter/sort/selection; copy-only execution with confirmation, skip-on-conflict, cancellation, presence/size verification; durable `transfers.jsonl` with interruption recovery and retry-after-confirmation; read-only CLI. **290 tests pass** on main `bcc4a75` with `cargo test --workspace` (catalog 54, cli 38, credentials 37, desktop 16, domain 39, journal 30, oauth-spike 13, rclone 45, transfer 18; 1 ignored 1M benchmark).
+- **Merged backend, not yet wired to the app:** `olyvo-transfer` (per-file manifest, plan/approve/execute/verify/retry), `olyvo-catalog` (SQLite FTS5 + CJK bigram + scan lifecycle) and `olyvo-credentials` (macOS data-protection Keychain store, 37 tests). `apps/oauth-spike` is a non-shipping proof of concept. The desktop still uses the dialog-owned copy path in `apps/desktop/src/copy_plan.rs` and calls none of these crates; the CLI has no `catalog` command; no production OAuth protocol crate is on main.
 - **Not trustworthy in the app:** folder copy completion/retry (P0-1 — the engine fixes it, W3 has not wired it); task ownership during a copy (P0-3); progress (P0-4). Remote names with spaces/`+`/`@` (P0-2) are fixed in the adapter.
-- **Missing:** search UI, OAuth onboarding, home/recent, download/open, background transfer dock, receipts, multi-select, packaging/signing; catalog↔adapter wiring (W4B); per-item journal events (W2B/M15).
-- **Quality gaps:** the Ubuntu CI job omits the platform-neutral transfer/catalog tests (the macOS job runs the full workspace); catalog uses crate-local `0700`/`0600` helpers instead of the journal helper; the desktop is still the pre-reset shell.
+- **Missing:** search UI, OAuth onboarding (the `crates/oauth` protocol crate exists only on the M17 branch), home/recent, download/open, background transfer dock, receipts, multi-select, packaging/signing; catalog↔adapter wiring (M19, in review, not merged); per-item journal events (M15, in progress).
+- **Quality gaps:** the Ubuntu CI job omits transfer/catalog/credentials/oauth-spike (the macOS job runs the full workspace); catalog uses crate-local `0700`/`0600` helpers; `settings.txt` still follows the umask; the desktop is still the pre-reset shell. The real-hardware Keychain probe is **BLOCKED (`-34018`)**; only the in-memory store and argument/attribute tests are green.
 
 ### Merged waves (2026-11-16)
 
@@ -21,11 +21,13 @@
 | W1C — CLI diagnostics | M14 | **merged** | `olyvo-cli` 38 tests: exit codes, Chinese actionable messages, no config/stderr/token output, version and remote-name warnings, `plan-copy` reuses the real `CopyPreview`. |
 | W2 — transfer engine | M10 | **merged** | `olyvo-transfer` 18 tests: per-file manifest, explicit approve, `started` before the first write, per-file verification, folder retry, empty directories, cancellation, capability-aware hash; `RemoteBackend` has no overwrite/delete/move/sync method. |
 | W4 — catalog core + scan | M12 | **merged** | `olyvo-catalog` 54 tests + 1 ignored 1M benchmark: migration 002, FTS5 contentless, CJK bigram + bounded `LIKE`, opt-in scan/refresh/stale/partial/disconnect cleanup/clear, `0700`/`0600`. |
+| W6 — OAuth signing/Keychain spike | M13 | **merged** `82ca2b2` | `crates/credentials` (data-protection Keychain store, no plaintext fallback) + `apps/oauth-spike` (signing/Keychain/rclone probes). Real-machine result: **signing BLOCKED** (no provisioning profile), **Keychain BLOCKED `-34018`**, rclone env probe PASS. 13 spike tests; 23 credentials tests at merge, 37 after O3. This is not production OAuth. |
+| O3 — credentials productionization | M18 | **merged** `bcc4a75` | `olyvo-credentials` 37 tests: onboarding `probe_write` gate, `list` returns attributes only (no secret), `load` maps only `errSecItemNotFound` to `Ok(None)`, schema 1 is closed (unknown fields/versions rejected), no file/env fallback. Live Keychain roundtrip still BLOCKED. |
 | W5A — shell/session store | M11 | **in progress** | Branch not merged; the shell on main is still the two-pane dialog UI. |
-| W6 — OAuth signing/Keychain spike | M13 | **not merged** | The spike branch reports completed (signing and Keychain blocked by the missing profile/entitlement; rclone env probe passed). Main has no `crates/oauth` or `crates/credentials`; do not treat OAuth as delivered. |
-| W2B — per-item journal events | M15 | **in progress** | Not merged; main journals `started`/`finished` only. |
+| W2B — per-item journal events | M15 | **in progress** | Not merged; reviewer verdict `p2-2items` / fix-then-merge. P2-1: healthy copy→verify pairs emit duplicate checkpoints that the fold reports as untrusted; P2-2: per-item fold is O(paths²). Main journals `started`/`finished` only. |
+| O2 — OAuth protocol crate | M17 | **in progress, not merged** | `crates/oauth` exists on the M17 branch (PKCE/loopback/exchange/refresh/revoke + mock HTTP), not on main; no real accounts or provider registrations. |
 | W3 — desktop task ownership | — | **not started** | Depends on W2 (merged) and W5A (in progress). |
-| W4B — catalog adapter wiring | — | **not started** | Depends on W4 + W1A streaming (both merged); adds the `ListingSource` bridge and read-only `catalog status`. |
+| W4B — catalog adapter wiring | M19 | **completed on branch, in review, not merged** | `crates/catalog-rclone` implements the catalog `ListingSource` over the adapter stream; 36 tests on the branch. Depends on M17 for the shared workspace. Adds no UI. |
 
 ## P0 — close before building new surfaces
 
@@ -65,13 +67,13 @@ Acceptance: progress updates at ≥1 Hz during a run; per-item `N/M` always; byt
 
 ### G-CI — CI does not run the safety tests
 
-Status 2026-11-16: **closed for the workspace on macOS.** `.github/workflows/ci.yml` has two jobs: `headless` (Ubuntu: scaffold, fmt, `cargo test -p olyvo-domain -p olyvo-journal -p olyvo-rclone -p olyvo-cli`, clippy for those crates) and `mac-workspace` (macOS: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`). The 30 journal and 16 desktop tests run in CI; a journal-order or rotation failure fails the build.
+Status 2026-11-16: **closed for the workspace on macOS.** `.github/workflows/ci.yml` has two jobs: `headless` (Ubuntu: scaffold, fmt, `cargo test -p olyvo-domain -p olyvo-journal -p olyvo-rclone -p olyvo-cli`, clippy for those crates) and `mac-workspace` (macOS: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`). The journal, desktop and credentials tests run in the macOS job; a journal-order or rotation failure fails the build.
 
-Remaining gap: the Ubuntu job does not run `olyvo-transfer` or `olyvo-catalog`, although both are platform-neutral; they run only on the macOS job. Keychain integration tests must stay gated by an environment variable when OAuth/credentials land (not on main yet). No real accounts or network.
+Remaining gap: the Ubuntu job does not run `olyvo-transfer`, `olyvo-catalog`, `olyvo-credentials` or the `olyvo-oauth-spike` binary, although most of that code is platform-neutral; they run only on the macOS job. The credentials live-Keychain test tolerates a blocked environment and needs no account; a real roundtrip remains BLOCKED (`-34018`). No real accounts or network OAuth.
 
 ### G-DATA — Data directory permissions follow the umask
 
-Status 2026-11-16: **closed for the journal and the catalog.** W1B added `olyvo_journal::ensure_data_dir()` (creates `0700` from the start, narrows an existing directory) and `ensure_private_file_mode()` (`0600`); the journal, rotated segments and `.lock` file are corrected on open/append. The catalog pre-creates `catalog.sqlite3` as `0600`, hardens `-wal`/`-shm` and recreates them as `0600` after clear.
+Status 2026-11-16: **closed for the journal and the catalog; credentials use the Keychain, not a file.** W1B added `olyvo_journal::ensure_data_dir()` (creates `0700` from the start, narrows an existing directory) and `ensure_private_file_mode()` (`0600`); the journal, rotated segments and `.lock` file are corrected on open/append. The catalog pre-creates `catalog.sqlite3` as `0600`, hardens `-wal`/`-shm` and recreates them as `0600` after clear. `crates/credentials` stores records only in the data-protection Keychain; its fake is in-memory and the production code has no file path.
 
 Deviation: `crates/catalog` carries its own private-mode helpers (`crates/catalog/src/db.rs`) instead of calling the journal helper, and does not depend on `olyvo-journal`. The invariant is the same; a shared helper remains an optional cleanup, not a data-safety gap.
 
@@ -91,7 +93,7 @@ Scope: new `crates/transfer`; domain gains a per-file manifest/item model and ve
 
 Acceptance: plan expands folders; approval is explicit; `started` is persisted before the first write; execute emits per-item events and reaps a cancelled child; verify is per file; retry re-lists the destination and retries only unconfirmed files; no auto-resume; tests cover half-copied folders, conflict, cancellation, journal failure, corrupt journal and a backend error; no overwrite/delete/move/sync argv.
 
-Status 2026-11-16: **merged as `crates/transfer` (W2/M10), partial acceptance.** Delivered: manifest/folder expansion, `TransferPlan::approve`, `started` before the first write, per-file verification, `retry_plan`, empty directories, cancellation, fake backend, 18 tests. Not delivered: per-item journal events (W2B/M15, in progress) and desktop/CLI wiring (W3, W4B). Depends: F2 for streaming listings in end-to-end fixtures; can start with a fake backend.
+Status 2026-11-16: **merged as `crates/transfer` (W2/M10), partial acceptance.** Delivered: manifest/folder expansion, `TransferPlan::approve`, `started` before the first write, per-file verification, `retry_plan`, empty directories, cancellation, fake backend, 18 tests. Not delivered: per-item journal events (W2B/M15 is in progress on a branch with reviewer verdict `p2-2items` / fix-then-merge — duplicate checkpoints are reported as untrusted and the fold is O(paths²); main still journals only `started`/`finished`) and desktop/CLI wiring (W3, W4B). Depends: F2 for streaming listings in end-to-end fixtures; can start with a fake backend.
 
 ### F2 — Adapter hardening
 
@@ -143,7 +145,7 @@ Scope: streaming consumption through the adapter; opt-in global/per account; fir
 
 Acceptance: no listing before opt-in; cancel ≤1 s; failure/crash deletes nothing; `partial` at startup; empty directory removes only direct children; a failed refresh deletes nothing; disconnect cleanup only when confirmed; clear leaves no recoverable rows; permission test; no network in logs/deps. Performance as G2.
 
-Status 2026-11-16: **merged backend (W4/M12) with a fake `ListingSource`; adapter bridge (W4B) not started.** Tests cover no listing before opt-in, generation cleanup only on `Complete`, failed/cancelled/limited scans deleting nothing, refresh failure/limit behavior, startup `running`→`partial`, disconnect cleanup only on `ProbeOutcome::Missing`, and clear removing DB/WAL/SHM and backups. The rclone streaming implementation of `ListingSource` and the read-only `catalog status` CLI are W4B.
+Status 2026-11-16: **merged backend (W4/M12) with a fake `ListingSource`; the adapter bridge is M19, completed on its branch and in review, not merged.** Tests cover no listing before opt-in, generation cleanup only on `Complete`, failed/cancelled/limited scans deleting nothing, refresh failure/limit behavior, startup `running`→`partial`, disconnect cleanup only on `ProbeOutcome::Missing`, and clear removing DB/WAL/SHM and backups. M19’s `crates/catalog-rclone` implements the streaming `ListingSource` with 36 branch tests; no CLI `catalog status` command is on main.
 
 ### C3 — Search presentation and acceptance
 
@@ -157,25 +159,25 @@ Status 2026-11-16: **not started.** Backend depends on C2 (merged) and the shell
 
 ## Phase 3 — OAuth and accounts
 
-Provider scopes, the signing spike (O1) and the minimal dependency set were **approved on 2026-11-15** (recorded in `docs/DECISIONS.md`). O1 can start; O2/O3/O4/O5 follow their dependencies. Distribution channel/MAS, Google write, SQLCipher, changing biometrics/non-macOS OAuth and telemetry remain unapproved.
+Provider scopes, the signing spike (O1) and the minimal dependency set were **approved on 2026-11-15** (recorded in `docs/DECISIONS.md`). **O1 and O3 are merged; O2 is in progress on M17; O4/O5 follow their dependencies.** Distribution channel/MAS, Google write, SQLCipher, changing biometrics/non-macOS OAuth and telemetry remain unapproved.
 
 ### O1 — Signed-build + Keychain spike
 
 Goal: prove the data-protection Keychain works in an app bundle and that a managed rclone call can run with `--config=` and a short-lived access token. Deliverables: `Info.plist`, entitlements, a Developer ID/notarization path (or the approved alternative), Keychain add/read/delete with the required attributes, a disposable alias/env token probe, and a written runbook. **No plaintext fallback if it fails.**
 
-Status 2026-11-16: **spike branch completed, not merged (M13); main has no OAuth/credentials code.** The branch reports: signing blocked without a provisioning profile, Keychain blocked (`-34018` missing entitlement), rclone env probe passed; credentials tests 23 and spike tests 13 passed on the branch. These are branch reports, not verified on main. Merge does not by itself unblock O2–O5; the entitlement/distribution approval is still pending.
+Status 2026-11-16: **merged `82ca2b2` (M13).** `crates/credentials` and `apps/oauth-spike` are on main; spike tests 13; credentials tests 23 at merge (37 after O3). Real-machine result: **signing BLOCKED** (Apple Development signature, no provisioning profile), **Keychain BLOCKED `-34018`** (missing entitlement), **rclone env probe PASS** (v1.76.0, `--config=`, exactly six env vars, token only in its own env var, no config file). The merge records the spike artifacts and the negative result; it does **not** mean the Keychain works. O2–O5 still need the entitlement/distribution approval.
 
 ### O2 — `olyvo-oauth`
 
 PKCE S256, state, loopback 127.0.0.1:0, 5-minute timeout, Host/state/path checks, CSP, token exchange/refresh/revoke, provider configs and scopes, error mapping. Mock HTTP tests incl. RFC 7636 vector; no real credentials in tests. Acceptance: no token in `Debug`/logs; refresh rotation semantics; `invalid_grant` → re-auth; revoke requests correct.
 
-Status 2026-11-16: **not started; no `crates/oauth` on main.**
+Status 2026-11-16: **in progress on M17, not merged.** `crates/oauth` exists on the branch (PKCE/loopback/exchange/refresh/revoke, provider configs, mock HTTP) but not on main; no real accounts or provider registrations. It defines its own redacting `SecretString` and does not depend on `olyvo-credentials` (the caller converts at the boundary).
 
 ### O3 — `olyvo-credentials`
 
-Store trait, macOS Keychain implementation (using `olyvo-domain::SecretString`), in-memory fake, versioned JSON schema, update/add/delete/list-attributes, idempotent delete, no plaintext fallback. Tests assert attributes and isolation; missing entitlement fails with an actionable error; fake writes no files.
+Store trait, macOS Keychain implementation, in-memory fake, versioned JSON schema, update/add/delete/list-attributes, idempotent delete, no plaintext fallback. Tests assert attributes and isolation; missing entitlement fails with an actionable error; fake writes no files.
 
-Status 2026-11-16: **not on main.** The M13 branch carries a `crates/credentials` proof of concept (23 tests); it is not merged and does not yet satisfy the full O3 acceptance.
+Status 2026-11-16: **merged `bcc4a75` (M18).** `olyvo-credentials` has 37 tests. `probe_write` is the onboarding gate (add+delete a disposable non-secret item under a separate service); `list` returns attributes only and never the secret; `load` maps only `errSecItemNotFound` to `Ok(None)`; schema 1 is closed (unknown fields and unknown/older schema numbers are rejected before payload parsing); no file/environment fallback. The crate defines its own zeroizing `SecretString` and does not depend on `olyvo-domain`. Live Keychain roundtrip remains **BLOCKED (`-34018`)**.
 
 ### O4 — Managed-account env builder
 
@@ -247,7 +249,7 @@ No task may start a still-unapproved capability. Provider write scopes beyond th
 
 ## Suggested next wave (build missions, no code in this reset)
 
-These are the first six build missions after this documentation reset. Each has a disjoint primary scope, a reviewable diff and verifiable acceptance; they can be assigned as separate tower missions. **Status 2026-11-16: W1A, W1B, W1C, W2 and W4 are merged; W2B (M15) is in progress; W3 and W4B have not started; W5A (M11) is in progress; W6 (M13) is completed on its branch but not merged.**
+These are the first build missions after this documentation reset. Each has a disjoint primary scope, a reviewable diff and verifiable acceptance. **Status 2026-11-16 on main `bcc4a75`: W1A, W1B, W1C, W2, W4, W6 and O3 are merged; W2B (M15) is in progress with two P2 findings; O2 (M17) and W5A (M11) are in progress; W4B (M19) is completed on its branch and in review, not merged; W3 has not started.**
 
 ### W1 — Foundation hardening (F2 + F3 + F4, optionally F5)
 
@@ -270,7 +272,7 @@ These are the first six build missions after this documentation reset. Each has 
 - **Scope:** additive `crates/domain` journal event or checkpoint type, `crates/transfer` emission after each copy/verify, tests; no change to the pinned `started`/`finished` wire semantics; no sizes/contents/credentials.
 - **Deliverable:** a crash between per-item appends keeps confirmed files; old builds drop unknown events; a per-item append failure never fabricates completion.
 - **Acceptance:** crash/interruption fold test; retry only unconfirmed files; missing/corrupt/unknown per-item events do not claim completion; rotation/version compatibility; cancellation/duplicate-event tests.
-- **Depends:** W2 (merged). **Status:** in progress as M15, not merged.
+- **Depends:** W2 (merged). **Status:** in progress as M15, not merged. Reviewer verdict round 1 is `p2-2items` / fix-then-merge: (P2-1) healthy copy→verify pairs emit duplicate checkpoints that the fold reports as untrusted (a false “部分记录无法读取” warning), and (P2-2) the per-item fold is O(paths²) against a 200k-entry manifest limit. Main still journals only `started`/`finished`.
 
 ### W3 — Desktop task ownership and progress (F6)
 
@@ -293,6 +295,7 @@ These are the first six build missions after this documentation reset. Each has 
 - **Deliverable:** real streaming scan/refresh through the adapter with cancellation, typed errors and no raw stderr; `clear` reachable from the CLI; a live probe maps to `Present`/`Missing` only on success.
 - **Acceptance:** fake- and shim-based integration tests; no listing before opt-in; cancel kills and reaps; malformed rows counted, not fatal; `check_scaffold.py` green; no filename/path/query in logs.
 - **Depends:** W4 (merged) and W1A streaming (merged). **Blocks:** C3 and any real-account catalog QA.
+- **Status:** **completed on the M19 branch, in review, not merged.** `crates/catalog-rclone` implements the bridge with 36 tests (8 unit + 19 shell-shim source + 9 catalog integration); the branch depends on M17 for the shared workspace. It does **not** add the CLI `catalog status`; that remains a follow-up. No UI change.
 
 ### W5 — Shell skeleton, Home and Browse (U1 + U2 + U4 partial)
 
@@ -308,21 +311,28 @@ These are the first six build missions after this documentation reset. Each has 
 - **Deliverable:** signed `.app`, entitlements, Keychain roundtrip, `--config=` env-token probe, written runbook.
 - **Acceptance:** Keychain attributes verified; no token file; disposable alias probe; report explicitly if the entitlement/Keychain is unavailable.
 - **Depends:** approvals 1/2/4 — recorded 2026-11-15. **Blocks:** O2–O5.
-- **Status:** completed on the M13 branch, not merged. The branch reports signing/Keychain blocked without a profile/entitlement and a passing rclone env probe; main has no OAuth or credentials crate.
+- **Status:** **merged `82ca2b2` (M13).** `crates/credentials` and `apps/oauth-spike` are on main; 13 spike tests, 23 credentials tests at merge. Real-machine result: signing BLOCKED (no provisioning profile), Keychain BLOCKED (`-34018`), rclone env probe PASS. Merged artifacts are not a working Keychain; the entitlement/distribution decision is still pending.
 
-Later waves (not next): with approvals 1/2/4 recorded, O2/O3 in parallel, then O4/O5; C3/U3/U5 after W5; R1/R2 after U5; R3/R4 after G1–G4 and the signing/rclone approvals.
+### O3 — Credentials productionization (M18)
+
+- **Scope:** `crates/credentials` schema/list/probe hardening; no production OAuth or UI.
+- **Deliverable:** `probe_write` onboarding gate, attributes-only `list`, closed schema 1, no file/env fallback.
+- **Status:** **merged `bcc4a75` (M18).** 37 credentials tests on main; live Keychain roundtrip still BLOCKED (`-34018`).
+
+Later waves (not next): O2 then O4/O5; C3/U3/U5 after W5; R1/R2 after U5; R3/R4 after G1–G4 and the signing/rclone approvals. O3 is already merged (M18).
 
 ## Docs follow-ups gated on open missions (2026-11-16)
 
 These are deliberately **not** written as delivered until the owning branch merges and its tests run on main:
 
 1. **M11/W5A (shell/session store/browse):** update `docs/ARCHITECTURE.md` → “Desktop state ownership” (it still describes the target), `docs/TASKS.md` U1/U2/U4 and P0-3, `docs/DESIGN.md` if the observed shell differs, and `CHANGELOG.md`; add screenshot evidence or state that no on-screen observation was possible.
-2. **M13/W6 (OAuth signing/Keychain spike):** update ADR-0009 status, the dependency record (`security-framework-sys 2.17`, `core-foundation 0.10`, `rand 0.9`, `zeroize 1` are branch pins, not on main), ARCHITECTURE OAuth, TASKS O1/O3, and CHANGELOG. Record the spike result honestly: signing blocked without a profile, Keychain `-34018` without the entitlement, rclone env probe passed — do not write “Keychain works”.
-3. **M15/W2B (per-item journal events):** add an ADR-0006 addendum with the new wire token(s) and failure policy, update ARCHITECTURE “Journal evolution” (per-item events are additive; old builds drop unknown events), TASKS F1/W2B, and CHANGELOG. Until then, the engine journals only `started`/`finished`.
-4. **W4B (catalog adapter wiring):** update ARCHITECTURE listing/catalog lifecycle, DEVELOPMENT commands (`catalog status`), TASKS C2/C3, and CHANGELOG; add the `ListingSource` bridge tests.
+2. **M15/W2B (per-item journal events):** the branch adds `item_finished` and folds it, but reviewer round 1 is `p2-2items` (duplicate checkpoints reported as untrusted; O(paths²) fold). When the fixes merge, add an ADR-0006 addendum with the new wire token(s) and failure policy, update ARCHITECTURE “Journal evolution”, TASKS F1/W2B, and CHANGELOG. Until then, main journals only `started`/`finished`.
+3. **M17/O2 (`crates/oauth`):** update ADR-0009, ARCHITECTURE OAuth, TASKS O2/O4/O5, the dependency record (base64/sha2/ureq/url/rand/zeroize on the branch, not on main) and CHANGELOG when merged. The branch has no real accounts or provider registrations; do not claim OAuth works.
+4. **M19/W4B (`crates/catalog-rclone`):** completed on branch, in review, not merged. When merged, update ARCHITECTURE listing/catalog lifecycle, TASKS C2/C3, DEVELOPMENT, and CHANGELOG; the branch has 36 tests but no CLI `catalog status`.
 5. **W3 (desktop ownership/progress):** close P0-1/P0-3/P0-4 only after the service wiring and an on-screen close/cancel/retry check; update DESIGN/TASKS/CHANGELOG with the observed behavior.
-6. **C3 and the 1M benchmark:** the 1M benchmark is an ignored test and was not re-run in the 2026-11-16 docs pass. Re-run `cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture` before repeating M12's numbers; C3 must add the p95/UI-path evidence and query-cancellation test.
-7. **CI gap:** extend the Ubuntu `headless` job to `cargo test --workspace`/`cargo clippy --workspace --all-targets -- -D warnings` once the desktop build is not required there (or add a separate portable job for transfer/catalog).
+6. **C3 and the 1M benchmark:** the 1M benchmark is an ignored test and was not re-run in the 2026-11-16 docs passes. Re-run `cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture` before repeating M12's numbers; C3 must add the p95/UI-path evidence and query-cancellation test.
+7. **CI gap:** extend the Ubuntu `headless` job to the portable crates (`olyvo-transfer`, `olyvo-catalog`, `olyvo-credentials`) and the `olyvo-oauth-spike` binary, or add a separate portable job. The desktop build stays macOS-only.
+8. **Live Keychain:** the O1/M13 and O3/M18 code is merged, but no signed build with a provisioning profile has round-tripped a data-protection Keychain item (`-34018`). Do not claim credential storage is end-to-end verified until that run succeeds.
 
 ## Historical record (pre-reset, 2026-11-08 → 2026-11-15)
 

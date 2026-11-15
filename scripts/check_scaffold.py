@@ -10,9 +10,10 @@ required = [
     'Cargo.toml', 'rust-toolchain.toml', 'AGENTS.md', 'docs/PRODUCT.md',
     'docs/SECURITY.md', 'docs/ARCHITECTURE.md', 'docs/TASKS.md',
     'apps/desktop/src/main.rs', 'apps/cli/src/main.rs',
+    'apps/oauth-spike/src/main.rs',
     'crates/domain/src/lib.rs', 'crates/journal/src/lib.rs',
     'crates/rclone-adapter/src/lib.rs', 'crates/transfer/src/lib.rs',
-    'crates/catalog/src/lib.rs',
+    'crates/catalog/src/lib.rs', 'crates/credentials/src/lib.rs',
 ]
 for f in required:
     if not (ROOT / f).exists():
@@ -91,8 +92,8 @@ check_crate(
     ['use gpui', 'use olyvo_rclone', 'std::process::Command', 'Command::new('],
 )
 
-# Credentials (planned): no plaintext fallback. It may not depend on a file or
-# database store and may not write files directly. Keychain APIs only.
+# Credentials: no plaintext fallback. It may not depend on a file or database
+# store and may not write files directly. Keychain APIs only.
 check_crate(
     'crates/credentials',
     UI_DEPS | NETWORK_DEPS | FILE_STORAGE_DEPS | {'olyvo-rclone'},
@@ -100,11 +101,21 @@ check_crate(
      'fs::write', 'File::create', 'OpenOptions'],
 )
 
-# OAuth (planned): no UI toolkit, no rclone client, no SQLite.
+# OAuth (M17 branch): a protocol crate. No UI toolkit, rclone client, SQLite or
+# credential-store dependency; its HTTP client is explicitly allowed.
 check_crate(
     'crates/oauth',
-    UI_DEPS | {'olyvo-rclone', 'rusqlite'},
-    ['use gpui', 'use olyvo_rclone'],
+    UI_DEPS | {'olyvo-rclone', 'rusqlite', 'olyvo-credentials'},
+    ['use gpui', 'use olyvo_rclone', 'use olyvo_credentials'],
+)
+
+# Catalog adapter bridge (M19 branch): the composition crate is the only place
+# that may know both catalog and rclone, but it is not a network/UI/SQLite layer.
+check_crate(
+    'crates/catalog-rclone',
+    UI_DEPS | NETWORK_DEPS | {'rusqlite'},
+    ['use gpui', 'use rusqlite', 'use std::net', 'std::process::Command',
+     'Command::new(', 'TcpStream', 'UdpSocket'],
 )
 
 desktop = (ROOT / 'apps/desktop/src/main.rs').read_text()
