@@ -8,28 +8,35 @@
 //!
 //! On-disk invariants:
 //!
-//! - The data directory is `0700` and journal files are `0600` on Unix. An
-//!   existing directory or file with looser permissions is corrected when it is
-//!   opened; see [`ensure_data_dir`] and [`ensure_private_file_mode`].
+//! - The data directory, the journal, its rotated segments and the sibling lock
+//!   file are private (`0700`/`0600` on Unix). Loose modes left by older
+//!   versions are corrected when a file is opened or read; see
+//!   [`ensure_data_dir`] and [`ensure_private_file_mode`].
 //! - A new journal starts with a format header (`{"olyvo_journal":1}`). Files
 //!   written before the header existed are still read as legacy journals.
+//!   Writes and rotations refuse a journal that declares a newer format, so a
+//!   downgraded build never mixes format generations.
 //! - Appends take an exclusive advisory lock on a sibling `.lock` file, so two
 //!   processes cannot interleave partial records. A crash releases the lock.
 //! - Each append is one `write` of a complete line plus a sync. A process that
 //!   dies mid-write leaves at most one unreadable tail line; the loader skips
 //!   it and the next append terminates it before writing a new record.
-//! - When the current file exceeds [`JOURNAL_MAX_BYTES`], it is rotated at a run
-//!   boundary (before a `Started` event) into numbered segments, keeping the
-//!   latest [`JOURNAL_RETAINED_SEGMENTS`] segments.
+//! - When the current file reaches [`JOURNAL_MAX_BYTES`], it is rotated before a
+//!   `Started` event into numbered segments, keeping the latest
+//!   [`JOURNAL_RETAINED_SEGMENTS`] segments. Runs without a terminal `Finished`
+//!   event are copied into the new current file first, so rotating never drops
+//!   an active run or strands its later `Finished` record; the stale copies in
+//!   the rotated segment are removed.
 //!
 //! This crate does no network or rclone access and never stores file contents,
 //! credentials or provider output. It has no GPUI dependency.
 
-use olyvo_domain::{CopyRecord, JournalEvent, fold_journal};
+use olyvo_domain::{CopyRecord, JournalEvent, TransferState, fold_journal};
 use std::{
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{self, Read as _, Seek as _, SeekFrom, Write as _},
+    io::{self, BufRead as _, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -50,13 +57,28 @@ pub const JOURNAL_MAX_BYTES: u64 = 1024 * 1024;
 /// Number of rotated segments kept next to the current journal.
 pub const JOURNAL_RETAINED_SEGMENTS: usize = 2;
 
-const JOURNAL_HEADER: &str = "{\"olyvo_journal\":1}";
 const LOCK_FILE_SUFFIX: &str = ".lock";
 
 #[cfg(unix)]
 const DATA_DIR_MODE: u32 = 0o700;
 #[cfg(unix)]
 const JOURNAL_FILE_MODE: u32 = 0o600;
+
+/// On-disk format marker, derived from [`JOURNAL_FORMAT_VERSION`] so the header
+/// and the accepted version cannot drift apart.
+fn journal_header_line() -> String {
+    format!("{{\"olyvo_journal\":{JOURNAL_FORMAT_VERSION}}}")
+}
+
+fn unsupported_version(path: &Path, version: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "journal {} uses format version {version}, but this build supports version {JOURNAL_FORMAT_VERSION}",
+            path.display()
+        ),
+    )
+}
 
 /// Ensures `dir` exists as a private Olyvo data directory (`0700` on Unix).
 ///
@@ -272,8 +294,9 @@ impl TransferJournal {
 
     /// Overrides rotation limits; primarily for tests and future settings.
     ///
-    /// Rotation happens only before a `Started` event, so a single run is never
-    /// split between the current file and a rotated segment.
+    /// Rotation happens only before a `Started` event. A run whose `Started`
+    /// line is already in the file may still be active; it is copied into the
+    /// new current file before the old one is pruned.
     #[must_use]
     pub fn with_rotation(mut self, max_bytes: u64, retained_segments: usize) -> Self {
         self.max_bytes = max_bytes;
@@ -290,7 +313,8 @@ impl TransferJournal {
     /// The parent directory is created/maintained as `0700`; the journal file
     /// and the sibling lock file are `0600`. A torn tail left by an earlier
     /// crash is terminated first, so the new event is still readable even
-    /// though the damaged line is skipped by [`Self::load`].
+    /// though the damaged line is skipped by [`Self::load`]. A current journal
+    /// that declares a newer format is refused instead of being appended to.
     pub fn append(&self, event: &JournalEvent) -> io::Result<()> {
         let parent = self
             .path
@@ -305,6 +329,15 @@ impl TransferJournal {
         debug_assert!(!line.contains('\n'), "journal events are single lines");
 
         let _lock = self.acquire_lock()?;
+        // A successful append is the caller's "journaled before the first
+        // remote write" gate, so never write into a journal this build cannot
+        // read back (for example after a downgrade from a newer format). The
+        // retained segments are part of the history the loader reads, so they
+        // are checked even when no rotation is due.
+        validate_segment_format(&self.path)?;
+        for index in 1..=self.retained_segments {
+            validate_segment_format(&self.segment_path(index))?;
+        }
         let rotated =
             matches!(event, JournalEvent::Started { .. }) && self.rotate_if_needed_locked()?;
         let existed = self.path.exists();
@@ -312,7 +345,7 @@ impl TransferJournal {
         let len = file.metadata()?.len();
         let mut record = Vec::with_capacity(line.len() + 32);
         if len == 0 {
-            record.extend_from_slice(JOURNAL_HEADER.as_bytes());
+            record.extend_from_slice(journal_header_line().as_bytes());
             record.push(b'\n');
         } else {
             // A partial line without a trailing newline would swallow the new
@@ -344,6 +377,15 @@ impl TransferJournal {
     /// unreadable. A journal header naming a newer format version is an error,
     /// not silently empty history.
     pub fn load(&self) -> io::Result<LoadedJournal> {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            // A read-only visit narrows a data directory created by an older
+            // version too, but never creates one.
+            narrow_existing_data_dir(parent);
+        }
         let mut events = Vec::new();
         let mut skipped_lines = 0;
         for index in (1..=self.retained_segments).rev() {
@@ -394,13 +436,7 @@ impl TransferJournal {
             }
             if let Some(version) = declared_format_version(line) {
                 if version != u64::from(JOURNAL_FORMAT_VERSION) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "journal {} uses format version {version}, newer than supported version {JOURNAL_FORMAT_VERSION}",
-                            path.display()
-                        ),
-                    ));
+                    return Err(unsupported_version(path, version));
                 }
                 continue;
             }
@@ -441,14 +477,41 @@ impl TransferJournal {
         if size == 0 || size < self.max_bytes {
             return Ok(false);
         }
+        // Runs without a terminal `Finished` event travel with the new current
+        // file; otherwise their `Finished` would land after the segment holding
+        // their `Started` had already been pruned. The scan also validates every
+        // file it reads, so a newer format is never renamed or dropped.
+        let carried = self.rotation_carry_lines()?;
+
+        // Narrow modes before any rename, so the rotated segment is `0600` too.
+        ensure_private_file_mode(&self.path)?;
+        for index in 1..=self.retained_segments {
+            let segment = self.segment_path(index);
+            if segment.exists() {
+                ensure_private_file_mode(&segment)?;
+            }
+        }
+
         if self.retained_segments == 0 {
             fs::remove_file(&self.path)?;
+            if !carried.is_empty() {
+                self.write_current_with_carried(&carried)?;
+            }
         } else {
             remove_if_exists(&self.segment_path(self.retained_segments))?;
             for index in (1..self.retained_segments).rev() {
                 rename_if_exists(&self.segment_path(index), &self.segment_path(index + 1))?;
             }
             fs::rename(&self.path, self.segment_path(1))?;
+            if !carried.is_empty() {
+                self.write_current_with_carried(&carried)?;
+                // The carried lines now live in the new current file; the
+                // copies in the rotated segment are stale and would otherwise
+                // be reported as untrustworthy duplicate events.
+                let carried_ids: HashSet<&str> =
+                    carried.iter().map(|(id, _)| id.as_str()).collect();
+                self.rewrite_without_carried_starts(&self.segment_path(1), &carried_ids)?;
+            }
         }
         if let Some(parent) = self
             .path
@@ -459,6 +522,179 @@ impl TransferJournal {
         }
         Ok(true)
     }
+
+    /// `Started` lines of runs that have no terminal `Finished` event, in
+    /// journal order. A scan that meets a file written in a newer format fails
+    /// before anything is renamed or removed.
+    fn rotation_carry_lines(&self) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let mut paths: Vec<PathBuf> = (1..=self.retained_segments)
+            .rev()
+            .map(|index| self.segment_path(index))
+            .collect();
+        paths.push(self.path.clone());
+        let mut runs: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        let mut index_by_id: HashMap<String, usize> = HashMap::new();
+        for path in paths {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for raw in bytes.split(|byte| *byte == b'\n') {
+                let Ok(decoded) = std::str::from_utf8(raw) else {
+                    continue;
+                };
+                let line = decoded.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(version) = declared_format_version(line) {
+                    if version != u64::from(JOURNAL_FORMAT_VERSION) {
+                        return Err(unsupported_version(&path, version));
+                    }
+                    continue;
+                }
+                let Ok(event) = serde_json::from_str::<JournalEvent>(line) else {
+                    continue;
+                };
+                match event {
+                    JournalEvent::Started { id, .. } => {
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            index_by_id.entry(id.clone())
+                        {
+                            slot.insert(runs.len());
+                            runs.push((id, raw.to_vec(), false));
+                        }
+                    }
+                    JournalEvent::Finished { id, state, .. } => {
+                        if is_terminal(state)
+                            && let Some(index) = index_by_id.get(&id)
+                        {
+                            runs[*index].2 = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(runs
+            .into_iter()
+            .filter(|(_, _, finished)| !finished)
+            .map(|(id, line, _)| (id, line))
+            .collect())
+    }
+
+    fn write_current_with_carried(&self, carried: &[(String, Vec<u8>)]) -> io::Result<()> {
+        let mut file = open_private_append(&self.path)?;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(journal_header_line().as_bytes());
+        bytes.push(b'\n');
+        for (_, line) in carried {
+            bytes.extend_from_slice(line);
+            bytes.push(b'\n');
+        }
+        file.write_all(&bytes)?;
+        file.flush()?;
+        file.sync_data()?;
+        Ok(())
+    }
+
+    /// Atomically replaces a rotated segment with the same lines minus the
+    /// `Started` events that were just copied into the new current file.
+    fn rewrite_without_carried_starts(
+        &self,
+        segment: &Path,
+        carried_ids: &HashSet<&str>,
+    ) -> io::Result<()> {
+        let bytes = fs::read(segment)?;
+        let mut kept = Vec::with_capacity(bytes.len());
+        for raw in bytes.split(|byte| *byte == b'\n') {
+            let duplicated = std::str::from_utf8(raw)
+                .ok()
+                .and_then(|line| serde_json::from_str::<JournalEvent>(line.trim()).ok())
+                .is_some_and(|event| match event {
+                    JournalEvent::Started { id, .. } => carried_ids.contains(id.as_str()),
+                    JournalEvent::Finished { .. } => false,
+                });
+            if duplicated {
+                continue;
+            }
+            kept.extend_from_slice(raw);
+            kept.push(b'\n');
+        }
+        let temp = self.segment_temp_path();
+        write_synced(&temp, &kept)?;
+        // On Unix the rename replaces the segment atomically. Windows is not a
+        // supported target yet and cannot rename over an existing file.
+        #[cfg(not(unix))]
+        remove_if_exists(segment)?;
+        fs::rename(&temp, segment)?;
+        Ok(())
+    }
+
+    fn segment_temp_path(&self) -> PathBuf {
+        let mut path = self.segment_path(1).into_os_string();
+        path.push(".tmp");
+        PathBuf::from(path)
+    }
+}
+
+fn is_terminal(state: TransferState) -> bool {
+    matches!(
+        state,
+        TransferState::Completed | TransferState::Failed | TransferState::Cancelled
+    )
+}
+
+/// Rejects a file whose first line declares a newer journal format. A first
+/// line that is not a version header (a legacy journal or a torn write) is left
+/// to the line-level loader.
+fn validate_segment_format(path: &Path) -> io::Result<()> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut first = Vec::new();
+    io::BufReader::new(file)
+        .take(256)
+        .read_until(b'\n', &mut first)?;
+    let Ok(text) = std::str::from_utf8(&first) else {
+        return Ok(());
+    };
+    if let Some(version) = declared_format_version(text.trim())
+        && version != u64::from(JOURNAL_FORMAT_VERSION)
+    {
+        return Err(unsupported_version(path, version));
+    }
+    Ok(())
+}
+
+/// Narrows an existing data directory on read; best-effort so a read-only
+/// filesystem still loads, and never creates the directory.
+fn narrow_existing_data_dir(dir: &Path) {
+    let Ok(metadata) = fs::metadata(dir) else {
+        return;
+    };
+    if metadata.is_dir() {
+        let _ = apply_private_dir_mode(dir, &metadata);
+    }
+}
+
+/// Writes `bytes` through a fresh `0600` file and syncs it before returning.
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(JOURNAL_FILE_MODE);
+    }
+    let mut file = options.open(path)?;
+    ensure_private_file_mode(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_data()?;
+    Ok(())
 }
 
 fn declared_format_version(line: &str) -> Option<u64> {
@@ -703,7 +939,7 @@ mod tests {
         let raw = fs::read_to_string(journal.path()).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines.len(), 2, "format header plus one event");
-        assert_eq!(lines[0], JOURNAL_HEADER);
+        assert_eq!(lines[0], journal_header_line().as_str());
         assert!(lines[1].contains("\"event\":\"started\""));
         assert!(raw.ends_with('\n'));
         let _ = fs::remove_dir_all(&dir);
@@ -766,6 +1002,83 @@ mod tests {
             error.to_string().contains("version 2"),
             "error should name the unsupported version: {error}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_format_header_is_derived_from_the_supported_version() {
+        assert_eq!(
+            declared_format_version(&journal_header_line()),
+            Some(u64::from(JOURNAL_FORMAT_VERSION))
+        );
+    }
+
+    #[test]
+    fn append_refuses_a_journal_from_a_newer_format() {
+        let dir = temp_dir("append-future-version");
+        let path = dir.join(JOURNAL_FILE_NAME);
+        let original = "{\"olyvo_journal\":2}\n";
+        fs::write(&path, original).unwrap();
+
+        // Rotation is due, but the file must not be appended to or rotated.
+        let journal = TransferJournal::new(&path).with_rotation(1, 2);
+        let error = journal.append(&started("run-1", 100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("version 2"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!journal.segment_path(1).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_refuses_a_newer_format_segment_before_touching_files() {
+        let dir = temp_dir("rotation-future-version");
+        let path = dir.join(JOURNAL_FILE_NAME);
+        let journal = TransferJournal::new(&path).with_rotation(1, 2);
+        let current = format!(
+            "{}\n{}\n",
+            journal_header_line(),
+            serde_json::to_string(&started("run-1", 100)).unwrap()
+        );
+        let segment = "{\"olyvo_journal\":2}\n";
+        fs::write(&path, &current).unwrap();
+        fs::write(journal.segment_path(1), segment).unwrap();
+
+        let error = journal.append(&started("run-2", 200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("version 2"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            current,
+            "current journal is untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(journal.segment_path(1)).unwrap(),
+            segment,
+            "future-format segment is untouched"
+        );
+        assert!(
+            !journal.segment_path(2).exists(),
+            "no segment was shifted or dropped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_refuses_a_newer_format_segment_even_without_rotation() {
+        let dir = temp_dir("append-future-segment");
+        let path = dir.join(JOURNAL_FILE_NAME);
+        let journal = TransferJournal::new(&path);
+        let current = format!("{}\n", journal_header_line());
+        fs::write(&path, &current).unwrap();
+        fs::write(journal.segment_path(1), "{\"olyvo_journal\":2}\n").unwrap();
+
+        // The current file is far below the rotation limit; the retained
+        // segment is still part of the history a later load would reject.
+        let error = journal.append(&started("run-1", 100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("version 2"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), current);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -843,7 +1156,7 @@ mod tests {
         ] {
             let raw = fs::read_to_string(&path).unwrap();
             assert!(
-                raw.starts_with(JOURNAL_HEADER),
+                raw.starts_with(journal_header_line().as_str()),
                 "each segment starts with its own header"
             );
         }
@@ -896,6 +1209,116 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].state, CopyRecordState::Completed);
         assert!(records[1].is_interrupted());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interleaved_run_survives_rotation_while_other_runs_are_active() {
+        let dir = temp_dir("rotation-interleaved");
+        let journal = TransferJournal::new(dir.join(JOURNAL_FILE_NAME)).with_rotation(1, 2);
+        for id in ["run-a", "run-b", "run-c", "run-d", "run-e"] {
+            journal.append(&started(id, 100)).unwrap();
+        }
+        journal
+            .append(&finished(
+                "run-a",
+                140,
+                TransferState::Completed,
+                CopyItemStatus::Copied,
+            ))
+            .unwrap();
+
+        let loaded = journal.load().unwrap();
+        assert_eq!(loaded.stats.skipped_lines, 0);
+        assert_eq!(
+            loaded.ignored_events(),
+            0,
+            "carried starts must not leave duplicate events behind"
+        );
+        let records = loaded.records();
+        assert_eq!(records.len(), 5);
+        let run_a = records.iter().find(|record| record.id == "run-a").unwrap();
+        assert_eq!(
+            run_a.state,
+            CopyRecordState::Completed,
+            "rotation must not drop an active run's started record"
+        );
+        assert_eq!(run_a.finished_at, Some(140));
+        for record in records.iter().filter(|record| record.id != "run-a") {
+            assert!(record.is_interrupted());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_completed_run_ages_out_without_leaving_an_orphan_finish() {
+        let dir = temp_dir("rotation-aging");
+        let journal = TransferJournal::new(dir.join(JOURNAL_FILE_NAME)).with_rotation(1, 2);
+        journal.append(&started("run-a", 100)).unwrap();
+        journal
+            .append(&finished(
+                "run-a",
+                110,
+                TransferState::Completed,
+                CopyItemStatus::Copied,
+            ))
+            .unwrap();
+        journal.append(&started("run-b", 200)).unwrap();
+        journal
+            .append(&finished(
+                "run-b",
+                210,
+                TransferState::Completed,
+                CopyItemStatus::Copied,
+            ))
+            .unwrap();
+        journal.append(&started("run-c", 300)).unwrap();
+        journal.append(&started("run-d", 400)).unwrap();
+
+        let loaded = journal.load().unwrap();
+        assert_eq!(loaded.stats.skipped_lines, 0);
+        assert_eq!(
+            loaded.ignored_events(),
+            0,
+            "a dropped segment must not leave its finished line behind"
+        );
+        let records = loaded.records();
+        assert!(
+            !records.iter().any(|record| record.id == "run-a"),
+            "old history is pruned as a pair"
+        );
+        let run_b = records.iter().find(|record| record.id == "run-b").unwrap();
+        assert_eq!(run_b.state, CopyRecordState::Completed);
+        for id in ["run-c", "run-d"] {
+            assert!(
+                records
+                    .iter()
+                    .find(|record| record.id == id)
+                    .unwrap()
+                    .is_interrupted()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_retention_keeps_an_active_run_visible() {
+        let dir = temp_dir("rotation-zero");
+        let journal = TransferJournal::new(dir.join(JOURNAL_FILE_NAME)).with_rotation(1, 0);
+        journal.append(&started("run-a", 100)).unwrap();
+        journal.append(&started("run-b", 200)).unwrap();
+
+        let loaded = journal.load().unwrap();
+        assert_eq!(loaded.stats.skipped_lines, 0);
+        assert_eq!(loaded.ignored_events(), 0);
+        let records = loaded.records();
+        assert_eq!(
+            records.len(),
+            2,
+            "no segments are kept, but active runs survive"
+        );
+        assert!(records.iter().all(|record| record.is_interrupted()));
+        assert!(!journal.segment_path(1).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1040,6 +1463,134 @@ mod tests {
         journal.append(&started("run-2", 200)).unwrap();
         assert_eq!(mode_of(&dir), 0o700);
         assert_eq!(mode_of(&path), 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_narrows_legacy_file_modes_before_renaming() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("rotation-modes");
+        let path = dir.join(JOURNAL_FILE_NAME);
+        let journal = TransferJournal::new(&path).with_rotation(1, 2);
+        // A legacy current journal and a legacy segment, both world-readable.
+        let line = serde_json::to_string(&started("run-1", 100)).unwrap();
+        fs::write(&path, format!("{line}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(
+            journal.segment_path(1),
+            format!("{}\n", journal_header_line()),
+        )
+        .unwrap();
+        fs::set_permissions(journal.segment_path(1), fs::Permissions::from_mode(0o644)).unwrap();
+
+        // run-2's start rotates: the shifted segment and the new current must be
+        // private as soon as they exist, without waiting for a later load.
+        journal.append(&started("run-2", 200)).unwrap();
+        assert!(journal.segment_path(2).exists());
+        assert_eq!(mode_of(&journal.segment_path(1)), 0o600);
+        assert_eq!(mode_of(&journal.segment_path(2)), 0o600);
+        assert_eq!(mode_of(journal.path()), 0o600);
+        // The in-flight run-1 start moved along with the new current file.
+        let records = journal.load().unwrap().records();
+        assert_eq!(records.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_narrows_an_existing_data_directory_without_creating_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("load-dir-mode");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join(JOURNAL_FILE_NAME);
+        let line = serde_json::to_string(&started("run-1", 100)).unwrap();
+        fs::write(&path, format!("{line}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let loaded = TransferJournal::new(&path).load().unwrap();
+        assert_eq!(loaded.stats.events, 1);
+        assert_eq!(mode_of(&dir), 0o700);
+        assert_eq!(mode_of(&path), 0o600);
+
+        // A read-only visit must not create a missing data directory.
+        let missing = dir.join("missing").join(JOURNAL_FILE_NAME);
+        assert!(
+            TransferJournal::new(&missing)
+                .load()
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert!(!dir.join("missing").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_processes_never_interleave_records() {
+        const CHILD_PATH: &str = "OLYVO_JOURNAL_TEST_CHILD_PATH";
+        const CHILD_WORKER: &str = "OLYVO_JOURNAL_TEST_CHILD_WORKER";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let worker = std::env::var(CHILD_WORKER).unwrap();
+            let journal = TransferJournal::new(PathBuf::from(path));
+            for index in 0..100 {
+                let id = format!("proc-{worker}-{index}");
+                journal.append(&started(&id, 100)).unwrap();
+                journal
+                    .append(&finished(
+                        &id,
+                        200,
+                        TransferState::Completed,
+                        CopyItemStatus::Copied,
+                    ))
+                    .unwrap();
+            }
+            return;
+        }
+
+        let dir = temp_dir("two-processes");
+        let path = dir.join(JOURNAL_FILE_NAME);
+        let executable = std::env::current_exe().unwrap();
+        let children: Vec<_> = ["1", "2"]
+            .into_iter()
+            .map(|worker| {
+                std::process::Command::new(&executable)
+                    .args([
+                        "--exact",
+                        "tests::two_processes_never_interleave_records",
+                        "--test-threads=1",
+                        "--nocapture",
+                    ])
+                    .env(CHILD_PATH, &path)
+                    .env(CHILD_WORKER, worker)
+                    .output()
+                    .unwrap()
+            })
+            .collect();
+        for child in &children {
+            assert!(
+                child.status.success(),
+                "child journal writer failed: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+        }
+
+        let loaded = TransferJournal::new(&path).load().unwrap();
+        assert_eq!(
+            loaded.stats.skipped_lines, 0,
+            "no interleaved partial lines"
+        );
+        assert_eq!(loaded.stats.events, 400);
+        let records = loaded.records();
+        assert_eq!(records.len(), 200);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.state == CopyRecordState::Completed)
+        );
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), 401, "header plus 400 events");
         let _ = fs::remove_dir_all(&dir);
     }
 
