@@ -1,14 +1,15 @@
-//! Olyvo's native explorer window. Rclone integration is intentionally read-only.
-//! The UI is built from GPUI Kit components and theme tokens only.
+//! Olyvo's single-window desktop shell. Rclone integration stays read-only
+//! except the confirmed, non-overwriting copy path.
 
 #![recursion_limit = "256"]
 
 mod app;
+mod browse;
 mod copy_plan;
-pub mod explorer;
 mod help;
-mod preview;
+mod session;
 mod settings;
+mod store;
 mod transfers;
 #[cfg(test)]
 mod transfers_tests;
@@ -28,7 +29,10 @@ actions!(
         NavigateUp,
         NavigateBack,
         NavigateForward,
-        RefreshRemotes
+        RefreshRemotes,
+        ToggleInspector,
+        FocusPrimaryPane,
+        FocusSecondaryPane
     ]
 );
 
@@ -41,19 +45,42 @@ fn main() {
         } else {
             "ctrl-r"
         };
+        let inspector_keystroke = if cx.platform_info().is_mac() {
+            "cmd-i"
+        } else {
+            "ctrl-i"
+        };
         cx.bind_keys([
             KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("backspace", NavigateUp, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("alt-left", NavigateBack, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("alt-right", NavigateForward, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(refresh_keystroke, RefreshRemotes, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(inspector_keystroke, ToggleInspector, None),
+            KeyBinding::new("cmd-1", FocusPrimaryPane, None),
+            KeyBinding::new("cmd-2", FocusSecondaryPane, None),
+            KeyBinding::new("ctrl-1", FocusPrimaryPane, None),
+            KeyBinding::new("ctrl-2", FocusSecondaryPane, None),
         ]);
+        let prefs = settings::load_ui_prefs();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1440.), px(880.)), cx)),
+            window_bounds: Some(WindowBounds::centered(
+                size(px(prefs.width), px(prefs.height)),
+                cx,
+            )),
+            window_min_size: Some(size(
+                px(settings::MIN_WINDOW_WIDTH),
+                px(settings::MIN_WINDOW_HEIGHT),
+            )),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Olyvo".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
-        open_window(options, cx, |window, cx| {
-            cx.new(|cx| OlyvoApp::new(window, cx))
+        let initial_route = prefs.route;
+        open_window(options, cx, move |window, cx| {
+            cx.new(|cx| OlyvoApp::new(window, cx, initial_route))
         })
         .expect("Failed to create Olyvo window");
         cx.activate(true);

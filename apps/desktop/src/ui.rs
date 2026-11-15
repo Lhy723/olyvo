@@ -1,8 +1,7 @@
 //! Small rendering helpers shared by the window and the browsing pane.
 
-use gpui_kit::component::{ActiveTheme as _, h_flex, table::ColumnSort, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
-use olyvo_domain::CloudEntry;
 
 pub(crate) fn centered_panel(panel: impl IntoElement) -> Stateful<Div> {
     div()
@@ -62,29 +61,6 @@ pub(crate) fn readonly_note(cx: &App) -> Div {
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child("Olyvo 复制只写入目标位置：同名默认跳过，不覆盖、不删除；不会读取或显示 rclone 配置内容。")
-}
-
-pub(crate) fn entry_size(entry: &CloudEntry) -> u64 {
-    entry.bytes.unwrap_or(0)
-}
-
-pub(crate) fn sort_entries(entries: &mut [CloudEntry], col_ix: usize, sort: ColumnSort) {
-    match (col_ix, sort) {
-        (1, ColumnSort::Ascending) => entries.sort_by(|a, b| {
-            entry_size(a)
-                .cmp(&entry_size(b))
-                .then_with(|| a.name.cmp(&b.name))
-        }),
-        (1, ColumnSort::Descending) => entries.sort_by(|a, b| {
-            entry_size(b)
-                .cmp(&entry_size(a))
-                .then_with(|| a.name.cmp(&b.name))
-        }),
-        (0, ColumnSort::Descending) => {
-            entries.sort_by_cached_key(|entry| std::cmp::Reverse(entry.name.to_lowercase()));
-        }
-        _ => entries.sort_by_cached_key(|entry| entry.name.to_lowercase()),
-    }
 }
 
 pub(crate) fn human_bytes(bytes: u64) -> SharedString {

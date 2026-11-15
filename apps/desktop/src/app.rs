@@ -1,335 +1,169 @@
-//! Window shell: probe lifecycle, sidebar, toolbar and onboarding panels.
+//! Window shell: sidebar, 44 px toolbar, route container, inspector, transfer
+//! dock placeholder and status bar.
+//!
+//! All application state lives in [`SessionStore`]; this view dispatches
+//! commands, renders the active route and owns only the durable transfer
+//! journal/dialog wiring. The copy dialog is still the approval surface and is
+//! handed a pre-resolved [`CopySelection`] through one narrow adapter.
 
+use crate::browse::BrowsePane;
 use crate::copy_plan;
-use crate::explorer::{ExplorerEvent, ExplorerPane, PaneSide};
-use crate::preview::DetailsPanel;
-use crate::settings;
+use crate::session::{Command, Connection, PaneId, PaneLayout, Route, TransferSnapshot};
+use crate::settings::{self, UiPrefs};
+use crate::store::SessionStore;
 use crate::transfers::{self, TransferHistory};
-use crate::ui::{centered_panel, command_chip, guide_panel, guide_step, readonly_note};
+use crate::ui::{
+    centered_panel, command_chip, format_modified, guide_panel, guide_step, human_bytes,
+    readonly_note,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex, h_resizable, resizable_panel,
     sidebar::{Sidebar, SidebarGroup, SidebarMenuItem},
     spinner::Spinner,
+    status_bar::StatusBar,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::CloudPath;
 use olyvo_journal::TransferJournal;
-use olyvo_rclone::{RcloneClient, RcloneProbe, RcloneStatus};
 
-actions!(olyvo, [FocusLeftPane, FocusRightPane]);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ConnectState {
-    Probing,
-    Ready,
-    MissingRclone,
-    RcloneBroken(Option<i32>),
-    NoRemotes,
-}
+/// Width of the right-hand inspector when open.
+const INSPECTOR_WIDTH: Pixels = px(260.);
 
 pub(crate) struct OlyvoApp {
-    remotes: Vec<SharedString>,
-    connect_state: ConnectState,
-    busy: bool,
-    generation: u64,
-    rclone_version: Option<SharedString>,
-    left: Entity<ExplorerPane>,
-    right: Entity<ExplorerPane>,
-    details: Entity<DetailsPanel>,
-    active_pane: PaneSide,
+    store: Entity<SessionStore>,
+    browse: [Entity<BrowsePane>; 2],
     /// Local durable copy journal; `None` when no per-user data directory exists.
     journal: Option<TransferJournal>,
     history: TransferHistory,
-    interrupted_banner_dismissed: bool,
+    last_persisted_route: Route,
     _subscriptions: Vec<Subscription>,
 }
 
 impl OlyvoApp {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let left = cx.new(|cx| ExplorerPane::new(window, cx, PaneSide::Left));
-        let right = cx.new(|cx| ExplorerPane::new(window, cx, PaneSide::Right));
-        let details = cx.new(|_| DetailsPanel::new());
-        let app_weak = cx.entity().downgrade();
-        details.update(cx, |panel, _cx| {
-            panel.on_copy_to_other_pane(move |window, cx| {
-                if let Some(app) = app_weak.upgrade() {
-                    app.update(cx, |app, cx| app.open_copy_plan(window, cx));
-                }
-            });
-        });
-        let subscriptions = vec![
-            cx.observe(&left, |_, _, cx| cx.notify()),
-            cx.observe(&right, |_, _, cx| cx.notify()),
-            cx.subscribe(&left, |this, _pane, event: &ExplorerEvent, cx| {
-                this.on_pane_event(PaneSide::Left, event, cx);
-            }),
-            cx.subscribe(&right, |this, _pane, event: &ExplorerEvent, cx| {
-                this.on_pane_event(PaneSide::Right, event, cx);
-            }),
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, initial_route: Route) -> Self {
+        let store = cx.new(|_| SessionStore::new(initial_route));
+        store.update(cx, |store, cx| store.dispatch(Command::Probe, cx));
+        let browse = [
+            cx.new(|cx| BrowsePane::new(window, cx, PaneId::Primary, store.clone())),
+            cx.new(|cx| BrowsePane::new(window, cx, PaneId::Secondary, store.clone())),
         ];
 
-        let focus_left = if cx.platform_info().is_mac() {
-            "cmd-1"
-        } else {
-            "ctrl-1"
-        };
-        let focus_right = if cx.platform_info().is_mac() {
-            "cmd-2"
-        } else {
-            "ctrl-2"
-        };
-        cx.bind_keys([
-            KeyBinding::new(focus_left, FocusLeftPane, None),
-            KeyBinding::new(focus_right, FocusRightPane, None),
-        ]);
-
         let journal = TransferJournal::open_default();
-        let history = TransferHistory::load(journal.as_ref());
+        let route_subscription = cx.observe(&store, |this, store, cx| {
+            let route = store.read(cx).state().route();
+            if route != this.last_persisted_route {
+                this.last_persisted_route = route;
+                settings::save_route(route);
+            }
+            cx.notify();
+        });
+
+        let close_store = store.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            let bounds = window.bounds();
+            let route = close_store.read(cx).state().route();
+            settings::save_ui_prefs(&UiPrefs {
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+                route,
+            });
+            true
+        });
+
         let mut app = Self {
-            remotes: Vec::new(),
-            connect_state: ConnectState::Probing,
-            busy: false,
-            generation: 0,
-            rclone_version: None,
-            left,
-            right,
-            details,
-            active_pane: PaneSide::Left,
+            store,
+            browse,
             journal,
-            history,
-            interrupted_banner_dismissed: false,
-            _subscriptions: subscriptions,
+            history: TransferHistory::default(),
+            last_persisted_route: initial_route,
+            _subscriptions: vec![route_subscription],
         };
-        app.refresh_remotes(cx);
+        app.refresh_history(cx);
         app
     }
 
-    fn pane_entity(&self, side: PaneSide) -> Entity<ExplorerPane> {
-        match side {
-            PaneSide::Left => self.left.clone(),
-            PaneSide::Right => self.right.clone(),
-        }
+    fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.store
+            .update(cx, |store, cx| store.dispatch(command, cx));
     }
 
-    fn active_entity(&self) -> Entity<ExplorerPane> {
-        self.pane_entity(self.active_pane)
+    fn active_pane(&self, cx: &App) -> PaneId {
+        self.store.read(cx).state().active_pane()
     }
 
-    fn on_pane_event(&mut self, side: PaneSide, event: &ExplorerEvent, cx: &mut Context<Self>) {
-        match event {
-            ExplorerEvent::Navigated => {
-                // A navigation supersedes any running probe.
-                self.connect_state = ConnectState::Ready;
-                self.busy = false;
-                self.generation = self.generation.wrapping_add(1);
-            }
-            ExplorerEvent::RcloneMissing => {
-                self.remotes.clear();
-                self.connect_state = ConnectState::MissingRclone;
-                self.busy = false;
-            }
-            ExplorerEvent::SelectionChanged => {
-                // Interacting with a pane's rows makes it the keyboard target.
-                self.active_pane = side;
-            }
-            ExplorerEvent::SelectionCleared => {
-                // Clearing a selection must not change the active pane; the
-                // unconditional sync below refreshes the details panel.
-            }
-            ExplorerEvent::PathChanged => {}
-        }
-        self.sync_details(cx);
-        cx.notify();
+    fn focus_pane(&self, pane: PaneId, window: &mut Window, cx: &mut App) {
+        self.browse[pane.index()].update(cx, |pane, cx| pane.focus_table(window, cx));
     }
 
-    /// Mirror the active pane's selection into the details panel and decide
-    /// whether "copy to the other pane" is available.
-    fn sync_details(&mut self, cx: &mut Context<Self>) {
-        let pane = self.active_entity();
-        let other = self.pane_entity(self.active_pane.other());
-        let (path, entry, destination_ready) = {
-            let pane = pane.read(cx);
-            let destination_ready = other.read(cx).current_path(cx).is_some();
-            (
-                pane.current_path(cx),
-                pane.selected_entry(cx),
-                destination_ready,
-            )
+    fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        self.history = TransferHistory::load(self.journal.as_ref());
+        let snapshot = TransferSnapshot {
+            total: self.history.records.len(),
+            interrupted: self.history.interrupted_count(),
+            resumable: self.history.resumable_count(),
+            load_error: self
+                .history
+                .load_error
+                .as_ref()
+                .map(|message| message.to_string()),
+            skipped_lines: self.history.skipped_lines,
+            ignored_events: self.history.ignored_events,
+            journal_path: self
+                .history
+                .journal_path
+                .as_ref()
+                .map(|path| path.to_string()),
         };
-        let copy_enabled = path.is_some() && entry.is_some() && destination_ready;
-        self.details.update(cx, |panel, cx| {
-            panel.show(path, entry);
-            panel.set_copy_enabled(copy_enabled);
-            cx.notify();
-        });
+        self.dispatch(Command::SetTransferSnapshot(snapshot), cx);
     }
 
-    fn open_copy_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let source = self.active_entity();
-        let destination_pane = self.pane_entity(self.active_pane.other());
-        let (source_path, entry, destination) = {
-            let source = source.read(cx);
-            (
-                source.current_path(cx),
-                source.selected_entry(cx),
-                destination_pane.read(cx).current_path(cx),
-            )
-        };
-        let (Some(source_path), Some(entry), Some(destination)) = (source_path, entry, destination)
-        else {
+    fn open_remote(&mut self, remote: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(path) = CloudPath::root(&remote) else {
             return;
         };
-        let items = vec![olyvo_domain::CopyPreviewItem {
-            name: entry.name.clone(),
-            is_dir: entry.is_dir,
-            bytes: entry.bytes,
-        }];
+        let pane = self.active_pane(cx);
+        self.dispatch(Command::SetRoute(Route::Browse), cx);
+        self.dispatch(Command::Navigate { pane, path }, cx);
+        self.focus_pane(pane, window, cx);
+    }
+
+    /// Narrow copy adapter: the session resolves source, destination and items;
+    /// the existing confirmation dialog and journal wiring stay untouched.
+    fn open_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(selection) = self.store.read(cx).state().copy_selection() else {
+            return;
+        };
+        let destination_pane = self.store.read(cx).state().destination();
+        let journal = self.journal.clone();
         let this = cx.entity().downgrade();
         copy_plan::open_copy_plan(
             window,
             cx,
-            source_path,
-            destination,
-            items,
-            self.journal.clone(),
-            move |window, cx| {
-                destination_pane.update(cx, |pane, cx| pane.refresh(window, cx));
+            selection.source,
+            selection.destination,
+            selection.items,
+            journal,
+            move |_window, cx| {
                 if let Some(app) = this.upgrade() {
-                    app.update(cx, |app, cx| app.refresh_history(cx));
+                    app.update(cx, |app, cx| {
+                        app.refresh_history(cx);
+                        app.dispatch(
+                            Command::Refresh {
+                                pane: destination_pane,
+                            },
+                            cx,
+                        );
+                    });
                 }
             },
         );
-    }
-
-    fn refresh_remotes(&mut self, cx: &mut Context<Self>) {
-        self.busy = true;
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        self.connect_state = ConnectState::Probing;
-        for side in [PaneSide::Left, PaneSide::Right] {
-            self.pane_entity(side)
-                .update(cx, |pane, cx| pane.begin_probe(cx));
-        }
-        cx.notify();
-
-        let work = cx.background_spawn(async move { RcloneClient::new().probe() });
-        cx.spawn(async move |this, cx| {
-            let probe = work.await;
-            let _ = this.update(cx, |state, cx| {
-                if state.generation != generation {
-                    return;
-                }
-                state.busy = false;
-                state.apply_probe(probe, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn apply_probe(&mut self, probe: RcloneProbe, cx: &mut Context<Self>) {
-        let RcloneProbe {
-            status,
-            version,
-            remotes,
-        } = probe;
-        self.rclone_version = version.map(SharedString::from);
-        match status {
-            RcloneStatus::Ready if !remotes.is_empty() => {
-                for side in [PaneSide::Left, PaneSide::Right] {
-                    let pane = self.pane_entity(side);
-                    let current_remote = pane
-                        .read(cx)
-                        .current_path(cx)
-                        .map(|path| path.remote().to_owned());
-                    if current_remote.is_some_and(|remote| !remotes.contains(&remote)) {
-                        // The remote this pane was browsing no longer exists.
-                        pane.update(cx, |pane, cx| pane.reset(cx));
-                    }
-                }
-                self.remotes = remotes.into_iter().map(SharedString::from).collect();
-                self.connect_state = ConnectState::Ready;
-                let status = format!("已连接 {} 个存储位置", self.remotes.len());
-                self.set_pane_status(status, cx);
-            }
-            RcloneStatus::Ready => {
-                self.remotes.clear();
-                self.reset_panes(cx);
-                self.connect_state = ConnectState::NoRemotes;
-                self.set_pane_status("尚未配置任何云盘", cx);
-            }
-            RcloneStatus::ExecutableMissing => {
-                self.remotes.clear();
-                self.reset_panes(cx);
-                self.connect_state = ConnectState::MissingRclone;
-                self.set_pane_status("未检测到 rclone", cx);
-            }
-            RcloneStatus::CommandFailed(code) => {
-                self.remotes.clear();
-                self.reset_panes(cx);
-                self.connect_state = ConnectState::RcloneBroken(code);
-                self.set_pane_status("rclone 命令执行失败", cx);
-            }
-        }
-    }
-
-    fn reset_panes(&mut self, cx: &mut Context<Self>) {
-        for side in [PaneSide::Left, PaneSide::Right] {
-            self.pane_entity(side).update(cx, |pane, cx| pane.reset(cx));
-        }
-    }
-
-    fn set_pane_status(&self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
-        let status = status.into();
-        for side in [PaneSide::Left, PaneSide::Right] {
-            self.pane_entity(side)
-                .update(cx, |pane, _cx| pane.set_status(status.clone()));
-        }
-    }
-
-    fn navigate(&mut self, path: CloudPath, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.active_entity();
-        pane.update(cx, |pane, cx| pane.navigate(path, window, cx));
-    }
-
-    fn focus_active_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_entity()
-            .update(cx, |pane, cx| pane.focus_pane(window, cx));
-    }
-
-    fn activate_pane(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_pane = side;
-        self.pane_entity(side)
-            .update(cx, |pane, cx| pane.focus_pane(window, cx));
-        self.sync_details(cx);
-        cx.notify();
-    }
-
-    fn activate_on_click(&mut self, side: PaneSide, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_pane == side {
-            return;
-        }
-        let _ = window;
-        self.active_pane = side;
-        // Do not move keyboard focus here: clicks on the filter input or the
-        // breadcrumb must keep their own focus. Row clicks focus the table.
-        self.sync_details(cx);
-        cx.notify();
-    }
-
-    /// Re-reads the local journal after a copy or retry changes it.
-    fn refresh_history(&mut self, cx: &mut Context<Self>) {
-        self.history = TransferHistory::load(self.journal.as_ref());
-        if self.history.interrupted_count() == 0 {
-            self.interrupted_banner_dismissed = false;
-        }
-        cx.notify();
     }
 
     fn open_transfer_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -349,13 +183,12 @@ impl OlyvoApp {
                 destination,
                 items,
                 journal,
-                move |window, cx| {
+                move |_window, cx| {
                     if let Some(app) = this.upgrade() {
                         app.update(cx, |app, cx| {
                             app.refresh_history(cx);
-                            for side in [PaneSide::Left, PaneSide::Right] {
-                                app.pane_entity(side)
-                                    .update(cx, |pane, cx| pane.refresh(window, cx));
+                            for pane in PaneId::ALL {
+                                app.dispatch(Command::Refresh { pane }, cx);
                             }
                         });
                     }
@@ -364,45 +197,79 @@ impl OlyvoApp {
         });
     }
 
-    fn sidebar_hint(&self) -> &'static str {
-        match &self.connect_state {
-            ConnectState::Probing => "正在检测...",
-            ConnectState::Ready => "",
-            ConnectState::MissingRclone => "未检测到 rclone",
-            ConnectState::RcloneBroken(_) => "rclone 暂不可用",
-            ConnectState::NoRemotes => "尚未配置云盘",
-        }
+    fn route_title(&self, cx: &App) -> (SharedString, Option<SharedString>) {
+        let state = self.store.read(cx).state();
+        let route = state.route();
+        let subtitle = match route {
+            Route::Browse => state
+                .active()
+                .location()
+                .map(|path| SharedString::from(path.to_string()))
+                .or_else(|| Some(SharedString::from("从侧栏选择云盘"))),
+            Route::Home => Some(SharedString::from("所有云盘，一个空间")),
+            Route::Search => Some(SharedString::from("索引完成前不可用")),
+            Route::Accounts => Some(SharedString::from("由本机 rclone 提供")),
+            Route::Recent => Some(SharedString::from("索引完成前不可用")),
+            Route::Transfers => Some(SharedString::from("本地复制记录")),
+            Route::Settings => Some(SharedString::from("外观与 rclone 环境")),
+        };
+        (SharedString::from(route.label()), subtitle)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let current_remote = {
-            let pane = self.active_entity();
-            pane.read(cx).current_path(cx)
+        let (route, remotes, active_remote, connection_hint) = {
+            let state = self.store.read(cx).state();
+            let active_remote = state
+                .active()
+                .location()
+                .map(|path| path.remote().to_owned());
+            let hint = match state.connection() {
+                Connection::Probing => "正在检测...",
+                Connection::Ready if state.remotes().is_empty() => "尚未配置云盘",
+                Connection::Ready => "",
+                Connection::MissingRclone => "未检测到 rclone",
+                Connection::Broken(_) => "rclone 暂不可用",
+                Connection::NoRemotes => "尚未配置云盘",
+            };
+            (state.route(), state.remotes().to_vec(), active_remote, hint)
+        };
+
+        let mut nav = SidebarGroup::new("导航");
+        for (label, icon, destination) in NAV_ITEMS {
+            nav = nav.child(
+                SidebarMenuItem::new(label)
+                    .icon(Icon::new(icon).small())
+                    .active(route == destination)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dispatch(Command::SetRoute(destination), cx);
+                    })),
+            );
         }
-        .map(|path| path.remote().to_owned());
-        let mut group = SidebarGroup::new("存储位置");
-        if self.connect_state == ConnectState::Ready {
-            for remote in &self.remotes {
+
+        let mut locations = SidebarGroup::new("存储位置");
+        if !remotes.is_empty() {
+            for remote in remotes {
+                let active =
+                    route == Route::Browse && active_remote.as_deref() == Some(remote.as_str());
                 let name = remote.clone();
-                let active = current_remote.as_deref() == Some(name.as_str());
-                group = group.child(
-                    SidebarMenuItem::new(remote.as_str())
+                locations = locations.child(
+                    SidebarMenuItem::new(remote)
                         .icon(Icon::new(IconName::Cloud).small())
                         .active(active)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Ok(path) = CloudPath::root(name.as_str()) {
-                                this.navigate(path, window, cx);
-                                this.focus_active_pane(window, cx);
-                            }
+                            this.open_remote(name.clone(), window, cx);
                         })),
                 );
             }
         } else {
-            group = group.child(SidebarMenuItem::new(self.sidebar_hint()).disable(true));
+            locations = locations.child(SidebarMenuItem::new(connection_hint).disable(true));
         }
 
-        Sidebar::new("remotes")
+        let (connection_label, connection_color) =
+            crate::store::connection_label(self.store.read(cx).state().connection(), cx);
+
+        Sidebar::new("olyvo-sidebar")
             .collapsible(false)
             .header(
                 v_flex()
@@ -412,156 +279,135 @@ impl OlyvoApp {
                         div()
                             .text_xs()
                             .text_color(theme.sidebar_foreground.opacity(0.7))
-                            .child("所有云盘，一个空间"),
+                            .child("本地优先的多云盘空间"),
                     ),
             )
-            .child(group)
+            .child(nav)
+            .child(locations)
             .footer(
-                div()
-                    .text_xs()
-                    .text_color(theme.sidebar_foreground.opacity(0.7))
-                    .child("复制不覆盖 · 不删除"),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.sidebar_foreground.opacity(0.7))
+                            .child("复制不覆盖 · 不删除"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(6.)).rounded_full().bg(connection_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.sidebar_foreground.opacity(0.8))
+                                    .child(connection_label),
+                            ),
+                    ),
             )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let busy = self.busy || self.left.read(cx).is_busy() || self.right.read(cx).is_busy();
+        let (route, layout, inspector_open, copy_state, busy, title, subtitle) = {
+            let state = self.store.read(cx).state();
+            (
+                state.route(),
+                state.pane_layout(),
+                state.inspector_open(),
+                state.copy_selection(),
+                state.connection() == &Connection::Probing
+                    || state.active().is_loading()
+                    || state.pane(state.destination()).is_loading(),
+                self.route_title(cx).0,
+                self.route_title(cx).1,
+            )
+        };
+        let copy_tooltip = match &copy_state {
+            Ok(_) => SharedString::from("复制选中项到另一栏；开始前会确认并在本地先写记录"),
+            Err(reason) => SharedString::from(reason.message()),
+        };
+
+        let mut copy_button = Button::new("toolbar-copy")
+            .primary()
+            .small()
+            .icon(IconName::Copy)
+            .label("复制")
+            .disabled(copy_state.is_err())
+            .tooltip(copy_tooltip);
+        if copy_state.is_ok() {
+            copy_button =
+                copy_button.on_click(cx.listener(|this, _, window, cx| this.open_copy(window, cx)));
+        }
+
         h_flex()
-            .h(px(56.))
+            .h(px(44.))
             .flex_shrink_0()
-            .px_4()
-            .gap_3()
+            .px_3()
+            .gap_2()
+            .items_center()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_lg().font_semibold().child("我的文件"))
             .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("浏览与复制"),
+                Icon::new(route_icon(route))
+                    .small()
+                    .text_color(theme.muted_foreground),
             )
+            .child(div().text_sm().font_semibold().child(title))
+            .when_some(subtitle, |this, subtitle| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(420.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(subtitle),
+                )
+            })
             .when(busy, |this| this.child(Spinner::new().small()))
             .child(div().flex_1())
+            .when(route == Route::Browse, |this| {
+                this.child(
+                    Button::new("toolbar-two-pane")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Columns2)
+                        .label("双栏")
+                        .selected(layout == PaneLayout::TwoPane)
+                        .tooltip("双栏：选择复制目标；选择在切换布局后保留")
+                        .on_click(cx.listener(|this, _, _, cx| this.on_action_toggle_two_pane(cx))),
+                )
+                .child(
+                    Button::new("toolbar-inspector")
+                        .ghost()
+                        .small()
+                        .icon(IconName::PanelRightOpen)
+                        .label("详情")
+                        .selected(inspector_open)
+                        .tooltip("显示或隐藏详情面板")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dispatch(Command::ToggleInspector, cx);
+                        })),
+                )
+                .child(copy_button)
+            })
             .child(
-                Button::new("open-transfers")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ListChecks)
-                    .label(transfers_button_label(
-                        self.history.interrupted_count(),
-                        self.history.records.len(),
-                    ))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_transfer_center(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("open-help")
+                Button::new("toolbar-help")
                     .ghost()
                     .small()
                     .icon(IconName::BookOpen)
                     .label("帮助")
                     .on_click(cx.listener(|_, _, window, cx| crate::help::open_help(window, cx))),
             )
-            .child(
-                Button::new("open-settings")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Settings)
-                    .label("设置")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            )
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let this = cx.entity().downgrade();
-        let version = self
-            .rclone_version
-            .clone()
-            .unwrap_or_else(|| SharedString::from("未检测到"));
-        let remote_count = self.remotes.len();
-        settings::open_settings(window, cx, version, remote_count, move |_, cx| {
-            if let Some(app) = this.upgrade() {
-                app.update(cx, |app, cx| app.refresh_remotes(cx));
-            }
-        });
-    }
-
-    fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.connect_state.clone() {
-            ConnectState::Ready => self.render_explorer(cx),
-            ConnectState::Probing => self.render_probing(cx),
-            ConnectState::MissingRclone => Self::render_missing_rclone(cx),
-            ConnectState::RcloneBroken(code) => Self::render_rclone_broken(code, cx),
-            ConnectState::NoRemotes => Self::render_no_remotes(cx),
-        }
-    }
-
-    fn render_explorer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let border = cx.theme().border;
-        h_flex()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .child(
-                div().flex_1().min_w_0().h_full().child(
-                    h_resizable("explorer-split")
-                        .child(
-                            resizable_panel()
-                                .size_range(px(240.)..px(4000.))
-                                .child(self.render_pane(PaneSide::Left, cx)),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(px(240.)..px(4000.))
-                                .child(self.render_pane(PaneSide::Right, cx)),
-                        ),
-                ),
-            )
-            .child(
-                div()
-                    .w(px(280.))
-                    .h_full()
-                    .flex_shrink_0()
-                    .border_l_1()
-                    .border_color(border)
-                    .child(self.details.clone()),
-            )
-            .into_any_element()
-    }
-
-    fn render_pane(&self, side: PaneSide, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let active = self.active_pane == side;
-        div()
-            .id(SharedString::from(format!("pane-{}", side.key())))
-            .size_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(if active { theme.primary } else { theme.border })
-            // Capture so a click on a row, a button or the filter still marks
-            // this pane as the active one before the child consumes the event.
-            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
-                this.activate_on_click(side, window, cx);
-            }))
-            .child(self.pane_entity(side))
-            .into_any_element()
-    }
-
-    /// A single, dismissible notice about runs interrupted by an app exit.
-    /// Shown while browsing; the toolbar keeps the record count visible in every
-    /// onboarding state.
-    fn render_interrupted_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let interrupted = self.history.interrupted_count();
-        if interrupted == 0
-            || self.interrupted_banner_dismissed
-            || self.connect_state != ConnectState::Ready
-        {
-            return None;
-        }
+    fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let snapshot = {
+            let state = self.store.read(cx).state();
+            state.interrupted_banner().cloned()
+        }?;
         Some(
             h_flex()
                 .w_full()
@@ -575,7 +421,8 @@ impl OlyvoApp {
                     Alert::warning(
                         "interrupted-transfers",
                         format!(
-                            "上次有 {interrupted} 个复制任务被中断（应用在复制过程中退出）。已复制的项目可能已存在，重试会跳过同名文件，不会覆盖。"
+                            "上次有 {} 个复制任务被中断（应用在复制过程中退出）。已复制的项目可能已存在，重试会跳过同名文件，不会覆盖。",
+                            snapshot.interrupted
                         ),
                     )
                     .title("有复制任务中断"),
@@ -594,13 +441,701 @@ impl OlyvoApp {
                         .small()
                         .ghost()
                         .icon(IconName::X)
+                        .tooltip("暂时隐藏；新的中断会再次提示")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.interrupted_banner_dismissed = true;
-                            cx.notify();
+                            this.dispatch(Command::DismissInterruptedBanner, cx);
                         })),
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_route(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.store.read(cx).state().route() {
+            Route::Browse => self.render_browse(cx),
+            Route::Home => self.render_home(cx),
+            Route::Search => self.render_unavailable(
+                "search",
+                "搜索",
+                "搜索需要本地索引与隐私开关（C1–C3），本里程碑没有接线，也不会偷偷建立索引。",
+                "当前可以在浏览页用过滤框按名称筛选当前文件夹。",
+                IconName::Search,
+                cx,
+            ),
+            Route::Accounts => self.render_accounts(cx),
+            Route::Recent => self.render_unavailable(
+                "recent",
+                "最近",
+                "最近文件来自本地索引（C2/U3），本里程碑没有接线。",
+                "浏览路径与选择状态会被保留，方便继续操作。",
+                IconName::Clock,
+                cx,
+            ),
+            Route::Transfers => self.render_transfers(cx),
+            Route::Settings => self.render_settings(cx),
+        }
+    }
+
+    fn render_browse(&self, cx: &mut Context<Self>) -> AnyElement {
+        let connection = self.store.read(cx).state().connection().clone();
+        match connection {
+            Connection::Ready => self.render_panes(cx),
+            Connection::Probing => self.render_probing(cx),
+            Connection::MissingRclone => self.render_missing_rclone(cx),
+            Connection::Broken(code) => self.render_broken_rclone(code, cx),
+            Connection::NoRemotes => self.render_no_remotes(cx),
+        }
+    }
+
+    fn render_panes(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (layout, inspector_open, active) = {
+            let state = self.store.read(cx).state();
+            (
+                state.pane_layout(),
+                state.inspector_open(),
+                state.active_pane(),
+            )
+        };
+        let primary = self.render_pane_slot(PaneId::Primary, active, layout, cx);
+        let secondary = self.render_pane_slot(PaneId::Secondary, active, layout, cx);
+        let panes: AnyElement = match layout {
+            PaneLayout::Single => primary,
+            PaneLayout::TwoPane => h_resizable("browse-split")
+                .child(
+                    resizable_panel()
+                        .size_range(px(300.)..px(4000.))
+                        .child(primary),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(300.)..px(4000.))
+                        .child(secondary),
+                )
+                .into_any_element(),
+        };
+
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(div().flex_1().min_w_0().h_full().child(panes))
+            .when(inspector_open, |this| this.child(self.render_inspector(cx)))
+            .into_any_element()
+    }
+
+    fn render_pane_slot(
+        &self,
+        pane: PaneId,
+        active: PaneId,
+        layout: PaneLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let is_active = active == pane;
+        div()
+            .id(SharedString::from(format!("pane-slot-{}", pane.key())))
+            .size_full()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .when(layout == PaneLayout::TwoPane, |this| {
+                this.border_1().border_color(if is_active {
+                    theme.primary
+                } else {
+                    theme.border
+                })
+            })
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                this.dispatch(Command::SetActivePane(pane), cx);
+            }))
+            .child(self.browse[pane.index()].clone())
+            .into_any_element()
+    }
+
+    fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (selection, copy_state) = {
+            let state = self.store.read(cx).state();
+            (
+                state
+                    .active()
+                    .selection_entries_with_path()
+                    .map(|(path, entries)| (path.clone(), entries)),
+                state.copy_selection(),
+            )
+        };
+        let mut panel = v_flex()
+            .id("inspector")
+            .w(INSPECTOR_WIDTH)
+            .h_full()
+            .flex_shrink_0()
+            .gap_3()
+            .p_3()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("详情"),
+                    )
+                    .child(
+                        Button::new("inspector-close")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::X)
+                            .tooltip("关闭详情")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::SetInspector(false), cx);
+                            })),
+                    ),
+            );
+
+        match selection {
+            Some((path, entries)) if entries.len() == 1 => {
+                let entry = &entries[0];
+                let type_value = if entry.is_dir {
+                    SharedString::from("文件夹")
+                } else {
+                    match entry.mime_type.as_deref() {
+                        Some(mime) if !mime.is_empty() => {
+                            SharedString::from(format!("文件 · {mime}"))
+                        }
+                        _ => SharedString::from("文件"),
+                    }
+                };
+                panel = panel
+                    .child(detail_row(
+                        "名称",
+                        SharedString::from(entry.name.as_str()),
+                        cx,
+                    ))
+                    .child(detail_row("类型", type_value, cx))
+                    .child(detail_row(
+                        "大小",
+                        entry
+                            .bytes
+                            .map(human_bytes)
+                            .unwrap_or_else(|| SharedString::from("—")),
+                        cx,
+                    ))
+                    .child(detail_row(
+                        "修改时间",
+                        entry
+                            .modified_at
+                            .as_deref()
+                            .map(format_modified)
+                            .unwrap_or_else(|| SharedString::from("—")),
+                        cx,
+                    ))
+                    .child(detail_row("位置", SharedString::from(path.to_string()), cx));
+            }
+            Some((path, entries)) if entries.len() > 1 => {
+                let total = entries
+                    .iter()
+                    .try_fold(0_u64, |sum, entry| entry.bytes.map(|bytes| sum + bytes));
+                panel = panel
+                    .child(detail_row(
+                        "已选择",
+                        SharedString::from(format!("{} 项", entries.len())),
+                        cx,
+                    ))
+                    .child(detail_row(
+                        "名称",
+                        SharedString::from(
+                            entries
+                                .iter()
+                                .take(4)
+                                .map(|entry| entry.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join("、"),
+                        ),
+                        cx,
+                    ))
+                    .child(detail_row(
+                        "合计大小",
+                        total
+                            .map(human_bytes)
+                            .unwrap_or_else(|| SharedString::from("包含文件夹，大小未知")),
+                        cx,
+                    ))
+                    .child(detail_row("位置", SharedString::from(path.to_string()), cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "复制将包含全部 {} 个选中项；同名文件会被跳过。",
+                                entries.len()
+                            )),
+                    );
+            }
+            _ => {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("选择一个文件查看详情"),
+                );
+            }
+        }
+
+        let mut copy_button = Button::new("inspector-copy")
+            .primary()
+            .small()
+            .icon(IconName::Copy)
+            .label("复制到另一栏")
+            .disabled(copy_state.is_err());
+        match &copy_state {
+            Ok(_) => {
+                copy_button = copy_button
+                    .on_click(cx.listener(|this, _, window, cx| this.open_copy(window, cx)));
+            }
+            Err(reason) => {
+                copy_button = copy_button.tooltip(SharedString::from(reason.message()));
+            }
+        }
+        if let Err(reason) = copy_state {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(reason.message())),
+            );
+        }
+        panel
+            .child(copy_button)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("复制只写入目标位置，同名文件默认跳过；不会覆盖、删除或移动任何文件。"),
+            )
+            .into_any_element()
+    }
+
+    fn render_home(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (volume, version, remote_count, transfers) = {
+            let state = self.store.read(cx).state();
+            let connection = crate::store::connection_label(state.connection(), cx).0;
+            (
+                connection,
+                state
+                    .rclone_version()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| SharedString::from("未检测到")),
+                state.remotes().len(),
+                state.transfer_snapshot().clone(),
+            )
+        };
+
+        page("home", "首页", "所有云盘，一个空间", cx)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_4()
+                    .flex_wrap()
+                    .child(
+                        card("浏览", cx)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("本机已识别 {remote_count} 个存储位置。")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("home-browse")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .label("浏览文件")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dispatch(Command::SetRoute(Route::Browse), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("home-accounts")
+                                            .ghost()
+                                            .small()
+                                            .label("查看账号")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dispatch(
+                                                    Command::SetRoute(Route::Accounts),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        card("rclone", cx)
+                            .child(settings::info_row("状态", volume, cx))
+                            .child(settings::info_row("版本", version, cx))
+                            .child(
+                                Button::new("home-recheck")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("重新检测")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dispatch(Command::Probe, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        card("传输", cx)
+                            .child(settings::info_row(
+                                "记录",
+                                SharedString::from(transfers.total.to_string()),
+                                cx,
+                            ))
+                            .child(settings::info_row(
+                                "中断",
+                                SharedString::from(transfers.interrupted.to_string()),
+                                cx,
+                            ))
+                            .child(
+                                Button::new("home-transfers")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ListChecks)
+                                    .label("传输记录")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_transfer_center(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                card("最近与搜索", cx)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("最近文件与全局搜索依赖本地索引（C1–C3）与隐私开关，本里程碑没有接线，也不会偷偷建立索引。浏览页的过滤框只筛选当前文件夹。"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (connection, version, remotes) = {
+            let state = self.store.read(cx).state();
+            (
+                state.connection().clone(),
+                state
+                    .rclone_version()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| SharedString::from("未检测到")),
+                state.remotes().to_vec(),
+            )
+        };
+        let mut body = page("accounts", "账号", "由本机 rclone 提供", cx)
+            .child(
+                card("rclone", cx)
+                    .child(settings::info_row("rclone 版本", version, cx))
+                    .child(
+                        Button::new("accounts-recheck")
+                            .ghost()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("重新检测")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::Probe, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Olyvo 不读取、不显示 rclone 配置内容；账号的授权仍在 rclone 中完成。"),
+            );
+
+        match connection {
+            Connection::Ready => {
+                let mut list = card("存储位置", cx);
+                if remotes.is_empty() {
+                    list = list.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("还没有可用的存储位置。"),
+                    );
+                }
+                for remote in remotes {
+                    let name = remote.clone();
+                    list = list.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_3()
+                            .py_1()
+                            .child(
+                                Icon::new(IconName::Cloud)
+                                    .small()
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .child(remote),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("account-browse-{name}")))
+                                    .ghost()
+                                    .small()
+                                    .label("浏览")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_remote(name.clone(), window, cx);
+                                    })),
+                            ),
+                    );
+                }
+                body = body.child(list);
+            }
+            Connection::Probing => {
+                body = body.child(
+                    card("正在检测", cx).child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Spinner::new().small())
+                            .child("正在检测本地 rclone ..."),
+                    ),
+                );
+            }
+            Connection::MissingRclone | Connection::Broken(_) | Connection::NoRemotes => {
+                let attention = match &connection {
+                    Connection::MissingRclone => "未检测到 rclone。请安装 rclone 后重新检测。",
+                    Connection::Broken(_) => {
+                        "rclone 命令执行失败。请检查安装与账号授权后重新检测。"
+                    }
+                    _ => "尚未配置任何云盘。请在 rclone 中添加账号后重新检测。",
+                };
+                body =
+                    body.child(card("需要处理", cx).child(
+                        Alert::warning("accounts-attention", attention).title("当前不可浏览"),
+                    ));
+            }
+        }
+        body.into_any_element()
+    }
+
+    fn render_unavailable(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        detail: &'static str,
+        next: &'static str,
+        icon: IconName,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        page(id, title, "本里程碑明确未实现", cx)
+            .child(
+                card(title, cx)
+                    .child(
+                        Icon::new(icon)
+                            .large()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().foreground)
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(next),
+                    )
+                    .child(
+                        Button::new("unavailable-browse")
+                            .primary()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("去浏览")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::SetRoute(Route::Browse), cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_transfers(&self, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = {
+            let state = self.store.read(cx).state();
+            state.transfer_snapshot().clone()
+        };
+        let mut body = page("transfers", "传输", "本地复制记录", cx);
+        if let Some(error) = &snapshot.load_error {
+            body = body.child(
+                Alert::error("transfers-load-error", error.clone()).title("无法读取本地传输记录"),
+            );
+        }
+        body = body
+            .child(
+                card("记录概览", cx)
+                    .child(settings::info_row(
+                        "记录总数",
+                        SharedString::from(snapshot.total.to_string()),
+                        cx,
+                    ))
+                    .child(settings::info_row(
+                        "已中断",
+                        SharedString::from(snapshot.interrupted.to_string()),
+                        cx,
+                    ))
+                    .child(settings::info_row(
+                        "可重试",
+                        SharedString::from(snapshot.resumable.to_string()),
+                        cx,
+                    ))
+                    .when(snapshot.skipped_lines > 0, |this| {
+                        this.child(settings::info_row(
+                            "无法解析的行",
+                            SharedString::from(snapshot.skipped_lines.to_string()),
+                            cx,
+                        ))
+                    })
+                    .when(snapshot.ignored_events > 0, |this| {
+                        this.child(settings::info_row(
+                            "不可信的内容",
+                            SharedString::from(snapshot.ignored_events.to_string()),
+                            cx,
+                        ))
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("transfers-open")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ListChecks)
+                                    .label("打开传输记录")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_transfer_center(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("transfers-refresh")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新记录")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_history(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                card("传输队列", cx)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("非模态传输队列与实时进度由 W3/U5 接入；本里程碑保留现有确认对话框和本地记录，任务所有权仍在对话框。"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("复制只写入目标位置：同名跳过，不覆盖、不删除、不移动任何文件。"),
+                    ),
+            );
+        if let Some(path) = &snapshot.journal_path {
+            body = body.child(
+                card("本地记录位置", cx).child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .px_2()
+                        .py_1()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().muted)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child(path.clone()),
+                ),
+            );
+        }
+        body.into_any_element()
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (version, remote_count, connection) = {
+            let state = self.store.read(cx).state();
+            (
+                state
+                    .rclone_version()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| SharedString::from("未检测到")),
+                state.remotes().len(),
+                crate::store::connection_label(state.connection(), cx).0,
+            )
+        };
+        page("settings", "设置", "外观与 rclone 环境", cx)
+            .child(
+                card("外观", cx)
+                    .child(settings::theme_row(cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("主题立即生效并保存在本地数据目录。"),
+                    ),
+            )
+            .child(
+                card("rclone 环境", cx)
+                    .child(settings::info_row("状态", connection, cx))
+                    .child(settings::info_row("版本", version, cx))
+                    .child(settings::info_row(
+                        "已配置云盘",
+                        SharedString::from(remote_count.to_string()),
+                        cx,
+                    ))
+                    .child(
+                        Button::new("settings-recheck")
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("重新检测")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::Probe, cx);
+                            })),
+                    ),
+            )
+            .child(
+                card("窗口", cx).child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("窗口大小与最后使用的页面会在关闭时保存，下次启动时恢复（最小 960×600）。"),
+                ),
+            )
+            .child(card("关于", cx).child(settings::about_text(cx)))
+            .into_any_element()
     }
 
     fn render_probing(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -612,19 +1147,19 @@ impl OlyvoApp {
                 .child(
                     div()
                         .text_color(cx.theme().foreground)
-                        .child(self.active_entity().read(cx).status()),
+                        .child("正在检测本地 rclone ..."),
                 )
                 .child(
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("正在加载，请稍候..."),
+                        .child("正在加载存储位置，请稍候..."),
                 ),
         )
         .into_any_element()
     }
 
-    fn render_missing_rclone(cx: &mut Context<Self>) -> AnyElement {
+    fn render_missing_rclone(&self, cx: &mut Context<Self>) -> AnyElement {
         let panel = guide_panel()
             .child(
                 Alert::warning(
@@ -647,12 +1182,12 @@ impl OlyvoApp {
                 Button::new("retry-missing-rclone")
                     .primary()
                     .label("刷新重试")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Command::Probe, cx))),
             );
         centered_panel(panel).into_any_element()
     }
 
-    fn render_rclone_broken(code: Option<i32>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_broken_rclone(&self, code: Option<i32>, cx: &mut Context<Self>) -> AnyElement {
         let code_text = code
             .map(|code| code.to_string())
             .unwrap_or_else(|| "未知".to_owned());
@@ -681,12 +1216,12 @@ impl OlyvoApp {
                 Button::new("retry-broken-rclone")
                     .primary()
                     .label("刷新重试")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Command::Probe, cx))),
             );
         centered_panel(panel).into_any_element()
     }
 
-    fn render_no_remotes(cx: &mut Context<Self>) -> AnyElement {
+    fn render_no_remotes(&self, cx: &mut Context<Self>) -> AnyElement {
         let panel = guide_panel()
             .child(
                 Alert::info(
@@ -716,117 +1251,384 @@ impl OlyvoApp {
                 Button::new("refresh-no-remotes")
                     .primary()
                     .label("刷新云盘")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_remotes(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Command::Probe, cx))),
             );
         centered_panel(panel).into_any_element()
+    }
+
+    fn render_dock(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (snapshot, expanded) = {
+            let state = self.store.read(cx).state();
+            (state.transfer_snapshot().clone(), state.dock_expanded())
+        };
+        let summary = if snapshot.total == 0 {
+            SharedString::from("暂无进行中的传输")
+        } else {
+            SharedString::from(format!(
+                "{} 条记录 · {} 中断 · {} 可重试",
+                snapshot.total, snapshot.interrupted, snapshot.resumable
+            ))
+        };
+        let header_row = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.muted)
+            .child(
+                Icon::new(IconName::ListChecks)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.foreground)
+                    .child("传输"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(summary),
+            )
+            .child(
+                Button::new("dock-records")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ListChecks)
+                    .label("记录")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_transfer_center(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("dock-toggle")
+                    .ghost()
+                    .small()
+                    .icon(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronUp
+                    })
+                    .tooltip(if expanded {
+                        "收起传输占位"
+                    } else {
+                        "展开传输占位"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch(Command::ToggleDock, cx);
+                    })),
+            );
+
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .child(header_row)
+            .when(expanded, |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("队列占位：非模态任务、进度与取消由 W3/U5 接入；当前复制仍在确认对话框内执行并写入本地记录。"),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (status, visible, total, selected, loading) = {
+            let state = self.store.read(cx).state();
+            (
+                state.status_text(),
+                state.active().rows_count(),
+                state.active().total_count(),
+                state.active().selection().len(),
+                state.active().is_loading(),
+            )
+        };
+        let counts = if visible == total {
+            format!("{total} 个项目")
+        } else {
+            format!("{visible} / {total} 个项目")
+        };
+        StatusBar::new()
+            .left(
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .when(loading, |this| this.child(Spinner::new().small()))
+                    .child(div().min_w_0().truncate().child(status)),
+            )
+            .right(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(counts),
+                    )
+                    .when(selected > 0, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("已选 {selected} 项")),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::Eye)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child("只读浏览 · 复制不覆盖"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn on_action_toggle_inspector(
+        &mut self,
+        _: &crate::ToggleInspector,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::ToggleInspector, cx);
+    }
+
+    fn on_action_toggle_two_pane(&mut self, cx: &mut Context<Self>) {
+        let layout = self.store.read(cx).state().pane_layout().toggled();
+        self.dispatch(Command::SetPaneLayout(layout), cx);
     }
 
     fn on_action_open_selected(
         &mut self,
         _: &crate::OpenSelected,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = self.active_entity();
-        pane.update(cx, |pane, cx| pane.activate_selected(window, cx));
+        if self.store.read(cx).state().route() != Route::Browse {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        self.dispatch(Command::ActivateSelected { pane }, cx);
     }
 
     fn on_action_navigate_up(
         &mut self,
         _: &crate::NavigateUp,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = self.active_entity();
-        pane.update(cx, |pane, cx| pane.navigate_up(window, cx));
+        if self.store.read(cx).state().route() != Route::Browse {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        self.dispatch(Command::NavigateUp { pane }, cx);
     }
 
     fn on_action_navigate_back(
         &mut self,
         _: &crate::NavigateBack,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = self.active_entity();
-        pane.update(cx, |pane, cx| pane.go_back(window, cx));
+        if self.store.read(cx).state().route() != Route::Browse {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        self.dispatch(Command::GoBack { pane }, cx);
     }
 
     fn on_action_navigate_forward(
         &mut self,
         _: &crate::NavigateForward,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = self.active_entity();
-        pane.update(cx, |pane, cx| pane.go_forward(window, cx));
+        if self.store.read(cx).state().route() != Route::Browse {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        self.dispatch(Command::GoForward { pane }, cx);
     }
 
     fn on_action_refresh(
         &mut self,
         _: &crate::RefreshRemotes,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = self.active_entity();
-        pane.update(cx, |pane, cx| pane.refresh(window, cx));
+        if self.store.read(cx).state().route() != Route::Browse {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        self.dispatch(Command::Refresh { pane }, cx);
     }
 
-    fn on_action_focus_left(
+    fn on_action_focus_primary(
         &mut self,
-        _: &FocusLeftPane,
+        _: &crate::FocusPrimaryPane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.activate_pane(PaneSide::Left, window, cx);
+        self.dispatch(Command::SetRoute(Route::Browse), cx);
+        self.dispatch(Command::SetActivePane(PaneId::Primary), cx);
+        self.focus_pane(PaneId::Primary, window, cx);
     }
 
-    fn on_action_focus_right(
+    fn on_action_focus_secondary(
         &mut self,
-        _: &FocusRightPane,
+        _: &crate::FocusSecondaryPane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.activate_pane(PaneSide::Right, window, cx);
+        self.dispatch(Command::SetRoute(Route::Browse), cx);
+        self.dispatch(Command::SetPaneLayout(PaneLayout::TwoPane), cx);
+        self.dispatch(Command::SetActivePane(PaneId::Secondary), cx);
+        self.focus_pane(PaneId::Secondary, window, cx);
     }
 }
 
 impl Render for OlyvoApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         div()
             .size_full()
             .flex()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .on_action(cx.listener(Self::on_action_focus_left))
-            .on_action(cx.listener(Self::on_action_focus_right))
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .on_action(cx.listener(Self::on_action_focus_primary))
+            .on_action(cx.listener(Self::on_action_focus_secondary))
+            .on_action(cx.listener(Self::on_action_toggle_inspector))
             .child(self.render_sidebar(cx))
             .child(
                 v_flex()
                     .flex_1()
                     .h_full()
                     .min_w_0()
-                    .key_context(crate::EXPLORER_CONTEXT)
                     .on_action(cx.listener(Self::on_action_open_selected))
                     .on_action(cx.listener(Self::on_action_navigate_up))
                     .on_action(cx.listener(Self::on_action_navigate_back))
                     .on_action(cx.listener(Self::on_action_navigate_forward))
                     .on_action(cx.listener(Self::on_action_refresh))
                     .child(self.render_toolbar(cx))
-                    .when_some(self.render_interrupted_banner(cx), |this, banner| {
-                        this.child(banner)
-                    })
-                    .child(self.render_main(cx)),
+                    .when_some(self.render_banner(cx), |this, banner| this.child(banner))
+                    .child(self.render_route(cx))
+                    .child(self.render_dock(cx))
+                    .child(self.render_status_bar(cx)),
             )
     }
 }
 
-/// Compact transfer-records label: interrupted runs are the actionable part.
-fn transfers_button_label(interrupted: usize, total: usize) -> SharedString {
-    if interrupted > 0 {
-        SharedString::from(format!("传输记录 · {interrupted} 中断"))
-    } else if total > 0 {
-        SharedString::from(format!("传输记录 · {total}"))
-    } else {
-        SharedString::from("传输记录")
+const NAV_ITEMS: [(&str, IconName, Route); 6] = [
+    ("首页", IconName::House, Route::Home),
+    ("搜索", IconName::Search, Route::Search),
+    ("账号", IconName::Cloud, Route::Accounts),
+    ("最近", IconName::Clock, Route::Recent),
+    ("传输", IconName::ListChecks, Route::Transfers),
+    ("设置", IconName::Settings, Route::Settings),
+];
+
+fn route_icon(route: Route) -> IconName {
+    match route {
+        Route::Home => IconName::House,
+        Route::Search => IconName::Search,
+        Route::Accounts => IconName::Cloud,
+        Route::Recent => IconName::Clock,
+        Route::Transfers => IconName::ListChecks,
+        Route::Settings => IconName::Settings,
+        Route::Browse => IconName::FolderOpen,
     }
+}
+
+fn page(id: &'static str, title: &'static str, subtitle: &'static str, cx: &App) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .p_6()
+        .gap_4()
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(subtitle),
+                ),
+        )
+}
+
+fn card(title: &'static str, cx: &App) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .flex_1()
+        .min_w(px(260.))
+        .gap_2()
+        .p_4()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted.opacity(0.35))
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(theme.foreground)
+                .child(title),
+        )
+}
+
+fn detail_row(label: &'static str, value: SharedString, cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(value),
+        )
 }
