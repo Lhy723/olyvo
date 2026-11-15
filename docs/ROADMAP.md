@@ -14,6 +14,19 @@ Direction: **B — multi-cloud workbench, search first** (ADR-0007). macOS first
 | Packaging | Not implemented. No `.app`, entitlements, notarization or updater. |
 | Quality gates | `cargo test --workspace` passes locally, but CI runs only domain/rclone/CLI and only `cargo check` for desktop; journal/desktop tests are not in CI. |
 
+## State after the first merged waves (2026-11-16)
+
+| Area | State on main `95268a2` |
+| --- | --- |
+| Backend | `domain`, `journal`, `rclone-adapter` plus the new `olyvo-transfer` and `olyvo-catalog`; **240 workspace tests** (catalog 54, cli 38, desktop 16, domain 39, journal 30, rclone 45, transfer 18) + 1 ignored benchmark. |
+| Adapter | Remote-name parsing independent of `CloudPath` (spaces/`+`/`@`/Unicode), bounded timeouts/cancel, streaming `lsjson -R`, typed errors (W1A/M8). |
+| Copy | The app still uses the dialog-owned path; `olyvo-transfer` implements per-file manifest/execute/verify/retry but is **not wired** (W3). P0-1/P0-3/P0-4 open in the app; P0-2 fixed. |
+| Catalog/search | Backend implemented (W4/M12): migration 002, FTS5 bigram, opt-in scan/refresh/clear, permissions; **no adapter bridge, CLI command or UI** (W4B/C3). |
+| Journal | Format header, 1 MiB rotation + 2 segments, flock, `0700`/`0600`, parent fsync (W1B/M9); per-item events pending W2B/M15. |
+| OAuth | Not on main; the M13 spike branch reports completed (signing/Keychain blocked without a profile/entitlement) but is not merged. |
+| CI | `headless` (Ubuntu: domain/journal/rclone/cli) + `mac-workspace` (full workspace); transfer/catalog are not on the Ubuntu job yet. |
+| Partial | `settings.txt` still follows the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs pass. |
+
 ## Phase 0 — Reset (this change)
 
 Docs reset, no code changes. Exit when the six surveys are reconciled into PRODUCT/DESIGN/ARCHITECTURE/DECISIONS/SECURITY/ROADMAP/TASKS/DEVELOPMENT/AGENTS and `python3 scripts/check_scaffold.py` passes. No feature claim.
@@ -33,6 +46,8 @@ Exit gate **G1**:
 - Per-file manifest and per-item journal events exist; a retried folder resumes unconfirmed files, not the folder as a unit.
 - No UI redesign yet; the existing dialog may remain as the approval surface, but the task survives it.
 
+Status 2026-11-16: **not met.** P0-2 is fixed in the adapter and the per-file engine plus journal hardening exist, but the desktop is not wired (W3), per-item journal events are pending (W2B/M15), and `settings.txt` still follows the umask. G1 stays open until those land with on-screen evidence.
+
 Estimate reference: the architecture audit estimated the desktop rewrite at 25–35 person-days and A at 15–20; Phase 1 is the safety foundation, not the rewrite. No separate estimate is asserted here.
 
 ## Phase 2 — Catalog and filename search (backend)
@@ -49,6 +64,8 @@ Exit gate **G2** (backend):
 - Index default off; no listing request before opt-in; per-account enable/disable; stale/partial markers; disconnect cleanup only after a successful probe; clear deletes DB/WAL/SHM and leaves no recoverable filename rows.
 - `olyvo-catalog` has no GPUI/rclone/network dependency; logs contain no query, filename or path; DB/WAL/SHM are `0600`.
 - Cancel scan ≤1 s; crash during scan becomes `partial` and does not delete rows; no automatic resume.
+
+Status 2026-11-16: **backend goals met per M12; not independently re-run.** 54 tests cover migration/permissions/scan lifecycle/golden recall, and M12 reported the 1M targets (scan 61,743 rows/s, DB 154.6 MiB, p95 24.0–93.5 ms, cancel 0.12 ms). The 1M benchmark is not in CI and was not re-run by the 2026-11-16 docs pass. The adapter bridge (W4B) and search UI (C3) remain open.
 
 User-facing search is not closed until **G4** (the shell and search UI exist). Do not claim a search feature from a backend benchmark.
 
@@ -67,6 +84,8 @@ Exit gate **G3**:
 - Re-auth/denied/network/quota/keychain-unavailable states each have an actionable message.
 - Non-macOS shows “not supported on this platform yet”, with no plaintext fallback.
 
+Status 2026-11-16: **not met.** The M13 W6 spike branch reports signing blocked without a provisioning profile and the Keychain API blocked with `-34018` without the entitlement; it is not merged. Main has no `olyvo-oauth` or `olyvo-credentials` crate, so none of G3 is verified.
+
 ## Phase 4 — Single-window shell and information architecture
 
 Goal: replace the two-pane + modal-dialog shell with the search-first workbench, without regressing safety.
@@ -82,6 +101,8 @@ Exit gate **G4**:
 - Chinese IME QA passes on the filter → results → copy preview → destination picker path (no stale candidate window).
 - DnD spike passes or is explicitly deferred; the keyboard path remains complete either way.
 - On-screen macOS QA with screenshots/observations; if screen recording is unavailable, the task stays open.
+
+Status 2026-11-16: **not met.** W5A/M11 (SessionStore + shell + Browse) is in progress on a branch and is not merged; the app is still the two-pane shell. No on-screen QA was performed in this docs pass.
 
 ## Phase 5 — Receipts, download/open, packaging and release QA
 

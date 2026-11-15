@@ -10,7 +10,8 @@ Reviewed 2026-11-15 for the product/architecture reset. These are pin decisions 
   - Packaging is manual: `Info.plist` → `codesign` → `hdiutil` → `notarytool` → `stapler`; no bundler/updater. https://gpui-kit.com/docs/packaging
 - rclone 1.76.0 (2026-11-06) — https://rclone.org/changelog/ ; docs https://rclone.org/docs/ ; `lsjson` https://rclone.org/commands/rclone_lsjson/
 - rclone RC security — https://rclone.org/rc/ (equivalent to shell access; not used)
-- SQLite 3.54.1 via `rusqlite` `bundled` (planned catalog) — https://sqlite.org/fts5.html , https://sqlite.org/wal.html ; rusqlite/libsqlite3-sys https://docs.rs/crate/libsqlite3-sys/latest
+- SQLite 3.54.1 via `rusqlite` `bundled` (catalog) — https://sqlite.org/fts5.html , https://sqlite.org/wal.html ; rusqlite/libsqlite3-sys https://docs.rs/crate/libsqlite3-sys/latest
+- `unicode-normalization` 0.1.26 (catalog NFKC) — https://docs.rs/unicode-normalization/0.1.26/ ; license `(MIT OR Apache-2.0) AND Unicode-3.0`
 - SQLCipher (deferred) — `rusqlite` `bundled-sqlcipher`; decision and benchmark required before public release.
 
 ## OAuth and credentials (planned, ADR-0009)

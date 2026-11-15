@@ -128,10 +128,11 @@ The person-day figures come from the 2026-11-15 architecture audit (S2, ±30%, s
 
 Telemetry is not approved; the session metrics above are hypotheses for usability studies, not instrumentation requirements.
 
-## Current state (2026-11-15)
+## Current state (2026-11-16)
 
-The repository is a **browsing + copy-only bootstrap**, not a v1 implementation:
+The app is still a **browsing + copy-only bootstrap**; the backend has grown, but no v1 surface is reachable:
 
-- Implemented: native GPUI window; rclone detection; two-pane browsing with history/filter/sort/selection; copy-only execution with confirmation, skip-on-conflict, cancellation, destination presence/size verification; durable `transfers.jsonl` journal with interruption recovery and retry-after-confirmation; read-only CLI; 73 tests (domain 34, journal 9, rclone 14, desktop 16).
-- Partial and unsafe to build on: folder copy “completed/retry” is not trustworthy (P0-1); remote names containing spaces/`+`/`@` break the whole remote list (P0-2); the copy dialog can be closed while the task continues (P0-3); progress is nominal (P0-4); desktop has 3,822 production lines but only 586 test lines; CI does not run the journal or desktop tests; the data directory is created with the default umask.
-- Missing: in-app OAuth, catalog/search, home/recent, download/open, background transfer dock, multi-select, receipts, packaging/signing.
+- Implemented in the app: native GPUI window; rclone detection; two-pane browsing with history/filter/sort/selection; copy-only execution with confirmation, skip-on-conflict, cancellation, destination presence/size verification; durable `transfers.jsonl` journal with interruption recovery and retry-after-confirmation; read-only CLI (38 tests); 16 desktop tests.
+- Implemented backend, not wired: `olyvo-transfer` per-file manifest/execute/verify/retry engine (18 tests) and `olyvo-catalog` SQLite FTS5 + CJK bigram catalog (54 tests + 1 ignored benchmark); journal hardening (30 tests); adapter hardening (45 tests). `cargo test --workspace` runs **240 tests** and ignores 1 benchmark.
+- Partial and unsafe to build on: the app’s folder copy “completed/retry” is not trustworthy (P0-1 — the engine fixes it but W3 has not wired it); the copy dialog can be closed while the task continues (P0-3); progress is nominal (P0-4); remote names containing spaces/`+`/`@` are fixed in the adapter (P0-2); `settings.txt` still follows the umask.
+- Missing: in-app OAuth (no `crates/oauth`/`crates/credentials` on main), search UI, the catalog adapter bridge and `catalog status` (W4B), home/recent, download/open, background transfer dock, multi-select, receipts, packaging/signing. The shell rewrite (W5A/M11) and per-item journal events (W2B/M15) are in progress on branches, not merged.

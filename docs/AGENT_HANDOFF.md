@@ -8,35 +8,43 @@ This file replaces the original 2026-11-08 “paste into omp” bootstrap prompt
 - The desktop stack stays **GPUI Kit 0.9.0**, but the shell and orchestration are being rewritten (ADR-0008). The backend crates are retained.
 - v1 adds in-app OAuth (ADR-0009) and an opt-in local filename catalog (ADR-0010), and is **macOS first** (ADR-0011).
 - The docs were rewritten so that PRODUCT/DESIGN/ARCHITECTURE/SECURITY/ROADMAP/TASKS agree. `schemas/001_init.sql` is now explicitly historical.
-- The code is still the old bootstrap: two-pane browsing, modal copy, 73 tests. Nothing in the new docs is implemented unless it says so.
+- At that reset the code was still the old bootstrap: two-pane browsing, modal copy, 73 tests. The first backend waves landed on 2026-11-16; see below.
+
+## Update 2026-11-16 — first merged backend waves
+
+- **Merged on main `95268a2`:** adapter hardening (W1A/M8), journal + CI (W1B/M9), CLI diagnostics (W1C/M14), the transfer engine (W2/M10) and catalog core/scan (W4/M12). `cargo test --workspace` runs **240 tests** and ignores 1 benchmark: catalog 54, cli 38, desktop 16, domain 39, journal 30, rclone 45, transfer 18.
+- **In progress / not on main:** W5A shell/session store (M11) and W2B per-item journal events (M15) are in progress; the W6 OAuth signing/Keychain spike (M13) is completed on its branch but **not merged**; W3 (desktop task ownership) and W4B (catalog adapter wiring) have not started.
+- **Still the old app:** the desktop uses the dialog-owned copy path and the journal directly; it does **not** call `olyvo-transfer` or `olyvo-catalog`. P0-1 (folder completion/retry), P0-3 (task ownership) and P0-4 (progress) remain open in the app. P0-2 is fixed in the adapter.
+- **Not on main:** no `crates/oauth`, no `crates/credentials`, no search UI, OAuth onboarding, download/open, transfer dock, receipts or packaging.
+- **Known partial:** `settings.txt` still follows the umask (F4 partially open); the Ubuntu CI job does not run transfer/catalog; the 1M benchmark was not re-run by the docs pass.
 
 ## Current state in one paragraph
 
-The backend (`domain`, `journal`, `rclone-adapter`) is clean and tested. The desktop is 3,822 production lines with 586 test lines; `copy_plan.rs` owns planning, execution, verification, journaling and rendering. Four P0s are open: folder copy “completed/retry” is not trustworthy, legal rclone remote names break the list, closing the copy dialog can detach the task, and progress is nominal while the window is blocked. CI does not run the journal or desktop tests, and the data directory uses the default umask. Search, OAuth, home/recent, download/open, the transfer dock, receipts and packaging do not exist.
+The backend is no longer just `domain`/`journal`/`rclone-adapter`: `olyvo-transfer` has a tested per-file manifest/execute/verify/retry engine, and `olyvo-catalog` has a tested SQLite FTS5 schema, CJK bigram search and safe scan lifecycle. Neither is wired to the desktop or CLI, so the app still plans, copies, verifies and journals through `apps/desktop/src/copy_plan.rs` with a dialog-owned task. The shell is still the pre-reset two-pane UI; W5A (M11) is rewriting it on a branch. OAuth and credentials do not exist on main. Use `docs/TASKS.md` for the current wave table and the docs follow-ups gated on open missions.
 
 ## Read order
 
 1. `AGENTS.md` — non-negotiables and boundaries.
 2. `docs/PRODUCT.md` — v1 scope, non-goals, release gate.
 3. `docs/DESIGN.md` — single-window IA and interaction rules.
-4. `docs/ARCHITECTURE.md` — target crates and lifecycles.
-5. `docs/DECISIONS.md` — ADRs and **pending human approvals**.
+4. `docs/ARCHITECTURE.md` — target crates and lifecycles, with implemented/not-wired markers.
+5. `docs/DECISIONS.md` — ADRs, the dependency record and **pending human approvals**.
 6. `docs/SECURITY.md` — token/catalog/privacy rules.
-7. `docs/TASKS.md` — the task queue and suggested next missions.
-8. `docs/DEVELOPMENT.md` — toolchain, tests, signing.
+7. `docs/TASKS.md` — the task queue, merged-wave status and docs follow-ups.
+8. `docs/DEVELOPMENT.md` — toolchain, tests, CI jobs, signing.
 
 ## Where to start
 
-Do not start with a new UI. The first wave is in `docs/TASKS.md` → “Suggested next wave”:
+Do not start with a new UI. The wave order in `docs/TASKS.md` → “Suggested next wave” is now:
 
-- **W1** foundation hardening (P0-2, adapter timeouts/streaming, CI workspace tests, `0700`/`0600` data dir).
-- **W2** transfer engine (`olyvo-transfer`, per-file manifest, per-item journal, safe folder retry).
-- **W3** desktop task ownership/progress (P0-3/P0-4 wiring) after W2.
-- **W4** catalog core/scan (`olyvo-catalog`) after W1.
-- **W5** shell skeleton/Home/Browse after W3.
-- **W6** signed-build + Keychain spike — **approvals 1/2/4 were recorded 2026-11-15**; distribution/MAS remains undecided.
+- **W1** foundation hardening — **merged** (W1A/M8, W1B/M9 + W1C/M14). Adapter 45, journal 30, CLI 38 tests.
+- **W2** transfer engine — **merged** (W2/M10, 18 tests); **W2B** per-item journal events is in progress (M15).
+- **W3** desktop task ownership/progress (P0-3/P0-4 wiring) — **not started**; depends on W2 and W5A.
+- **W4** catalog core/scan — **merged** (W4/M12, 54 tests + ignored benchmark); **W4B** adapter bridge + `catalog status` — **not started**.
+- **W5** shell skeleton/Home/Browse — **in progress** as W5A/M11.
+- **W6** signed-build + Keychain spike — **completed on the M13 branch, not merged**; main has no OAuth/credentials code. Approvals 1/2/4 were recorded 2026-11-15; distribution/MAS remains undecided.
 
-Each mission must be independently reviewable, with the acceptance listed there. OAuth spike approvals are recorded; distribution/MAS, Google write, SQLCipher and changing biometrics/cross-platform defaults remain unapproved. Do not start a task whose dependency is open.
+Each mission must be independently reviewable, with the acceptance listed there. OAuth spike approvals are recorded; distribution/MAS, Google write, SQLCipher and changing biometrics/cross-platform defaults remain unapproved. Do not start a task whose dependency is open, and do not treat a branch report as a merge.
 
 ## Hard rules
 
@@ -50,4 +58,4 @@ Each mission must be independently reviewable, with the acceptance listed there.
 
 ## Verification baseline
 
-At the reset, `cargo test --workspace` passed with 73 tests on code baseline `620cef2` (domain 34, journal 9, rclone 14, desktop 16), and `python3 scripts/check_scaffold.py` passed. CI still omits journal/desktop tests; do not treat a green CI as proof of copy safety until F3 lands.
+On main `95268a2` (2026-11-16), `cargo test --workspace` passes 240 tests and ignores 1 benchmark: catalog 54, cli 38, desktop 16, domain 39, journal 30, rclone 45, transfer 18. The 2026-11-15 reset baseline was 73 tests on `620cef2` (domain 34, journal 9, rclone 14, desktop 16). CI now has `headless` (domain/journal/rclone/cli) and `mac-workspace` (`cargo test --workspace` + workspace clippy); the Ubuntu job still omits transfer/catalog. The 2026-11-16 docs pass changed docs and `scripts/check_scaffold.py` only; no GUI, account or 1M benchmark was run.

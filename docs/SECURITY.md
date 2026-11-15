@@ -31,10 +31,10 @@ Every run is journaled to `transfers.jsonl` in the per-user data directory:
 
 Known defects/gaps that must not be mistaken for compliance:
 
-- The data directory and `transfers.jsonl` are created with the default umask (`0755`/`0644`); target is `0700`/`0600` (task F4).
-- Folder copy completion/retry is not trustworthy (P0-1); cancellation does not report partial artifacts; progress is nominal (P0-4).
-- CI does not run the journal or desktop tests (journal-before-write, conflict skipping), so a regression can merge unnoticed.
-- Hash verification is not implemented; “verified” currently means presence/kind/known size only and must be described that way.
+- The journal directory, `transfers.jsonl`, rotated segments and `.lock` are `0700`/`0600` (W1B, implemented). `settings.txt` is still written with `fs::write` and follows the umask; F4 is partially open.
+- Folder copy completion/retry is not trustworthy **in the app** (P0-1): the `olyvo-transfer` engine implements per-file manifests, verification and folder retry, but the desktop still uses the dialog-owned path. Cancellation does not report partial artifacts in the app; progress is nominal (P0-4).
+- CI now runs the journal and desktop tests on the macOS `mac-workspace` job; the Ubuntu `headless` job still omits `olyvo-transfer`/`olyvo-catalog`.
+- Hash verification is implemented in the engine when the backend advertises a hash, but the desktop receipt still means presence/kind/known size only; do not describe the app as hash-verified.
 
 ## Token model (planned, ADR-0009)
 
@@ -88,29 +88,30 @@ Rules:
 - Panic hook prints only the location, not the payload; `setrlimit(RLIMIT_CORE, 0)` best-effort on Unix. Crash reports are residual risk.
 - UI view-model test: construct a sentinel token, render every account/search/transfer surface, assert no rendered string contains the sentinel.
 
-## Catalog privacy (planned, ADR-0010)
+## Catalog privacy (backend implemented in W4/M12, not wired or exposed; ADR-0010)
 
-- **Default off**, globally and per account. No listing request is made for an account before the user opts in and confirms the privacy note.
-- **Metadata only:** remote-relative path (name derived from basename), kind, size, modified time, indexed time, generation. No contents, hashes, MIME, thumbnails, OCR, query history or annotations.
-- **Local only:** `olyvo-catalog` has no network dependency (`cargo tree` must show no HTTP/TLS); no telemetry, no crash reporting, no third-party sharing. Paths are treated as sensitive.
-- **Permissions:** data directory `0700`; create `catalog.sqlite3` with `0600` before SQLite opens it, so `-wal`/`-shm` are `0600`; chmod existing files on open. The journal’s current `0755`/`0644` behavior must not be copied.
+- **Default off**, globally and per account. The catalog enforces this itself: `meta.indexing_enabled` and `accounts.enabled` both start at 0 and a scan/refresh returns `NotOptedIn` before touching the listing source. The privacy-note UI is not built.
+- **Metadata only:** remote-relative path (name derived from basename), kind, size, modified time, indexed time, generation. It also stores a **sparse `normalized_name`** only when NFKC+lowercase changes the basename (a search key for the bounded `LIKE` fallback, not a second display name). No contents, hashes, MIME, thumbnails, OCR, query history or annotations.
+- **Local only:** `olyvo-catalog` has no network dependency; `cargo tree -p olyvo-catalog -e normal` is `rusqlite` + `unicode-normalization` and their transitive deps, and `scripts/check_scaffold.py` rejects network/TLS/rclone/GPUI dependencies or imports there. No telemetry, no crash reporting, no third-party sharing. Paths are treated as sensitive.
+- **Permissions:** data directory `0700`; create `catalog.sqlite3` with `0600` before SQLite opens it, so `-wal`/`-shm` inherit it; harden existing modes on open. The catalog uses crate-local helpers with the same invariant as the journal.
 - **Logs:** only counts, durations and a `CatalogErrorKind`; never query text, filenames, paths or rclone stderr. CLI output is aggregate only; a diagnostic export is explicit, redacted and reviewed.
-- **Clear:** “clear index” deletes `catalog.sqlite3`, `-wal` and `-shm` and recreates an empty `0600` database. A mere `DELETE` + checkpoint leaves recoverable pages even with `secure_delete=ON`; if deletion of the files fails, report the path/permission/holder and do not claim the data is gone.
-- **Disconnect cleanup** runs only after a successful probe confirms the remote no longer exists; never clean up when rclone is missing or the probe failed.
+- **Clear:** “clear index” deletes `catalog.sqlite3`, `-wal`, `-shm`, the rollback journal and migration backups, then recreates an empty `0600` database. A mere `DELETE` + checkpoint leaves recoverable pages even with `secure_delete=ON`; if deletion of the files fails, report the path/permission/holder and do not claim the data is gone.
+- **Disconnect cleanup** runs only after a successful live probe returns `ProbeOutcome::Missing`; never clean up when rclone is missing or the probe failed.
 - **Encryption:** **approved 2026-11-15:** v1 uses plain SQLite + directory `0700`/files `0600` + FileVault guidance + opt-in. SQLCipher (`bundled-sqlcipher`, key in Keychain via `PRAGMA key`, `AfterFirstUnlockThisDeviceOnly`) remains pending and requires a separate ADR, benchmark and locked-screen UX check before any public release. **Do not market the index as encrypted until that exists.**
-- Limits: 250k entries/account, 500 MB database, 15-minute scan; hitting a limit shows “partial index”, never “complete”.
+- Limits implemented in the catalog: 250k entries/account, 15-minute scan, depth 64; hitting a limit marks the index `partial`, never `complete`. A 500 MB database cap is a design target, not implemented.
 
 ## Data directory permissions
 
 | Object | Required | Current |
 | --- | --- | --- |
-| Data directory (`~/Library/Application Support/Olyvo/` etc.) | `0700` | created with default umask (`0755`) |
-| `transfers.jsonl` | `0600` | default (`0644`) |
-| `settings.txt` | `0600` | default |
-| `catalog.sqlite3`/`-wal`/`-shm` | `0600` | planned |
+| Data directory (`~/Library/Application Support/Olyvo/` etc.) | `0700` | `0700` once the journal or catalog opens (implemented) |
+| `transfers.jsonl` | `0600` | `0600`; existing modes corrected on open (implemented) |
+| `transfers.jsonl.1`/`.2` and `.lock` | `0600` | `0600` (implemented) |
+| `settings.txt` | `0600` | follows the umask (open item) |
+| `catalog.sqlite3`/`-wal`/`-shm` | `0600` | `0600` (backend implemented; not wired) |
 | Temp download files | user-private temp dir, cleaned explicitly | planned |
 
-Implement one shared `ensure_data_dir()` that creates the directory with `0700`, opens files with `0600`, and corrects existing modes on Unix. Add a permission test that inspects `stat` after a fresh run.
+Implemented: `olyvo_journal::ensure_data_dir()` creates the directory with `0700` from the start and narrows an existing one; `ensure_private_file_mode()` sets `0600` and is applied to the journal, its rotated segments and the lock file. The catalog has crate-local equivalents (same invariant). Fix `settings.txt` with the shared helper next. Permission tests exist for the journal and for the catalog (`crates/catalog/tests/permissions.rs`, Unix-only) and inspect `stat` modes.
 
 ## OAuth approval gate
 
@@ -139,8 +140,8 @@ The consent screen must state: what is read, what is written (only files the use
 2. Explicit conflict resolution: skip / rename / overwrite with versioned backup where possible. Default skip. v1 has skip only; “keep both” needs naming/case rules and tests.
 3. Copy-first, verify size/hash where the backend supports it, report unverifiable cases; never promise bit-perfect integrity without hashes.
 4. Persist the job **before** execution; expose retry and cancellation with partial-file reporting.
-   - **Satisfied:** `started` is flushed before the first write; retry re-confirms and never overwrites; cancellation kills and reaps the child.
-   - **Not satisfied:** partial artifacts are not yet reported in the summary; folder completion/retry is not trustworthy (P0-1); per-file journaling is planned. Do not claim this item is fully met.
+   - **Satisfied in the engine:** `started` is flushed before the first write; `retry_plan` re-confirms and never overwrites; the backend contract requires cancellation to kill and reap the child; per-file verification and engine-level folder retry are tested (18 transfer tests).
+   - **Not satisfied in the app:** the desktop still uses the dialog-owned path; partial artifacts are not reported in the summary; per-item journal events are pending (W2B/M15); folder completion/retry is not trustworthy in the app (P0-1). Do not claim this item is fully met.
 5. Do not hide quota, bandwidth, API limits or egress costs. The catalog’s first scan must warn about extra listing calls; copy previews must state when a provider cannot report size/hash.
 6. Reject absolute/traversal paths and prevent destructive sync-root mistakes.
 7. End-to-end tests with a fake provider and fault injection: network drop, interrupted upload, same names, truncated output, quota exceeded, revoked access, kill during copy.
