@@ -81,6 +81,10 @@ impl SessionStore {
             let effects = self.state.apply_event(event);
             self.run_effects(effects, cx);
         }
+        // Rare edge: two failing index actions in one batch. Their snapshots
+        // are already applied above; failures are applied in arrival order, so
+        // the last failure wins. A later action re-clears it via
+        // `begin_index_action`, and the banner can always be dismissed.
         for (action, failure) in failures {
             let effects = self
                 .state

@@ -155,6 +155,24 @@ impl IndexAccount {
             AccountStatus::Error => "出错",
         }
     }
+
+    /// One status line for the account card. The persisted scan failure is part
+    /// of the line so an earlier failed account (or a failure after a restart)
+    /// never collapses to a bare "出错" without an actionable reason.
+    pub fn detail_label(&self) -> String {
+        let stale = if self.stale { " · 已过时" } else { "" };
+        let error = self
+            .scan_error
+            .map(|failure| format!(" · {}", failure.message()))
+            .unwrap_or_default();
+        format!(
+            "{} · {} 个文件{}{}",
+            self.status_label(),
+            self.entry_count,
+            stale,
+            error
+        )
+    }
 }
 
 /// Aggregate index state. `available` means the database exists; it does not
@@ -298,15 +316,24 @@ impl ScanOutcome {
     }
 
     /// Actionable reason for a non-complete outcome, if one was reported.
+    ///
+    /// Scans flush every 1000 rows and a failed scan never deletes them, so a
+    /// parse error must not reuse the generic "nothing was written" wording.
     pub fn failure_message(self) -> Option<&'static str> {
-        self.failure.map(IndexFailure::message)
+        self.failure.map(|failure| match failure {
+            IndexFailure::InvalidResponse => "扫描中断；已写入的部分索引仍保留，可重新索引。",
+            other => other.message(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     // Explicit imports only: sibling GPUI modules must not shadow `#[test]`.
-    use super::{IndexAccount, IndexPhase, IndexSnapshot, ScanOutcome, index_phase};
+    use super::{
+        IndexAccount, IndexFailure, IndexPhase, IndexSnapshot, ScanOutcome, index_phase,
+        scan_error_from_token,
+    };
     use olyvo_catalog::{AccountStatus, ScanStatus};
 
     fn account(remote: &str, enabled: bool, status: AccountStatus, entries: u64) -> IndexAccount {
@@ -409,6 +436,66 @@ mod tests {
         );
         assert!(snapshot.any_stale());
         assert_eq!(snapshot.enabled_count(), 1);
+    }
+
+    #[test]
+    fn account_detail_keeps_a_persisted_scan_error() {
+        let mut failed = account("drive", true, AccountStatus::Error, 0);
+        failed.scan_error = Some(IndexFailure::Network);
+        let detail = failed.detail_label();
+        assert!(detail.contains("出错"), "{detail}");
+        assert!(detail.contains("无法访问云盘"), "{detail}");
+
+        let mut stale = account("backup", true, AccountStatus::Complete, 10);
+        stale.stale = true;
+        assert!(stale.detail_label().contains("完整（已过时）"));
+
+        let never = account("empty", false, AccountStatus::Never, 0);
+        assert_eq!(never.detail_label(), "未索引 · 0 个文件");
+    }
+
+    #[test]
+    fn scan_error_tokens_map_known_tokens_and_ignore_unknown() {
+        assert_eq!(
+            scan_error_from_token("network"),
+            Some(IndexFailure::Network)
+        );
+        assert_eq!(scan_error_from_token("auth"), Some(IndexFailure::Auth));
+        assert_eq!(
+            scan_error_from_token("cancelled"),
+            Some(IndexFailure::Cancelled)
+        );
+        assert_eq!(scan_error_from_token("unknown"), None);
+        assert_eq!(scan_error_from_token("clear_failed"), None);
+    }
+
+    #[test]
+    fn scan_failure_text_keeps_partial_rows_for_invalid_response() {
+        let outcome = ScanOutcome {
+            status: ScanStatus::Error,
+            entries: 1_001,
+            limit_hit: false,
+            failure: Some(IndexFailure::InvalidResponse),
+        };
+        let message = outcome.failure_message().expect("a failure message");
+        assert!(message.contains("部分索引仍保留"), "{message}");
+        assert!(!message.contains("没有写入"), "{message}");
+
+        // Provider/credential failures keep their existing accurate wording.
+        for failure in [
+            IndexFailure::Network,
+            IndexFailure::Auth,
+            IndexFailure::Quota,
+            IndexFailure::Cancelled,
+        ] {
+            let outcome = ScanOutcome {
+                status: ScanStatus::Error,
+                entries: 0,
+                limit_hit: false,
+                failure: Some(failure),
+            };
+            assert_eq!(outcome.failure_message(), Some(failure.message()));
+        }
     }
 
     #[test]

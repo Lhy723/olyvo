@@ -818,7 +818,8 @@ mod tests {
         files: Arc<Vec<ListedEntry>>,
         calls: Arc<AtomicUsize>,
         row_delay: Duration,
-        fail_scan: Option<CatalogErrorKind>,
+        /// Return this error after visiting `after` rows (0 fails immediately).
+        fail_after: Option<(usize, CatalogErrorKind)>,
     }
 
     impl FakeSource {
@@ -827,7 +828,7 @@ mod tests {
                 files: Arc::new(files),
                 calls: Arc::new(AtomicUsize::new(0)),
                 row_delay: Duration::ZERO,
-                fail_scan: None,
+                fail_after: None,
             }
         }
 
@@ -836,16 +837,20 @@ mod tests {
                 files: Arc::new(files),
                 calls: Arc::new(AtomicUsize::new(0)),
                 row_delay,
-                fail_scan: None,
+                fail_after: None,
             }
         }
 
         fn failing(files: Vec<ListedEntry>, kind: CatalogErrorKind) -> Self {
+            Self::failing_after(files, 0, kind)
+        }
+
+        fn failing_after(files: Vec<ListedEntry>, after: usize, kind: CatalogErrorKind) -> Self {
             Self {
                 files: Arc::new(files),
                 calls: Arc::new(AtomicUsize::new(0)),
                 row_delay: Duration::ZERO,
-                fail_scan: Some(kind),
+                fail_after: Some((after, kind)),
             }
         }
     }
@@ -870,19 +875,28 @@ mod tests {
             visit: &mut dyn FnMut(ListedEntry) -> EntryFlow,
         ) -> Result<(), CatalogError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if let Some(kind) = self.fail_scan {
-                return Err(CatalogError::new(kind));
-            }
+            let mut visited = 0_usize;
             for entry in self.files.iter() {
+                if let Some((after, kind)) = self.fail_after
+                    && visited >= after
+                {
+                    return Err(CatalogError::new(kind));
+                }
                 if request.cancel.is_cancelled() {
                     return Err(CatalogError::new(CatalogErrorKind::Cancelled));
                 }
                 if !self.row_delay.is_zero() {
                     thread::sleep(self.row_delay);
                 }
+                visited = visited.saturating_add(1);
                 if visit(entry.clone()) == EntryFlow::Stop {
                     return Ok(());
                 }
+            }
+            if let Some((after, kind)) = self.fail_after
+                && visited >= after
+            {
+                return Err(CatalogError::new(kind));
             }
             Ok(())
         }
@@ -1323,6 +1337,61 @@ mod tests {
         let account = snapshot.account("drive").expect("account row");
         assert_eq!(account.status, AccountStatus::Error);
         assert_eq!(account.scan_error, Some(IndexFailure::Network));
+        service.shutdown();
+    }
+
+    #[test]
+    fn a_scan_failure_after_a_flush_keeps_partial_rows_and_says_so() {
+        let files: Vec<ListedEntry> = (0..1_001)
+            .map(|index| file(&format!("docs/file-{index:04}.txt")))
+            .collect();
+        let source = FakeSource::failing_after(files, 1_001, CatalogErrorKind::InvalidResponse);
+        let (_dir, mut service) = enabled_service("scan-flush-failure", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        let events = wait_until(&mut service, Duration::from_secs(10), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::ScanFinished { .. }))
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        CatalogEvent::Snapshot(snapshot)
+                            if snapshot
+                                .accounts
+                                .iter()
+                                .any(|account| account.status == AccountStatus::Error)
+                    )
+                })
+        });
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                CatalogEvent::ScanFinished { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .expect("scan outcome");
+        assert_eq!(outcome.status, ScanStatus::Error);
+        assert_eq!(outcome.failure, Some(IndexFailure::InvalidResponse));
+        let message = outcome.failure_message().expect("a failure message");
+        assert!(message.contains("部分索引仍保留"), "{message}");
+        assert!(!message.contains("没有写入"), "{message}");
+
+        let snapshot = last_snapshot(&events);
+        assert!(
+            snapshot.entries >= 1_000,
+            "rows flushed before the failure must be retained: {}",
+            snapshot.entries
+        );
+        let account = snapshot.account("drive").expect("account row");
+        assert_eq!(account.status, AccountStatus::Error);
+        assert!(account.entry_count >= 1_000);
+        assert_eq!(account.scan_error, Some(IndexFailure::InvalidResponse));
         service.shutdown();
     }
 

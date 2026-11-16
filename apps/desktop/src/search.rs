@@ -318,7 +318,6 @@ pub(crate) fn account_index_row(
     on_browse: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let theme = cx.theme();
-    let stale_note = account.stale.then(|| SharedString::from(" · 已过时"));
     h_flex()
         .w_full()
         .items_center()
@@ -346,14 +345,13 @@ pub(crate) fn account_index_row(
                         .text_color(theme.foreground)
                         .child(SharedString::from(account.remote.clone())),
                 )
-                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                    SharedString::from(format!(
-                        "{} · {} 个文件{}",
-                        account.status_label(),
-                        account.entry_count,
-                        stale_note.map(|note| note.to_string()).unwrap_or_default()
-                    )),
-                )),
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(account.detail_label())),
+                ),
         )
         .child(
             Button::new(SharedString::from(format!(
