@@ -210,6 +210,7 @@ impl SessionStore {
                     self.catalog.recent(request.0, RECENT_UI_LIMIT, token);
                 }
                 Effect::Accounts(effect) => self.run_accounts_effect(effect, cx),
+                Effect::Setup(effect) => self.run_setup_effect(effect, cx),
             }
         }
     }
@@ -324,6 +325,69 @@ impl SessionStore {
             });
         })
         .detach();
+    }
+
+    /// Runs the wizard's side effects. Refresh reuses the same read-only
+    /// rclone probe as the shell; live listing decides connection state.
+    fn run_setup_effect(
+        &mut self,
+        effect: crate::setup_model::SetupEffect,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::setup_model::{ProbeFailure, SetupCommand, SetupEffect};
+        match effect {
+            SetupEffect::Refresh => {
+                // Reuse the shell's canonical probe/effect path; its result
+                // updates both `Connection` and the wizard's `RcloneState`.
+                self.dispatch(Command::Probe, cx);
+            }
+            SetupEffect::CopyCommand(command) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
+            }
+            SetupEffect::LiveList { remote, generation } => {
+                let path = match olyvo_domain::CloudPath::root(&remote) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        let effects = self.state.apply(Command::Setup(SetupCommand::ProbeFailed {
+                            failure: ProbeFailure::Unknown,
+                            generation,
+                        }));
+                        self.run_effects(effects, cx);
+                        return;
+                    }
+                };
+                let work =
+                    cx.background_spawn(async move { RcloneClient::new().list_directory(&path) });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, move |store, cx| {
+                        let failure = match result {
+                            Ok(_) => None,
+                            Err(RcloneError::NotFound | RcloneError::Io(_)) => {
+                                Some(ProbeFailure::RcloneUnavailable)
+                            }
+                            Err(RcloneError::CommandFailed(_)) => {
+                                // Classify without reading any stderr; the adapter
+                                // never exposes provider output here.
+                                Some(ProbeFailure::Authentication)
+                            }
+                            Err(RcloneError::InvalidResponse) => Some(ProbeFailure::Network),
+                        };
+                        let command = match failure {
+                            None => SetupCommand::ProbeSucceeded { generation },
+                            Some(failure) => SetupCommand::ProbeFailed {
+                                failure,
+                                generation,
+                            },
+                        };
+                        let effects = store.state.apply(Command::Setup(command));
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     /// Starts the one debounce timer for the current query generation. The

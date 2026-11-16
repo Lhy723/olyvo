@@ -12,6 +12,7 @@ use crate::recent_model::{RECENT_UI_LIMIT, RecentResults, group_recent_files};
 use crate::search_model::{
     SearchNotice, SearchRequestId, SearchResults, SearchStatus, hit_parent_path,
 };
+use crate::setup_model::{RcloneState, SetupCommand, SetupEffect, SetupState};
 use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
 use std::collections::BTreeSet;
@@ -54,6 +55,7 @@ impl PaneId {
 /// Top-level destinations reachable from the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
+    Setup,
     Home,
     Search,
     Accounts,
@@ -67,6 +69,7 @@ impl Route {
     /// Stable key used by the persisted window preferences.
     pub fn key(self) -> &'static str {
         match self {
+            Self::Setup => "setup",
             Self::Home => "home",
             Self::Search => "search",
             Self::Accounts => "accounts",
@@ -79,6 +82,7 @@ impl Route {
 
     pub fn from_key(key: &str) -> Option<Self> {
         Some(match key {
+            "setup" => Self::Setup,
             "home" => Self::Home,
             "search" => Self::Search,
             "accounts" => Self::Accounts,
@@ -92,6 +96,7 @@ impl Route {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Setup => "配置向导",
             Self::Home => "首页",
             Self::Search => "搜索",
             Self::Accounts => "账号",
@@ -952,6 +957,7 @@ pub struct SessionState {
     next_recent: u64,
     pending_reveal: Option<PendingReveal>,
     accounts: AccountsState,
+    setup: SetupState,
 }
 
 impl SessionState {
@@ -983,6 +989,7 @@ impl SessionState {
             next_recent: 0,
             pending_reveal: None,
             accounts: AccountsState::default(),
+            setup: SetupState::default(),
         }
     }
 
@@ -1018,6 +1025,10 @@ impl SessionState {
 
     pub fn accounts(&self) -> &AccountsState {
         &self.accounts
+    }
+
+    pub fn setup(&self) -> &SetupState {
+        &self.setup
     }
 
     /// Whether a query may be sent to the catalog. The index must exist and
@@ -1246,6 +1257,7 @@ impl SessionState {
                 Vec::new()
             }
             Command::Accounts(command) => self.apply_accounts_command(command),
+            Command::Setup(command) => self.apply_setup_command(command),
         }
     }
 
@@ -1261,11 +1273,18 @@ impl SessionState {
                     return Vec::new();
                 }
                 self.probe_request = None;
-                self.connection = connection;
-                self.rclone_version = version;
-                self.remotes = remotes;
+                self.connection = connection.clone();
+                self.rclone_version = version.clone();
+                self.remotes = remotes.clone();
                 self.apply_probe_state();
-                Vec::new()
+                let setup_state = RcloneState::from_probe(
+                    version,
+                    remotes,
+                    connection == Connection::MissingRclone,
+                    matches!(connection, Connection::Broken(_)),
+                );
+                let effects = self.setup.apply_probe(setup_state);
+                effects.into_iter().map(Effect::from).collect()
             }
             Event::ListingFinished { request, result } => {
                 let index = request.pane.index();
@@ -1495,6 +1514,25 @@ impl SessionState {
             request,
             query: self.search.query.clone(),
         }]
+    }
+
+    fn apply_setup_command(&mut self, command: SetupCommand) -> Vec<Effect> {
+        let is_open = matches!(command, SetupCommand::Open);
+        let effects = self.setup.apply(command);
+        // Keep the wizard's environment view in sync with the canonical probe
+        // result; selection and live-probe state remain owned by SetupState.
+        if is_open {
+            let connection = self.connection.clone();
+            let rclone = RcloneState::from_probe(
+                self.rclone_version.clone(),
+                self.remotes.clone(),
+                connection == Connection::MissingRclone,
+                matches!(connection, Connection::Broken(_)),
+            );
+            let synced = self.setup.apply_probe(rclone);
+            debug_assert!(synced.is_empty());
+        }
+        effects.into_iter().map(Effect::from).collect()
     }
 
     fn apply_index_snapshot(&mut self, snapshot: IndexSnapshot) -> Vec<Effect> {
@@ -1748,6 +1786,7 @@ pub enum Command {
     SetTransferSnapshot(TransferSnapshot),
     DismissInterruptedBanner,
     Accounts(AccountsCommand),
+    Setup(SetupCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1770,6 +1809,13 @@ pub enum Effect {
         request: RecentRequestId,
     },
     Accounts(AccountsEffect),
+    Setup(SetupEffect),
+}
+
+impl From<SetupEffect> for Effect {
+    fn from(effect: SetupEffect) -> Self {
+        Self::Setup(effect)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -27,15 +27,16 @@ use crate::session::{
     Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
 };
 use crate::settings::{self, UiPrefs};
+use crate::setup_model::{
+    BROKEN_NOTICE, CONFIG_COMMAND, CONFIG_URL, INSTALL_COMMAND, INSTALL_URL, OAUTH_MOCK_NOTICE,
+    PRIVACY_NOTICE, PROVIDER_HINT, SAFETY_NOTICE, SetupCommand, SetupStep, VERIFY_COMMAND,
+};
 use crate::store::SessionStore;
 use crate::transfer_service::{
     self, TaskId, TaskSnapshot, TaskState, TransferRequest, TransferService,
 };
 use crate::transfers::{self, TransferHistory};
-use crate::ui::{
-    centered_panel, command_chip, format_modified, guide_panel, guide_step, human_bytes,
-    readonly_note,
-};
+use crate::ui::{centered_panel, command_chip, format_modified, human_bytes, readonly_note};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
@@ -878,6 +879,7 @@ impl OlyvoApp {
         let state = self.store.read(cx).state();
         let route = state.route();
         let subtitle = match route {
+            Route::Setup => Some(SharedString::from("首次配置与添加云盘")),
             Route::Browse => state
                 .active()
                 .location()
@@ -913,6 +915,14 @@ impl OlyvoApp {
         };
 
         let mut nav = SidebarGroup::new("导航");
+        nav = nav.child(
+            SidebarMenuItem::new("配置向导")
+                .icon(Icon::new(IconName::WandSparkles).small())
+                .active(route == Route::Setup)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_setup(cx);
+                })),
+        );
         for (label, icon, destination) in NAV_ITEMS {
             nav = nav.child(
                 SidebarMenuItem::new(label)
@@ -1131,6 +1141,7 @@ impl OlyvoApp {
     fn render_route(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.store.read(cx).state().route() {
             Route::Browse => self.render_browse(cx),
+            Route::Setup => self.render_setup(cx),
             Route::Home => self.render_home(cx),
             Route::Search => self.render_search(cx),
             Route::Accounts => self.render_accounts(cx),
@@ -1145,10 +1156,27 @@ impl OlyvoApp {
         match connection {
             Connection::Ready => self.render_panes(cx),
             Connection::Probing => self.render_probing(cx),
-            Connection::MissingRclone => self.render_missing_rclone(cx),
-            Connection::Broken(code) => self.render_broken_rclone(code, cx),
-            Connection::NoRemotes => self.render_no_remotes(cx),
+            Connection::MissingRclone | Connection::NoRemotes | Connection::Broken(_) => {
+                self.render_setup(cx)
+            }
         }
+    }
+
+    fn open_setup(&mut self, cx: &mut Context<Self>) {
+        self.dispatch(Command::Setup(SetupCommand::Open), cx);
+        self.dispatch(Command::SetRoute(Route::Setup), cx);
+    }
+
+    fn dispatch_setup(&mut self, command: SetupCommand, cx: &mut Context<Self>) {
+        self.dispatch(Command::Setup(command), cx);
+    }
+
+    fn setup_open_remote(&mut self, remote: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_remote(remote, window, cx);
+    }
+
+    fn setup_enable_indexing(&mut self, cx: &mut Context<Self>) {
+        self.enable_indexing(cx);
     }
 
     fn render_panes(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1599,13 +1627,11 @@ impl OlyvoApp {
                             })),
                     )
                     .child(
-                        Button::new("home-open-accounts")
+                        Button::new("home-open-setup")
                             .ghost()
                             .small()
-                            .label("账号设置")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(Command::SetRoute(Route::Accounts), cx);
-                            })),
+                            .label("打开配置向导")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx))),
                     ),
             );
         } else {
@@ -2098,6 +2124,14 @@ impl OlyvoApp {
             cx,
         )
         .child(Alert::info("accounts-mock-notice", MOCK_NOTICE).title("演示状态：不会连接真实账号"))
+        .child(
+            Button::new("accounts-open-setup")
+                .primary()
+                .small()
+                .icon(IconName::WandSparkles)
+                .label("打开配置向导（导入已配置的 rclone 云盘）")
+                .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx))),
+        )
         .child(
             div()
                 .text_xs()
@@ -2653,6 +2687,14 @@ impl OlyvoApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(Command::Probe, cx);
                             })),
+                    )
+                    .child(
+                        Button::new("settings-open-setup")
+                            .primary()
+                            .small()
+                            .icon(IconName::WandSparkles)
+                            .label("打开配置向导")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx))),
                     ),
             )
             .child(
@@ -2665,6 +2707,405 @@ impl OlyvoApp {
             )
             .child(card("关于", cx).child(settings::about_text(cx)))
             .into_any_element()
+    }
+
+    fn render_setup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (setup, probe_label) = {
+            let state = self.store.read(cx).state();
+            (
+                state.setup().clone(),
+                crate::store::connection_label(state.connection(), cx).0,
+            )
+        };
+        let mut body = page(
+            "setup-wizard",
+            "设置向导",
+            "检测环境 · 添加云盘 · 验证连接，三步完成首次配置",
+            cx,
+        );
+        // Progress is derived from the real probe state, not a fake animation.
+        let theme = cx.theme();
+        let mut progress = h_flex().w_full().gap_2().items_center();
+        for step in SetupStep::ALL {
+            let active = step == setup.step;
+            let done = step.index() < setup.step.index();
+            let (label, color) = if active {
+                ("●", theme.primary)
+            } else if done {
+                ("✓", theme.success)
+            } else {
+                ("○", theme.muted_foreground)
+            };
+            progress = progress.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().text_xs().text_color(color).child(label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if active {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(step.label()),
+                    ),
+            );
+            if step != SetupStep::Verify {
+                progress = progress.child(div().flex_1().h_px().bg(theme.border));
+            }
+        }
+        body = body.child(progress);
+        body = body.child(
+            Alert::info("setup-mock-notice", OAUTH_MOCK_NOTICE).title("真实应用内登录尚未可用"),
+        );
+
+        let version = setup
+            .rclone
+            .version()
+            .map(SharedString::from)
+            .unwrap_or_else(|| SharedString::from("未检测到"));
+        let remotes = match &setup.rclone {
+            crate::setup_model::RcloneState::Missing
+            | crate::setup_model::RcloneState::Broken { .. }
+            | crate::setup_model::RcloneState::Outdated { .. }
+            | crate::setup_model::RcloneState::ReadyNoRemotes { .. } => None,
+            crate::setup_model::RcloneState::HasRemotes { remotes, .. } => Some(remotes.clone()),
+        };
+        if let Some(remotes) = remotes {
+            return self.render_setup_with_remotes(body, setup, remotes, version, probe_label, cx);
+        }
+        body = body.child(
+            card("第一步：检测本机 rclone", cx)
+                .child(settings::info_row("检测结果", probe_label, cx))
+                .child(settings::info_row("版本", version, cx))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "Olyvo 使用本机 rclone 访问云盘。检测只读，不读取配置内容、不上传任何数据。",
+                ))
+                .child(
+                    Button::new("setup-refresh-probe")
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label(if setup.probing {
+                            "检测中…"
+                        } else {
+                            "重新检测"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dispatch_setup(SetupCommand::Refresh, cx)
+                        })),
+                ),
+        );
+
+        let needs_install = matches!(
+            setup.rclone,
+            crate::setup_model::RcloneState::Missing
+                | crate::setup_model::RcloneState::Broken { .. }
+                | crate::setup_model::RcloneState::Outdated { .. }
+        );
+        let step_card = if needs_install {
+            self.render_setup_install(&setup, cx)
+        } else {
+            self.render_setup_configure(&setup, cx)
+        };
+        body.child(step_card)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SAFETY_NOTICE),
+            )
+            .into_any_element()
+    }
+
+    fn render_setup_install(
+        &self,
+        setup: &crate::setup_model::SetupState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let outdated = matches!(
+            setup.rclone,
+            crate::setup_model::RcloneState::Outdated { .. }
+        );
+        let broken = matches!(setup.rclone, crate::setup_model::RcloneState::Broken { .. });
+        let mut card_panel = card(
+            if outdated {
+                "第二步：升级 rclone"
+            } else if broken {
+                "第二步：排查 rclone 可用性"
+            } else {
+                "第二步：安装 rclone"
+            },
+            cx,
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(if outdated {
+                    "当前版本低于 Olyvo 要求的 v1.76.0，请先升级。应用不会自动下载或替换系统工具。"
+                } else if broken {
+                    BROKEN_NOTICE
+                } else {
+                    "在你的 Mac 上安装 rclone。应用不会自动下载安装，也不会修改系统配置。"
+                }),
+        )
+        .child(command_chip(INSTALL_COMMAND, cx))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("setup-copy-install")
+                        .small()
+                        .icon(IconName::Copy)
+                        .label(if setup.copied == Some(INSTALL_COMMAND) {
+                            "已复制"
+                        } else {
+                            "复制安装命令"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dispatch_setup(SetupCommand::CopyInstallCommand, cx)
+                        })),
+                )
+                .child(
+                    gpui_kit::component::link::Link::new("setup-install-link")
+                        .href(INSTALL_URL)
+                        .child("打开官方安装说明"),
+                ),
+        )
+        .child(command_chip(VERIFY_COMMAND, cx))
+        .child(
+            Button::new("setup-copy-verify")
+                .small()
+                .icon(IconName::Copy)
+                .label("复制验证命令")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dispatch_setup(SetupCommand::CopyVerifyCommand, cx)
+                })),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(PROVIDER_HINT),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    "安装或升级后点击上方“重新检测”；若仍失败，可打开官方安装页查看其他安装方式。",
+                ),
+        );
+        card_panel = card_panel.child(readonly_note(cx));
+        card_panel.into_any_element()
+    }
+
+    fn render_setup_configure(
+        &self,
+        _setup: &crate::setup_model::SetupState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        card("第二步：添加云盘", cx)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child("rclone 已就绪，但还没有云盘。请在终端完成一次配置；Olyvo 不读取配置内容，也不保存令牌。"),
+            )
+            .child(command_chip(CONFIG_COMMAND, cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("setup-copy-config")
+                            .small()
+                            .icon(IconName::Copy)
+                            .label("复制 rclone config")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch_setup(SetupCommand::CopyConfigCommand, cx)
+                            })),
+                    )
+                    .child(
+                        gpui_kit::component::link::Link::new("setup-config-link")
+                            .href(CONFIG_URL)
+                            .child("查看 rclone 配置说明"),
+                    ),
+            )
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(PROVIDER_HINT))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("完成后点击“重新检测”刷新云盘列表；只有接下来 live listing 成功的云盘才会显示已连接。"),
+            )
+            .child(readonly_note(cx))
+            .into_any_element()
+    }
+
+    fn render_setup_with_remotes(
+        &self,
+        body: Stateful<Div>,
+        setup: crate::setup_model::SetupState,
+        remotes: Vec<String>,
+        version: SharedString,
+        probe_label: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let mut body = body.child(
+            card("检测到已有云盘", cx)
+                .child(settings::info_row("环境状态", probe_label, cx))
+                .child(settings::info_row("版本", version, cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("列表来自 rclone 的只读检测；未经验证的云盘不会显示已连接。"),
+                ),
+        );
+        for remote in &remotes {
+            let selected = setup.selected_remote.as_deref() == Some(remote.as_str());
+            let connected = selected && setup.connected();
+            let status = if selected {
+                match &setup.probe {
+                    crate::setup_model::ProbeOutcome::Listing => "正在 live listing…",
+                    crate::setup_model::ProbeOutcome::Listed => "live listing 成功 · 已连接",
+                    crate::setup_model::ProbeOutcome::Failed(failure) => failure.title(),
+                    crate::setup_model::ProbeOutcome::Never => "未验证",
+                }
+            } else {
+                "未验证"
+            };
+            let status_color = if connected {
+                theme.success
+            } else {
+                theme.muted_foreground
+            };
+            let id = SharedString::from(format!("setup-remote-{}", remote));
+            let select_remote = remote.clone();
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_semibold().child(remote.clone()))
+                            .child(div().text_xs().text_color(status_color).child(status)),
+                    )
+                    .child(
+                        Button::new(id)
+                            .small()
+                            .selected(selected)
+                            .label(if selected {
+                                "已选择"
+                            } else {
+                                "选择并验证"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch_setup(
+                                    SetupCommand::SelectRemote {
+                                        remote: select_remote.clone(),
+                                    },
+                                    cx,
+                                )
+                            })),
+                    ),
+            );
+        }
+        if let Some(failure) = setup.probe.failure() {
+            body = body
+                .child(
+                    Alert::error(
+                        "setup-probe-failure",
+                        format!("{} {}", failure.detail(), failure.next_step()),
+                    )
+                    .title(failure.title()),
+                )
+                .child(
+                    Button::new("setup-retry-probe")
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("重试 live listing")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dispatch_setup(SetupCommand::RetryProbe, cx)
+                        })),
+                );
+        }
+        if setup.connected() {
+            let remote = setup.selected_remote.clone().unwrap_or_default();
+            let browse_remote = remote.clone();
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        Button::new("setup-start-browse")
+                            .primary()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("开始浏览")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.setup_open_remote(browse_remote.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("setup-finish")
+                            .ghost()
+                            .small()
+                            .label("完成，返回首页")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch_setup(SetupCommand::Finish, cx);
+                                this.dispatch(Command::SetRoute(Route::Home), cx);
+                            })),
+                    ),
+            );
+            if setup.indexing_cta_visible() {
+                body = body.child(
+                    card("可选：开启本机索引", cx)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(PRIVACY_NOTICE),
+                        )
+                        .child(
+                            Button::new("setup-enable-indexing")
+                                .small()
+                                .label("开启索引")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.setup_enable_indexing(cx)),
+                                ),
+                        ),
+                );
+            }
+        } else {
+            body =
+                body.child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "选择一个云盘后，Olyvo 会执行一次 live listing；成功后才显示“已连接”。",
+                ));
+        }
+        body.child(
+            Button::new("setup-back")
+                .ghost()
+                .small()
+                .icon(IconName::ArrowLeft)
+                .label("返回")
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.dispatch_setup(SetupCommand::Back, cx)),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(SAFETY_NOTICE),
+        )
+        .into_any_element()
     }
 
     fn render_probing(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2686,103 +3127,6 @@ impl OlyvoApp {
                 ),
         )
         .into_any_element()
-    }
-
-    fn render_missing_rclone(&self, cx: &mut Context<Self>) -> AnyElement {
-        let panel = guide_panel()
-            .child(
-                Alert::warning(
-                    "missing-rclone",
-                    "Olyvo 通过本机安装的 rclone 访问云盘，但当前系统找不到 rclone 命令。",
-                )
-                .title("未检测到 rclone"),
-            )
-            .child(guide_step(1, "安装 rclone（macOS 使用 Homebrew）：", cx))
-            .child(command_chip("brew install rclone", cx))
-            .child(guide_step(
-                2,
-                "其他系统请参考 https://rclone.org/install/ 选择安装方式。",
-                cx,
-            ))
-            .child(command_chip("rclone version", cx))
-            .child(guide_step(3, "确认安装成功后，点击下方按钮重新检测。", cx))
-            .child(readonly_note(cx))
-            .child(
-                Button::new("retry-missing-rclone")
-                    .primary()
-                    .label("刷新重试")
-                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Command::Probe, cx))),
-            );
-        centered_panel(panel).into_any_element()
-    }
-
-    fn render_broken_rclone(&self, code: Option<i32>, cx: &mut Context<Self>) -> AnyElement {
-        let code_text = code
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "未知".to_owned());
-        let panel = guide_panel()
-            .child(
-                Alert::error(
-                    "broken-rclone",
-                    format!("rclone 返回了非零退出状态（退出码：{code_text}）。"),
-                )
-                .title("rclone 命令执行失败"),
-            )
-            .child(guide_step(
-                1,
-                "可能原因：账号凭据已失效，或 rclone 配置已损坏。",
-                cx,
-            ))
-            .child(guide_step(
-                2,
-                "请在终端运行以下命令，按提示重新授权或检查安装：",
-                cx,
-            ))
-            .child(command_chip("rclone config", cx))
-            .child(guide_step(3, "处理完成后，点击下方按钮重新检测。", cx))
-            .child(readonly_note(cx))
-            .child(
-                Button::new("retry-broken-rclone")
-                    .primary()
-                    .label("刷新重试")
-                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Command::Probe, cx))),
-            );
-        centered_panel(panel).into_any_element()
-    }
-
-    fn render_no_remotes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let panel = guide_panel()
-            .child(
-                Alert::info(
-                    "no-remotes",
-                    "Olyvo 已检测到 rclone，但还没有可用的存储账号。",
-                )
-                .title("尚未配置云盘"),
-            )
-            .child(guide_step(
-                1,
-                "在终端运行 rclone config，按提示添加你的存储账号：",
-                cx,
-            ))
-            .child(command_chip("rclone config", cx))
-            .child(guide_step(
-                2,
-                "支持 Google Drive、OneDrive、S3、WebDAV 等 rclone 后端。",
-                cx,
-            ))
-            .child(guide_step(
-                3,
-                "完成后回到 Olyvo，点击下方按钮刷新账号列表。",
-                cx,
-            ))
-            .child(readonly_note(cx))
-            .child(
-                Button::new("refresh-no-remotes")
-                    .primary()
-                    .label("刷新云盘")
-                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Command::Probe, cx))),
-            );
-        centered_panel(panel).into_any_element()
     }
 
     fn render_dock(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3532,6 +3876,7 @@ fn route_icon(route: Route) -> IconName {
         Route::Transfers => IconName::ListChecks,
         Route::Settings => IconName::Settings,
         Route::Browse => IconName::FolderOpen,
+        Route::Setup => IconName::Settings,
     }
 }
 

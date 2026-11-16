@@ -22,6 +22,7 @@ mod search;
 mod search_model;
 mod session;
 mod settings;
+mod setup_model;
 mod store;
 mod transfer_service;
 mod transfers;
