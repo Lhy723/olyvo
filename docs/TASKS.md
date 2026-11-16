@@ -16,7 +16,7 @@
 
 | Wave | Mission | Status | Evidence on main |
 | --- | --- | --- | --- |
-| W1A — adapter hardening | M8 | **merged** | Adapter argv/timeouts/streaming/name parsing; `olyvo-rclone` now has 69 tests including O4. Remote names parse independently of `CloudPath` (spaces/`+`/`@`/Unicode), malformed rows counted, 64 KiB stream lines, truncated-stream rejection; copy argv unchanged. |
+| W1A — adapter hardening | M8 | **merged** | Adapter argv/timeouts/streaming/name parsing; `olyvo-rclone` had 69 tests at O4/W1C merge (71 after W4C), including O4. Remote names parse independently of `CloudPath` (spaces/`+`/`@`/Unicode), malformed rows counted, 64 KiB stream lines, truncated-stream rejection; copy argv unchanged. |
 | W1B — journal + CI | M9 | **merged** | `olyvo-journal` 36 tests after W2B: format header, legacy read, 1 MiB rotation with 2 retained segments and checkpoint carry-over, exclusive `.lock` flock, `0700`/`0600`, parent fsync. |
 | W1C — CLI diagnostics | M14 | **merged** | `olyvo-cli` 38 tests at W1C merge (43 after C4): exit codes, Chinese actionable messages, no config/stderr/token output, version/name warnings, `plan-copy` reuses `CopyPreview`. |
 | W2 + W2B — transfer engine + per-item journal | M10, M15 | **merged** (`a4433d9` for W2B) | `olyvo-transfer` 22 tests: per-file manifest, explicit approve, `started` before the first write, per-item `item_finished` checkpoints, per-file verification/retry, empty dirs, cancellation, capability-aware hash. `domain` 44 at W2B merge (59 after R1A) / `journal` 36 tests cover checkpoint fold, duplicate vs ignored semantics and the 20k-checkpoint regression; format v1 is unchanged. |
@@ -283,7 +283,7 @@ These are the first build missions after this documentation reset. Each has a di
 - **Deliverable:** P0-2 remote names; timeouts/cancel/streaming listing; typed errors; CI runs workspace tests/clippy incl. journal/desktop; `0700`/`0600` data dir; permission and remote-name regression tests.
 - **Acceptance:** new tests for space/`+`/`@` names, timeout/cancel, permissions; CI demonstrates a failing journal-before-write test fails the build; no UI redesign.
 - **Depends:** none. **Blocks:** W2/W3 (end-to-end), W4 (streaming/permissions).
-- **Status:** merged as W1A/M8 + W1B/M9 (+ W1C/M14 for CLI diagnostics). Adapter 69 tests (including O4), journal 36, CLI 38.
+- **Status:** merged as W1A/M8 + W1B/M9 (+ W1C/M14 for CLI diagnostics). Adapter 69 tests at O4/W1C merge (71 after W4C), journal 36, CLI 38 at W1C merge (43 after C4).
 
 ### W2 — Transfer engine (F1)
 
@@ -355,7 +355,7 @@ These are the first build missions after this documentation reset. Each has a di
 
 - **Scope:** adapter data-only managed account/env builder; no Keychain/OAuth/credentials dependency.
 - **Deliverable:** cleared env + allowlist, generated `RCLONE_CONFIG_OLYVO_*`, short-lived access token, `--config=`, absolute rclone; no refresh token.
-- **Status:** **merged `268d003` (M20).** Adapter 69 tests (24 new). Managed copy only targets managed remotes in the session; imported destinations are a gap.
+- **Status:** **merged `268d003` (M20).** Adapter 69 tests at O4 merge (24 new; 71 after W4C). Managed copy only targets managed remotes in the session; imported destinations are a gap.
 
 Later waves (not next): O5 onboarding UI; C3/U3/U5 after W3 (completed/in review); R1A is the receipt model (merged), the receipt UI and R2 follow U5; R3/R4 after G1–G4 and the signing/rclone approvals. DnD/IME (U6), packaging (R3) and a live Keychain roundtrip remain pending. O1–O4, R1A, W4C and C4 are merged.
 

@@ -2,6 +2,8 @@
 
 ## Unreleased — 2026-11-16 (R1A/W4C/C4 merged; D3/M25 docs refresh)
 
+*This entry supersedes the earlier 2026-11-16 M11-only entry below for the R1A/W4C/C4 status.*
+
 - **Verification receipt model (R1A/M22, merged `625801b`).** Added `crates/domain/src/receipt.rs` (15 tests; domain 59 total): capability-aware receipt for one copy run with the fixed vocabulary (`copied — unverified`, `verified — size`, `verified — SHA-256`, `skipped — same name`, `failed — reason`), typed failure causes and next steps, partial-artifact grouping and the single error template. Receipts are derived in memory and never journaled; they carry no sizes/contents/credentials and do not derive serde. Honesty rules: presence is never reported as size/hash; MD5 is a capability flag and falls back to `verified — size`; `Pending` has no receipt outcome; `Completed` cannot mask failed or unstarted items.
 - **Streaming options flags (W4C/M23, merged `edbd31d`).** Adapter gained `StreamingOptions { files_only, no_mimetype }` (default false, so existing argv is unchanged); `catalog-rclone` scans pass `--files-only --no-mimetype` and keep the defensive directory filter, cancellation, 64 KiB line cap and kill+reap. Adapter 71 tests (2 new); catalog-rclone 36.
 - **CLI catalog status (C4/M24, merged `f836f60`).** Added read-only `olyvo_catalog::read_status` and `olyvo-cli catalog status`: DB existence/size, indexing flag, account scan-state counts, entry/dir counts, last scan times, stale/partial accounts. It never creates or migrates the database, never invokes rclone/network, prints no filenames/paths/queries; 10 catalog status tests, CLI 43 tests total.
