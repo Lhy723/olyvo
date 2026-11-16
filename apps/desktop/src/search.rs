@@ -7,6 +7,7 @@
 //! every color comes from theme tokens.
 
 use crate::index_model::{IndexAccount, IndexPhase, IndexScan, IndexSnapshot, ScanOutcome};
+use crate::recent_model::{RECENT_UI_LIMIT, RecentResults, RecentRow};
 use crate::search_model::{SEARCH_GROUP_CAP, SearchNotice, SearchResults};
 use crate::ui::human_bytes;
 use gpui_kit::assets::IconName;
@@ -623,8 +624,208 @@ pub(crate) fn render_notice(notice: Option<SearchNotice>, cx: &App) -> Option<An
     )
 }
 
-/// Recent local copy records. Only real journal rows are shown; filename
-/// recency from the index is not available through the catalog API yet.
+/// Honesty banners for an index-backed Recent snapshot. A partial or stale
+/// index is never presented as a complete history.
+pub(crate) fn recent_flags(results: &RecentResults, _cx: &App) -> Div {
+    let mut flags = v_flex().w_full().gap_2();
+    if results.stale {
+        flags = flags.child(
+            Alert::warning(
+                "recent-stale",
+                "部分账号的索引已超过 7 天未完整更新，最近文件列表可能不完整；请重新索引。",
+            )
+            .title("索引已过时"),
+        );
+    }
+    if results.partial {
+        flags = flags.child(
+            Alert::info(
+                "recent-partial",
+                "索引尚未完整（上次扫描部分完成、被取消或出错），最近文件列表可能不完整。",
+            )
+            .title("索引不完整"),
+        );
+    }
+    if results.truncated {
+        flags = flags.child(
+            Alert::info(
+                "recent-truncated",
+                format!("最近文件只显示前 {RECENT_UI_LIMIT} 个；这是本地索引快照，不是完整历史。"),
+            )
+            .title("列表已截断"),
+        );
+    }
+    flags
+}
+
+/// Index-backed recent files grouped by day. Home shows the first three, the
+/// Recent route shows the full bounded snapshot. Reveal/copy use the same
+/// callbacks as search results: the parent folder is re-listed first.
+pub(crate) fn recent_index_list(
+    results: &RecentResults,
+    actions: &HitActions,
+    home: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    if results.is_empty() {
+        return v_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .p_4()
+            .child(
+                Icon::new(IconName::Clock)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("索引中还没有文件记录；建立索引后会显示文件名级的最近修改。"),
+            );
+    }
+    let mut body = v_flex().w_full().gap_3();
+    for day in &results.days {
+        let mut section = v_flex().w_full().gap_1().child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(day.label.clone())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{} 个文件", day.rows.len())),
+                ),
+        );
+        for row in &day.rows {
+            section = section.child(recent_row(row, actions, home, cx));
+        }
+        body = body.child(section);
+    }
+    body
+}
+
+fn recent_row(row: &RecentRow, actions: &HitActions, compact: bool, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let id = SharedString::from(format!("recent-file-{}-{}", row.account, row.path));
+    let hit = row.as_action_hit();
+    let reveal_hit = hit.clone();
+    let copy_hit = hit;
+    let reveal = actions.reveal.clone();
+    let copy = actions.copy.clone();
+
+    let mut meta = h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.mono_font_family.clone())
+                .child(SharedString::from(parent_label(&row.as_action_hit()))),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(theme.primary)
+                .child(SharedString::from(row.account.clone())),
+        )
+        .when_some(row.size_bytes, |this, bytes| this.child(human_bytes(bytes)));
+    meta = if row.used_indexed_fallback() {
+        meta.child(div().flex_shrink_0().child(SharedString::from(format!(
+            "索引于 {}（云端未报告修改时间）",
+            format_epoch(row.indexed_at)
+        ))))
+    } else {
+        meta.child(div().flex_shrink_0().child(SharedString::from(format!(
+            "修改于 {}",
+            format_epoch(row.effective_at())
+        ))))
+    };
+
+    let mut view = h_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_3()
+        .p_2()
+        .rounded(theme.radius)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            Icon::new(if row.is_dir {
+                IconName::Folder
+            } else {
+                IconName::File
+            })
+            .small()
+            .text_color(if row.is_dir {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            }),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(SharedString::from(row.name.clone())),
+                )
+                .child(meta),
+        );
+    if !compact {
+        view = view
+            .child(
+                Button::new(SharedString::from(format!(
+                    "recent-reveal-{}-{}",
+                    row.account, row.path
+                )))
+                .ghost()
+                .small()
+                .icon(IconName::FolderOpen)
+                .label("显示")
+                .tooltip("回到浏览页并重新读取所在文件夹")
+                .on_click(move |_, window, cx| reveal(reveal_hit.clone(), window, cx)),
+            )
+            .child(
+                Button::new(SharedString::from(format!(
+                    "recent-copy-{}-{}",
+                    row.account, row.path
+                )))
+                .small()
+                .icon(IconName::Copy)
+                .label("复制到目标栏")
+                .tooltip("先重新读取云端文件夹，再打开复制审批")
+                .on_click(move |_, window, cx| copy(copy_hit.clone(), window, cx)),
+            );
+    }
+    view
+}
+
+/// Recent local copy records from the journal only. This is a separate,
+/// plainly labeled source from the index-backed recent-file snapshot. It is
+/// shown when indexing is off or as a distinct section, never merged.
 pub(crate) fn recent_list(records: &[CopyRecord], limit: usize, cx: &App) -> Div {
     let theme = cx.theme();
     let mut list = v_flex().w_full().gap_2();
