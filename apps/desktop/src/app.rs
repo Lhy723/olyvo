@@ -8,8 +8,10 @@
 
 use crate::browse::BrowsePane;
 use crate::copy_plan;
+use crate::feedback::{receipt_failure, summary_label};
 use crate::index_model::IndexFailure;
 use crate::rclone_backend::RcloneBackend;
+use crate::receipt;
 use crate::search as search_view;
 use crate::search_model::{self, SearchNotice, SearchStatus};
 use crate::session::{
@@ -17,7 +19,9 @@ use crate::session::{
 };
 use crate::settings::{self, UiPrefs};
 use crate::store::SessionStore;
-use crate::transfer_service::{self, TaskSnapshot, TaskState, TransferRequest, TransferService};
+use crate::transfer_service::{
+    self, TaskId, TaskSnapshot, TaskState, TransferRequest, TransferService,
+};
 use crate::transfers::{self, TransferHistory};
 use crate::ui::{
     centered_panel, command_chip, format_modified, guide_panel, guide_step, human_bytes,
@@ -554,6 +558,70 @@ impl OlyvoApp {
                 move |approved, _window, cx| Self::start_approved(&this, approved, cx),
             );
         });
+    }
+
+    /// Re-opens the approval dialog for a dock task. The request is built from
+    /// the roots the user already approved, and planning re-lists the
+    /// destination, so nothing is written from the receipt or stale history.
+    fn retry_task(&mut self, task: TaskSnapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = retry_request_from_task(&task) else {
+            return;
+        };
+        let journal_available = self.service.journal_available();
+        self.open_copy_plan(request, journal_available, window, cx);
+    }
+
+    fn open_task_receipt(
+        &mut self,
+        task: TaskSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.entity().downgrade();
+        let retry_task = task.clone();
+        let retry: receipt::RetryHandler = Rc::new(move |window, cx| {
+            let task = retry_task.clone();
+            let _ = owner.update(cx, |app, cx| app.retry_task(task, window, cx));
+        });
+        receipt::open_receipt(window, cx, task, Some(retry));
+    }
+
+    /// Navigates to the destination folder; it never selects or opens an item
+    /// from a cached listing.
+    fn show_task_destination(
+        &mut self,
+        task: &TaskSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::SetRoute(Route::Browse), cx);
+        let pane = self.active_pane(cx);
+        self.dispatch(
+            Command::Navigate {
+                pane,
+                path: task.destination.clone(),
+            },
+            cx,
+        );
+        self.focus_pane(pane, window, cx);
+    }
+
+    /// Cmd-. cancels the most recent running task. It reports cancellation
+    /// only when the engine confirms the child was killed and reaped.
+    fn cancel_active_transfer(&mut self, cx: &mut Context<Self>) {
+        let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
+        if let Some(id) = cancel_candidate(&tasks) {
+            self.service.cancel(id);
+            cx.notify();
+        }
+    }
+
+    fn retry_latest_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
+        let Some(task) = retry_candidate(&tasks).cloned() else {
+            return;
+        };
+        self.retry_task(task, window, cx);
     }
 
     fn route_title(&self, cx: &App) -> (SharedString, Option<SharedString>) {
@@ -1509,7 +1577,31 @@ impl OlyvoApp {
             SearchStatus::Error => {
                 if let Some(failure) = search.error() {
                     page = page
-                        .child(Alert::error("search-error", failure.message()).title("搜索失败"));
+                        .child(Alert::error("search-error", failure.message()).title("搜索失败"))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("搜索只读取本地索引；失败时没有访问云端，也没有写入任何文件。"),
+                                )
+                                .child(
+                                    Button::new("search-error-retry")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label("重试搜索")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dispatch(Command::RetrySearch, cx);
+                                        })),
+                                ),
+                        );
                     if failure == IndexFailure::NotOptedIn {
                         let enable = Self::enable_index_handler(cx);
                         page = page.child(search_view::index_off_panel(cx, enable));
@@ -2011,20 +2103,7 @@ impl OlyvoApp {
         };
         let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
         let active = tasks.iter().filter(|task| task.is_running()).count();
-        let ended = tasks.len() - active;
-        let summary = if active > 0 {
-            if ended > 0 {
-                format!("{active} 个进行中 · {ended} 个已结束")
-            } else {
-                format!("{active} 个进行中")
-            }
-        } else if ended > 0 {
-            format!("{ended} 个已结束")
-        } else if snapshot.interrupted > 0 {
-            format!("{} 个中断记录", snapshot.interrupted)
-        } else {
-            "暂无进行中的传输".to_owned()
-        };
+        let summary = dock_summary(&tasks, snapshot.interrupted);
         let header_row = h_flex()
             .w_full()
             .items_center()
@@ -2056,12 +2135,22 @@ impl OlyvoApp {
                     .text_color(theme.muted_foreground)
                     .child(summary),
             )
+            .when(active > 0, |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(format!("{active} 个后台继续"))),
+                )
+            })
             .child(
                 Button::new("dock-records")
                     .ghost()
                     .small()
                     .icon(IconName::ListChecks)
                     .label("记录")
+                    .tooltip("打开本地复制记录")
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_transfer_center(window, cx)),
                     ),
@@ -2075,10 +2164,11 @@ impl OlyvoApp {
                     } else {
                         IconName::ChevronUp
                     })
+                    .label(if expanded { "收起" } else { "展开" })
                     .tooltip(if expanded {
-                        "收起传输任务"
+                        "收起传输任务（⌘J）"
                     } else {
-                        "展开传输任务"
+                        "展开传输任务（⌘J）"
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(Command::ToggleDock, cx);
@@ -2095,14 +2185,14 @@ impl OlyvoApp {
                     .w_full()
                     .gap_2()
                     .p_3()
-                    .max_h(px(280.))
+                    .max_h(px(320.))
                     .overflow_y_scroll();
                 if tasks.is_empty() {
                     list = list.child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("当前没有进行中的任务。任务由后台传输服务持有；切换到其他页面或关闭对话框都不会取消。"),
+                            .child("当前没有进行中的任务。任务由后台传输服务持有；切换页面、跨路由或关闭对话框都不会取消。"),
                     );
                 }
                 for task in &tasks {
@@ -2162,6 +2252,7 @@ impl OlyvoApp {
                 .danger()
                 .icon(IconName::X)
                 .label(label)
+                .tooltip("取消当前传输（⌘.）；确认前会等待子进程被终止并回收")
                 .disabled(task.cancelling);
             if !task.cancelling {
                 cancel = cancel.on_click(cx.listener(move |this, _, _, cx| {
@@ -2170,6 +2261,49 @@ impl OlyvoApp {
                 }));
             }
             header = header.child(cancel);
+        } else {
+            if task.retryable() {
+                let retry = task.clone();
+                header = header.child(
+                    Button::new(SharedString::from(format!("task-retry-{id}")))
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("重试")
+                        .tooltip("重新读取目标位置并再次确认未完成项（⌘⇧R）")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.retry_task(retry.clone(), window, cx);
+                        })),
+                );
+            }
+            let receipt_task = task.clone();
+            let destination_task = task.clone();
+            let receipt_label = if task.state == TaskState::Completed {
+                "回执"
+            } else {
+                "详情"
+            };
+            header = header
+                .child(
+                    Button::new(SharedString::from(format!("task-receipt-{id}")))
+                        .small()
+                        .icon(IconName::File)
+                        .label(receipt_label)
+                        .tooltip("逐项回执：状态、已保留的部分结果与失败原因")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_task_receipt(receipt_task.clone(), window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("task-destination-{id}")))
+                        .ghost()
+                        .small()
+                        .icon(IconName::FolderOpen)
+                        .label("目标")
+                        .tooltip("在浏览页打开目标文件夹")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_task_destination(&destination_task, window, cx);
+                        })),
+                );
         }
 
         let mut details = h_flex()
@@ -2197,6 +2331,15 @@ impl OlyvoApp {
             );
         }
 
+        let counts = task
+            .receipt()
+            .map(|receipt| summary_label(receipt.summary()))
+            .unwrap_or_else(|| {
+                format!(
+                    "已复制 {} · 跳过 {} · 失败 {} · 待处理 {}",
+                    task.copied, task.skipped, task.failed, task.pending
+                )
+            });
         let mut row = v_flex()
             .w_full()
             .min_w_0()
@@ -2213,10 +2356,7 @@ impl OlyvoApp {
                     .gap_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(SharedString::from(format!(
-                        "已复制 {} · 跳过 {} · 失败 {} · 待处理 {}",
-                        task.copied, task.skipped, task.failed, task.pending
-                    )))
+                    .child(SharedString::from(counts))
                     .when(task.is_terminal(), |this| {
                         this.child(SharedString::from(format!(
                             "校验：{}",
@@ -2225,6 +2365,23 @@ impl OlyvoApp {
                     }),
             );
 
+        if let Some(receipt) = task.receipt()
+            && let Some(panel) = receipt_failure(receipt)
+        {
+            row = row
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(panel.happened),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(panel.next_step),
+                );
+        }
         if let Some(message) = &task.journal_error {
             row = row.child(
                 div()
@@ -2483,6 +2640,24 @@ impl OlyvoApp {
         self.dispatch(Command::ToggleDock, cx);
     }
 
+    fn on_action_cancel_active_transfer(
+        &mut self,
+        _: &crate::CancelActiveTransfer,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_active_transfer(cx);
+    }
+
+    fn on_action_retry_transfer(
+        &mut self,
+        _: &crate::RetryTransfer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.retry_latest_transfer(window, cx);
+    }
+
     fn on_action_focus_filter(
         &mut self,
         _: &crate::FocusFilter,
@@ -2604,6 +2779,8 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_focus_secondary))
             .on_action(cx.listener(Self::on_action_toggle_inspector))
             .on_action(cx.listener(Self::on_action_toggle_dock))
+            .on_action(cx.listener(Self::on_action_cancel_active_transfer))
+            .on_action(cx.listener(Self::on_action_retry_transfer))
             .on_action(cx.listener(Self::on_action_go_home))
             .on_action(cx.listener(Self::on_action_go_browse))
             .on_action(cx.listener(Self::on_action_go_search))
@@ -2666,6 +2843,53 @@ fn task_state_style(state: TaskState, cx: &App) -> (IconName, Hsla) {
         TaskState::Failed => (IconName::CircleX, theme.danger),
         TaskState::Cancelled => (IconName::CircleMinus, theme.warning),
     }
+}
+
+fn dock_summary(tasks: &[TaskSnapshot], interrupted: usize) -> String {
+    let active = tasks.iter().filter(|task| task.is_running()).count();
+    let ended = tasks.len() - active;
+    if active > 0 {
+        if ended > 0 {
+            format!("{active} 个进行中 · {ended} 个已结束")
+        } else {
+            format!("{active} 个进行中")
+        }
+    } else if ended > 0 {
+        format!("{ended} 个已结束")
+    } else if interrupted > 0 {
+        format!("{interrupted} 个中断记录")
+    } else {
+        "暂无进行中的传输".to_owned()
+    }
+}
+
+/// Most recent running task that can still be cancelled. A task already
+/// waiting for the child to be reaped is not cancelled twice.
+fn cancel_candidate(tasks: &[TaskSnapshot]) -> Option<TaskId> {
+    tasks
+        .iter()
+        .rev()
+        .find(|task| task.is_running() && !task.cancelling)
+        .map(|task| task.id)
+}
+
+/// Most recent terminal run that still has something safe to retry.
+fn retry_candidate(tasks: &[TaskSnapshot]) -> Option<&TaskSnapshot> {
+    tasks.iter().rev().find(|task| task.retryable())
+}
+
+/// Retry request from the roots the user approved. The receipt or the journal
+/// is never used as proof of a write; the approval dialog re-lists the
+/// destination before anything is copied.
+fn retry_request_from_task(task: &TaskSnapshot) -> Option<TransferRequest> {
+    if !task.retryable() {
+        return None;
+    }
+    Some(TransferRequest {
+        source: task.source.clone(),
+        destination: task.destination.clone(),
+        items: task.roots.clone(),
+    })
 }
 
 /// Effects of one poll tick, separated from GPUI so the "changed but not
@@ -2768,21 +2992,24 @@ fn detail_row(label: &'static str, value: SharedString, cx: &App) -> Div {
 mod tests {
     // Explicit import only: the parent's `gpui_kit::*` glob would shadow the
     // standard `#[test]` attribute with GPUI's test macro.
-    use super::{PollActions, poll_actions};
+    use super::{
+        PollActions, cancel_candidate, dock_summary, poll_actions, retry_candidate,
+        retry_request_from_task,
+    };
     use crate::transfer_service::{PollReport, TaskSnapshot, TaskState};
-    use olyvo_domain::{CloudPath, VerificationLevel};
+    use olyvo_domain::{CloudPath, CopyPreviewItem, VerificationLevel};
 
-    fn terminal_task(destination: &str) -> TaskSnapshot {
+    fn task(id: u64, state: TaskState) -> TaskSnapshot {
         TaskSnapshot {
-            id: 7,
-            run_id: "run-7".to_owned(),
+            id,
+            run_id: format!("run-{id}"),
             source: CloudPath::parse("drive:src").unwrap(),
-            destination: CloudPath::parse(destination).unwrap(),
-            state: TaskState::Completed,
+            destination: CloudPath::parse("backup:docs").unwrap(),
+            state,
             phase: None,
             files_total: 1,
             dirs_total: 0,
-            copied: 1,
+            copied: usize::from(state == TaskState::Completed),
             skipped: 0,
             failed: 0,
             pending: 0,
@@ -2795,7 +3022,19 @@ mod tests {
             journal_error: None,
             checkpoint_failures: 0,
             verification: VerificationLevel::Size,
+            roots: vec![CopyPreviewItem {
+                name: "src".to_owned(),
+                is_dir: false,
+                bytes: Some(5),
+            }],
+            receipt: None,
         }
+    }
+
+    fn terminal_task(destination: &str) -> TaskSnapshot {
+        let mut task = task(7, TaskState::Completed);
+        task.destination = CloudPath::parse(destination).unwrap();
+        task
     }
 
     #[test]
@@ -2836,5 +3075,55 @@ mod tests {
             actions.refresh_destinations,
             vec![CloudPath::parse("backup:docs").unwrap()]
         );
+    }
+
+    #[test]
+    fn dock_summary_counts_running_ended_and_interrupted_runs() {
+        let mut running = task(1, TaskState::Running);
+        running.cancelling = true;
+        let completed = task(2, TaskState::Completed);
+        assert_eq!(
+            dock_summary(&[running.clone(), completed.clone()], 0),
+            "1 个进行中 · 1 个已结束"
+        );
+        assert_eq!(dock_summary(&[running], 0), "1 个进行中");
+        assert_eq!(dock_summary(&[completed], 0), "1 个已结束");
+        assert_eq!(dock_summary(&[], 3), "3 个中断记录");
+        assert_eq!(dock_summary(&[], 0), "暂无进行中的传输");
+    }
+
+    #[test]
+    fn cancel_picks_the_latest_running_task_that_is_not_already_cancelling() {
+        let running = task(1, TaskState::Running);
+        let mut cancelling = task(2, TaskState::Running);
+        cancelling.cancelling = true;
+        let completed = task(3, TaskState::Completed);
+        assert_eq!(
+            cancel_candidate(&[running.clone(), cancelling, completed]),
+            Some(1)
+        );
+        assert_eq!(cancel_candidate(std::slice::from_ref(&running)), Some(1));
+        assert_eq!(cancel_candidate(&[task(4, TaskState::Completed)]), None);
+    }
+
+    #[test]
+    fn retry_skips_completed_and_running_runs_and_uses_approved_roots() {
+        let completed = task(1, TaskState::Completed);
+        let running = task(2, TaskState::Running);
+        let failed = task(3, TaskState::Failed);
+        let tasks = [completed, running, failed];
+        let candidate = retry_candidate(&tasks).expect("failed run is retryable");
+        assert_eq!(candidate.id, 3);
+
+        let request = retry_request_from_task(candidate).expect("retry request");
+        assert_eq!(request.source.to_string(), "drive:src");
+        assert_eq!(request.destination.to_string(), "backup:docs");
+        assert_eq!(request.items.len(), 1);
+        assert_eq!(request.items[0].name, "src");
+
+        assert!(retry_candidate(&tasks[..2]).is_none());
+        let mut no_roots = task(4, TaskState::Failed);
+        no_roots.roots.clear();
+        assert!(retry_request_from_task(&no_roots).is_none());
     }
 }

@@ -20,7 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_domain::{CloudPath, CopyItemStatus};
+use olyvo_domain::CloudPath;
 use olyvo_transfer::{ApprovedTransfer, CancelToken, TransferPlan};
 use std::rc::Rc;
 
@@ -235,19 +235,10 @@ impl Render for CopyPlanState {
                             .title("部分项目不会写入"),
                         )
                     })
-                    .when(has_pending_empty_directory(plan), |this| {
-                        this.child(
-                            Alert::warning(
-                                "copy-plan-empty-dirs",
-                                "清单包含空文件夹。当前 rclone 适配器暂不提供建目录能力，这些空文件夹会在运行后报告失败；文件项目仍会复制并校验。",
-                            )
-                            .title("空文件夹可能无法创建"),
-                        )
-                    })
                     .child(
                         Alert::info(
                             "copy-plan-safety",
-                            "复制只写入目标位置：同名文件跳过（不会覆盖），不会删除或移动任何文件。开始后任务由后台传输服务持有，关闭此对话框或切换页面都不会取消。",
+                            "复制只写入目标位置：同名文件跳过（不会覆盖），空文件夹用非破坏性的 mkdir 创建，不会删除或移动任何文件。开始后任务由后台传输服务持有，关闭此对话框或切换页面都不会取消。",
                         )
                         .title("不覆盖、不删除；开始后进入后台"),
                     );
@@ -524,13 +515,6 @@ fn summarize_paths(paths: &[&str]) -> String {
     } else {
         shown.join("、")
     }
-}
-
-fn has_pending_empty_directory(plan: &TransferPlan) -> bool {
-    plan.manifest()
-        .empty_directories
-        .iter()
-        .any(|directory| directory.status == CopyItemStatus::Pending)
 }
 
 fn first_component(relative_path: &str) -> &str {

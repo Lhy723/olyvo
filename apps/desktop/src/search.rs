@@ -597,6 +597,12 @@ fn result_row(hit: &SearchHit, actions: &HitActions, cx: &App) -> Stateful<Div> 
 
 pub(crate) fn render_notice(notice: Option<SearchNotice>, cx: &App) -> Option<AnyElement> {
     let notice = notice?;
+    if let Some(panel) = crate::feedback::search_failure(notice) {
+        return Some(
+            crate::feedback::render_failure_panel("search-action-failure", &panel, cx)
+                .into_any_element(),
+        );
+    }
     Some(
         h_flex()
             .w_full()

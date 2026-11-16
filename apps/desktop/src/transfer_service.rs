@@ -19,18 +19,19 @@
 //! - A failed journal write before the first remote write ends the task as
 //!   failed with zero backend calls; nothing is copied without a local record.
 
-use crate::rclone_backend::{EMPTY_DIRECTORY_UNSUPPORTED, RcloneBackend};
+use crate::rclone_backend::RcloneBackend;
 use olyvo_domain::{
-    CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, TransferManifest,
-    TransferState, VerificationLevel,
+    CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, FailureCause,
+    HashCapability, ReceiptState, TransferManifest, TransferReceipt, TransferState,
+    VerificationLevel,
 };
 use olyvo_journal::TransferJournal;
 use olyvo_transfer::{
-    ApprovedTransfer, CancelToken, IssueReason, JournalFailure, PlanError, PlanOptions,
+    ApprovedTransfer, CancelToken, HashKind, IssueReason, JournalFailure, PlanError, PlanOptions,
     RemoteBackend, TransferObserver, TransferOutcome, TransferPhase, TransferPlan, plan,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         mpsc::{self, Receiver, Sender},
@@ -289,6 +290,12 @@ pub(crate) struct TaskSnapshot {
     pub(crate) journal_error: Option<String>,
     pub(crate) checkpoint_failures: usize,
     pub(crate) verification: VerificationLevel,
+    /// The roots the user approved; a retry re-lists and re-expands them, so a
+    /// whole folder is never the retry unit.
+    pub(crate) roots: Vec<CopyPreviewItem>,
+    /// Capability-aware per-item evidence, built once at the terminal event.
+    /// `None` while the run is live: a receipt is evidence, not a progress bar.
+    pub(crate) receipt: Option<TransferReceipt>,
 }
 
 impl TaskSnapshot {
@@ -343,6 +350,19 @@ impl TaskSnapshot {
             VerificationLevel::Hash => "已校验内容哈希",
         }
     }
+
+    /// Whether a retry may be offered. A completed run has nothing to retry;
+    /// failed, cancelled and interrupted runs always re-open the approval
+    /// dialog and re-list the destination, so nothing is retried without
+    /// consent.
+    pub(crate) fn retryable(&self) -> bool {
+        !self.is_running() && self.state != TaskState::Completed && !self.roots.is_empty()
+    }
+
+    /// Per-item receipt evidence, only after the run reached a terminal state.
+    pub(crate) fn receipt(&self) -> Option<&TransferReceipt> {
+        self.receipt.as_ref()
+    }
 }
 
 /// Why a task could not be started.
@@ -381,6 +401,9 @@ struct ItemState {
 struct TaskRecord {
     snapshot: TaskSnapshot,
     items: BTreeMap<String, ItemState>,
+    /// Hash capability the backend advertised when the task started. It is the
+    /// only source for `verified — SHA-256`; a successful copy never implies it.
+    capability: HashCapability,
     /// Per-item aggregates maintained incrementally, so item events are O(1)
     /// and a large manifest is never rescanned on the UI thread. The full sum
     /// is rebuilt only at start and once at the terminal outcome.
@@ -396,7 +419,7 @@ struct TaskRecord {
 }
 
 impl TaskRecord {
-    fn begin(id: TaskId, approved: &ApprovedTransfer) -> Self {
+    fn begin(id: TaskId, approved: &ApprovedTransfer, capability: HashCapability) -> Self {
         let snapshot = TaskSnapshot {
             id,
             run_id: approved.run_id().to_owned(),
@@ -426,10 +449,13 @@ impl TaskRecord {
             journal_error: None,
             checkpoint_failures: 0,
             verification: approved.manifest().verification_level(),
+            roots: approved.manifest().roots.clone(),
+            receipt: None,
         };
         let mut record = Self {
             snapshot,
             items: BTreeMap::new(),
+            capability,
             known_total_bytes: 0,
             unknown_size_files: 0,
             copied_known_bytes: 0,
@@ -599,6 +625,18 @@ impl TaskRecord {
                         message: issue_message(&issue.reason).to_owned(),
                     })
                     .collect();
+                // The receipt is derived from the final manifest only. An
+                // inconsistent manifest (for example completion with pending
+                // items) yields no receipt instead of a stronger claim.
+                let causes = failure_causes(&outcome.issues);
+                self.snapshot.receipt = TransferReceipt::from_manifest(
+                    outcome.run_id.clone(),
+                    ReceiptState::from_transfer_state(outcome.state),
+                    &outcome.manifest,
+                    self.capability,
+                    &causes,
+                )
+                .ok();
                 self.rebuild_items(&outcome.manifest);
                 return Some(self.snapshot.clone());
             }
@@ -723,7 +761,10 @@ impl TransferService {
         };
         let id = self.next_task;
         self.next_task = self.next_task.wrapping_add(1);
-        let record = TaskRecord::begin(id, &approved);
+        // Read the capability before the backend moves to the worker thread.
+        // It is the sole basis for a SHA-256 receipt.
+        let capability = receipt_capability(backend.capabilities().hash);
+        let record = TaskRecord::begin(id, &approved, capability);
         let cancel = record.cancel.clone();
         self.tasks.push(record);
         let sender = self.sender.clone();
@@ -870,6 +911,43 @@ fn journal_error_message(failure: &JournalFailure) -> String {
     )
 }
 
+/// Maps the backend's advertised hash kind to the receipt capability.
+///
+/// MD5 is a capability flag, never a receipt level; only SHA-256 can upgrade an
+/// item beyond `verified — size`.
+fn receipt_capability(hash: HashKind) -> HashCapability {
+    match hash {
+        HashKind::None => HashCapability::Unavailable,
+        HashKind::Md5 => HashCapability::Md5Only,
+        HashKind::Sha256 => HashCapability::Sha256,
+    }
+}
+
+/// Typed causes for the items a receipt would show as failed.
+///
+/// `IssueReason` is what the engine observed; it never carries raw stderr. A
+/// backend failure without a classifiable kind stays [`FailureCause::Unknown`]
+/// rather than being guessed from detail text.
+fn failure_causes(issues: &[olyvo_transfer::TransferIssue]) -> HashMap<String, FailureCause> {
+    let mut causes = HashMap::new();
+    for issue in issues {
+        let cause = match &issue.reason {
+            IssueReason::SizeMismatch { .. }
+            | IssueReason::DestinationIsDirectory
+            | IssueReason::DestinationIsFile
+            | IssueReason::BlockedByFile => FailureCause::DestinationConflict,
+            IssueReason::MissingAtDestination => FailureCause::NotFound,
+            IssueReason::HashMismatch => FailureCause::Verification,
+            IssueReason::BackendFailed { .. }
+            | IssueReason::VerificationFailed { .. }
+            | IssueReason::ItemFailed
+            | IssueReason::NotAttempted => FailureCause::Unknown,
+        };
+        causes.insert(issue.path.clone(), cause);
+    }
+    causes
+}
+
 fn issue_message(reason: &IssueReason) -> &'static str {
     match reason {
         IssueReason::SizeMismatch { .. } => "目标已有同名但大小不同的项，未覆盖",
@@ -878,9 +956,6 @@ fn issue_message(reason: &IssueReason) -> &'static str {
         IssueReason::BlockedByFile => "上级路径是文件，无法创建",
         IssueReason::MissingAtDestination => "复制后目标位置找不到该项",
         IssueReason::HashMismatch => "内容哈希不一致",
-        IssueReason::BackendFailed { detail } if detail == EMPTY_DIRECTORY_UNSUPPORTED => {
-            "空文件夹无法创建（适配器暂不提供建目录能力）；文件项目仍会复制并校验"
-        }
         IssueReason::BackendFailed { .. } => "rclone 未能完成该项",
         IssueReason::VerificationFailed { .. } => "校验未能完成",
         IssueReason::ItemFailed => "该项失败",
@@ -952,6 +1027,10 @@ mod tests {
         reaped: usize,
         delay: Duration,
         fail_copy: Vec<String>,
+        /// Paths whose copy call reports success but leaves no destination
+        /// object, so verification reports the item missing.
+        lost_copy: Vec<String>,
+        hash: HashKind,
     }
 
     /// A remote whose only mutation is a non-overwriting file copy.
@@ -996,6 +1075,18 @@ mod tests {
             self.state.lock().unwrap().delay = delay;
         }
 
+        fn set_hash(&self, hash: HashKind) {
+            self.state.lock().unwrap().hash = hash;
+        }
+
+        fn lose_copy(&self, path: &str) {
+            self.state
+                .lock()
+                .unwrap()
+                .lost_copy
+                .push(cloud(path).as_rclone_arg());
+        }
+
         fn copy_calls(&self) -> Vec<String> {
             self.state.lock().unwrap().copy_calls.clone()
         }
@@ -1010,6 +1101,12 @@ mod tests {
     }
 
     impl RemoteBackend for FakeBackend {
+        fn capabilities(&self) -> olyvo_transfer::BackendCapabilities {
+            olyvo_transfer::BackendCapabilities {
+                hash: self.state.lock().unwrap().hash,
+            }
+        }
+
         fn list(
             &self,
             path: &CloudPath,
@@ -1089,6 +1186,11 @@ mod tests {
             if fail {
                 return Err(BackendError::failed("simulated failure"));
             }
+            if self.state.lock().unwrap().lost_copy.contains(&key) {
+                // Report a successful copy without leaving an object; the
+                // verification pass must catch it.
+                return Ok(CopyOutcome::Copied);
+            }
             let mut remaining = delay;
             while remaining > Duration::ZERO {
                 if cancel.is_cancelled() {
@@ -1149,6 +1251,18 @@ mod tests {
                 },
             );
             Ok(DirectoryOutcome::Created)
+        }
+
+        fn hash(
+            &self,
+            _path: &CloudPath,
+            cancel: &CancelToken,
+        ) -> Result<Option<String>, BackendError> {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            let hash = self.state.lock().unwrap().hash;
+            Ok((hash != HashKind::None).then(|| "fake-content-hash".to_owned()))
         }
     }
 
@@ -1470,7 +1584,7 @@ mod tests {
         let approved = plan_with_backend(&backend, &request, &CancelToken::new())
             .unwrap()
             .approve();
-        let record = TaskRecord::begin(1, &approved);
+        let record = TaskRecord::begin(1, &approved, HashCapability::Unavailable);
         assert_eq!(record.snapshot.bytes_total, None);
         assert_eq!(record.snapshot.bytes_copied, Some(0));
         assert_eq!(record.snapshot.bytes_label(), "大小未知");
@@ -1506,7 +1620,7 @@ mod tests {
         let approved = plan_with_backend(&backend, &request, &CancelToken::new())
             .unwrap()
             .approve();
-        let mut record = TaskRecord::begin(1, &approved);
+        let mut record = TaskRecord::begin(1, &approved, HashCapability::Unavailable);
         assert_eq!(record.snapshot.pending, FILES);
         let recomputations = record.aggregate_recomputations;
 
@@ -1616,5 +1730,199 @@ mod tests {
         assert_eq!(TaskState::Cancelled.label(), "已取消");
         assert!(TaskState::Completed.is_terminal());
         assert!(!TaskState::Running.is_terminal());
+    }
+
+    #[test]
+    fn sha256_receipts_require_an_advertised_capability() {
+        let dir = temp_dir("receipt-sha");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.set_hash(HashKind::Sha256);
+        backend.file("drive:a.txt", 5);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+
+        assert_eq!(finished.verification, VerificationLevel::Hash);
+        let receipt = finished.receipt().expect("terminal receipt");
+        assert_eq!(receipt.hash_capability(), HashCapability::Sha256);
+        assert_eq!(
+            receipt.items()[0].status(),
+            olyvo_domain::ReceiptStatus::VerifiedSha256
+        );
+        assert_eq!(receipt.items()[0].status().label(), "verified — SHA-256");
+        assert!(receipt.is_complete());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_size_only_backend_never_claims_a_hash_receipt() {
+        let dir = temp_dir("receipt-size");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        // Deliberately no hash capability: MD5-only and hash-less backends
+        // must not produce a SHA-256 claim.
+        backend.set_hash(HashKind::Md5);
+        backend.file("drive:a.txt", 5);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+
+        let receipt = finished.receipt().expect("terminal receipt");
+        assert_eq!(receipt.hash_capability(), HashCapability::Md5Only);
+        assert_eq!(
+            receipt.items()[0].status(),
+            olyvo_domain::ReceiptStatus::VerifiedSize
+        );
+        assert!(receipt.items()[0].status().is_verified());
+        assert!(
+            receipt
+                .items()
+                .iter()
+                .all(|item| { item.status() != olyvo_domain::ReceiptStatus::VerifiedSha256 })
+        );
+        assert!(receipt.is_complete());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_receipt_separates_copied_skipped_and_failed_items() {
+        let dir = temp_dir("receipt-mixed");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.dir("drive:folder");
+        backend.file("drive:folder/a.txt", 5);
+        backend.file("drive:folder/b.txt", 7);
+        backend.file("drive:folder/c.txt", 9);
+        backend.dir("backup:folder");
+        // a.txt already exists at the destination and is skipped, never
+        // overwritten; b.txt reports success but leaves no object, so
+        // verification must fail it; c.txt copies and verifies by size.
+        backend.file("backup:folder/a.txt", 5);
+        backend.lose_copy("backup:folder/b.txt");
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![folder_root("folder")],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+
+        assert_eq!(finished.state, TaskState::Failed);
+        let receipt = finished.receipt().expect("terminal receipt");
+        assert_eq!(receipt.state(), ReceiptState::Failed);
+        assert_eq!(
+            receipt.items()[0].status(),
+            olyvo_domain::ReceiptStatus::SkippedSameName
+        );
+        let failed = receipt.failed_items().next().unwrap();
+        assert_eq!(failed.relative_path(), "folder/b.txt");
+        assert_eq!(failed.cause(), Some(FailureCause::NotFound));
+        assert_eq!(
+            receipt
+                .items()
+                .iter()
+                .find(|item| item.relative_path() == "folder/c.txt")
+                .unwrap()
+                .status(),
+            olyvo_domain::ReceiptStatus::VerifiedSize
+        );
+        assert!(!receipt.is_complete());
+        // Partial artifacts are the confirmed writes only: the skipped and
+        // failed items are not artifacts of this run.
+        let artifacts: Vec<&str> = receipt
+            .partial_artifacts()
+            .files()
+            .map(|item| item.relative_path())
+            .collect();
+        assert_eq!(artifacts, vec!["folder/c.txt"]);
+        let template = receipt.error_template().expect("failed run template");
+        assert_eq!(template.cause, FailureCause::NotFound);
+        assert_eq!(template.preserved.failed, 1);
+        assert_eq!(template.preserved.skipped, 1);
+        assert_eq!(template.preserved.verified_size, 1);
+        assert!(
+            finished
+                .issues
+                .iter()
+                .any(|issue| issue.path == "folder/b.txt")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_directories_are_created_and_receipted_as_unverified() {
+        let dir = temp_dir("receipt-empty-dir");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.dir("drive:empty");
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![folder_root("empty")],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        assert_eq!(approved.manifest().empty_directories.len(), 1);
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+
+        assert_eq!(finished.state, TaskState::Completed);
+        let receipt = finished.receipt().expect("terminal receipt");
+        let directory = receipt.items().iter().find(|item| item.is_dir()).unwrap();
+        assert_eq!(
+            directory.status(),
+            olyvo_domain::ReceiptStatus::CopiedUnverified
+        );
+        // A directory has no content to verify; it must never be shown as a
+        // size or hash verification.
+        assert!(!directory.status().is_verified());
+        assert!(!finished.retryable());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_sizes_never_claim_size_verification_in_the_receipt() {
+        let dir = temp_dir("receipt-unknown-size");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.file_unknown_size("drive:a.txt");
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", None)],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+
+        let receipt = finished.receipt().expect("terminal receipt");
+        assert_eq!(
+            receipt.items()[0].status(),
+            olyvo_domain::ReceiptStatus::CopiedUnverified
+        );
+        assert_eq!(receipt.summary().verified(), 0);
+        assert_eq!(receipt.summary().copied_unverified, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,9 +7,11 @@ mod app;
 mod browse;
 mod catalog_service;
 mod copy_plan;
+mod feedback;
 mod help;
 mod index_model;
 mod rclone_backend;
+mod receipt;
 mod search;
 mod search_model;
 mod session;
@@ -38,6 +40,8 @@ actions!(
         RefreshRemotes,
         ToggleInspector,
         ToggleDock,
+        CancelActiveTransfer,
+        RetryTransfer,
         GoHome,
         GoBrowse,
         GoSearch,
@@ -76,6 +80,12 @@ fn main() {
             KeyBinding::new(refresh, RefreshRemotes, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(inspector, ToggleInspector, None),
             KeyBinding::new(dock, ToggleDock, None),
+            KeyBinding::new(
+                cancel_transfer_keystroke(is_mac),
+                CancelActiveTransfer,
+                None,
+            ),
+            KeyBinding::new(retry_transfer_keystroke(is_mac), RetryTransfer, None),
             KeyBinding::new(filter, FocusFilter, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(settings, OpenSettings, None),
             KeyBinding::new(route_keys[0], GoHome, None),
@@ -176,13 +186,29 @@ fn select_all_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-a" } else { "ctrl-a" }
 }
 
+/// DESIGN.md: Cmd-. cancels the active transfer; cancellation confirms only
+/// after the child process was killed and reaped.
+fn cancel_transfer_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-." } else { "ctrl-." }
+}
+
+/// DESIGN.md: Cmd-Shift-R retries the last interrupted/failed transfer. The
+/// retry still goes through the approval dialog.
+fn retry_transfer_keystroke(is_mac: bool) -> &'static str {
+    if is_mac {
+        "cmd-shift-r"
+    } else {
+        "ctrl-shift-r"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
     use super::{
-        pane_focus_keystrokes, route_keystrokes, search_keystroke, select_all_keystroke,
-        shell_keystrokes,
+        cancel_transfer_keystroke, pane_focus_keystrokes, retry_transfer_keystroke,
+        route_keystrokes, search_keystroke, select_all_keystroke, shell_keystrokes,
     };
     use gpui_kit::Keystroke;
 
@@ -208,6 +234,12 @@ mod tests {
             );
             let search = search_keystroke(is_mac);
             assert!(Keystroke::parse(search).is_ok(), "{search} must parse");
+            for raw in [
+                cancel_transfer_keystroke(is_mac),
+                retry_transfer_keystroke(is_mac),
+            ] {
+                assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+            }
         }
         for raw in [
             "enter",
