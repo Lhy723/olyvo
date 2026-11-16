@@ -6,9 +6,10 @@
 //! journal/dialog wiring. The copy dialog is still the approval surface and is
 //! handed a pre-resolved [`CopySelection`] through one narrow adapter.
 
+use crate::account_gateway::PLACEHOLDER_NOTICE;
 use crate::accounts_model::{
-    AccountProvider, AccountsCommand, CONSENT_NOTICE, MOCK_NOTICE, NO_DELETE_NOTICE,
-    OnboardingFailure, OnboardingPhase,
+    AccountProvider, AccountsCommand, CONSENT_NOTICE, NO_DELETE_NOTICE, OnboardingFailure,
+    OnboardingPhase,
 };
 use crate::browse::BrowsePane;
 use crate::browse::DownloadHandler;
@@ -28,8 +29,8 @@ use crate::session::{
 };
 use crate::settings::{self, UiPrefs};
 use crate::setup_model::{
-    BROKEN_NOTICE, CONFIG_COMMAND, CONFIG_URL, INSTALL_COMMAND, INSTALL_URL, OAUTH_MOCK_NOTICE,
-    PRIVACY_NOTICE, PROVIDER_HINT, SAFETY_NOTICE, SetupCommand, SetupStep, VERIFY_COMMAND,
+    BROKEN_NOTICE, CONFIG_COMMAND, CONFIG_URL, INSTALL_COMMAND, INSTALL_URL, PRIVACY_NOTICE,
+    PROVIDER_HINT, SAFETY_NOTICE, SetupCommand, SetupStep, VERIFY_COMMAND,
 };
 use crate::store::SessionStore;
 use crate::transfer_service::{
@@ -2120,10 +2121,10 @@ impl OlyvoApp {
         let mut body = page(
             "accounts",
             "账号与登录",
-            "真实 OAuth/Keychain 尚未验证；此页只演示 UI、状态与错误流",
+            "真实 OAuth 接线已启用；仍需 provider client ID 与签名 Keychain 材料才能连接真实账号",
             cx,
         )
-        .child(Alert::info("accounts-mock-notice", MOCK_NOTICE).title("演示状态：不会连接真实账号"))
+        .child(Alert::info("accounts-config-notice", PLACEHOLDER_NOTICE).title("OAuth 配置占位"))
         .child(
             Button::new("accounts-open-setup")
                 .primary()
@@ -2141,7 +2142,7 @@ impl OlyvoApp {
 
         // Onboarding chooser and consent copy. Selecting a provider never opens
         // a browser by itself: the credential gate must pass first.
-        let mut chooser = card("添加账号（mock）", cx);
+        let mut chooser = card("添加账号（真实 OAuth 接线）", cx);
         for provider in AccountProvider::ALL {
             let selected = state.selected_provider == Some(provider);
             let start_provider = provider;
@@ -2342,9 +2343,7 @@ impl OlyvoApp {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "已移除本地账号 {remote}；真实 Keychain 删除与提供方撤销尚未接线。"
-                    )),
+                    .child(format!("账号生命周期结果：{remote}")),
             );
         }
         if let Some(failure) = account_error(&state) {
@@ -2364,6 +2363,7 @@ impl OlyvoApp {
             let remote = account.remote.clone();
             let browse_remote = remote.clone();
             let reauth_remote = remote.clone();
+            let reauth_account_id = account.account_id.clone();
             let disconnect_remote = remote.clone();
             let indexing_remote = remote.clone();
             let enabled = account.indexing_enabled;
@@ -2442,6 +2442,7 @@ impl OlyvoApp {
                                     this.dispatch_accounts(
                                         AccountsCommand::Reauth {
                                             remote: reauth_remote.clone(),
+                                            account_id: reauth_account_id.clone(),
                                         },
                                         cx,
                                     );
@@ -2757,9 +2758,8 @@ impl OlyvoApp {
             }
         }
         body = body.child(progress);
-        body = body.child(
-            Alert::info("setup-mock-notice", OAUTH_MOCK_NOTICE).title("真实应用内登录尚未可用"),
-        );
+        body = body
+            .child(Alert::info("setup-oauth-notice", PLACEHOLDER_NOTICE).title("OAuth 配置占位"));
 
         let version = setup
             .rclone

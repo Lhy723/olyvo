@@ -1027,6 +1027,10 @@ impl SessionState {
         &self.accounts
     }
 
+    pub fn set_reauth_identity(&mut self, identity: crate::account_gateway::AccountIdentity) {
+        self.accounts.set_reauth_identity(identity);
+    }
+
     pub fn setup(&self) -> &SetupState {
         &self.setup
     }

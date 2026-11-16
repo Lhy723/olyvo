@@ -6,9 +6,9 @@
 //! successful live probe result. No access token, refresh token, client secret
 //! or other secret type is representable here.
 //!
-//! The real OAuth/credential crates stay outside the desktop crate until their
-//! dependency wiring is separately approved. The UI therefore uses injected
-//! gateways (see `onboarding_service`) and labels its simulation as a mock.
+//! OAuth, Keychain and managed-rclone work happens behind the injected gateway
+//! (see `account_gateway`); this reducer only handles safe identifiers and
+//! user-facing state.
 
 use std::fmt;
 
@@ -78,7 +78,6 @@ impl AccountProvider {
 /// Consent copy shared by every provider (SECURITY.md "consent screen").
 pub const CONSENT_NOTICE: &str = "Olyvo 没有服务器。刷新令牌仅存于本机受保护 Keychain，访问令牌只在内存中；断开连接会删除本机凭据并尽力在提供方撤销。卸载应用不会自动删除 Keychain 项。";
 pub const NO_DELETE_NOTICE: &str = "Olyvo 只使用 copy/copyto 与 --ignore-existing：不会删除、移动、覆盖或同步任何文件；OneDrive/Dropbox 的宽泛写范围仅用于复制目标。";
-pub const MOCK_NOTICE: &str = "此页面只演示 UI 与状态流：不会打开真实授权页、不会写入 Keychain、不会创建账号。真实 OAuth/Keychain 流程尚未验证。";
 
 /// Approved display scope strings. These are the exact approved tokens from
 /// ADR-0009; the real `ProviderConfig::default_scopes()` remains the authority
@@ -143,9 +142,14 @@ pub enum OnboardingFailure {
     ConsentRequired { code: String },
     NetworkRetryable,
     RcloneMissing,
+    ProviderRejected { code: String },
+    InternalError,
     InvalidCallback { reason: &'static str },
+    MalformedCallback,
     BrowserUnavailable,
     Configuration,
+    MissingClientId,
+    MissingRedirectUri,
 }
 
 impl OnboardingFailure {
@@ -157,15 +161,22 @@ impl OnboardingFailure {
             Self::ConsentRequired { .. } => "需要额外同意或管理员批准",
             Self::NetworkRetryable => "网络暂时不可用",
             Self::RcloneMissing => "未检测到 rclone",
-            Self::InvalidCallback { .. } => "授权回调被拒绝",
+            Self::ProviderRejected { .. } => "提供方拒绝了授权请求",
+            Self::InternalError => "Olyvo 内部错误",
+            Self::InvalidCallback { .. } | Self::MalformedCallback => "授权回调被拒绝",
             Self::BrowserUnavailable => "无法打开系统浏览器",
-            Self::Configuration => "当前构建不能开始授权",
+            Self::Configuration | Self::MissingClientId | Self::MissingRedirectUri => {
+                "当前构建不能开始授权"
+            }
         }
     }
 
     /// What happened, without raw provider or system output.
     pub fn happened(&self) -> String {
         match self {
+            Self::CredentialBlocked { status: Some(-34018) } => {
+                crate::account_gateway::SIGNED_BUILD_MESSAGE.to_owned()
+            }
             Self::CredentialBlocked { status: Some(code) } => format!(
                 "受保护 Keychain 写入探测失败（OSStatus {code}）。当前构建没有数据保护权限，因此没有打开浏览器，也没有保存任何凭据。"
             ),
@@ -187,6 +198,15 @@ impl OnboardingFailure {
             Self::RcloneMissing => {
                 "本机没有可用的 rclone；无法完成 live probe，账号不能显示为已连接。".to_owned()
             }
+            Self::ProviderRejected { code } => format!(
+                "提供方拒绝了令牌请求（{code}）；账号未连接，未写入任何凭据。"
+            ),
+            Self::InternalError => {
+                "Olyvo 本机授权流程发生内部错误；账号未连接，未写入任何凭据。".to_owned()
+            }
+            Self::MalformedCallback => {
+                "回调内容不完整或无法识别；本地监听已关闭，没有交换授权码，也没有保存凭据。".to_owned()
+            }
             Self::InvalidCallback { reason } => format!(
                 "回调未通过校验（{reason}）；本地监听已关闭，没有交换授权码，也没有保存凭据。"
             ),
@@ -196,12 +216,19 @@ impl OnboardingFailure {
             Self::Configuration => {
                 "当前构建没有已批准的提供方客户端配置；没有发起授权，也没有写入任何凭据。".to_owned()
             }
+            Self::MissingClientId => crate::account_gateway::MISSING_CLIENT_ID_MESSAGE.to_owned(),
+            Self::MissingRedirectUri => {
+                crate::account_gateway::MISSING_REDIRECT_MESSAGE.to_owned()
+            }
         }
     }
 
     /// What state was preserved and what the user should do next.
     pub fn next_step(&self) -> &'static str {
         match self {
+            Self::CredentialBlocked {
+                status: Some(-34018),
+            } => crate::account_gateway::SIGNED_BUILD_NEXT,
             Self::CredentialBlocked { .. } => {
                 "下一步：安装带有数据保护 Keychain entitlement 和匹配 provisioning profile 的签名 .app，然后重新打开账号页；当前没有 plaintext 回退。"
             }
@@ -218,6 +245,15 @@ impl OnboardingFailure {
             Self::RcloneMissing => {
                 "下一步：安装 rclone ≥ 1.76.0 后重新检测；在 live probe 成功前不能标记已连接。"
             }
+            Self::ProviderRejected { .. } => {
+                "下一步：检查提供方注册与权限配置后重试；不要手动填入客户端密钥。"
+            }
+            Self::InternalError => {
+                "下一步：重启 Olyvo 后重试；如果没有改善，请报告此问题，不要手动修改凭据。"
+            }
+            Self::MalformedCallback => {
+                "下一步：从 Olyvo 重新发起授权，不要复用浏览器中的旧回调链接。"
+            }
             Self::InvalidCallback { .. } => "下一步：重新开始授权；不要复用浏览器中的回调链接。",
             Self::BrowserUnavailable => {
                 "下一步：确认默认浏览器可用后重试；不会在应用内展示授权页。"
@@ -225,6 +261,7 @@ impl OnboardingFailure {
             Self::Configuration => {
                 "下一步：等待带有已批准客户端注册与签名渠道的构建；不要手动填入客户端密钥。"
             }
+            Self::MissingClientId | Self::MissingRedirectUri => crate::account_gateway::CONFIG_NEXT,
         }
     }
 
@@ -236,6 +273,9 @@ impl OnboardingFailure {
                 | Self::ConsentRequired { .. }
                 | Self::InvalidCallback { .. }
                 | Self::BrowserUnavailable
+                | Self::ProviderRejected { .. }
+                | Self::InternalError
+                | Self::MalformedCallback
         )
     }
 }
@@ -308,6 +348,9 @@ pub struct AccountsState {
     pub selected_provider: Option<AccountProvider>,
     pub pending_email_hint: String,
     pub last_disconnect: Option<String>,
+    /// Identity to reuse for the authorization started by a reauth request.
+    /// Consumed on success; cleared on cancel/failure/new sign-in.
+    pub reauth_identity: Option<crate::account_gateway::AccountIdentity>,
 }
 
 impl Default for AccountsState {
@@ -319,6 +362,7 @@ impl Default for AccountsState {
             selected_provider: None,
             pending_email_hint: String::new(),
             last_disconnect: None,
+            reauth_identity: None,
         }
     }
 }
@@ -372,6 +416,12 @@ pub enum AccountsCommand {
         email: String,
         remote: String,
     },
+    Reauthorized {
+        account_id: String,
+        email: String,
+        remote: String,
+        probe_at_unix: u64,
+    },
     Failed(OnboardingFailure),
     ProbeStarted {
         remote: String,
@@ -393,9 +443,14 @@ pub enum AccountsCommand {
     },
     Reauth {
         remote: String,
+        account_id: String,
     },
     Disconnect {
         remote: String,
+    },
+    Disconnected {
+        remote: String,
+        revoke: String,
     },
     DismissFailure,
 }
@@ -412,9 +467,11 @@ pub enum AccountsEffect {
     },
     Reauth {
         remote: String,
+        account_id: String,
     },
     Disconnect {
         remote: String,
+        account_id: String,
     },
 }
 
@@ -432,6 +489,7 @@ impl AccountsState {
                 self.selected_provider = Some(provider);
                 self.pending_email_hint = email_hint;
                 self.browser_allowed = false;
+                self.reauth_identity = None;
                 self.onboarding = OnboardingPhase::CheckingCredentialStore;
                 vec![AccountsEffect::CheckCredentialStore]
             }
@@ -452,6 +510,7 @@ impl AccountsState {
             }
             AccountsCommand::CredentialGateFailed(failure) => {
                 self.browser_allowed = false;
+                self.reauth_identity = None;
                 self.onboarding = OnboardingPhase::Failed(failure.clone());
                 Vec::new()
             }
@@ -489,25 +548,56 @@ impl AccountsState {
                     email: email.clone(),
                 };
                 // Freshly authorized is *not* connected: the live probe decides.
-                // Seed only display data; ProbeLive is the sole path to
-                // ProbeStatus::Success.
+                // Reauth updates the existing card in place; a new sign-in seeds
+                // one unverified shell and requests ProbeLive.
                 let effects = self.seed_account_shell(&remote);
                 if let Some(account) = self.accounts.iter_mut().find(|a| a.remote == remote) {
                     account.account_id = account_id;
                     account.display_name = email;
                 }
+                self.reauth_identity = None;
                 effects
+            }
+            AccountsCommand::Reauthorized {
+                account_id,
+                email,
+                remote,
+                probe_at_unix,
+            } => {
+                self.browser_allowed = false;
+                self.onboarding = OnboardingPhase::Connected {
+                    account_id: account_id.clone(),
+                    email: email.clone(),
+                };
+                let was_reauth = self.reauth_identity.take();
+                let account = self.accounts.iter_mut().find(|a| {
+                    a.remote == remote
+                        || was_reauth.as_ref().is_some_and(|id| a.remote == id.remote)
+                });
+                if let Some(account) = account {
+                    account.account_id = account_id;
+                    account.display_name = email;
+                    account.needs_reauth = false;
+                    // The gateway already completed the managed live probe
+                    // before returning success; use that evidence directly.
+                    account.probe = ProbeStatus::Success {
+                        at_unix: probe_at_unix,
+                    };
+                }
+                Vec::new()
             }
             AccountsCommand::Failed(failure) => {
                 // A failure invalidates any previously granted browser
                 // permission. Even retryable failures must go through a fresh
                 // `CredentialGatePassed`; no OpenBrowser is emitted here.
                 self.browser_allowed = false;
+                self.reauth_identity = None;
                 self.onboarding = OnboardingPhase::Failed(failure);
                 Vec::new()
             }
             AccountsCommand::CancelOnboarding => {
                 self.browser_allowed = false;
+                self.reauth_identity = None;
                 self.onboarding = OnboardingPhase::Idle;
                 Vec::new()
             }
@@ -516,6 +606,7 @@ impl AccountsState {
                     return Vec::new();
                 }
                 self.browser_allowed = false;
+                self.reauth_identity = None;
                 self.onboarding = OnboardingPhase::CheckingCredentialStore;
                 vec![AccountsEffect::CheckCredentialStore]
             }
@@ -549,33 +640,43 @@ impl AccountsState {
                 }
                 Vec::new()
             }
-            AccountsCommand::Reauth { remote } => {
+            AccountsCommand::Reauth { remote, .. } => {
                 let Some(account) = self.accounts.iter().find(|a| a.remote == remote) else {
                     return Vec::new();
                 };
                 let provider = account.provider;
+                let account_id = account.account_id.clone();
                 self.pending_email_hint = account.display_name.clone();
                 self.selected_provider = Some(provider);
                 self.browser_allowed = false;
                 self.onboarding = OnboardingPhase::CheckingCredentialStore;
-                // Reauth asks for a fresh gate check only; the browser effect is
-                // produced solely by CredentialGatePassed.
+                // Reauth asks for a fresh gate check only. The existing identity
+                // is threaded through so the browser flow updates this account
+                // instead of creating a duplicate shell.
                 vec![
                     AccountsEffect::CheckCredentialStore,
                     AccountsEffect::Reauth {
                         remote: remote.clone(),
+                        account_id,
                     },
                 ]
             }
             AccountsCommand::Disconnect { remote } => {
+                let account_id = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.remote == remote)
+                    .map(|a| a.account_id.clone())
+                    .unwrap_or_default();
                 self.accounts.retain(|account| account.remote != remote);
-                self.last_disconnect = Some(remote.clone());
-                if let OnboardingPhase::Connected { account_id, .. } = &self.onboarding
-                    && self.accounts.iter().all(|a| &a.account_id != account_id)
-                {
-                    self.onboarding = OnboardingPhase::Idle;
-                }
-                vec![AccountsEffect::Disconnect { remote }]
+                vec![AccountsEffect::Disconnect {
+                    remote: remote.clone(),
+                    account_id,
+                }]
+            }
+            AccountsCommand::Disconnected { remote, revoke } => {
+                self.last_disconnect = Some(format!("{remote}：{revoke}"));
+                Vec::new()
             }
             AccountsCommand::DismissFailure => {
                 if matches!(self.onboarding, OnboardingPhase::Failed(_)) {
@@ -584,6 +685,10 @@ impl AccountsState {
                 Vec::new()
             }
         }
+    }
+
+    pub fn set_reauth_identity(&mut self, identity: crate::account_gateway::AccountIdentity) {
+        self.reauth_identity = Some(identity);
     }
 
     /// Browser opening is only allowed after a successful credential gate;
@@ -685,13 +790,15 @@ mod tests {
 
         let reauth = state.apply(AccountsCommand::Reauth {
             remote: remote.clone(),
+            account_id: "acct-1".to_owned(),
         });
         assert_eq!(
             reauth,
             vec![
                 AccountsEffect::CheckCredentialStore,
                 AccountsEffect::Reauth {
-                    remote: remote.clone()
+                    remote: remote.clone(),
+                    account_id: "acct-1".to_owned(),
                 }
             ]
         );
@@ -797,12 +904,21 @@ mod tests {
             email: "user@example.com".to_owned(),
             remote: "olyvo_dropbox_acct-1".to_owned(),
         });
+        if let Some(account) = state
+            .accounts
+            .iter_mut()
+            .find(|account| account.remote == "olyvo_dropbox_acct-1")
+        {
+            account.account_id = "acct-1".to_owned();
+        }
         let reauth = state.apply(AccountsCommand::Reauth {
             remote: "olyvo_dropbox_acct-1".to_owned(),
+            account_id: "acct-1".to_owned(),
         });
         assert!(reauth.contains(&AccountsEffect::CheckCredentialStore));
         assert!(reauth.contains(&AccountsEffect::Reauth {
-            remote: "olyvo_dropbox_acct-1".to_owned()
+            remote: "olyvo_dropbox_acct-1".to_owned(),
+            account_id: "acct-1".to_owned(),
         }));
         let disconnect = state.apply(AccountsCommand::Disconnect {
             remote: "olyvo_dropbox_acct-1".to_owned(),
@@ -810,10 +926,119 @@ mod tests {
         assert_eq!(
             disconnect,
             vec![AccountsEffect::Disconnect {
-                remote: "olyvo_dropbox_acct-1".to_owned()
+                remote: "olyvo_dropbox_acct-1".to_owned(),
+                account_id: "acct-1".to_owned(),
             }]
         );
         assert!(state.accounts.is_empty());
+    }
+
+    #[test]
+    fn reauthorized_updates_existing_card_without_seeding_a_new_shell() {
+        let mut state = AccountsState::default();
+        state.apply(AccountsCommand::Succeeded {
+            account_id: "acct-1".to_owned(),
+            email: "old@example.com".to_owned(),
+            remote: "olyvo_google_acct-1".to_owned(),
+        });
+        state.apply(AccountsCommand::ProbeSucceeded {
+            remote: "olyvo_google_acct-1".to_owned(),
+            at_unix: 1,
+        });
+        state.set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+            "acct-1",
+            "olyvo_google_acct-1",
+        ));
+        let effects = state.apply(AccountsCommand::Reauthorized {
+            account_id: "acct-1".to_owned(),
+            email: "new@example.com".to_owned(),
+            remote: "olyvo_google_acct-1".to_owned(),
+            probe_at_unix: 42,
+        });
+        assert!(effects.is_empty(), "reauth must not seed a new live probe");
+        assert_eq!(state.accounts.len(), 1);
+        assert_eq!(state.accounts[0].remote, "olyvo_google_acct-1");
+        assert_eq!(state.accounts[0].display_name, "new@example.com");
+        assert!(state.reauth_identity.is_none());
+    }
+
+    #[test]
+    fn reauthorized_connects_an_account_that_needed_reauth() {
+        let mut state = AccountsState::default();
+        state.apply(AccountsCommand::Succeeded {
+            account_id: "acct-1".to_owned(),
+            email: "old@example.com".to_owned(),
+            remote: "olyvo_google_acct-1".to_owned(),
+        });
+        state.apply(AccountsCommand::ProbeFailed {
+            remote: "olyvo_google_acct-1".to_owned(),
+            failure: OnboardingFailure::ReauthorizationRequired,
+        });
+        assert!(!state.accounts[0].is_connected());
+        assert!(state.accounts[0].needs_reauth);
+        state.set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+            "acct-1",
+            "olyvo_google_acct-1",
+        ));
+        let effects = state.apply(AccountsCommand::Reauthorized {
+            account_id: "acct-1".to_owned(),
+            email: "new@example.com".to_owned(),
+            remote: "olyvo_google_acct-1".to_owned(),
+            probe_at_unix: 99,
+        });
+        assert!(effects.is_empty(), "no second probe should be emitted");
+        assert_eq!(state.accounts.len(), 1);
+        assert_eq!(state.accounts[0].remote, "olyvo_google_acct-1");
+        assert!(state.accounts[0].is_connected());
+        assert!(!state.accounts[0].needs_reauth);
+        assert_ne!(state.accounts[0].probe_label(), "正在 live probe…");
+        assert_eq!(state.accounts[0].probe_label(), "已通过 live probe");
+    }
+
+    #[test]
+    fn reauth_gate_failure_and_retry_clear_the_stale_identity() {
+        let mut state = AccountsState::default();
+        state.apply(AccountsCommand::Succeeded {
+            account_id: "acct-1".to_owned(),
+            email: "user@example.com".to_owned(),
+            remote: "olyvo_google_acct-1".to_owned(),
+        });
+        let effects = state.apply(AccountsCommand::Reauth {
+            remote: "olyvo_google_acct-1".to_owned(),
+            account_id: "acct-1".to_owned(),
+        });
+        assert!(effects.contains(&AccountsEffect::CheckCredentialStore));
+        assert!(effects.contains(&AccountsEffect::Reauth {
+            remote: "olyvo_google_acct-1".to_owned(),
+            account_id: "acct-1".to_owned(),
+        }));
+        // SessionStore applies the Reauth effect by storing this identity.
+        state.set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+            "acct-1",
+            "olyvo_google_acct-1",
+        ));
+        assert!(state.reauth_identity.is_some());
+        state.apply(AccountsCommand::CredentialGateFailed(
+            OnboardingFailure::CredentialBlocked {
+                status: Some(-34018),
+            },
+        ));
+        assert!(state.reauth_identity.is_none());
+        let retry = state.apply(AccountsCommand::RetryOnboarding);
+        assert_eq!(retry, vec![AccountsEffect::CheckCredentialStore]);
+        assert!(state.reauth_identity.is_none());
+        let browser = state.apply(AccountsCommand::CredentialGatePassed);
+        assert_eq!(
+            browser,
+            vec![AccountsEffect::OpenBrowser {
+                provider: AccountProvider::Google,
+                email_hint: "user@example.com".to_owned(),
+            }]
+        );
+        assert!(
+            state.reauth_identity.is_none(),
+            "retry after a blocked gate must not remain a reauthorization"
+        );
     }
 
     #[test]

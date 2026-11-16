@@ -1,14 +1,15 @@
-//! Seams for the O5 onboarding service.
+//! Seams for the real account gateway.
 //!
-//! The desktop crate may not link `olyvo-oauth` or `olyvo-credentials` in this
-//! mission (no manifest change was approved). These traits name the exact
-//! boundaries a later mission will implement with those crates. The default
-//! gateway is an explicitly labelled mock: it never opens a browser, never
-//! writes a Keychain item and never manufactures a connected account.
+//! The desktop owns the state machine and never holds a token. These helpers
+//! translate gateway results into reducer commands; every call is made on a
+//! background task by `SessionStore`.
 
-use crate::accounts_model::{AccountProvider, OnboardingFailure};
+use crate::{
+    account_gateway::{AuthorizeOutcome, DisconnectOutcome, GatewayFailure, ProbeOutcome},
+    accounts_model::{AccountsCommand, OnboardingFailure},
+};
 
-/// Result of the credential-store gate that must run before any browser flow.
+/// Result of the credential-store gate that runs before any browser flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum CredentialGate {
@@ -16,75 +17,67 @@ pub enum CredentialGate {
     Blocked(OnboardingFailure),
 }
 
-/// Credential-store seam. A real implementation maps `probe_write()` here;
-/// `errSecMissingEntitlement (-34018)` maps to
-/// `OnboardingFailure::CredentialBlocked { status: Some(-34018) }`.
-pub trait CredentialGateProbe: Send + Sync {
-    fn probe_write(&self) -> CredentialGate;
-}
-
-/// Browser seam. A real implementation opens the system browser with the URL
-/// built by `olyvo-oauth`; this mission's gateway never opens anything.
-#[allow(dead_code)]
-pub trait BrowserGateway: Send + Sync {
-    fn open_authorization(
-        &self,
-        provider: AccountProvider,
-        email_hint: &str,
-    ) -> Result<(), OnboardingFailure>;
-}
-
-/// Offline fake used by the desktop shell until the approved wiring mission.
-/// It is deliberately blocked: the signed-build entitlement is unavailable on
-/// this Mac (`-34018`), so onboarding must show an actionable error instead of
-/// opening a browser that cannot complete.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct MockBlockedCredentialGate;
-
-impl CredentialGateProbe for MockBlockedCredentialGate {
-    fn probe_write(&self) -> CredentialGate {
-        CredentialGate::Blocked(OnboardingFailure::CredentialBlocked {
-            status: Some(-34018),
-        })
-    }
-}
-
-/// A browser gateway that reports unavailability rather than pretending a
-/// browser was opened.
-#[derive(Debug, Default, Clone, Copy)]
-#[allow(dead_code)]
-pub struct NoBrowserGateway;
-
-impl BrowserGateway for NoBrowserGateway {
-    fn open_authorization(
-        &self,
-        _provider: AccountProvider,
-        _email_hint: &str,
-    ) -> Result<(), OnboardingFailure> {
-        Err(OnboardingFailure::BrowserUnavailable)
-    }
-}
-
-/// A mock that is only safe in tests: it reports a successful probe so the
-/// state machine can be exercised without a credential store. It creates no
-/// file, Keychain item or account.
-#[derive(Debug, Default, Clone, Copy)]
-#[allow(dead_code)]
-pub struct MockPassingCredentialGate;
-
-impl CredentialGateProbe for MockPassingCredentialGate {
-    fn probe_write(&self) -> CredentialGate {
-        CredentialGate::Passed
-    }
-}
-
 /// Applies a credential-gate result to the accounts reducer through the shell
 /// command type. The seam is intentionally one-way: no secret is returned.
-pub fn credential_gate_command(result: CredentialGate) -> crate::accounts_model::AccountsCommand {
+pub fn credential_gate_command(result: Result<(), GatewayFailure>) -> AccountsCommand {
     match result {
-        CredentialGate::Passed => crate::accounts_model::AccountsCommand::CredentialGatePassed,
-        CredentialGate::Blocked(failure) => {
-            crate::accounts_model::AccountsCommand::CredentialGateFailed(failure)
+        Ok(()) => AccountsCommand::CredentialGatePassed,
+        Err(failure) => AccountsCommand::CredentialGateFailed(failure.onboarding()),
+    }
+}
+
+/// Translates a completed authorization into reducer commands. A successful
+/// authorization is still unverified: the reducer seeds a shell and requests a
+/// live probe before any connected badge can appear.
+pub fn authorize_commands(outcome: AuthorizeOutcome, reauth: bool) -> Vec<AccountsCommand> {
+    match outcome {
+        AuthorizeOutcome::Succeeded {
+            account_id,
+            email,
+            remote,
+            probe_at_unix,
+            ..
+        } => vec![
+            AccountsCommand::BrowserOpened,
+            if reauth {
+                AccountsCommand::Reauthorized {
+                    account_id,
+                    email,
+                    remote,
+                    probe_at_unix,
+                }
+            } else {
+                AccountsCommand::Succeeded {
+                    account_id,
+                    email,
+                    remote,
+                }
+            },
+        ],
+        AuthorizeOutcome::Failed { failure, .. } => {
+            vec![AccountsCommand::Failed(failure.onboarding())]
+        }
+    }
+}
+
+pub fn probe_command(outcome: ProbeOutcome) -> AccountsCommand {
+    match outcome {
+        ProbeOutcome::Connected { remote, at_unix } => {
+            AccountsCommand::ProbeSucceeded { remote, at_unix }
+        }
+        ProbeOutcome::Failed { remote, failure } => {
+            AccountsCommand::ProbeFailed { remote, failure }
+        }
+    }
+}
+
+pub fn disconnect_commands(outcome: DisconnectOutcome) -> Vec<AccountsCommand> {
+    match outcome {
+        DisconnectOutcome::Removed { remote, revoke, .. } => {
+            vec![AccountsCommand::Disconnected { remote, revoke }]
+        }
+        DisconnectOutcome::Failed { remote, failure } => {
+            vec![AccountsCommand::ProbeFailed { remote, failure }]
         }
     }
 }
@@ -92,24 +85,35 @@ pub fn credential_gate_command(result: CredentialGate) -> crate::accounts_model:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account_gateway::ConfigurationFailure;
 
     #[test]
-    fn mock_gate_reports_the_real_blocked_status_without_touching_storage() {
-        let gate = MockBlockedCredentialGate;
+    fn missing_client_id_maps_to_a_configuration_error_without_a_browser() {
+        let commands = authorize_commands(
+            AuthorizeOutcome::Failed {
+                step: crate::account_gateway::GatewayStep::Browser,
+                failure: GatewayFailure::Configuration(ConfigurationFailure::MissingClientId),
+            },
+            false,
+        );
         assert_eq!(
-            gate.probe_write(),
-            CredentialGate::Blocked(OnboardingFailure::CredentialBlocked {
-                status: Some(-34018)
-            })
+            commands,
+            vec![AccountsCommand::Failed(OnboardingFailure::MissingClientId)]
         );
     }
 
     #[test]
-    fn no_browser_gateway_never_claims_success() {
-        let gateway = NoBrowserGateway;
-        assert_eq!(
-            gateway.open_authorization(AccountProvider::Google, "user@example.com"),
-            Err(OnboardingFailure::BrowserUnavailable)
+    fn successful_authorization_does_not_claim_a_connection() {
+        let commands = authorize_commands(
+            AuthorizeOutcome::Succeeded {
+                account_id: "acct".to_owned(),
+                email: "user@example.com".to_owned(),
+                remote: "olyvo_google_acct".to_owned(),
+                expires_at_unix: None,
+                probe_at_unix: 42,
+            },
+            false,
         );
+        assert!(matches!(commands[1], AccountsCommand::Succeeded { .. }));
     }
 }
