@@ -1,0 +1,411 @@
+//! Presentation-side index model.
+//!
+//! These types carry aggregate counts, account display names and enum tokens
+//! only — never an indexed filename, a remote path or a search query. They are
+//! safe to keep in the session state and safe to include in a diagnostic log;
+//! the app writes no such log.
+//!
+//! The reducer and the background service share the model so a snapshot coming
+//! from the worker is applied without reinterpreting it in the view.
+
+use olyvo_catalog::{AccountStatus, CatalogErrorKind, ScanStatus};
+use std::fmt;
+
+/// Why a local index operation failed. Messages are actionable and contain no
+/// provider output, filename, path or query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexFailure {
+    NoDataDir,
+    NotOptedIn,
+    Cancelled,
+    Missing,
+    Permission,
+    Database,
+    Schema,
+    UnsupportedVersion,
+    AccountNotFound,
+    InvalidAccount,
+    Network,
+    Auth,
+    Quota,
+    NotFound,
+    InvalidResponse,
+    Limit,
+    ClearFailed,
+    Io,
+}
+
+impl IndexFailure {
+    pub fn from_kind(kind: CatalogErrorKind) -> Self {
+        match kind {
+            CatalogErrorKind::Missing => Self::Missing,
+            CatalogErrorKind::Io => Self::Io,
+            CatalogErrorKind::Permission => Self::Permission,
+            CatalogErrorKind::Database => Self::Database,
+            CatalogErrorKind::Schema => Self::Schema,
+            CatalogErrorKind::UnsupportedVersion => Self::UnsupportedVersion,
+            CatalogErrorKind::AccountNotFound => Self::AccountNotFound,
+            CatalogErrorKind::InvalidAccount => Self::InvalidAccount,
+            CatalogErrorKind::NotOptedIn => Self::NotOptedIn,
+            CatalogErrorKind::Cancelled => Self::Cancelled,
+            CatalogErrorKind::Auth => Self::Auth,
+            CatalogErrorKind::Quota => Self::Quota,
+            CatalogErrorKind::Network => Self::Network,
+            CatalogErrorKind::NotFound => Self::NotFound,
+            CatalogErrorKind::InvalidResponse | CatalogErrorKind::InvalidEntry => {
+                Self::InvalidResponse
+            }
+            CatalogErrorKind::Limit => Self::Limit,
+            CatalogErrorKind::ClearFailed => Self::ClearFailed,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoDataDir => "无法确定 Olyvo 数据目录（请检查 HOME 环境变量），本地索引不可用。",
+            Self::NotOptedIn => "本地索引未启用，或这个账号尚未同意建立索引。",
+            Self::Cancelled => "操作已取消；已写入的索引内容保持不变。",
+            Self::Missing => "本地索引尚未建立。",
+            Self::Permission => "无法访问本地索引目录，请检查数据目录权限后重试。",
+            Self::Database => "本地索引数据库出错；可以清除索引后重新建立。",
+            Self::Schema => "本地索引结构不符合预期；清除索引后会重新建立。",
+            Self::UnsupportedVersion => {
+                "本地索引由更新版本的 Olyvo 创建；请升级 Olyvo，不要降级使用。"
+            }
+            Self::AccountNotFound => "这个账号尚未登记到本地索引。",
+            Self::InvalidAccount => "账号名称无法用于本地索引。",
+            Self::Network => "无法访问云盘，请检查网络连接与账号授权后重试。",
+            Self::Auth => "云盘账号授权可能已失效，请在 rclone 中重新授权后重试。",
+            Self::Quota => "云盘配额或频率限制已触发，请稍后重试。",
+            Self::NotFound => "云盘位置不存在或已被移除。",
+            Self::InvalidResponse => "云盘返回了无法识别的数据；没有写入任何索引内容。",
+            Self::Limit => "已达到索引上限，索引是部分结果。",
+            Self::ClearFailed => {
+                "有索引文件未能删除，数据可能仍然存在。请关闭其他 Olyvo 窗口并检查目录权限后重试。"
+            }
+            Self::Io => "本地索引读取或写入失败，请检查磁盘空间与目录权限。",
+        }
+    }
+}
+
+impl fmt::Display for IndexFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+/// Which index operation failed, so the view can prefix an actionable message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexAction {
+    ToggleIndexing,
+    ToggleAccount,
+    Scan,
+    Clear,
+}
+
+impl IndexAction {
+    pub fn message(self, failure: IndexFailure) -> String {
+        let prefix = match self {
+            Self::ToggleIndexing => "无法更改索引开关",
+            Self::ToggleAccount => "无法更改账号的索引设置",
+            Self::Scan => "无法继续建立索引",
+            Self::Clear => "无法清除本地索引",
+        };
+        format!("{prefix}：{}", failure.message())
+    }
+}
+
+/// One account row shown by Home and the accounts page. The remote name is the
+/// same display value the sidebar already shows; no token or e-mail is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexAccount {
+    pub remote: String,
+    pub enabled: bool,
+    pub status: AccountStatus,
+    pub entry_count: u64,
+    pub stale: bool,
+}
+
+impl IndexAccount {
+    pub fn status_label(&self) -> &'static str {
+        match self.status {
+            AccountStatus::Never => "未索引",
+            AccountStatus::Running => "索引中",
+            AccountStatus::Complete if self.stale => "完整（已过时）",
+            AccountStatus::Complete => "完整",
+            AccountStatus::Partial => "部分",
+            AccountStatus::Cancelled => "已取消",
+            AccountStatus::Error => "出错",
+        }
+    }
+}
+
+/// Aggregate index state. `available` means the database exists; it does not
+/// imply that indexing is on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexSnapshot {
+    pub available: bool,
+    pub enabled: bool,
+    pub entries: u64,
+    pub accounts: Vec<IndexAccount>,
+}
+
+impl IndexSnapshot {
+    pub fn account(&self, remote: &str) -> Option<&IndexAccount> {
+        self.accounts
+            .iter()
+            .find(|account| account.remote == remote)
+    }
+
+    /// Account row for display; remotes known from a probe but not yet
+    /// registered in the index appear as `never` without writing anything.
+    pub fn account_or_default(&self, remote: &str) -> IndexAccount {
+        self.account(remote)
+            .cloned()
+            .unwrap_or_else(|| IndexAccount {
+                remote: remote.to_owned(),
+                enabled: false,
+                status: AccountStatus::Never,
+                entry_count: 0,
+                stale: false,
+            })
+    }
+
+    pub fn enabled_accounts(&self) -> impl Iterator<Item = &IndexAccount> {
+        self.accounts.iter().filter(|account| account.enabled)
+    }
+
+    pub fn any_stale(&self) -> bool {
+        self.accounts
+            .iter()
+            .any(|account| account.entry_count > 0 && account.stale)
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        self.enabled_accounts().count()
+    }
+}
+
+/// Global index phase shown in the toolbar/Home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexPhase {
+    Never,
+    Off,
+    Running,
+    Complete,
+    Partial,
+    Error,
+}
+
+impl IndexPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Never => "从未索引",
+            Self::Off => "索引已关闭",
+            Self::Running => "正在索引",
+            Self::Complete => "索引完整",
+            Self::Partial => "索引部分完成",
+            Self::Error => "索引出错",
+        }
+    }
+}
+
+/// Derives the global phase from the persisted snapshot plus the live scan
+/// flag. Pure so the presentation rules are unit-tested without a window.
+pub fn index_phase(snapshot: &IndexSnapshot, scanning: bool) -> IndexPhase {
+    if scanning {
+        return IndexPhase::Running;
+    }
+    if !snapshot.available {
+        return IndexPhase::Never;
+    }
+    if !snapshot.enabled {
+        return IndexPhase::Off;
+    }
+    let enabled: Vec<&IndexAccount> = snapshot.enabled_accounts().collect();
+    if enabled.is_empty() {
+        return IndexPhase::Never;
+    }
+    if enabled
+        .iter()
+        .any(|account| account.status == AccountStatus::Error)
+    {
+        return IndexPhase::Error;
+    }
+    if enabled
+        .iter()
+        .all(|account| account.status == AccountStatus::Complete)
+    {
+        return IndexPhase::Complete;
+    }
+    if enabled
+        .iter()
+        .all(|account| account.status == AccountStatus::Never)
+    {
+        return IndexPhase::Never;
+    }
+    IndexPhase::Partial
+}
+
+/// One live scan attempt as reported by the worker. Counts only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexScan {
+    pub remote: String,
+    pub entries: u64,
+}
+
+/// Outcome of one account scan, kept for the Home status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanOutcome {
+    pub status: ScanStatus,
+    pub entries: u64,
+    pub limit_hit: bool,
+}
+
+impl ScanOutcome {
+    pub fn label(self) -> &'static str {
+        match self.status {
+            ScanStatus::Complete => "完整",
+            ScanStatus::Partial => "部分完成（达到上限）",
+            ScanStatus::Cancelled => "已取消",
+            ScanStatus::Error => "出错",
+        }
+    }
+
+    pub fn is_complete(self) -> bool {
+        self.status == ScanStatus::Complete
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports only: sibling GPUI modules must not shadow `#[test]`.
+    use super::{IndexAccount, IndexPhase, IndexSnapshot, ScanOutcome, index_phase};
+    use olyvo_catalog::{AccountStatus, ScanStatus};
+
+    fn account(remote: &str, enabled: bool, status: AccountStatus, entries: u64) -> IndexAccount {
+        IndexAccount {
+            remote: remote.to_owned(),
+            enabled,
+            status,
+            entry_count: entries,
+            stale: false,
+        }
+    }
+
+    fn snapshot(enabled: bool, accounts: Vec<IndexAccount>) -> IndexSnapshot {
+        IndexSnapshot {
+            available: true,
+            enabled,
+            entries: accounts.iter().map(|account| account.entry_count).sum(),
+            accounts,
+        }
+    }
+
+    #[test]
+    fn a_missing_database_is_never_regardless_of_scan_flag() {
+        let missing = IndexSnapshot::default();
+        assert_eq!(index_phase(&missing, false), IndexPhase::Never);
+        assert_eq!(index_phase(&missing, true), IndexPhase::Running);
+    }
+
+    #[test]
+    fn a_disabled_index_reports_off_even_with_rows() {
+        let snapshot = snapshot(
+            false,
+            vec![account("drive", true, AccountStatus::Complete, 10)],
+        );
+        assert_eq!(index_phase(&snapshot, false), IndexPhase::Off);
+    }
+
+    #[test]
+    fn phases_follow_the_enabled_accounts() {
+        let never = snapshot(true, vec![account("drive", true, AccountStatus::Never, 0)]);
+        assert_eq!(index_phase(&never, false), IndexPhase::Never);
+
+        let complete = snapshot(
+            true,
+            vec![account("drive", true, AccountStatus::Complete, 10)],
+        );
+        assert_eq!(index_phase(&complete, false), IndexPhase::Complete);
+
+        let partial = snapshot(
+            true,
+            vec![
+                account("drive", true, AccountStatus::Complete, 10),
+                account("backup", true, AccountStatus::Partial, 4),
+            ],
+        );
+        assert_eq!(index_phase(&partial, false), IndexPhase::Partial);
+
+        let pending = snapshot(
+            true,
+            vec![
+                account("drive", true, AccountStatus::Complete, 10),
+                account("backup", true, AccountStatus::Never, 0),
+            ],
+        );
+        assert_eq!(index_phase(&pending, false), IndexPhase::Partial);
+
+        let error = snapshot(true, vec![account("drive", true, AccountStatus::Error, 0)]);
+        assert_eq!(index_phase(&error, false), IndexPhase::Error);
+    }
+
+    #[test]
+    fn disabled_accounts_do_not_change_the_global_phase() {
+        let snapshot = snapshot(
+            true,
+            vec![
+                account("drive", true, AccountStatus::Complete, 10),
+                account("backup", false, AccountStatus::Error, 0),
+            ],
+        );
+        assert_eq!(index_phase(&snapshot, false), IndexPhase::Complete);
+    }
+
+    #[test]
+    fn a_live_scan_wins_over_the_persisted_snapshot() {
+        let snapshot = snapshot(
+            true,
+            vec![account("drive", true, AccountStatus::Complete, 10)],
+        );
+        assert_eq!(index_phase(&snapshot, true), IndexPhase::Running);
+    }
+
+    #[test]
+    fn stale_and_partial_helpers_use_only_opted_in_accounts() {
+        let mut stale = account("drive", true, AccountStatus::Complete, 10);
+        stale.stale = true;
+        let snapshot = snapshot(
+            true,
+            vec![stale, account("off", false, AccountStatus::Never, 0)],
+        );
+        assert!(snapshot.any_stale());
+        assert_eq!(snapshot.enabled_count(), 1);
+    }
+
+    #[test]
+    fn scan_outcome_labels_never_claim_completeness_for_partial_runs() {
+        assert!(
+            ScanOutcome {
+                status: ScanStatus::Complete,
+                entries: 1,
+                limit_hit: false,
+            }
+            .is_complete()
+        );
+        for status in [
+            ScanStatus::Partial,
+            ScanStatus::Cancelled,
+            ScanStatus::Error,
+        ] {
+            let outcome = ScanOutcome {
+                status,
+                entries: 1,
+                limit_hit: status == ScanStatus::Partial,
+            };
+            assert!(!outcome.is_complete());
+            assert!(!outcome.label().is_empty());
+        }
+    }
+}

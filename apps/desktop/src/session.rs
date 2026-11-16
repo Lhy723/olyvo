@@ -4,8 +4,16 @@
 //! multi-selection and stale-result handling are unit-tested without a window.
 //! [`crate::store::SessionStore`] owns one of these and executes the effects.
 
+use crate::index_model::{
+    IndexAction, IndexFailure, IndexPhase, IndexScan, IndexSnapshot, ScanOutcome, index_phase,
+};
+use crate::search_model::{
+    SearchNotice, SearchRequestId, SearchResults, SearchStatus, hit_parent_path,
+};
+use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
 use std::collections::BTreeSet;
+use std::fmt;
 
 /// Rows moved by Page Up / Page Down in the table.
 const PAGE_ROWS: usize = 10;
@@ -410,6 +418,17 @@ impl PaneState {
             .position(|entry_ix| self.entries[*entry_ix].name == name)
     }
 
+    /// Selects one visible entry by name. Used by the search "show in browse"
+    /// action after the folder's live listing arrived; a name the live listing
+    /// no longer contains is never selected.
+    pub fn select_name(&mut self, name: &str) -> bool {
+        if self.visible_position_of(name).is_none() {
+            return false;
+        }
+        self.selection.select_single(name);
+        true
+    }
+
     pub fn focus_position(&self) -> Option<usize> {
         self.selection
             .focus()
@@ -771,6 +790,81 @@ pub struct TransferSnapshot {
     pub journal_path: Option<String>,
 }
 
+/// Search field, request and results. The query text is user data and is never
+/// logged; `Debug` prints only its length.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SearchState {
+    query: String,
+    status: SearchStatus,
+    request: Option<SearchRequestId>,
+    results: Option<SearchResults>,
+    error: Option<IndexFailure>,
+    notice: Option<SearchNotice>,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            status: SearchStatus::Idle,
+            request: None,
+            results: None,
+            error: None,
+            notice: None,
+        }
+    }
+}
+
+impl fmt::Debug for SearchState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SearchState")
+            .field("query_len", &self.query.chars().count())
+            .field("status", &self.status)
+            .field("request", &self.request)
+            .field("results", &self.results)
+            .field("error", &self.error)
+            .field("notice", &self.notice)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SearchState {
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn status(&self) -> SearchStatus {
+        self.status
+    }
+
+    #[cfg(test)]
+    pub fn request(&self) -> Option<SearchRequestId> {
+        self.request
+    }
+
+    pub fn results(&self) -> Option<&SearchResults> {
+        self.results.as_ref()
+    }
+
+    pub fn error(&self) -> Option<IndexFailure> {
+        self.error
+    }
+
+    pub fn notice(&self) -> Option<SearchNotice> {
+        self.notice
+    }
+}
+
+/// A search result waiting for its folder's live listing before it may be
+/// selected. It is only completed from a fresh listing, never from the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingReveal {
+    pane: PaneId,
+    request: RequestId,
+    name: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionState {
     route: Route,
@@ -786,6 +880,13 @@ pub struct SessionState {
     dock_expanded: bool,
     transfer_snapshot: TransferSnapshot,
     interrupted_dismissed: bool,
+    index: IndexSnapshot,
+    index_failure: Option<(IndexAction, IndexFailure)>,
+    scanning: Option<IndexScan>,
+    last_scan: Option<(String, ScanOutcome)>,
+    search: SearchState,
+    next_search: u64,
+    pending_reveal: Option<PendingReveal>,
 }
 
 impl SessionState {
@@ -807,7 +908,61 @@ impl SessionState {
             dock_expanded: false,
             transfer_snapshot: TransferSnapshot::default(),
             interrupted_dismissed: false,
+            index: IndexSnapshot::default(),
+            index_failure: None,
+            scanning: None,
+            last_scan: None,
+            search: SearchState::default(),
+            next_search: 0,
+            pending_reveal: None,
         }
+    }
+
+    pub fn index_snapshot(&self) -> &IndexSnapshot {
+        &self.index
+    }
+
+    pub fn index_phase(&self) -> IndexPhase {
+        index_phase(&self.index, self.scanning.is_some())
+    }
+
+    pub fn scanning(&self) -> Option<&IndexScan> {
+        self.scanning.as_ref()
+    }
+
+    pub fn last_scan(&self) -> Option<(&str, ScanOutcome)> {
+        self.last_scan
+            .as_ref()
+            .map(|(remote, outcome)| (remote.as_str(), *outcome))
+    }
+
+    pub fn index_failure(&self) -> Option<(IndexAction, IndexFailure)> {
+        self.index_failure
+    }
+
+    pub fn search(&self) -> &SearchState {
+        &self.search
+    }
+
+    /// Whether a query may be sent to the catalog. The index must exist and
+    /// indexing must be on; a disabled index never answers a search.
+    pub fn can_search(&self) -> bool {
+        self.index.available && self.index.enabled
+    }
+
+    /// The request the store's debounce timer must fire, if any.
+    pub fn pending_search(&self) -> Option<SearchRequestId> {
+        (self.search.status == SearchStatus::Debouncing)
+            .then_some(self.search.request)
+            .flatten()
+    }
+
+    /// The two-pane destination folder offered by the copy dialog.
+    pub fn copy_destination(&self) -> Option<&CloudPath> {
+        if self.pane_layout != PaneLayout::TwoPane {
+            return None;
+        }
+        self.pane(self.destination()).location()
     }
 
     pub fn route(&self) -> Route {
@@ -989,6 +1144,17 @@ impl SessionState {
                 self.dock_expanded = !self.dock_expanded;
                 Vec::new()
             }
+            Command::SetSearchQuery(query) => self.set_search_query(query),
+            Command::BeginSearch { request } => self.begin_search(request),
+            Command::SetSearchNotice(notice) => {
+                self.search.notice = notice;
+                Vec::new()
+            }
+            Command::RevealHit { pane, hit } => self.reveal_hit(pane, hit),
+            Command::DismissIndexFailure => {
+                self.index_failure = None;
+                Vec::new()
+            }
             Command::Probe => self.probe(),
             Command::SetTransferSnapshot(snapshot) => {
                 if snapshot.interrupted == 0 {
@@ -1024,12 +1190,26 @@ impl SessionState {
             }
             Event::ListingFinished { request, result } => {
                 let index = request.pane.index();
+                // A reveal is only completed by the live listing it requested;
+                // a superseded navigation drops it without selecting anything.
+                let applied = self.panes[index].request == Some(request);
+                if !applied {
+                    if self
+                        .pending_reveal
+                        .as_ref()
+                        .is_some_and(|reveal| reveal.request == request)
+                    {
+                        self.pending_reveal = None;
+                    }
+                    return Vec::new();
+                }
                 match result {
                     Ok(entries) => {
                         self.panes[index].apply_listing(request, entries);
                         if self.connection == Connection::Probing {
                             self.connection = Connection::Ready;
                         }
+                        self.finish_reveal(request);
                     }
                     Err(error) => {
                         let missing = self.panes[index].apply_listing_error(request, error);
@@ -1037,10 +1217,182 @@ impl SessionState {
                             self.connection = Connection::MissingRclone;
                             self.remotes.clear();
                         }
+                        if self
+                            .pending_reveal
+                            .as_ref()
+                            .is_some_and(|reveal| reveal.request == request)
+                        {
+                            self.pending_reveal = None;
+                        }
                     }
                 }
                 Vec::new()
             }
+            Event::IndexSnapshot(snapshot) => self.apply_index_snapshot(snapshot),
+            Event::ScanStarted { remote } => {
+                self.scanning = Some(IndexScan { remote, entries: 0 });
+                Vec::new()
+            }
+            Event::ScanProgress { entries } => {
+                if let Some(scan) = &mut self.scanning {
+                    scan.entries = entries;
+                }
+                Vec::new()
+            }
+            Event::ScanFinished { remote, outcome } => {
+                self.scanning = None;
+                self.last_scan = Some((remote, outcome));
+                Vec::new()
+            }
+            Event::SearchFinished { request, result } => {
+                if self.search.request != Some(request)
+                    || self.search.status != SearchStatus::Loading
+                {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(results) => {
+                        self.search.status = SearchStatus::Ready;
+                        self.search.results = Some(results);
+                        self.search.error = None;
+                    }
+                    Err(failure) => {
+                        self.search.status = SearchStatus::Error;
+                        self.search.results = None;
+                        self.search.error = Some(failure);
+                    }
+                }
+                Vec::new()
+            }
+            Event::IndexCleared => {
+                self.index = IndexSnapshot::default();
+                self.index_failure = None;
+                self.scanning = None;
+                self.last_scan = None;
+                self.search.results = None;
+                self.search.error = None;
+                self.search.status = SearchStatus::Idle;
+                self.search.request = None;
+                Vec::new()
+            }
+            Event::IndexFailure { action, failure } => {
+                self.index_failure = Some((action, failure));
+                Vec::new()
+            }
+        }
+    }
+
+    fn set_search_query(&mut self, query: String) -> Vec<Effect> {
+        if self.search.query == query {
+            return Vec::new();
+        }
+        let cancel = (self.search.status == SearchStatus::Loading)
+            .then_some(self.search.request)
+            .flatten();
+        let empty = query.trim().is_empty();
+        let request = if empty {
+            None
+        } else {
+            self.next_search = self.next_search.wrapping_add(1);
+            Some(SearchRequestId(self.next_search))
+        };
+        self.search = SearchState {
+            query,
+            status: if empty {
+                SearchStatus::Idle
+            } else {
+                SearchStatus::Debouncing
+            },
+            request,
+            results: None,
+            error: None,
+            notice: None,
+        };
+        cancel
+            .map(|request| Effect::CancelSearch { request })
+            .into_iter()
+            .collect()
+    }
+
+    /// Starts a new search generation. The store schedules the 150 ms debounce
+    /// for the returned id.
+    fn arm_search(&mut self) -> Option<SearchRequestId> {
+        if self.search.query.trim().is_empty() {
+            return None;
+        }
+        self.next_search = self.next_search.wrapping_add(1);
+        Some(SearchRequestId(self.next_search))
+    }
+
+    fn begin_search(&mut self, request: SearchRequestId) -> Vec<Effect> {
+        if self.search.status != SearchStatus::Debouncing || self.search.request != Some(request) {
+            return Vec::new();
+        }
+        if !self.can_search() {
+            // Index off: the view shows the privacy CTA instead of a query.
+            self.search.status = SearchStatus::Idle;
+            self.search.request = None;
+            return Vec::new();
+        }
+        self.search.status = SearchStatus::Loading;
+        self.search.error = None;
+        vec![Effect::Search {
+            request,
+            query: self.search.query.clone(),
+        }]
+    }
+
+    fn apply_index_snapshot(&mut self, snapshot: IndexSnapshot) -> Vec<Effect> {
+        let was_ready = self.can_search();
+        self.index = snapshot;
+        self.index_failure = None;
+        if !was_ready
+            && self.can_search()
+            && !self.search.query.trim().is_empty()
+            && matches!(self.search.status, SearchStatus::Idle)
+        {
+            let request = self.arm_search();
+            self.search.request = request;
+            self.search.status = SearchStatus::Debouncing;
+        }
+        Vec::new()
+    }
+
+    /// Navigates the pane to the hit's parent folder and remembers the name to
+    /// select **after** the live listing arrives. Nothing is selected from the
+    /// index.
+    fn reveal_hit(&mut self, pane: PaneId, hit: SearchHit) -> Vec<Effect> {
+        let Ok(parent) = hit_parent_path(&hit) else {
+            self.search.notice = Some(SearchNotice::Failure(
+                crate::search_model::SearchActionFailure::UnsupportedAccount,
+            ));
+            return Vec::new();
+        };
+        let name = hit.name.clone();
+        let effects = self.navigate(pane, parent);
+        if let Some(Effect::List { request, .. }) = effects.first() {
+            self.pending_reveal = Some(PendingReveal {
+                pane,
+                request: *request,
+                name,
+            });
+        }
+        effects
+    }
+
+    fn finish_reveal(&mut self, request: RequestId) {
+        let Some(reveal) = self.pending_reveal.clone() else {
+            return;
+        };
+        if reveal.request != request {
+            return;
+        }
+        self.pending_reveal = None;
+        let pane = &mut self.panes[reveal.pane.index()];
+        if pane.select_name(&reveal.name) {
+            pane.status = format!("已定位「{}」（已重新读取当前文件夹）", reveal.name);
+        } else {
+            pane.status = "索引中的这个项目已不存在；已显示重新读取的文件夹。".to_owned();
         }
     }
 
@@ -1198,6 +1550,16 @@ pub enum Command {
     ToggleInspector,
     SetInspector(bool),
     ToggleDock,
+    SetSearchQuery(String),
+    BeginSearch {
+        request: SearchRequestId,
+    },
+    SetSearchNotice(Option<SearchNotice>),
+    RevealHit {
+        pane: PaneId,
+        hit: SearchHit,
+    },
+    DismissIndexFailure,
     Probe,
     SetTransferSnapshot(TransferSnapshot),
     DismissInterruptedBanner,
@@ -1205,8 +1567,20 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    Probe { request: ProbeId },
-    List { request: RequestId, path: CloudPath },
+    Probe {
+        request: ProbeId,
+    },
+    List {
+        request: RequestId,
+        path: CloudPath,
+    },
+    Search {
+        request: SearchRequestId,
+        query: String,
+    },
+    CancelSearch {
+        request: SearchRequestId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1221,11 +1595,33 @@ pub enum Event {
         request: RequestId,
         result: Result<Vec<CloudEntry>, ListError>,
     },
+    IndexSnapshot(IndexSnapshot),
+    ScanStarted {
+        remote: String,
+    },
+    ScanProgress {
+        entries: u64,
+    },
+    ScanFinished {
+        remote: String,
+        outcome: ScanOutcome,
+    },
+    SearchFinished {
+        request: SearchRequestId,
+        result: Result<SearchResults, IndexFailure>,
+    },
+    IndexCleared,
+    IndexFailure {
+        action: IndexAction,
+        failure: IndexFailure,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_model::IndexAccount;
+    use olyvo_catalog::{AccountStatus, RankTier, ScanStatus};
 
     fn entry(name: &str, is_dir: bool, bytes: Option<u64>) -> CloudEntry {
         CloudEntry {
@@ -1886,5 +2282,329 @@ mod tests {
         });
         assert_eq!(session.connection(), &Connection::MissingRclone);
         assert!(session.pane(PaneId::Primary).error().is_some());
+    }
+
+    fn index_account(
+        remote: &str,
+        enabled: bool,
+        status: AccountStatus,
+        entry_count: u64,
+    ) -> IndexAccount {
+        IndexAccount {
+            remote: remote.to_owned(),
+            enabled,
+            status,
+            entry_count,
+            stale: false,
+        }
+    }
+
+    fn index_snapshot(enabled: bool, accounts: Vec<IndexAccount>) -> IndexSnapshot {
+        IndexSnapshot {
+            available: true,
+            enabled,
+            entries: accounts.iter().map(|account| account.entry_count).sum(),
+            accounts,
+        }
+    }
+
+    fn enabled_session() -> SessionState {
+        let mut session = SessionState::new(Route::Search);
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 10)],
+        )));
+        session
+    }
+
+    fn search_hit(account: &str, path: &str) -> SearchHit {
+        SearchHit {
+            entry_id: 1,
+            account_id: 1,
+            account: account.to_owned(),
+            path: path.to_owned(),
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            is_dir: false,
+            size_bytes: Some(10),
+            modified_at: Some(100),
+            indexed_at: 100,
+            tier: RankTier::Prefix,
+        }
+    }
+
+    fn search_results(hits: Vec<SearchHit>) -> SearchResults {
+        crate::search_model::group_search_hits(olyvo_catalog::SearchResponse {
+            hits,
+            truncated: false,
+            fallback_used: false,
+            cancelled: false,
+            partial: false,
+            stale: false,
+        })
+    }
+
+    #[test]
+    fn search_is_not_sent_before_the_index_is_enabled() {
+        let mut session = SessionState::new(Route::Search);
+        assert!(
+            session
+                .apply(Command::SetSearchQuery("report".to_owned()))
+                .is_empty()
+        );
+        let request = session.pending_search().expect("a query is pending");
+        assert!(session.apply(Command::BeginSearch { request }).is_empty());
+        // Index off: the query is kept for the CTA, but nothing is searched.
+        assert_eq!(session.search().query(), "report");
+        assert_eq!(session.search().status(), SearchStatus::Idle);
+        assert_eq!(session.search().request(), None);
+    }
+
+    #[test]
+    fn search_debounces_then_requests_exactly_once() {
+        let mut session = enabled_session();
+        session.apply(Command::SetSearchQuery("report".to_owned()));
+        let request = session.pending_search().expect("a query is pending");
+        assert_eq!(session.search().status(), SearchStatus::Debouncing);
+
+        let effects = session.apply(Command::BeginSearch { request });
+        assert_eq!(
+            effects,
+            vec![Effect::Search {
+                request,
+                query: "report".to_owned(),
+            }]
+        );
+        assert_eq!(session.search().status(), SearchStatus::Loading);
+        // A duplicate timer for the same generation must not send again.
+        assert!(session.apply(Command::BeginSearch { request }).is_empty());
+    }
+
+    #[test]
+    fn a_new_query_cancels_the_in_flight_search() {
+        let mut session = enabled_session();
+        session.apply(Command::SetSearchQuery("report".to_owned()));
+        let first = session.pending_search().unwrap();
+        session.apply(Command::BeginSearch { request: first });
+
+        let effects = session.apply(Command::SetSearchQuery("report 2".to_owned()));
+        assert_eq!(effects, vec![Effect::CancelSearch { request: first }]);
+        assert_eq!(session.search().status(), SearchStatus::Debouncing);
+        let second = session.pending_search().unwrap();
+        assert_ne!(first, second);
+
+        // Late results for the cancelled generation are dropped.
+        session.apply_event(Event::SearchFinished {
+            request: first,
+            result: Ok(search_results(vec![search_hit("drive", "a.txt")])),
+        });
+        assert_eq!(session.search().status(), SearchStatus::Debouncing);
+        assert!(session.search().results().is_none());
+    }
+
+    #[test]
+    fn search_results_apply_only_to_the_current_request() {
+        let mut session = enabled_session();
+        session.apply(Command::SetSearchQuery("report".to_owned()));
+        let request = session.pending_search().unwrap();
+        session.apply(Command::BeginSearch { request });
+
+        let stale = SearchRequestId(request.0 + 10);
+        session.apply_event(Event::SearchFinished {
+            request: stale,
+            result: Ok(search_results(vec![search_hit("drive", "a.txt")])),
+        });
+        assert_eq!(session.search().status(), SearchStatus::Loading);
+
+        session.apply_event(Event::SearchFinished {
+            request,
+            result: Ok(search_results(vec![search_hit("drive", "a.txt")])),
+        });
+        assert_eq!(session.search().status(), SearchStatus::Ready);
+        let results = session.search().results().unwrap();
+        assert_eq!(results.groups.len(), 1);
+        assert_eq!(results.groups[0].account, "drive");
+    }
+
+    #[test]
+    fn a_failed_search_is_reported_without_results() {
+        let mut session = enabled_session();
+        session.apply(Command::SetSearchQuery("report".to_owned()));
+        let request = session.pending_search().unwrap();
+        session.apply(Command::BeginSearch { request });
+        session.apply_event(Event::SearchFinished {
+            request,
+            result: Err(IndexFailure::Network),
+        });
+        assert_eq!(session.search().status(), SearchStatus::Error);
+        assert_eq!(session.search().error(), Some(IndexFailure::Network));
+        assert!(session.search().results().is_none());
+    }
+
+    #[test]
+    fn enabling_the_index_rearms_a_query_typed_while_off() {
+        let mut session = SessionState::new(Route::Search);
+        session.apply(Command::SetSearchQuery("report".to_owned()));
+        let request = session.pending_search().unwrap();
+        session.apply(Command::BeginSearch { request });
+        assert_eq!(session.search().status(), SearchStatus::Idle);
+
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 10)],
+        )));
+        assert_eq!(session.search().status(), SearchStatus::Debouncing);
+        assert!(session.pending_search().is_some());
+    }
+
+    #[test]
+    fn reveal_waits_for_the_live_listing_before_selecting() {
+        let mut session = SessionState::new(Route::Search);
+        let effects = session.apply(Command::RevealHit {
+            pane: PaneId::Primary,
+            hit: search_hit("drive", "docs/report.pdf"),
+        });
+        let Effect::List { request, path } = effects[0].clone() else {
+            panic!("reveal must request a live listing");
+        };
+        assert_eq!(path.to_string(), "drive:docs");
+        // The index is not a selection source: nothing is selected yet.
+        assert_eq!(session.pane(PaneId::Primary).selection().len(), 0);
+
+        session.apply_event(Event::ListingFinished {
+            request,
+            result: Ok(vec![entry("report.pdf", false, Some(1))]),
+        });
+        assert!(
+            session
+                .pane(PaneId::Primary)
+                .selection()
+                .contains("report.pdf")
+        );
+        assert!(session.pane(PaneId::Primary).status().contains("已定位"));
+    }
+
+    #[test]
+    fn reveal_reports_an_item_missing_from_the_live_listing() {
+        let mut session = SessionState::new(Route::Search);
+        let effects = session.apply(Command::RevealHit {
+            pane: PaneId::Primary,
+            hit: search_hit("drive", "docs/report.pdf"),
+        });
+        let Effect::List { request, .. } = effects[0].clone() else {
+            panic!("reveal must request a live listing");
+        };
+        session.apply_event(Event::ListingFinished {
+            request,
+            result: Ok(vec![entry("other.txt", false, Some(1))]),
+        });
+        assert_eq!(session.pane(PaneId::Primary).selection().len(), 0);
+        assert!(session.pane(PaneId::Primary).status().contains("已不存在"));
+        assert!(session.pending_reveal.is_none());
+    }
+
+    #[test]
+    fn reveal_is_dropped_when_another_navigation_supersedes_it() {
+        let mut session = SessionState::new(Route::Search);
+        let effects = session.apply(Command::RevealHit {
+            pane: PaneId::Primary,
+            hit: search_hit("drive", "docs/report.pdf"),
+        });
+        let Effect::List {
+            request: reveal_request,
+            ..
+        } = effects[0].clone()
+        else {
+            panic!("reveal must request a live listing");
+        };
+        // The user navigates elsewhere before the reveal listing returns.
+        session.apply(Command::Navigate {
+            pane: PaneId::Primary,
+            path: CloudPath::parse("drive:other").unwrap(),
+        });
+        session.apply_event(Event::ListingFinished {
+            request: reveal_request,
+            result: Ok(vec![entry("report.pdf", false, Some(1))]),
+        });
+        assert_eq!(session.pane(PaneId::Primary).selection().len(), 0);
+        assert!(session.pending_reveal.is_none());
+    }
+
+    #[test]
+    fn index_snapshot_and_scan_events_drive_the_phase() {
+        let mut session = SessionState::new(Route::Home);
+        assert_eq!(session.index_phase(), IndexPhase::Never);
+
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 10)],
+        )));
+        assert_eq!(session.index_phase(), IndexPhase::Complete);
+
+        session.apply_event(Event::ScanStarted {
+            remote: "drive".to_owned(),
+        });
+        assert_eq!(session.index_phase(), IndexPhase::Running);
+        session.apply_event(Event::ScanProgress { entries: 42 });
+        assert_eq!(session.scanning().unwrap().entries, 42);
+
+        session.apply_event(Event::ScanFinished {
+            remote: "drive".to_owned(),
+            outcome: ScanOutcome {
+                status: ScanStatus::Partial,
+                entries: 42,
+                limit_hit: true,
+            },
+        });
+        assert!(session.scanning().is_none());
+        assert_eq!(session.last_scan().unwrap().0, "drive");
+        assert!(!session.last_scan().unwrap().1.is_complete());
+
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Partial, 42)],
+        )));
+        assert_eq!(session.index_phase(), IndexPhase::Partial);
+    }
+
+    #[test]
+    fn clear_resets_the_index_and_search_state() {
+        let mut session = enabled_session();
+        session.apply(Command::SetSearchQuery("report".to_owned()));
+        let request = session.pending_search().unwrap();
+        session.apply(Command::BeginSearch { request });
+        session.apply_event(Event::SearchFinished {
+            request,
+            result: Ok(search_results(vec![search_hit("drive", "a.txt")])),
+        });
+        assert_eq!(session.search().status(), SearchStatus::Ready);
+
+        session.apply_event(Event::IndexCleared);
+        assert_eq!(session.index_phase(), IndexPhase::Never);
+        assert_eq!(session.search().status(), SearchStatus::Idle);
+        assert!(session.search().results().is_none());
+        assert!(session.last_scan().is_none());
+    }
+
+    #[test]
+    fn index_failures_are_actionable_and_dismissible() {
+        let mut session = SessionState::new(Route::Home);
+        session.apply_event(Event::IndexFailure {
+            action: IndexAction::Scan,
+            failure: IndexFailure::Network,
+        });
+        let (action, failure) = session.index_failure().unwrap();
+        assert_eq!(action, IndexAction::Scan);
+        assert!(action.message(failure).contains("无法继续建立索引"));
+        session.apply(Command::DismissIndexFailure);
+        assert!(session.index_failure().is_none());
+    }
+
+    #[test]
+    fn search_state_debug_omits_the_query_text() {
+        let mut session = enabled_session();
+        session.apply(Command::SetSearchQuery("PRIVATE-QUERY-SENTINEL".to_owned()));
+        let debug = format!("{:?}", session.search());
+        assert!(!debug.contains("PRIVATE-QUERY-SENTINEL"));
+        assert!(debug.contains("query_len"));
     }
 }

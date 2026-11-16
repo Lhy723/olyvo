@@ -5,9 +5,13 @@
 
 mod app;
 mod browse;
+mod catalog_service;
 mod copy_plan;
 mod help;
+mod index_model;
 mod rclone_backend;
+mod search;
+mod search_model;
 mod session;
 mod settings;
 mod store;
@@ -37,6 +41,7 @@ actions!(
         GoHome,
         GoBrowse,
         GoSearch,
+        FocusSearch,
         OpenSettings,
         FocusFilter,
         FocusPrimaryPane,
@@ -76,6 +81,7 @@ fn main() {
             KeyBinding::new(route_keys[0], GoHome, None),
             KeyBinding::new(route_keys[1], GoBrowse, None),
             KeyBinding::new(route_keys[2], GoSearch, None),
+            KeyBinding::new(search_keystroke(is_mac), FocusSearch, None),
             KeyBinding::new(focus_primary, FocusPrimaryPane, None),
             KeyBinding::new(focus_secondary, FocusSecondaryPane, None),
             KeyBinding::new(
@@ -141,6 +147,11 @@ fn route_keystrokes(is_mac: bool) -> [&'static str; 3] {
     }
 }
 
+/// DESIGN.md: Cmd-K is the global search entry from every route.
+fn search_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-k" } else { "ctrl-k" }
+}
+
 fn shell_keystrokes(is_mac: bool) -> ShellKeystrokes {
     if is_mac {
         (
@@ -169,7 +180,10 @@ fn select_all_keystroke(is_mac: bool) -> &'static str {
 mod tests {
     // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
-    use super::{pane_focus_keystrokes, route_keystrokes, select_all_keystroke, shell_keystrokes};
+    use super::{
+        pane_focus_keystrokes, route_keystrokes, search_keystroke, select_all_keystroke,
+        shell_keystrokes,
+    };
     use gpui_kit::Keystroke;
 
     #[test]
@@ -192,6 +206,8 @@ mod tests {
                 Keystroke::parse(select_all).is_ok(),
                 "{select_all} must parse"
             );
+            let search = search_keystroke(is_mac);
+            assert!(Keystroke::parse(search).is_ok(), "{search} must parse");
         }
         for raw in [
             "enter",

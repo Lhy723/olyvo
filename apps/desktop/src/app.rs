@@ -8,7 +8,10 @@
 
 use crate::browse::BrowsePane;
 use crate::copy_plan;
+use crate::index_model::IndexFailure;
 use crate::rclone_backend::RcloneBackend;
+use crate::search as search_view;
+use crate::search_model::{self, SearchNotice, SearchStatus};
 use crate::session::{
     Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
 };
@@ -26,7 +29,9 @@ use gpui_kit::component::{
     WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
-    h_flex, h_resizable, resizable_panel,
+    h_flex, h_resizable,
+    input::{InputEvent, InputState},
+    resizable_panel,
     sidebar::{Sidebar, SidebarGroup, SidebarMenuItem},
     spinner::Spinner,
     status_bar::StatusBar,
@@ -34,7 +39,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use olyvo_catalog::SearchHit;
 use olyvo_domain::CloudPath;
+use olyvo_rclone::RcloneClient;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Width of the right-hand inspector when open.
@@ -43,10 +51,16 @@ const INSPECTOR_WIDTH: Pixels = px(300.);
 const SIDEBAR_WIDTH: Pixels = px(220.);
 /// Transfer events are drained at 2 Hz; elapsed time repaints at 1 Hz.
 const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Catalog events are drained faster so a warm search result lands well inside
+/// the 200 ms budget after the 150 ms debounce.
+const CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
 pub(crate) struct OlyvoApp {
     store: Entity<SessionStore>,
     browse: [Entity<BrowsePane>; 2],
+    /// Shared by Home and Search; only one route renders it at a time.
+    search_input: Entity<InputState>,
+    search_value: String,
     /// Owns running copy tasks, their cancellation tokens and the journal.
     service: TransferService,
     history: TransferHistory,
@@ -66,6 +80,8 @@ impl OlyvoApp {
             cx.new(|cx| BrowsePane::new(window, cx, PaneId::Primary, store.clone())),
             cx.new(|cx| BrowsePane::new(window, cx, PaneId::Secondary, store.clone())),
         ];
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索所有云盘的文件名…"));
 
         let route_subscription = cx.observe(&store, |this, store, cx| {
             let route = store.read(cx).state().route();
@@ -75,6 +91,25 @@ impl OlyvoApp {
             }
             cx.notify();
         });
+
+        let search_subscription = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    if value != this.search_value {
+                        this.search_value = value.clone();
+                        this.dispatch(Command::SetSearchQuery(value), cx);
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.dispatch(Command::SetRoute(Route::Search), cx);
+                    this.focus_search(window, cx);
+                }
+                _ => {}
+            },
+        );
 
         let close_store = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -113,17 +148,38 @@ impl OlyvoApp {
             }
         });
 
+        // The index worker answers through this poll: search results, scan
+        // progress and status snapshots. 60 ms keeps a warm search inside the
+        // presentation budget without touching the UI thread off-timer.
+        let catalog_poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CATALOG_POLL_INTERVAL).await;
+                let update = this.update(cx, |app, cx| app.poll_catalog(cx));
+                if update.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut app = Self {
             store,
             browse,
+            search_input,
+            search_value: String::new(),
             service: TransferService::open_default(),
             history: TransferHistory::default(),
             history_generation: 0,
             last_persisted_route: initial_route,
             last_bounds: window.bounds(),
-            _subscriptions: vec![route_subscription, bounds_subscription, quit_subscription],
+            _subscriptions: vec![
+                route_subscription,
+                search_subscription,
+                bounds_subscription,
+                quit_subscription,
+            ],
         };
         poll.detach();
+        catalog_poll.detach();
         app.refresh_history(cx);
         app
     }
@@ -216,6 +272,233 @@ impl OlyvoApp {
         self.focus_pane(pane, window, cx);
     }
 
+    /// Cmd-K: the search field owns focus from every route.
+    fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.focus_handle(cx).focus(window, cx));
+    }
+
+    fn poll_catalog(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.poll_catalog(cx));
+    }
+
+    fn enable_indexing(&mut self, cx: &mut Context<Self>) {
+        self.store
+            .update(cx, |store, cx| store.set_indexing_enabled(true, cx));
+    }
+
+    fn toggle_account_indexing(&mut self, remote: String, enabled: bool, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.set_account_indexing(remote, enabled, cx)
+        });
+    }
+
+    fn start_index_scan(&mut self, cx: &mut Context<Self>) {
+        self.store
+            .update(cx, |store, cx| store.start_index_scan(cx));
+    }
+
+    fn cancel_index_scan(&mut self, cx: &mut Context<Self>) {
+        self.store
+            .update(cx, |store, cx| store.cancel_index_scan(cx));
+    }
+
+    /// Clearing during a scan stops the scan first; the worker then deletes
+    /// the files instead of making the click wait for the listing to finish.
+    fn clear_index(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.cancel_index_scan(cx);
+            store.clear_index(cx);
+        });
+    }
+
+    fn disable_indexing(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.cancel_index_scan(cx);
+            store.set_indexing_enabled(false, cx);
+        });
+    }
+
+    fn enable_index_handler(
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = cx.entity().downgrade();
+        move |_, _, cx| {
+            let _ = this.update(cx, |app, cx| app.enable_indexing(cx));
+        }
+    }
+
+    fn scan_handler(
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = cx.entity().downgrade();
+        move |_, _, cx| {
+            let _ = this.update(cx, |app, cx| app.start_index_scan(cx));
+        }
+    }
+
+    fn cancel_scan_handler(
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = cx.entity().downgrade();
+        move |_, _, cx| {
+            let _ = this.update(cx, |app, cx| app.cancel_index_scan(cx));
+        }
+    }
+
+    fn clear_index_handler(
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = cx.entity().downgrade();
+        move |_, _, cx| {
+            let _ = this.update(cx, |app, cx| app.clear_index(cx));
+        }
+    }
+
+    fn disable_index_handler(
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = cx.entity().downgrade();
+        move |_, _, cx| {
+            let _ = this.update(cx, |app, cx| app.disable_indexing(cx));
+        }
+    }
+
+    /// "Show in browse": the pane re-lists the parent folder; the reducer
+    /// selects the name only from that fresh listing.
+    fn search_reveal(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(Command::SetRoute(Route::Browse), cx);
+        self.dispatch(
+            Command::RevealHit {
+                pane: PaneId::Primary,
+                hit,
+            },
+            cx,
+        );
+        self.focus_pane(PaneId::Primary, window, cx);
+    }
+
+    /// "Copy to the target pane": the parent folder is re-listed first and the
+    /// request is built from that live entry, never from index metadata. The
+    /// approval dialog and the transfer service still own the actual write.
+    fn search_copy(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(destination) = self.store.read(cx).state().copy_destination().cloned() else {
+            self.dispatch(
+                Command::SetSearchNotice(Some(SearchNotice::NoDestination)),
+                cx,
+            );
+            return;
+        };
+        let Ok(parent) = search_model::hit_parent_path(&hit) else {
+            self.dispatch(
+                Command::SetSearchNotice(Some(SearchNotice::Failure(
+                    search_model::SearchActionFailure::UnsupportedAccount,
+                ))),
+                cx,
+            );
+            return;
+        };
+        let journal_available = self.service.journal_available();
+        let this = cx.entity().downgrade();
+        let work = cx.background_spawn(async move { RcloneClient::new().list_directory(&parent) });
+        window
+            .spawn(cx, async move |cx| {
+                let result = work.await;
+                let _ = cx.update(move |window, cx| {
+                    let Some(app) = this.upgrade() else {
+                        return;
+                    };
+                    app.update(cx, move |app, cx| {
+                        let entries = match result {
+                            Ok(entries) => entries,
+                            Err(_) => {
+                                app.dispatch(
+                                    Command::SetSearchNotice(Some(SearchNotice::ListingFailed)),
+                                    cx,
+                                );
+                                return;
+                            }
+                        };
+                        match search_model::copy_plan_from_listing(&hit, &entries, &destination) {
+                            Err(failure) => app.dispatch(
+                                Command::SetSearchNotice(Some(SearchNotice::Failure(failure))),
+                                cx,
+                            ),
+                            Ok(plan) => {
+                                let request = TransferRequest {
+                                    source: plan.source,
+                                    destination: plan.destination,
+                                    items: plan.items,
+                                };
+                                app.open_copy_plan(request, journal_available, window, cx);
+                            }
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Read-only "copy path": writes the cloud path to the clipboard without a
+    /// network or filesystem access.
+    fn search_copy_path(&mut self, hit: SearchHit, cx: &mut Context<Self>) {
+        match search_model::hit_cloud_path(&hit) {
+            Ok(path) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
+                self.dispatch(Command::SetSearchNotice(Some(SearchNotice::PathCopied)), cx);
+            }
+            Err(_) => self.dispatch(
+                Command::SetSearchNotice(Some(SearchNotice::Failure(
+                    search_model::SearchActionFailure::UnsupportedAccount,
+                ))),
+                cx,
+            ),
+        }
+    }
+
+    fn search_hit_actions(&self, cx: &mut Context<Self>) -> search_view::HitActions {
+        let reveal = {
+            let this = cx.entity().downgrade();
+            Rc::new(move |hit: SearchHit, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| app.search_reveal(hit, window, cx));
+            })
+        };
+        let copy = {
+            let this = cx.entity().downgrade();
+            Rc::new(move |hit: SearchHit, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| app.search_copy(hit, window, cx));
+            })
+        };
+        let copy_path = {
+            let this = cx.entity().downgrade();
+            Rc::new(move |hit: SearchHit, _window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| app.search_copy_path(hit, cx));
+            })
+        };
+        search_view::HitActions {
+            reveal,
+            copy,
+            copy_path,
+        }
+    }
+
+    fn open_copy_plan(
+        &mut self,
+        request: TransferRequest,
+        journal_available: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        copy_plan::open_copy_plan(
+            window,
+            cx,
+            request,
+            journal_available,
+            move |approved, _window, cx| Self::start_approved(&this, approved, cx),
+        );
+    }
+
     /// Narrow copy adapter: the session resolves source, destination and items;
     /// the approval dialog shows the per-file plan and the app-owned service
     /// owns the run from approval onward.
@@ -229,14 +512,7 @@ impl OlyvoApp {
             items: selection.items,
         };
         let journal_available = self.service.journal_available();
-        let this = cx.entity().downgrade();
-        copy_plan::open_copy_plan(
-            window,
-            cx,
-            request,
-            journal_available,
-            move |approved, _window, cx| Self::start_approved(&this, approved, cx),
-        );
+        self.open_copy_plan(request, journal_available, window, cx);
     }
 
     fn start_approved(
@@ -290,9 +566,9 @@ impl OlyvoApp {
                 .map(|path| SharedString::from(path.to_string()))
                 .or_else(|| Some(SharedString::from("从侧栏选择云盘"))),
             Route::Home => Some(SharedString::from("所有云盘，一个空间")),
-            Route::Search => Some(SharedString::from("索引完成前不可用")),
+            Route::Search => Some(SharedString::from("文件名搜索 · 结果按账号分组")),
             Route::Accounts => Some(SharedString::from("由本机 rclone 提供")),
-            Route::Recent => Some(SharedString::from("索引完成前不可用")),
+            Route::Recent => Some(SharedString::from("最近的本地复制记录")),
             Route::Transfers => Some(SharedString::from("本地复制记录")),
             Route::Settings => Some(SharedString::from("外观与 rclone 环境")),
         };
@@ -538,23 +814,9 @@ impl OlyvoApp {
         match self.store.read(cx).state().route() {
             Route::Browse => self.render_browse(cx),
             Route::Home => self.render_home(cx),
-            Route::Search => self.render_unavailable(
-                "search",
-                "搜索",
-                "搜索需要本地索引与隐私开关（C1–C3），本里程碑没有接线，也不会偷偷建立索引。",
-                "当前可以在浏览页用过滤框按名称筛选当前文件夹。",
-                IconName::Search,
-                cx,
-            ),
+            Route::Search => self.render_search(cx),
             Route::Accounts => self.render_accounts(cx),
-            Route::Recent => self.render_unavailable(
-                "recent",
-                "最近",
-                "最近文件来自本地索引（C2/U3），本里程碑没有接线。",
-                "浏览路径与选择状态会被保留，方便继续操作。",
-                IconName::Clock,
-                cx,
-            ),
+            Route::Recent => self.render_recent(cx),
             Route::Transfers => self.render_transfers(cx),
             Route::Settings => self.render_settings(cx),
         }
@@ -806,117 +1068,460 @@ impl OlyvoApp {
     }
 
     fn render_home(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (volume, version, remote_count, transfers) = {
+        let (
+            connection,
+            version,
+            remotes,
+            snapshot,
+            phase,
+            scanning,
+            last_scan,
+            index_failure,
+            transfers_total,
+            interrupted,
+            active,
+        ) = {
             let state = self.store.read(cx).state();
-            let connection = crate::store::connection_label(state.connection(), cx).0;
             (
-                connection,
+                crate::store::connection_label(state.connection(), cx).0,
                 state
                     .rclone_version()
                     .map(SharedString::from)
                     .unwrap_or_else(|| SharedString::from("未检测到")),
-                state.remotes().len(),
-                state.transfer_snapshot().clone(),
+                state.remotes().to_vec(),
+                state.index_snapshot().clone(),
+                state.index_phase(),
+                state.scanning().cloned(),
+                state
+                    .last_scan()
+                    .map(|(remote, outcome)| (remote.to_owned(), outcome)),
+                state.index_failure(),
+                state.transfer_snapshot().total,
+                state.transfer_snapshot().interrupted,
+                self.service.active_count(),
             )
         };
 
-        let mut page = page("home", "首页", "所有云盘，一个空间", cx);
-        let active = self.service.active_count();
-        page = page.child(
+        let mut page = page("home", "首页", "所有云盘，一个空间", cx)
+            .child(search_view::search_field(
+                &self.search_input,
+                scanning.is_some(),
+                cx,
+            ))
+            .child(
                 h_flex()
                     .w_full()
-                    .items_start()
-                    .gap_4()
-                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
                     .child(
-                        card("浏览", cx)
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
                             .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("本机已识别 {remote_count} 个存储位置。")),
+                                "⌘K 随时聚焦搜索；输入文件名的一部分即可，中文两个字符也能搜索。",
+                            ),
+                    )
+                    .child(
+                        Button::new("home-search")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Search)
+                            .label("打开搜索")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::SetRoute(Route::Search), cx);
+                            })),
+                    ),
+            );
+
+        if let Some((action, failure)) = index_failure {
+            page = page.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Alert::error(
+                                "home-index-error",
+                                SharedString::from(action.message(failure)),
+                            )
+                            .title("索引操作失败"),
+                        ),
+                    )
+                    .child(
+                        Button::new("home-index-error-dismiss")
+                            .ghost()
+                            .small()
+                            .icon(IconName::X)
+                            .label("知道了")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::DismissIndexFailure, cx);
+                            })),
+                    ),
+            );
+        }
+
+        if snapshot.enabled {
+            let actions = search_view::IndexActions {
+                scan: Rc::new(Self::scan_handler(cx)),
+                cancel: Rc::new(Self::cancel_scan_handler(cx)),
+                clear: Rc::new(Self::clear_index_handler(cx)),
+                disable: Rc::new(Self::disable_index_handler(cx)),
+            };
+            page = page.child(search_view::index_status_panel(
+                &snapshot,
+                phase,
+                scanning.as_ref(),
+                last_scan
+                    .as_ref()
+                    .map(|(remote, outcome)| (remote.as_str(), *outcome)),
+                cx,
+                &actions,
+            ));
+        } else {
+            let enable = Self::enable_index_handler(cx);
+            page = page.child(search_view::index_off_panel(cx, enable));
+        }
+
+        let mut accounts = card("账号与索引", cx);
+        if remotes.is_empty() {
+            accounts = accounts.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("尚未配置云盘。请在 rclone 中添加账号后重新检测。"),
+            );
+            accounts = accounts.child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("home-recheck-empty")
+                            .primary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("重新检测")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::Probe, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("home-open-accounts")
+                            .ghost()
+                            .small()
+                            .label("账号设置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::SetRoute(Route::Accounts), cx);
+                            })),
+                    ),
+            );
+        } else {
+            for remote in remotes {
+                let account = snapshot.account_or_default(&remote);
+                let allow_toggle = snapshot.enabled && scanning.is_none();
+                let enabled_now = account.enabled;
+                let toggle_remote = remote.clone();
+                let toggle_owner = cx.entity().downgrade();
+                accounts = accounts.child(search_view::account_index_row(
+                    &account,
+                    allow_toggle,
+                    cx,
+                    move |_, _, cx: &mut App| {
+                        let _ = toggle_owner.update(cx, |app, cx| {
+                            app.toggle_account_indexing(toggle_remote.clone(), !enabled_now, cx)
+                        });
+                    },
+                    {
+                        let browse_remote = remote.clone();
+                        let browse_owner = cx.entity().downgrade();
+                        move |_, window: &mut Window, cx: &mut App| {
+                            let _ = browse_owner.update(cx, |app, cx| {
+                                app.open_remote(browse_remote.clone(), window, cx)
+                            });
+                        }
+                    },
+                ));
+            }
+        }
+        page = page.child(accounts);
+
+        page = page.child(
+            card("最近复制", cx)
+                .child(search_view::recent_list(&self.history.records, 3, cx))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("home-recent")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Clock)
+                                .label("查看最近")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(Command::SetRoute(Route::Recent), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("home-transfers")
+                                .ghost()
+                                .small()
+                                .icon(IconName::ListChecks)
+                                .label("传输记录")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_transfer_center(window, cx)
+                                })),
+                        ),
+                ),
+        );
+
+        page = page.child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_4()
+                .flex_wrap()
+                .child(
+                    card("rclone", cx)
+                        .child(settings::info_row("状态", connection, cx))
+                        .child(settings::info_row("版本", version, cx))
+                        .child(
+                            Button::new("home-recheck")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("重新检测")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(Command::Probe, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    card("传输", cx)
+                        .child(settings::info_row(
+                            "进行中",
+                            SharedString::from(active.to_string()),
+                            cx,
+                        ))
+                        .child(settings::info_row(
+                            "记录",
+                            SharedString::from(transfers_total.to_string()),
+                            cx,
+                        ))
+                        .child(settings::info_row(
+                            "中断",
+                            SharedString::from(interrupted.to_string()),
+                            cx,
+                        )),
+                ),
+        );
+        page.into_any_element()
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (snapshot, phase, scanning, search, notice) = {
+            let state = self.store.read(cx).state();
+            (
+                state.index_snapshot().clone(),
+                state.index_phase(),
+                state.scanning().cloned(),
+                state.search().clone(),
+                state.search().notice(),
+            )
+        };
+        let query_empty = search.query().trim().is_empty();
+        let mut page = page("search", "搜索", "文件名搜索 · 结果按账号分组", cx)
+            .child(search_view::search_field(
+                &self.search_input,
+                scanning.is_some(),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(format!(
+                                "{} · {} 个文件 · {} 个账号已打开索引",
+                                phase.label(),
+                                snapshot.entries,
+                                snapshot.enabled_count()
+                            ))),
+                    )
+                    .child(
+                        Button::new("search-index-home")
+                            .ghost()
+                            .small()
+                            .icon(IconName::House)
+                            .label("索引设置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::SetRoute(Route::Home), cx);
+                            })),
+                    ),
+            );
+
+        if !snapshot.enabled {
+            let enable = Self::enable_index_handler(cx);
+            page = page.child(search_view::index_off_panel(cx, enable));
+            if !query_empty {
+                page = page.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("索引关闭时不会执行搜索，也不会为此列出任何云端目录。"),
+                );
+            }
+            return page.into_any_element();
+        }
+
+        if let Some(scan) = &scanning {
+            page = page.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Alert::info(
+                                "search-scanning",
+                                format!(
+                                    "正在索引 {}；搜索会等待扫描结束。已读取 {} 个文件。",
+                                    scan.remote, scan.entries
+                                ),
+                            )
+                            .title("正在建立索引"),
+                        ),
+                    )
+                    .child(
+                        Button::new("search-cancel-scan")
+                            .small()
+                            .danger()
+                            .icon(IconName::X)
+                            .label("停止索引")
+                            .on_click(Self::cancel_scan_handler(cx)),
+                    ),
+            );
+        }
+
+        match search.status() {
+            SearchStatus::Loading => {
+                page = page.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .p_4()
+                        .child(Spinner::new().small())
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("正在搜索本地索引…"),
+                        ),
+                );
+            }
+            SearchStatus::Debouncing => {
+                page = page.child(
+                    div()
+                        .p_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("输入中…"),
+                );
+            }
+            SearchStatus::Error => {
+                if let Some(failure) = search.error() {
+                    page = page
+                        .child(Alert::error("search-error", failure.message()).title("搜索失败"));
+                    if failure == IndexFailure::NotOptedIn {
+                        let enable = Self::enable_index_handler(cx);
+                        page = page.child(search_view::index_off_panel(cx, enable));
+                    }
+                }
+            }
+            SearchStatus::Ready => {
+                if let Some(results) = search.results() {
+                    page = page.child(search_view::result_flags(results, cx)).child(
+                        search_view::render_results(results, &self.search_hit_actions(cx), cx),
+                    );
+                }
+            }
+            SearchStatus::Idle => {
+                page = page.child(
+                    div()
+                        .p_2()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("输入文件名的一部分开始搜索。"),
+                );
+            }
+        }
+        if let Some(notice) = search_view::render_notice(notice, cx) {
+            page = page.child(notice);
+        }
+        page.into_any_element()
+    }
+
+    fn render_recent(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (snapshot, phase) = {
+            let state = self.store.read(cx).state();
+            (state.index_snapshot().clone(), state.index_phase())
+        };
+        page("recent", "最近", "最近的本地复制记录", cx)
+            .child(
+                card("最近复制", cx)
+                    .child(search_view::recent_list(&self.history.records, 50, cx))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("recent-home")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::House)
+                                    .label("首页")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dispatch(Command::SetRoute(Route::Home), cx);
+                                    })),
                             )
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("home-browse")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::FolderOpen)
-                                            .label("浏览文件")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.dispatch(Command::SetRoute(Route::Browse), cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("home-accounts")
-                                            .ghost()
-                                            .small()
-                                            .label("查看账号")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.dispatch(
-                                                    Command::SetRoute(Route::Accounts),
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        card("rclone", cx)
-                            .child(settings::info_row("状态", volume, cx))
-                            .child(settings::info_row("版本", version, cx))
-                            .child(
-                                Button::new("home-recheck")
+                                Button::new("recent-search")
                                     .ghost()
                                     .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label("重新检测")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dispatch(Command::Probe, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        card("传输", cx)
-                            .child(settings::info_row(
-                                "进行中",
-                                SharedString::from(active.to_string()),
-                                cx,
-                            ))
-                            .child(settings::info_row(
-                                "记录",
-                                SharedString::from(transfers.total.to_string()),
-                                cx,
-                            ))
-                            .child(settings::info_row(
-                                "中断",
-                                SharedString::from(transfers.interrupted.to_string()),
-                                cx,
-                            ))
-                            .child(
-                                Button::new("home-transfers")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ListChecks)
-                                    .label("传输记录")
+                                    .icon(IconName::Search)
+                                    .label("搜索文件")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_transfer_center(window, cx)
+                                        this.dispatch(Command::SetRoute(Route::Search), cx);
+                                        this.focus_search(window, cx);
                                     })),
                             ),
                     ),
             )
             .child(
-                card("最近与搜索", cx)
+                card("索引状态", cx)
+                    .child(settings::info_row(
+                        "状态",
+                        SharedString::from(phase.label()),
+                        cx,
+                    ))
+                    .child(settings::info_row(
+                        "已收录",
+                        SharedString::from(format!("{} 个文件", snapshot.entries)),
+                        cx,
+                    ))
                     .child(
                         div()
-                            .text_sm()
+                            .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("最近文件与全局搜索依赖本地索引（C1–C3）与隐私开关，本里程碑没有接线，也不会偷偷建立索引。浏览页的过滤框只筛选当前文件夹。"),
+                            .child("文件名级的“最近修改”排序需要 catalog 的 recent 查询，本版本尚未提供；这里只显示真实的本地复制记录，不会伪造文件列表。"),
                     ),
-            );
-        page.into_any_element()
+            )
+            .into_any_element()
     }
 
     fn render_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1025,49 +1630,6 @@ impl OlyvoApp {
             }
         }
         body.into_any_element()
-    }
-
-    fn render_unavailable(
-        &self,
-        id: &'static str,
-        title: &'static str,
-        detail: &'static str,
-        next: &'static str,
-        icon: IconName,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        page(id, title, "本里程碑明确未实现", cx)
-            .child(
-                card(title, cx)
-                    .child(
-                        Icon::new(icon)
-                            .large()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().foreground)
-                            .child(detail),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(next),
-                    )
-                    .child(
-                        Button::new("unavailable-browse")
-                            .primary()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("去浏览")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(Command::SetRoute(Route::Browse), cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn render_transfers(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1813,10 +2375,22 @@ impl OlyvoApp {
     fn on_action_go_search(
         &mut self,
         _: &crate::GoSearch,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dispatch(Command::SetRoute(Route::Search), cx);
+        self.focus_search(window, cx);
+    }
+
+    /// Cmd-K from any route: open Search and put the caret in the field.
+    fn on_action_focus_search(
+        &mut self,
+        _: &crate::FocusSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::SetRoute(Route::Search), cx);
+        self.focus_search(window, cx);
     }
 
     fn on_action_open_settings(
@@ -1961,6 +2535,7 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_go_home))
             .on_action(cx.listener(Self::on_action_go_browse))
             .on_action(cx.listener(Self::on_action_go_search))
+            .on_action(cx.listener(Self::on_action_focus_search))
             .on_action(cx.listener(Self::on_action_open_settings))
             .on_action(cx.listener(Self::on_action_focus_filter))
             .child(self.render_sidebar(cx))
