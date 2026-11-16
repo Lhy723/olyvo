@@ -2,10 +2,14 @@
 //! Copy and mkdir only; non-overwriting mutations; no shell; no raw secrets in
 //! errors.
 
+mod capability;
 mod managed;
 mod parse;
 mod process;
 
+pub use capability::{
+    Availability, BackendCapabilities, CapabilityProbeError, CaseSensitivity, HashKind,
+};
 pub use managed::{
     ManagedAccessToken, ManagedAccount, ManagedEnvBuilder, ManagedEnvironment, ManagedError,
     ManagedProbe, ManagedProvider, ManagedRclone,
@@ -151,6 +155,20 @@ impl RcloneClient {
     /// Primarily for tests and managed installs. Never accept an untrusted binary path.
     pub fn with_executable(executable: PathBuf) -> Self {
         Self { executable }
+    }
+
+    /// Probe only the explicit capabilities reported by `rclone backend
+    /// features <remote>: --json`.
+    pub fn probe_capabilities(
+        &self,
+        remote: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<BackendCapabilities, CapabilityProbeError> {
+        capability::validate_remote_name(remote)?;
+        let target = format!("{remote}:");
+        let raw = self.execute_bounded(&capability::features_argv(&target), timeout, cancel)?;
+        Ok(capability::parse_features_output(&raw)?)
     }
 
     fn execute(&self, args: &[&str]) -> Result<String, RcloneError> {
