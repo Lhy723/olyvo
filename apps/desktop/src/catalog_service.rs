@@ -1392,6 +1392,9 @@ mod tests {
         assert_eq!(account.status, AccountStatus::Error);
         assert!(account.entry_count >= 1_000);
         assert_eq!(account.scan_error, Some(IndexFailure::InvalidResponse));
+        let detail = account.detail_label();
+        assert!(detail.contains("部分索引仍保留"), "{detail}");
+        assert!(!detail.contains("没有写入"), "{detail}");
         service.shutdown();
     }
 

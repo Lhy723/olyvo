@@ -94,6 +94,17 @@ impl fmt::Display for IndexFailure {
     }
 }
 
+/// Scan-specific failure text. A scan flushes every 1000 rows and keeps them
+/// when it fails, so a parse error must never reuse the generic "nothing was
+/// written" wording used for commands. Other provider/credential failures keep
+/// their existing accurate message.
+fn scan_failure_message(failure: IndexFailure) -> &'static str {
+    match failure {
+        IndexFailure::InvalidResponse => "扫描中断；已写入的部分索引仍保留，可重新索引。",
+        other => other.message(),
+    }
+}
+
 /// Which index operation failed, so the view can prefix an actionable message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexAction {
@@ -117,7 +128,8 @@ impl IndexAction {
 
 /// Maps the redacted `accounts.scan_error` token persisted by the catalog to an
 /// actionable failure. Unknown tokens stay `None` rather than inventing a
-/// reason.
+/// reason: after a restart such an account may show only "出错" until it is
+/// rescanned.
 pub fn scan_error_from_token(token: &str) -> Option<IndexFailure> {
     Some(match token {
         "auth" => IndexFailure::Auth,
@@ -156,14 +168,20 @@ impl IndexAccount {
         }
     }
 
-    /// One status line for the account card. The persisted scan failure is part
-    /// of the line so an earlier failed account (or a failure after a restart)
-    /// never collapses to a bare "出错" without an actionable reason.
+    /// One status line for the account card. A persisted scan failure is
+    /// appended when the catalog stored a known reason; an unknown token stays
+    /// a bare "出错" rather than inventing one. `status_label` already carries
+    /// "(已过时)" for a stale complete account, so the suffix is only added for
+    /// other statuses.
     pub fn detail_label(&self) -> String {
-        let stale = if self.stale { " · 已过时" } else { "" };
+        let stale = if self.stale && self.status != AccountStatus::Complete {
+            " · 已过时"
+        } else {
+            ""
+        };
         let error = self
             .scan_error
-            .map(|failure| format!(" · {}", failure.message()))
+            .map(|failure| format!(" · {}", scan_failure_message(failure)))
             .unwrap_or_default();
         format!(
             "{} · {} 个文件{}{}",
@@ -316,14 +334,10 @@ impl ScanOutcome {
     }
 
     /// Actionable reason for a non-complete outcome, if one was reported.
-    ///
-    /// Scans flush every 1000 rows and a failed scan never deletes them, so a
-    /// parse error must not reuse the generic "nothing was written" wording.
+    /// Shared with the account card so both surfaces describe a scan failure
+    /// identically.
     pub fn failure_message(self) -> Option<&'static str> {
-        self.failure.map(|failure| match failure {
-            IndexFailure::InvalidResponse => "扫描中断；已写入的部分索引仍保留，可重新索引。",
-            other => other.message(),
-        })
+        self.failure.map(scan_failure_message)
     }
 }
 
@@ -448,10 +462,28 @@ mod tests {
 
         let mut stale = account("backup", true, AccountStatus::Complete, 10);
         stale.stale = true;
-        assert!(stale.detail_label().contains("完整（已过时）"));
+        let stale_detail = stale.detail_label();
+        assert!(stale_detail.contains("完整（已过时）"));
+        assert_eq!(stale_detail.matches("已过时").count(), 1, "{stale_detail}");
+
+        let mut stale_partial = account("partial", true, AccountStatus::Partial, 10);
+        stale_partial.stale = true;
+        let partial_detail = stale_partial.detail_label();
+        assert!(partial_detail.contains("部分 · 10 个文件 · 已过时"));
+        assert_eq!(partial_detail.matches("已过时").count(), 1);
 
         let never = account("empty", false, AccountStatus::Never, 0);
         assert_eq!(never.detail_label(), "未索引 · 0 个文件");
+    }
+
+    #[test]
+    fn account_detail_uses_the_scan_failure_text_for_invalid_response() {
+        let mut failed = account("drive", true, AccountStatus::Error, 1_001);
+        failed.scan_error = Some(IndexFailure::InvalidResponse);
+        let detail = failed.detail_label();
+        assert!(detail.contains("1001 个文件"), "{detail}");
+        assert!(detail.contains("部分索引仍保留"), "{detail}");
+        assert!(!detail.contains("没有写入"), "{detail}");
     }
 
     #[test]
