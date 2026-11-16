@@ -1,6 +1,6 @@
 # Local development
 
-Status: reset 2026-11-15 (direction B); status refreshed 2026-11-16 after W3/M21 and W4D/M27 merged at main `a0cb02c`. `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth` exist on main; `apps/oauth-spike` is a non-shipping spike. The desktop is the merged single-window shell (SessionStore + Browse) with an app-owned `TransferService`, per-file engine, live dock and approval-only copy dialog; the GUI close/cancel/retry/progress flows are unobserved. This guide describes the toolchain and the rules that apply to every task.
+Status: reset 2026-11-15 (direction B); status refreshed 2026-11-16 after C3/U3 (M26) merged at main `0f6ce6b`. `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth` exist on main; `apps/oauth-spike` is a non-shipping spike. The desktop is the merged single-window shell (SessionStore + Browse) with an app-owned `TransferService`, per-file engine, live dock and approval-only copy dialog, plus a background `CatalogService` for opt-in indexing and grouped search (Home/Search/Recent). The GUI close/cancel/retry/progress flows and the Home/Search/index surfaces are unobserved. This guide describes the toolchain and the rules that apply to every task.
 
 ## Versions
 
@@ -20,20 +20,21 @@ Do not install a second, independently versioned GPUI crate; GPUI Kit already pi
 ## Crates and boundaries
 
 ```
-apps/desktop        GPUI Kit single-window shell + SessionStore/effects + TransferService (copy dialog approval-only; views hold no tokens)
+apps/desktop        GPUI Kit single-window shell + SessionStore/effects + TransferService + CatalogService
+                    (copy dialog approval-only; views hold no tokens; Home/Search index UI)
 apps/cli            read-only diagnostics incl. `catalog status` (C4)
 apps/oauth-spike    non-shipping signing/Keychain/rclone probe (workspace member)
 crates/domain       pure models incl. receipt/error-template (R1A), no I/O
 crates/journal      durable local journal, no UI/rclone
 crates/rclone-adapter  argv-safe subprocess adapter with StreamingOptions (W4C) and non-destructive mkdir (W4D)
 crates/transfer     UI-free transfer engine (wired into desktop via TransferService)
-crates/catalog      SQLite FTS5 + bigram, no network/rclone (implemented backend, not wired)
-crates/catalog-rclone  catalog ListingSource over the adapter (implemented bridge, not wired to UI)
-crates/credentials  Keychain store (implemented; owns its zeroizing SecretString)
-crates/oauth        PKCE/loopback/refresh/revoke protocol, no credential store (implemented)
+crates/catalog      SQLite FTS5 + bigram, no network/rclone (wired via desktop CatalogService)
+crates/catalog-rclone  catalog ListingSource over the adapter (wired via desktop CatalogService)
+crates/credentials  Keychain store (implemented; owns its zeroizing SecretString; not wired to views)
+crates/oauth        PKCE/loopback/refresh/revoke protocol, no credential store (implemented; not wired to views)
 ```
 
-Rules: `domain` cannot depend on GPUI/rclone/SQLite/network and holds no secret type; `journal` cannot depend on GPUI/rclone/network; `rclone-adapter` cannot import GPUI or the Keychain implementation, and its managed env builder may carry only a short-lived access token (no refresh token; Google public `client_secret` only); `catalog` cannot depend on rclone/GPUI/network and today uses only `rusqlite` + `unicode-normalization`; `catalog-rclone` is the only crate that may know both catalog and adapter; `transfer` cannot depend on GPUI, rclone or process spawning (remote work goes through `RemoteBackend`); `oauth` cannot depend on GPUI/rclone/SQLite or `credentials` (it defines its own redacting secret and the caller persists); `credentials` cannot fall back to plaintext and must not use file/database storage; view modules in `apps/desktop` cannot call rclone/journal directly (composition lives in `src/services`). `scripts/check_scaffold.py` enforces these dependency/import rules statically, checks that every `crates/*` directory is a workspace member, and keeps the adapter’s forbidden-command check.
+Rules: `domain` cannot depend on GPUI/rclone/SQLite/network and holds no secret type; `journal` cannot depend on GPUI/rclone/network; `rclone-adapter` cannot import GPUI or the Keychain implementation, and its managed env builder may carry only a short-lived access token (no refresh token; Google public `client_secret` only); `catalog` cannot depend on rclone/GPUI/network and today uses only `rusqlite` + `unicode-normalization`; `catalog-rclone` is the only crate that may know both catalog and adapter; `transfer` cannot depend on GPUI, rclone or process spawning (remote work goes through `RemoteBackend`); `oauth` cannot depend on GPUI/rclone/SQLite or `credentials` (it defines its own redacting secret and the caller persists); `credentials` cannot fall back to plaintext and must not use file/database storage; view modules in `apps/desktop` cannot call rclone/journal/catalog/SQLite directly; composition lives in `transfer_service.rs`, `catalog_service.rs` and `rclone_backend.rs`. `scripts/check_scaffold.py` enforces these dependency/import rules statically, checks that every `crates/*` directory is a workspace member, and keeps the adapter’s forbidden-command check.
 
 ## macOS setup
 
@@ -66,10 +67,10 @@ cargo run -p olyvo-cli -- remotes
 cargo run -p olyvo-cli -- ls 'mydrive:'
 cargo run -p olyvo-cli -- transfers
 cargo run -p olyvo-cli -- catalog status
-cargo run -p olyvo-desktop
+cargo run -p olyvo-desktop   # Home/Search/Recent；搜索需先在首页打开索引
 ```
 
-Only the desktop copy action writes: it copies selected items with `--ignore-existing` (same-name items are skipped, never overwritten) and never deletes or moves. Every copy is confirmed first, its `started` record is flushed to `transfers.jsonl` before the first remote write, and the terminal state is journaled afterwards. `rclone config` is an external interactive command and may modify rclone’s own settings; Olyvo never invokes it. The `olyvo-transfer` engine is now wired into the desktop through `TransferService`; the catalog bridge and read-only `catalog status` are merged, and there is no OAuth onboarding UI on main.
+Only the desktop copy action writes: it copies selected items with `--ignore-existing` (same-name items are skipped, never overwritten) and never deletes or moves. Every copy is confirmed first, its `started` record is flushed to `transfers.jsonl` before the first remote write, and the terminal state is journaled afterwards. `rclone config` is an external interactive command and may modify rclone’s own settings; Olyvo never invokes it. The `olyvo-transfer` engine is now wired into the desktop through `TransferService`; the catalog is wired through `CatalogService` (opt-in search on Home/Search; Recent is journal-only until C5); read-only `catalog status` is merged, and there is no OAuth onboarding UI on main.
 
 ## Quality commands
 
@@ -84,7 +85,7 @@ cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocaptu
 cargo check -p olyvo-desktop
 ```
 
-On main `a0cb02c`, `cargo test --workspace` passes **514 tests** and ignores 1 benchmark: catalog 65, catalog-rclone 36, cli 43, credentials 37, desktop 52, domain 59, journal 36, oauth 68, oauth-spike 13, rclone 81, transfer 24. Catalog performance work is opt-in: the normal suite has the golden-recall and search-smoke tests, while the 1M benchmark is `#[ignore]` and 10k/100k measurements are local or nightly. Security sentinel tests run in the normal workspace test target. The credentials live-Keychain test uses a unique service and passes with an actionable blocked result on this machine; it needs no account or env var, but a real roundtrip is **not** available here (`-34018`).
+On main `0f6ce6b`, `cargo test --workspace` passes **565 tests** and ignores 1 benchmark: catalog 65, catalog-rclone 36, cli 43, credentials 37, desktop 103, domain 59, journal 36, oauth 68, oauth-spike 13, rclone 81, transfer 24. The M26 desktop additions run without rclone: `CatalogService` is tested with an injected `ListingSource` (`catalog_service` 12, `index_model` 12, `search_model` 11, `search` 3, plus search/index reducer/store/app tests). Catalog performance work is opt-in: the normal suite has the golden-recall and search-smoke tests, while the 1M benchmark is `#[ignore]` and 10k/100k measurements are local or nightly. Security sentinel tests run in the normal workspace test target. The credentials live-Keychain test uses a unique service and passes with an actionable blocked result on this machine; it needs no account or env var, but a real roundtrip is **not** available here (`-34018`).
 
 ## CI requirements
 
@@ -116,7 +117,7 @@ If a test cannot run (missing platform permission, no account), say which and wh
 
 ## Testing notes
 
-- `cargo test --workspace` needs no accounts and no network; it covers domain invariants including the receipt/error-template model (R1A), the journal (format/rotation/locking/permissions/folding/corruption, `item_finished` checkpoints), the adapter (argv/exit codes/cancellation/streaming, `StreamingOptions`, non-destructive `mkdir`, managed env allowlist), the transfer engine (fake backend/checkpoints), the desktop `TransferService` (dialog-drop survival, per-item progress, cancel-after-reap, half-copied-folder retry, ≥1 Hz elapsed, unknown sizes, journal failure before write), the catalog (fake `ListingSource`, read-only status), the catalog-rclone shell shim, credentials (in-memory fake + Keychain attribute/query construction), OAuth mock HTTP, the oauth-spike helpers, and desktop logic: the pure `SessionState` reducer (routes, history, selection, filter/sort, 10k rows, inspector/dock state, stale results), the Browse `EchoTracker` regressions, and window-preference parsing.
+- `cargo test --workspace` needs no accounts and no network; it covers domain invariants including the receipt/error-template model (R1A), the journal (format/rotation/locking/permissions/folding/corruption, `item_finished` checkpoints), the adapter (argv/exit codes/cancellation/streaming, `StreamingOptions`, non-destructive `mkdir`, managed env allowlist), the transfer engine (fake backend/checkpoints), the desktop `TransferService` (dialog-drop survival, per-item progress, cancel-after-reap, half-copied-folder retry, ≥1 Hz elapsed, unknown sizes, journal failure before write), the catalog (fake `ListingSource`, read-only status), the catalog-rclone shell shim, credentials (in-memory fake + Keychain attribute/query construction), OAuth mock HTTP, the oauth-spike helpers, and desktop logic: the pure `SessionState` reducer (routes, history, selection, filter/sort, 10k rows, inspector/dock state, stale results), the Browse `EchoTracker` regressions, and window-preference parsing. M26 adds `CatalogService` tests with a fake `ListingSource` (no listing or database before opt-in, progress, cancel, search never lists, clear, persisted scan-error retention, Debug/no-log privacy), the pure `index_model`/`search_model` rules, and reducer search/debounce/reveal/clear tests.
 - The copy-ordering test uses a temporary shell shim in place of rclone (`RcloneClient::with_executable`), so it works on any machine with `/bin/sh`.
 - Transfer tests (`crates/transfer/tests/`) use the fake backend in `tests/support/mod.rs` and a temporary journal. They assert `started` is on disk before the first remote call, a half-copied folder retries only unconfirmed files, cancellation stops writes, a corrupt journal is never auto-resumed, per-item checkpoint failures are reported without faking completion, and a journal failure before the first write performs zero backend calls.
 - Catalog tests (`crates/catalog/tests/`, 65 total) use a fake `ListingSource` and temporary data directories. `golden_recall` compares bigram recall against `LIKE` on a fixed 200-name set; `scan_lifecycle` covers opt-in, generation cleanup, refresh limits/failures, startup `partial`, disconnect cleanup and clear; `status` covers a missing/corrupt DB, mixed account scan states, enabled/partial/stale and the read-only/no-write guarantee; `permissions` is Unix-only. `crates/catalog-rclone/tests/` adds 36 tests over a fake rclone shell shim (stream, cancel, exit codes, malformed/truncated/oversized lines, directory filtering, `--files-only --no-mimetype`).
@@ -126,7 +127,7 @@ If a test cannot run (missing platform permission, no account), say which and wh
 - The 1M benchmark is `#[ignore]` and must be run explicitly in release: `cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture`. It is not part of `cargo test --workspace` and is not run by CI. Record the machine, SQLite version, dataset seed and date when quoting numbers.
 - Known pitfall: files that glob-import the Kit (`use gpui_kit::*;`) must not host a `mod tests` with `use super::*;` — GPUI’s re-exported `test` macro shadows `#[test]` and the compiler reports a recursion-limit error. Put such tests in their own module file with explicit imports (see `apps/desktop/src/transfers_tests.rs`).
 - Enabling `gpui-kit/test-support` for headless UI tests currently fails dependency resolution: `gpui-fast v0.1.13` requires `taffy =0.15.0` while the pinned `gpui-pre 0.3.11` resolves `taffy 0.15.1`. Re-check after a Kit/GPUI release; do not downgrade taffy for the app just to run tests. Until then, UI acceptance needs on-screen observation.
-- GUI verification needs a human or a machine with screen-recording permission. Without it, report the window as present via the CoreGraphics window list and **do not** claim the content was observed. The W5A single-window shell and W3 transfer service are merged, but the D3 docs pass launched no window: Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, the copy dialog, the two-pane toggle, the inspector, and GUI close/cancel/retry/progress remain unverified on screen. The OAuth/Keychain result is a command-line spike, not a GUI flow.
+- GUI verification needs a human or a machine with screen-recording permission. Without it, report the window as present via the CoreGraphics window list and **do not** claim the content was observed. The W5A single-window shell, W3 transfer service and C3/U3 search/index UI are merged, but the 2026-11-16 docs passes launched no window: Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, the copy dialog, the two-pane toggle, the inspector, Cmd-K, the Home/Search/Recent/index controls and search actions, and GUI close/cancel/retry/progress remain unverified on screen. The OAuth/Keychain result is a command-line spike, not a GUI flow.
 - Fault injection is part of acceptance for transfer work: kill during copy, network drop, quota, revoked token, corrupted journal line, unwritable journal, half-copied folder. Engine/service tests cover the journal, dialog-drop, cancel/reap and half-copied-folder cases with a fake backend; real-provider fault injection remains R4.
 
 ## Local data
@@ -140,7 +141,7 @@ Resolved by `olyvo_journal::default_data_dir()`:
 | `transfers.jsonl.lock` | Exclusive append lock; no data. | `0600` |
 | `settings.txt` | Theme mode only. | follows the umask (open item; target `0600`) |
 | `window.txt` | Window width/height and last route (W5A/M11); no credentials. | follows the umask (open item; target `0600`) |
-| `catalog.sqlite3` (+`-wal`, `-shm`) | Opt-in filename index (backend and bridge implemented). Migration backups `catalog.sqlite3.backup-*` may appear during an upgrade. | `0600`, directory `0700` |
+| `catalog.sqlite3` (+`-wal`, `-shm`) | Opt-in filename index (wired through `CatalogService`, C3/U3/M26). Migration backups `catalog.sqlite3.backup-*` may appear during an upgrade. | `0600`, directory `0700` |
 | `logs/` | Planned redacted diagnostics; no names/paths/queries/tokens. | `0600` |
 
 The directory itself is `0700` once the journal opens (`olyvo_journal::ensure_data_dir()`). Delete the directory to reset settings/history/index; nothing on any remote changes.
@@ -155,7 +156,7 @@ Credentials are **not files**: `olyvo-credentials` stores the refresh token and 
 - A remote name with spaces/`+`/`@` used to fail the whole list: fixed in the adapter on 2026-11-16 (P0-2). If it recurs, file a bug with the adapter’s row-count output; do not rename the user’s remote as a workaround.
 - Keychain error in a `cargo run` binary (`errSecMissingEntitlement -34018`): the data-protection Keychain needs a signed app bundle with a matching provisioning profile. `probe_write` surfaces this before the browser flow; use the in-memory fake for tests, never a token file.
 - GUI shows an error after account selection: run the equivalent `rclone lsjson --max-depth 1 remote:` with a **test** account; never share unredacted output or logs.
-- Catalog `NotOptedIn`: enabling the database is not enough; both global indexing and the account flag must be on. The bridge is on main; the UI toggle is C3.
+- Catalog `NotOptedIn`: enabling the database is not enough; both global indexing and the account flag must be on. The Home route has the global switch, per-account switches and scan/cancel/disable/clear controls (C3/U3/M26); a search issued while a scan runs waits for the scan to finish.
 - Catalog `InvalidAccount` for an imported remote name with spaces/`+`/`@`/non-ASCII: `CloudPath` still rejects those names, so only managed `olyvo_<provider>_<id>` names are addressable. Do not rename the user’s remote as a workaround; this is a domain-name grammar follow-up.
 - Managed copy to an imported rclone destination: rejected by `ManagedRclone` with `ManagedError::UnknownRemote`; managed copy only targets managed remotes in the session.
 - Catalog `UnsupportedVersion`/`Schema`: the file was written by a newer schema or is not an Olyvo catalog. Do not delete a user’s file automatically; report the path and ask.

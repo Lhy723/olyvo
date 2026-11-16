@@ -2,7 +2,7 @@
 
 Target: **calm, native, search-first**. Not an FTP client with a cloud icon, and not a second Finder. The window has one job: help the user find a file across accounts and act on it safely.
 
-Status: design contract for v1, reset 2026-11-15; shell status refreshed 2026-11-16 after W3/M21 and W4D/M27 merged (main `a0cb02c`). W5A/M11 merged the single-window shell (sidebar routes, 44 px toolbar, Browse on the Kit DataTable, optional inspector, two-pane advanced toggle, window geometry/route restore); W3 added an app-owned `TransferService` with per-item progress and a live dock, and the copy dialog is now approval-only; W4D added the adapter `mkdir` API for future empty-directory wiring, not yet called by the desktop. Home/Search/Recent and the receipt surface remain placeholders, and **no on-screen observation** was made; the layout below remains the target, not a description of the current build.
+Status: design contract for v1, reset 2026-11-15; shell status refreshed 2026-11-16 after C3/U3 (M26) merged (main `0f6ce6b`). W5A/M11 merged the single-window shell (sidebar routes, 44 px toolbar, Browse on the Kit DataTable, optional inspector, two-pane advanced toggle, window geometry/route restore); W3 added an app-owned `TransferService` with per-item progress and a live dock, and the copy dialog is now approval-only; W4D added the adapter `mkdir` API for future empty-directory wiring, not yet called by the desktop; C3/U3 added the Home/Search/Recent surfaces: a shared search field, a privacy CTA, index status with scan/cancel/disable/clear, and grouped results with 150 ms debounce and live-list revalidation. Recent remains journal-only until C5, and the receipt surface is still not built. **No on-screen observation** was made; the layout below remains the target, not a description of the current build.
 
 ## Principles
 
@@ -60,13 +60,17 @@ Window minimum 960×600; default 1180×760 (not 1440×880). Sidebar and inspecto
 
 Search field (autofocus), a short privacy line (“Searches filenames only; indexing is off until you enable it.”), recent files (up to 20, grouped by day), and account cards. Account cards show provider, display name, live status and last probe time; “Add account” is the primary action. If there are no accounts, the empty state explains OAuth and the import alternative in one sentence each.
 
+**Implemented (C3/U3/M26):** Home renders the shared search field (Cmd-K from any route), a privacy CTA when the index is off, index status with scan/cancel/disable/clear, per-account index cards (status, entry count, persisted scan-error reason) and the recent copy list (3 here, 50 on Recent). Home search feedback covers searching/empty/error with retry, and links to the grouped results on Search. “Recent” is copy history only until the catalog recent API (C5); the UI states that instead of inventing a file list. The profile/continue card is not built.
+
 ### Search
 
 - Query results are grouped by account, not interleaved. Each group shows the account name and how many rows it owns in the fetched candidate window (“N in the first 500”), plus up to 50 displayed rows; never a fake global count.
 - Each row: filename (middle-truncated with tooltip), parent path, size, modified time, and state badges (`indexed 3h ago`, `possibly stale`).
-- A stale/partial banner appears when the account's last complete scan is older than 7 days, the scan was partial, or the index is off. It offers “Rescan account” and “Why?”.
+- A stale/partial banner appears when the account's last complete scan is older than 7 days, the scan was partial, or the index is off. It offers “Rescan account” and “Why?”. **Implemented (C3/U3/M26):** the Search route shows stale, partial and truncated alerts; an off index shows the privacy CTA instead of running a query; scan errors surface the persisted reason on the account card and in the global index status.
 - Actions: open/download, show in folder (locate), copy to…, copy path. All actions revalidate the entry against a live listing first; if it changed, show “This file changed since it was indexed” and refresh the row.
 - A query shorter than 2 characters for CJK, or a pure-symbol query, may use a bounded `LIKE` fallback; the UI shows “searching” without pretending the FTS index answered.
+
+**Implemented (C3/U3/M26):** results are grouped by account with a 50-row cap per group and explicit truncated/stale/partial notices; the query is debounced 150 ms and previous requests are cancelled by request id; `show in browse` re-lists the parent folder and selects the name only from that live listing; `copy` re-lists first and builds the transfer request from the live entry before W3's approval dialog; `copy path` is clipboard-only. Open/download (R2) and an index-backed “recent” (C5) are not implemented. A running scan blocks search (one `Catalog` handle); the Search route says so and offers cancel.
 
 ### Browse
 
