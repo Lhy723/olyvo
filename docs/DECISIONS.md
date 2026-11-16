@@ -228,7 +228,7 @@ Consequences: signing/notarization is a macOS problem; the data-protection Keych
 
 This note records what is actually pinned and used, not what was planned. A transitive entry in `Cargo.lock` is not approval, and a branch pin is not a merge.
 
-On main `3d24134` (W1A/W1B/W1C/W2+W2B/W3/W4+W4B/W4C/W4D/W5A/W6/O2/O3/O4/R1A/C4/C3+U3/C5 merged):
+On main `12df70e` (W1A/W1B/W1C/W2+W2B/W3/W4+W4B/W4C/W4D/W5A/W6/O2/O3/O4/R1A/C4/C3+U3/C5/U5 merged):
 
 | Direct dependency | Pin | Used by | License | Status |
 | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ On main `3d24134` (W1A/W1B/W1C/W2+W2B/W3/W4+W4B/W4C/W4D/W5A/W6/O2/O3/O4/R1A/C4/C
 
 The credentials crate uses **`security-framework-sys` directly** (raw `SecItem*` FFI with `OSX_10_15`); `security-framework 3.7.0` remains a transitive dependency of GPUI Kit and is not a direct credentials dependency. `crates/credentials` does **not** depend on `olyvo-domain`; it owns its own zeroizing `SecretString`. `olyvo-catalog-rclone` is a workspace composition crate (W4B/M19) depending only on `olyvo-catalog`, `olyvo-domain` and `olyvo-rclone`; it adds no external dependency. `olyvo-oauth` owns a redacting `SecretString` and does not depend on `olyvo-credentials`, rclone, GPUI or SQLite.
 
-No branch-only direct pins remain after the M15/M17/M19/M20 merges. W5A/M11, R1A/M22, W4C/M23, C4/M24, W3/M21 and W4D/M27 add no new external dependency (C4 uses the workspace `olyvo-catalog` read-only API; W3 uses the workspace `olyvo-transfer` crate; W4D only adds adapter subprocess code).
+No branch-only direct pins remain after the M15/M17/M19/M20 merges. W5A/M11, R1A/M22, W4C/M23, C4/M24, W3/M21, W4D/M27, C3/U3/M26, C5/M29 and U5/M28 add no new external dependency (C4 uses the workspace `olyvo-catalog` read-only API; W3 uses the workspace `olyvo-transfer` crate; W4D adds adapter subprocess code and U5 wires its existing `create_directory` API into the desktop).
 
 Not approved and not present as direct dependencies: SQLCipher, any telemetry/crash-reporting crate, and any rclone bundling change. Adding one needs the approval from the table below.
 
