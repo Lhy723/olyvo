@@ -217,13 +217,31 @@ impl SessionStore {
                 })
                 .detach();
             }
-            AccountsEffect::OpenBrowser { .. } | AccountsEffect::Reauth { .. } => {
-                // The mock browser never opens and never issues a callback. A
-                // real flow needs the approved manifest wiring mission.
+            AccountsEffect::OpenBrowser { .. } => {
+                // Effect-boundary guard: only a fresh, successful credential
+                // gate may open a browser. No production caller dispatches
+                // BrowserOpened, and the mock gateway never launches a browser.
+                if !self.state.accounts().browser_permitted() {
+                    self.state
+                        .apply(Command::Accounts(AccountsCommand::CredentialGateFailed(
+                            crate::accounts_model::OnboardingFailure::CredentialBlocked {
+                                status: Some(-34018),
+                            },
+                        )));
+                    self.changed(cx);
+                    return;
+                }
+                // The mock browser never opens and never issues a callback.
+                // A real flow needs the approved manifest wiring mission.
                 let effects = self
                     .state
                     .apply(Command::Accounts(AccountsCommand::BrowserFailed));
                 self.run_effects(effects, cx);
+                self.changed(cx);
+            }
+            AccountsEffect::Reauth { .. } => {
+                // Reauth is only a marker for the real gateway; it never
+                // opens a browser by itself.
                 self.changed(cx);
             }
             AccountsEffect::ProbeLive { remote } => {
@@ -329,6 +347,13 @@ impl SessionStore {
             RcloneStatus::CommandFailed(code) => Connection::Broken(code),
         };
         let remotes = probe.remotes.clone();
+        // Seed managed remotes as unverified account shells and issue one live
+        // probe each. A local rclone/Keychain entry alone never becomes a
+        // connected account; only the ProbeLive listing success does that.
+        let account_effects: Vec<_> = remotes
+            .iter()
+            .flat_map(|remote| self.state.seed_account_shell(remote))
+            .collect();
         let effects = self.state.apply_event(Event::ProbeFinished {
             request,
             connection,
@@ -336,6 +361,7 @@ impl SessionStore {
             remotes: probe.remotes,
         });
         self.run_effects(effects, cx);
+        self.run_effects(account_effects, cx);
         // The account list is display data for the index cards; the worker
         // only stores it and never creates a database from it.
         self.catalog.set_known_remotes(remotes.clone());

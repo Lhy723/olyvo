@@ -323,6 +323,31 @@ impl Default for AccountsState {
     }
 }
 
+/// An account shell created from an existing local rclone/Keychain entry is
+/// deliberately unverified: it is display data only, never connected evidence.
+pub fn account_shell_from_remote(remote: &str) -> Option<ManagedAccount> {
+    let provider = AccountProvider::ALL
+        .into_iter()
+        .find(|provider| remote.starts_with(provider.remote_prefix()))?;
+    let account_id = remote
+        .strip_prefix(provider.remote_prefix())
+        .unwrap_or_default()
+        .to_owned();
+    if account_id.is_empty() {
+        return None;
+    }
+    Some(ManagedAccount {
+        account_id,
+        provider,
+        display_name: remote.to_owned(),
+        remote: remote.to_owned(),
+        scope_summary: provider.scope_summary(),
+        probe: ProbeStatus::Never,
+        indexing_enabled: false,
+        needs_reauth: false,
+    })
+}
+
 /// Commands and events are plain values so every state transition is testable
 /// without a window, a process, a socket or a Keychain.
 #[allow(dead_code)]
@@ -463,43 +488,22 @@ impl AccountsState {
                     account_id: account_id.clone(),
                     email: email.clone(),
                 };
-                let provider = self
-                    .selected_provider
-                    .unwrap_or_else(|| infer_provider(&remote));
                 // Freshly authorized is *not* connected: the live probe decides.
-                self.accounts.push(ManagedAccount {
-                    account_id,
-                    provider,
-                    display_name: email,
-                    remote: remote.clone(),
-                    scope_summary: provider.scope_summary(),
-                    // A new account cannot be marked connected merely because
-                    // the browser returned; the probe effect is issued below.
-                    probe: ProbeStatus::Never,
-                    indexing_enabled: false,
-                    needs_reauth: false,
-                });
-                vec![AccountsEffect::ProbeLive { remote }]
+                // Seed only display data; ProbeLive is the sole path to
+                // ProbeStatus::Success.
+                let effects = self.seed_account_shell(&remote);
+                if let Some(account) = self.accounts.iter_mut().find(|a| a.remote == remote) {
+                    account.account_id = account_id;
+                    account.display_name = email;
+                }
+                effects
             }
             AccountsCommand::Failed(failure) => {
+                // A failure invalidates any previously granted browser
+                // permission. Even retryable failures must go through a fresh
+                // `CredentialGatePassed`; no OpenBrowser is emitted here.
                 self.browser_allowed = false;
-                if let OnboardingPhase::WaitingForBrowser {
-                    provider,
-                    email_hint,
-                } = &self.onboarding
-                {
-                    let provider = *provider;
-                    let email_hint = email_hint.clone();
-                    self.onboarding = OnboardingPhase::Failed(failure.clone());
-                    if failure.retryable() {
-                        return vec![AccountsEffect::OpenBrowser {
-                            provider,
-                            email_hint,
-                        }];
-                    }
-                } else {
-                    self.onboarding = OnboardingPhase::Failed(failure);
-                }
+                self.onboarding = OnboardingPhase::Failed(failure);
                 Vec::new()
             }
             AccountsCommand::CancelOnboarding => {
@@ -508,13 +512,11 @@ impl AccountsState {
                 Vec::new()
             }
             AccountsCommand::RetryOnboarding => {
-                let Some(provider) = self.selected_provider else {
+                if self.selected_provider.is_none() {
                     return Vec::new();
-                };
-                let email_hint = self.pending_email_hint.clone();
+                }
                 self.browser_allowed = false;
                 self.onboarding = OnboardingPhase::CheckingCredentialStore;
-                let _ = (provider, email_hint);
                 vec![AccountsEffect::CheckCredentialStore]
             }
             AccountsCommand::ProbeStarted { remote } => {
@@ -556,22 +558,14 @@ impl AccountsState {
                 self.selected_provider = Some(provider);
                 self.browser_allowed = false;
                 self.onboarding = OnboardingPhase::CheckingCredentialStore;
+                // Reauth asks for a fresh gate check only; the browser effect is
+                // produced solely by CredentialGatePassed.
                 vec![
                     AccountsEffect::CheckCredentialStore,
                     AccountsEffect::Reauth {
                         remote: remote.clone(),
                     },
                 ]
-                .into_iter()
-                .chain(if self.pending_email_hint.is_empty() {
-                    None
-                } else {
-                    Some(AccountsEffect::OpenBrowser {
-                        provider,
-                        email_hint: self.pending_email_hint.clone(),
-                    })
-                })
-                .collect()
             }
             AccountsCommand::Disconnect { remote } => {
                 self.accounts.retain(|account| account.remote != remote);
@@ -594,8 +588,25 @@ impl AccountsState {
 
     /// Browser opening is only allowed after a successful credential gate;
     /// never called from a `Failed(CredentialBlocked)` state.
-    fn browser_permitted(&self) -> bool {
+    pub fn browser_permitted(&self) -> bool {
         self.browser_allowed
+    }
+
+    /// Creates an unverified shell for a managed remote and requests one live
+    /// probe. Existing shells keep their current probe state; they are never
+    /// promoted from a local entry alone.
+    pub fn seed_account_shell(&mut self, remote: &str) -> Vec<AccountsEffect> {
+        if self.accounts.iter().any(|a| a.remote == remote) {
+            return Vec::new();
+        }
+        match account_shell_from_remote(remote) {
+            Some(account) => {
+                let remote = account.remote.clone();
+                self.accounts.push(account);
+                vec![AccountsEffect::ProbeLive { remote }]
+            }
+            None => Vec::new(),
+        }
     }
 
     fn set_probe(&mut self, remote: String, probe: ProbeStatus) {
@@ -603,13 +614,6 @@ impl AccountsState {
             account.probe = probe;
         }
     }
-}
-
-fn infer_provider(remote: &str) -> AccountProvider {
-    AccountProvider::ALL
-        .into_iter()
-        .find(|provider| remote.starts_with(provider.remote_prefix()))
-        .unwrap_or(AccountProvider::Google)
 }
 
 #[cfg(test)]
@@ -662,6 +666,82 @@ mod tests {
         assert!(message.contains("-34018"));
         assert!(message.contains("没有打开浏览器"));
         assert!(!message.contains("user@example.com"));
+    }
+
+    #[test]
+    fn reauth_and_retry_never_emit_browser_without_a_fresh_gate_pass() {
+        let remote = "olyvo_google_acct-1".to_owned();
+        let mut state = AccountsState::default();
+        let shell = state.seed_account_shell(&remote);
+        assert_eq!(
+            shell,
+            vec![AccountsEffect::ProbeLive {
+                remote: remote.clone()
+            }]
+        );
+        assert_eq!(state.accounts.len(), 1);
+        assert!(!state.accounts[0].is_connected());
+        assert_eq!(state.accounts[0].probe_label(), "未验证：尚无 live probe");
+
+        let reauth = state.apply(AccountsCommand::Reauth {
+            remote: remote.clone(),
+        });
+        assert_eq!(
+            reauth,
+            vec![
+                AccountsEffect::CheckCredentialStore,
+                AccountsEffect::Reauth {
+                    remote: remote.clone()
+                }
+            ]
+        );
+        assert!(
+            !reauth
+                .iter()
+                .any(|effect| matches!(effect, AccountsEffect::OpenBrowser { .. }))
+        );
+
+        state.apply(AccountsCommand::CredentialGateFailed(
+            OnboardingFailure::CredentialBlocked {
+                status: Some(-34018),
+            },
+        ));
+        let retry = state.apply(AccountsCommand::RetryOnboarding);
+        assert_eq!(retry, vec![AccountsEffect::CheckCredentialStore]);
+        assert!(
+            !retry
+                .iter()
+                .any(|effect| matches!(effect, AccountsEffect::OpenBrowser { .. }))
+        );
+
+        let passed = state.apply(AccountsCommand::CredentialGatePassed);
+        assert_eq!(
+            passed,
+            vec![AccountsEffect::OpenBrowser {
+                provider: AccountProvider::Google,
+                email_hint: "olyvo_google_acct-1".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_retryable_failure_never_emits_browser_directly() {
+        let mut state = AccountsState::default();
+        state.apply(AccountsCommand::SelectProvider(AccountProvider::OneDrive));
+        state.apply(AccountsCommand::StartOnboarding {
+            provider: AccountProvider::OneDrive,
+            email_hint: "user@example.com".to_owned(),
+        });
+        state.apply(AccountsCommand::CredentialGateFailed(
+            OnboardingFailure::NetworkRetryable,
+        ));
+        let retry = state.apply(AccountsCommand::RetryOnboarding);
+        assert_eq!(retry, vec![AccountsEffect::CheckCredentialStore]);
+        assert!(
+            !retry
+                .iter()
+                .any(|effect| matches!(effect, AccountsEffect::OpenBrowser { .. }))
+        );
     }
 
     #[test]

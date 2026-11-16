@@ -1305,6 +1305,17 @@ impl SessionState {
         }
     }
 
+    /// Seeds a local managed remote as an unverified account shell. This is
+    /// display data only; the returned effect requests a live probe, and no
+    /// local entry can set `ProbeStatus::Success`.
+    pub fn seed_account_shell(&mut self, remote: &str) -> Vec<Effect> {
+        self.accounts
+            .seed_account_shell(remote)
+            .into_iter()
+            .map(Effect::from)
+            .collect()
+    }
+
     fn apply_accounts_command(&mut self, command: AccountsCommand) -> Vec<Effect> {
         self.accounts
             .apply(command)
@@ -2732,6 +2743,41 @@ mod tests {
                 query: "report".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn managed_remote_seeds_are_unverified_until_probe_succeeds() {
+        let mut session = SessionState::new(Route::Accounts);
+        let effects = session.seed_account_shell("olyvo_dropbox_acct-1");
+        assert_eq!(
+            effects,
+            vec![Effect::Accounts(AccountsEffect::ProbeLive {
+                remote: "olyvo_dropbox_acct-1".to_owned()
+            })]
+        );
+        let account = &session.accounts().accounts[0];
+        assert!(!account.is_connected());
+        assert_eq!(account.remote, "olyvo_dropbox_acct-1");
+        assert_eq!(account.probe_label(), "未验证：尚无 live probe");
+
+        session.apply(Command::Accounts(AccountsCommand::ProbeSucceeded {
+            remote: "olyvo_dropbox_acct-1".to_owned(),
+            at_unix: 123,
+        }));
+        assert!(session.accounts().accounts[0].is_connected());
+        assert_eq!(
+            session.accounts().accounts[0].probe_label(),
+            "已通过 live probe"
+        );
+
+        // Seeding an existing shell again must not relaunch a probe or
+        // overwrite a successful live result with an unverified state.
+        assert!(
+            session
+                .seed_account_shell("olyvo_dropbox_acct-1")
+                .is_empty()
+        );
+        assert!(session.accounts().accounts[0].is_connected());
     }
 
     #[test]
