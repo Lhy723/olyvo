@@ -22,8 +22,8 @@ mod issue;
 pub mod plan;
 
 pub use backend::{
-    BackendCapabilities, BackendError, BackendErrorKind, CancelToken, CopyOutcome,
-    DirectoryOutcome, HashKind, RemoteBackend, RemoteObject,
+    BackendCapabilities, BackendError, BackendErrorKind, CancelToken, CapabilityAvailability,
+    CaseSensitivity, CopyOutcome, DirectoryOutcome, HashKind, RemoteBackend, RemoteObject,
 };
 pub use engine::{
     JournalFailure, JournalSink, NoopObserver, TransferObserver, TransferOutcome, TransferPhase,

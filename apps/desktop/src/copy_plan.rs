@@ -7,7 +7,7 @@
 //! copy. The destination refresh and journal reload happen from the service's
 //! terminal event, not from this view.
 
-use crate::transfer_service::{self, PlanFailure, TransferRequest};
+use crate::transfer_service::{self, PlanFailure, TransferCapabilities, TransferRequest};
 use crate::ui::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 enum PlanState {
     Loading,
-    Ready(TransferPlan),
+    Ready(TransferPlan, TransferCapabilities),
     Failed {
         message: SharedString,
         retryable: bool,
@@ -35,8 +35,14 @@ enum PlanState {
 
 /// Hands an approved plan to the app-owned service. `Err` means the task could
 /// not be started and nothing was written.
-type ApproveHandler =
-    Rc<dyn Fn(ApprovedTransfer, &mut Window, &mut App) -> Result<(), SharedString>>;
+type ApproveHandler = Rc<
+    dyn Fn(
+        ApprovedTransfer,
+        TransferCapabilities,
+        &mut Window,
+        &mut App,
+    ) -> Result<(), SharedString>,
+>;
 
 struct CopyPlanState {
     request: TransferRequest,
@@ -98,9 +104,15 @@ impl CopyPlanState {
         .detach();
     }
 
-    fn apply_plan(&mut self, result: Result<TransferPlan, PlanFailure>, cx: &mut Context<Self>) {
+    fn apply_plan(
+        &mut self,
+        result: Result<transfer_service::PlanOutcome, PlanFailure>,
+        cx: &mut Context<Self>,
+    ) {
         self.state = match result {
-            Ok(plan) => PlanState::Ready(plan),
+            Ok(transfer_service::PlanOutcome { plan, capabilities }) => {
+                PlanState::Ready(plan, capabilities)
+            }
             Err(PlanFailure::Cancelled) => PlanState::Failed {
                 message: SharedString::from("已取消读取，没有写入任何文件。"),
                 retryable: true,
@@ -130,11 +142,13 @@ impl CopyPlanState {
     /// The one approval action. The plan is consumed; on success the dialog
     /// closes and the service owns the task from then on.
     fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let PlanState::Ready(plan) = std::mem::replace(&mut self.state, PlanState::Loading) else {
+        let PlanState::Ready(plan, capabilities) =
+            std::mem::replace(&mut self.state, PlanState::Loading)
+        else {
             return;
         };
         let approved = plan.approve();
-        match (self.on_approve)(approved, window, cx) {
+        match (self.on_approve)(approved, capabilities, window, cx) {
             Ok(()) => window.close_dialog(cx),
             Err(message) => {
                 // Nothing was written: the approved transfer is dropped by the
@@ -199,9 +213,10 @@ impl Render for CopyPlanState {
                             .child("这一步只读取，不会写入、覆盖或删除任何文件。"),
                     );
             }
-            PlanState::Ready(plan) => {
+            PlanState::Ready(plan, capabilities) => {
                 body = body
                     .child(plan_stats(plan, cx))
+                    .child(capability_section(capabilities, cx))
                     .child(roots_section(plan, cx))
                     .when(!plan.manifest().conflicts().is_empty(), |this| {
                         let conflicts = plan.manifest().conflicts();
@@ -294,7 +309,7 @@ impl Render for CopyPlanFooter {
             let state = self.state.read(cx);
             (
                 matches!(state.state, PlanState::Loading),
-                matches!(state.state, PlanState::Ready(_)),
+                matches!(state.state, PlanState::Ready(_, _)),
                 matches!(
                     state.state,
                     PlanState::Failed {
@@ -507,6 +522,15 @@ fn roots_section(plan: &TransferPlan, cx: &App) -> Div {
         .child(list)
 }
 
+fn capability_section(capabilities: &TransferCapabilities, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(SharedString::from(transfer_service::capability_note(
+            capabilities,
+        )))
+}
+
 fn summarize_paths(paths: &[&str]) -> String {
     const SHOWN: usize = 4;
     let shown: Vec<&str> = paths.iter().copied().take(SHOWN).collect();
@@ -545,7 +569,13 @@ pub(crate) fn open_copy_plan(
     cx: &mut App,
     request: TransferRequest,
     journal_available: bool,
-    on_approve: impl Fn(ApprovedTransfer, &mut Window, &mut App) -> Result<(), SharedString> + 'static,
+    on_approve: impl Fn(
+        ApprovedTransfer,
+        TransferCapabilities,
+        &mut Window,
+        &mut App,
+    ) -> Result<(), SharedString>
+    + 'static,
 ) {
     let on_approve: ApproveHandler = Rc::new(on_approve);
     let state = cx.new(|cx| CopyPlanState::new(window, cx, request, journal_available, on_approve));

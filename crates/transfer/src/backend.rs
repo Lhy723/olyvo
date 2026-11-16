@@ -67,6 +67,22 @@ pub enum DirectoryOutcome {
     Cancelled,
 }
 
+/// Explicitness of a backend feature, independent of any provider SDK.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CapabilityAvailability {
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+/// Case behavior explicitly reported by a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseSensitivity {
+    Sensitive,
+    Insensitive,
+}
+
 /// Content hash a backend can expose for verification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HashKind {
@@ -76,9 +92,17 @@ pub enum HashKind {
     Sha256,
 }
 
+/// Conservative capabilities a backend has actually observed.
+///
+/// Unknown is never upgraded to supported, and these hints never authorize a
+/// destructive operation or a verification level by themselves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BackendCapabilities {
     pub hash: HashKind,
+    pub server_side_copy: CapabilityAvailability,
+    pub case_sensitivity: Option<CaseSensitivity>,
+    pub mod_time: CapabilityAvailability,
+    pub versioning: CapabilityAvailability,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

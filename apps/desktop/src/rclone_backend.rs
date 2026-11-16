@@ -13,12 +13,13 @@
 
 use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_rclone::{
-    CopyOutcome as RcloneCopyOutcome, CopyRequest, DEFAULT_TIMEOUT, MkdirOutcome, RcloneClient,
-    RcloneError,
+    Availability as AdapterAvailability, BackendCapabilities as AdapterCapabilities,
+    CaseSensitivity as AdapterCaseSensitivity, CopyOutcome as RcloneCopyOutcome, CopyRequest,
+    DEFAULT_TIMEOUT, HashKind as AdapterHashKind, MkdirOutcome, RcloneClient, RcloneError,
 };
 use olyvo_transfer::{
-    BackendError, BackendErrorKind, CancelToken, CopyOutcome, DirectoryOutcome, RemoteBackend,
-    RemoteObject,
+    BackendCapabilities, BackendError, BackendErrorKind, CancelToken, CapabilityAvailability,
+    CaseSensitivity, CopyOutcome, DirectoryOutcome, HashKind, RemoteBackend, RemoteObject,
 };
 use std::{
     collections::HashMap,
@@ -31,6 +32,9 @@ pub(crate) struct RcloneBackend {
     /// every write so verification never reads a pre-copy view. Indexing by
     /// name keeps `stat` O(1) instead of cloning a whole directory per file.
     listings: Mutex<HashMap<String, HashMap<String, CloudEntry>>>,
+    /// Read-only result of M33's probe. `None` means not probed or probe
+    /// failed; callers then see conservative defaults and no capability claim.
+    capabilities: Mutex<Option<BackendCapabilities>>,
 }
 
 impl RcloneBackend {
@@ -39,9 +43,21 @@ impl RcloneBackend {
     }
 
     pub(crate) fn with_client(client: RcloneClient) -> Self {
+        Self::with_client_and_capabilities(client, None)
+    }
+
+    /// Constructs a backend from an M33 probe result. `None` covers both
+    /// "not probed" and "probe failed": every capability stays conservative.
+    pub(crate) fn with_client_and_capabilities(
+        client: RcloneClient,
+        probed: Option<AdapterCapabilities>,
+    ) -> Self {
         Self {
             client,
             listings: Mutex::new(HashMap::new()),
+            capabilities: Mutex::new(Some(
+                probed.map(map_adapter_capabilities).unwrap_or_default(),
+            )),
         }
     }
 
@@ -57,6 +73,39 @@ impl RcloneBackend {
     }
 }
 
+fn map_availability(value: AdapterAvailability) -> CapabilityAvailability {
+    match value {
+        AdapterAvailability::Unknown => CapabilityAvailability::Unknown,
+        AdapterAvailability::Supported => CapabilityAvailability::Supported,
+        AdapterAvailability::Unsupported => CapabilityAvailability::Unsupported,
+    }
+}
+
+fn map_case(value: Option<AdapterCaseSensitivity>) -> Option<CaseSensitivity> {
+    value.map(|case| match case {
+        AdapterCaseSensitivity::Sensitive => CaseSensitivity::Sensitive,
+        AdapterCaseSensitivity::Insensitive => CaseSensitivity::Insensitive,
+    })
+}
+
+/// Maps only explicitly probed adapter fields into UI-neutral transfer
+/// capabilities. No successful copy or listing can reach this mapping; the
+/// caller passes `None` whenever M33's probe failed.
+fn map_adapter_capabilities(value: AdapterCapabilities) -> BackendCapabilities {
+    let hash = match value.hash {
+        AdapterHashKind::None => HashKind::None,
+        AdapterHashKind::Md5 => HashKind::Md5,
+        AdapterHashKind::Sha256 => HashKind::Sha256,
+    };
+    BackendCapabilities {
+        hash,
+        server_side_copy: map_availability(value.server_side_copy),
+        case_sensitivity: map_case(value.case_sensitivity),
+        mod_time: map_availability(value.mod_time),
+        versioning: map_availability(value.versioning),
+    }
+}
+
 fn remote_object(entry: &CloudEntry) -> RemoteObject {
     RemoteObject {
         is_dir: entry.is_dir,
@@ -65,6 +114,13 @@ fn remote_object(entry: &CloudEntry) -> RemoteObject {
 }
 
 impl RemoteBackend for RcloneBackend {
+    fn capabilities(&self) -> BackendCapabilities {
+        self.capabilities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_default()
+    }
+
     fn list(
         &self,
         path: &CloudPath,
@@ -201,6 +257,7 @@ mod tests {
     use super::*;
     use crate::transfer_service::{TaskState, TransferRequest, plan_with_backend};
     use olyvo_journal::TransferJournal;
+    use olyvo_transfer::{CapabilityAvailability, CaseSensitivity, HashKind};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -430,6 +487,51 @@ mod tests {
         assert_eq!(
             directory_outcome(MkdirOutcome::Cancelled),
             DirectoryOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn injected_capabilities_default_to_unknown_and_never_claim_a_hash() {
+        let backend = RcloneBackend::with_client(RcloneClient::with_executable(PathBuf::from(
+            "olyvo-nonexistent-rclone-capability",
+        )));
+        let unprobed = backend.capabilities();
+        assert_eq!(unprobed.hash, HashKind::None);
+        assert_eq!(unprobed.server_side_copy, CapabilityAvailability::Unknown);
+        assert_eq!(unprobed.case_sensitivity, None);
+        assert_eq!(unprobed.mod_time, CapabilityAvailability::Unknown);
+        assert_eq!(unprobed.versioning, CapabilityAvailability::Unknown);
+
+        // A failed probe is represented by `None`; it must not claim a hash.
+        let failed_probe = RcloneBackend::with_client_and_capabilities(
+            RcloneClient::with_executable(PathBuf::from("olyvo-nonexistent-rclone-capability")),
+            None,
+        );
+        assert_eq!(failed_probe.capabilities(), unprobed);
+    }
+
+    #[test]
+    fn a_full_probe_snapshot_is_exposed_to_transfer_unchanged() {
+        let probed = AdapterCapabilities {
+            hash: AdapterHashKind::Md5,
+            server_side_copy: AdapterAvailability::Supported,
+            case_sensitivity: Some(AdapterCaseSensitivity::Insensitive),
+            mod_time: AdapterAvailability::Unsupported,
+            versioning: AdapterAvailability::Unknown,
+        };
+        let backend = RcloneBackend::with_client_and_capabilities(
+            RcloneClient::with_executable(PathBuf::from("olyvo-nonexistent-rclone-capability")),
+            Some(probed),
+        );
+        assert_eq!(
+            backend.capabilities(),
+            olyvo_transfer::BackendCapabilities {
+                hash: HashKind::Md5,
+                server_side_copy: CapabilityAvailability::Supported,
+                case_sensitivity: Some(CaseSensitivity::Insensitive),
+                mod_time: CapabilityAvailability::Unsupported,
+                versioning: CapabilityAvailability::Unknown,
+            }
         );
     }
 
