@@ -21,7 +21,10 @@
 //! - [`Catalog::clear`] deletes the database, `-wal` and `-shm` and recreates
 //!   an empty `0600` database;
 //! - [`Catalog::read_status`] opens an existing database read-only, never
-//!   creates, migrates or repairs it, and returns aggregate counts only.
+//!   creates, migrates or repairs it, and returns aggregate counts only;
+//! - [`Catalog::recent_files`] reads the newest indexed rows through the
+//!   `query_only` connection, never scans or writes, and reports freshness
+//!   flags so a partial/stale index is never presented as a complete history.
 //!
 //! [`Catalog::open`] expects the Olyvo data directory; platform path discovery
 //! and the shared `ensure_data_dir()` helper belong to the composition root
@@ -31,6 +34,7 @@ mod db;
 mod error;
 mod grams;
 mod listing;
+mod recent;
 mod scan;
 mod search;
 mod status;
@@ -41,6 +45,7 @@ pub use grams::{NameGrams, NormalizedQuery, normalize};
 pub use listing::{
     CancelToken, EntryFlow, ListedEntry, ListingSource, ProbeOutcome, ScanLimits, ScanRequest,
 };
+pub use recent::{MAX_RECENT_FILES, RecentFile, RecentFilesResponse};
 pub use scan::{
     AccountSnapshot, AccountStatus, IndexStats, IndexedEntry, PruneReport, RefreshOptions,
     RefreshReport, ScanLimit, ScanReport, ScanStatus,

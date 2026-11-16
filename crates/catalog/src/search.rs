@@ -259,7 +259,8 @@ impl Catalog {
         })
     }
 
-    fn freshness_flags(&self) -> Result<(bool, bool), CatalogError> {
+    /// Index freshness flags shared by search and the recent-files view.
+    pub(crate) fn freshness_flags(&self) -> Result<(bool, bool), CatalogError> {
         let partial: bool = self.read().query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM accounts
