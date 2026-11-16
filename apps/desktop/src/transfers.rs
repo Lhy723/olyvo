@@ -14,65 +14,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CopyPreviewItem, CopyRecord, CopyRecordState};
-use olyvo_journal::TransferJournal;
 use std::rc::Rc;
 
-/// History shown by the dialog. Loaded before opening so rendering stays pure.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TransferHistory {
-    pub records: Vec<CopyRecord>,
-    pub load_error: Option<SharedString>,
-    pub skipped_lines: usize,
-    /// Parsed events that could not be folded into a trustworthy record.
-    pub ignored_events: usize,
-    pub journal_path: Option<SharedString>,
-}
-
-impl TransferHistory {
-    /// Loads the journal. I/O failures become an actionable message instead of
-    /// an empty history, so "no records" is never confused with "unreadable".
-    pub(crate) fn load(journal: Option<&TransferJournal>) -> Self {
-        let Some(journal) = journal else {
-            return Self {
-                load_error: Some(SharedString::from(
-                    "无法定位本地数据目录，复制记录暂不可用。请检查 HOME 环境变量。",
-                )),
-                ..Self::default()
-            };
-        };
-        let journal_path = SharedString::from(journal.path().display().to_string());
-        match journal.load() {
-            Ok(loaded) => Self {
-                skipped_lines: loaded.stats.skipped_lines,
-                ignored_events: loaded.ignored_events(),
-                records: loaded.records(),
-                load_error: None,
-                journal_path: Some(journal_path),
-            },
-            Err(error) => Self {
-                load_error: Some(SharedString::from(format!(
-                    "无法读取本地传输记录（{error}）。请检查磁盘权限后重试。"
-                ))),
-                journal_path: Some(journal_path),
-                ..Self::default()
-            },
-        }
-    }
-
-    pub(crate) fn interrupted_count(&self) -> usize {
-        self.records
-            .iter()
-            .filter(|record| record.is_interrupted())
-            .count()
-    }
-
-    pub(crate) fn resumable_count(&self) -> usize {
-        self.records
-            .iter()
-            .filter(|record| record.is_resumable())
-            .count()
-    }
-}
+pub(crate) use crate::transfer_service::TransferHistory;
 
 type RetryHandler = Rc<dyn Fn(CopyRecord, &mut Window, &mut App)>;
 
@@ -191,7 +135,8 @@ impl Render for TransferCenter {
 
         if let Some(message) = &self.history.load_error {
             body = body.child(
-                Alert::error("transfers-load-error", message.clone()).title("无法读取本地传输记录"),
+                Alert::error("transfers-load-error", SharedString::from(message.clone()))
+                    .title("无法读取本地传输记录"),
             );
         }
         if self.history.skipped_lines > 0 || self.history.ignored_events > 0 {
@@ -355,6 +300,7 @@ pub(crate) fn open_transfer_center(
                             .text_color(cx.theme().muted_foreground)
                             .child(
                                 journal_path
+                                    .map(SharedString::from)
                                     .unwrap_or_else(|| SharedString::from("本地日志不可用")),
                             ),
                     )

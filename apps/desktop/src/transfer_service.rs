@@ -1,0 +1,1620 @@
+//! Application-level transfer service: ownership of copy tasks, progress,
+//! cancellation and the durable journal.
+//!
+//! Views never own a running task and never call rclone or the journal through
+//! this module's backends. A dialog produces an approved [`ApprovedTransfer`]
+//! and hands it to [`TransferService::start`]; from then on the task lives in
+//! this service, runs on its own thread and survives the dialog, route changes
+//! and dock toggles.
+//!
+//! Honesty rules enforced here:
+//!
+//! - Progress is derived from engine callbacks only: per-item completion is
+//!   reported when the item is resolved, and elapsed time is derived from a
+//!   monotonic clock. Byte totals are shown only when every planned size is
+//!   known; unknown sizes stay unknown.
+//! - A cancel request only sets the shared token. The task reports `Cancelled`
+//!   after the engine returns, which happens after the adapter has killed and
+//!   reaped the child.
+//! - A failed journal write before the first remote write ends the task as
+//!   failed with zero backend calls; nothing is copied without a local record.
+
+use crate::rclone_backend::{EMPTY_DIRECTORY_UNSUPPORTED, RcloneBackend};
+use olyvo_domain::{
+    CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, TransferManifest,
+    TransferState, VerificationLevel,
+};
+use olyvo_journal::TransferJournal;
+use olyvo_transfer::{
+    ApprovedTransfer, CancelToken, IssueReason, JournalFailure, PlanError, PlanOptions,
+    RemoteBackend, TransferObserver, TransferOutcome, TransferPhase, TransferPlan, plan,
+};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::Instant,
+};
+
+/// Task rows kept in the dock. Older terminal rows fall off first.
+const MAX_TASKS: usize = 16;
+
+pub(crate) type TaskId = u64;
+
+/// One approved copy request, before planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransferRequest {
+    pub source: CloudPath,
+    pub destination: CloudPath,
+    pub items: Vec<CopyPreviewItem>,
+}
+
+/// User-facing planning failure. No raw stderr or backend detail is included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanFailure {
+    Cancelled,
+    Message(String),
+}
+
+impl PlanFailure {
+    #[cfg(test)]
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Cancelled => "已取消读取，未开始复制。",
+            Self::Message(message) => message,
+        }
+    }
+}
+
+impl From<PlanError> for PlanFailure {
+    fn from(error: PlanError) -> Self {
+        if matches!(error, PlanError::Cancelled) {
+            return Self::Cancelled;
+        }
+        Self::Message(plan_error_message(&error))
+    }
+}
+
+fn plan_error_message(error: &PlanError) -> String {
+    match error {
+        PlanError::EmptySelection => "没有选中要复制的项目。".to_owned(),
+        PlanError::DuplicateSelection => "选择中包含重复项目，请重新选择。".to_owned(),
+        PlanError::Cancelled => "已取消读取，未开始复制。".to_owned(),
+        PlanError::ScanLimit { max_entries } => format!(
+            "文件夹包含超过 {max_entries} 个项目，已停止扫描（没有写入任何文件）。请分多次复制。"
+        ),
+        PlanError::DepthLimit { max_depth } => format!(
+            "文件夹层级超过 {max_depth} 层，已停止扫描（没有写入任何文件）。请分开复制子文件夹。"
+        ),
+        PlanError::InvalidListing => {
+            "云端返回了无法识别的文件名。请重试或换一个文件夹。".to_owned()
+        }
+        PlanError::SourceMissing { name } => {
+            format!("源位置找不到「{name}」。请刷新源文件夹后重试。")
+        }
+        PlanError::SourceKindMismatch { name } => {
+            format!("「{name}」在列表之后改变了类型。请刷新后重试。")
+        }
+        PlanError::DestinationKindMismatch { name } => {
+            format!("目标位置已有同名但类型不同的「{name}」，不会覆盖。请换一个目标文件夹。")
+        }
+        PlanError::NotRetryable => "这条记录没有可重试的项目。".to_owned(),
+        PlanError::Domain(error) => match error {
+            DomainError::SameSourceAndDestination => {
+                "源与目标是同一个位置。请把目标栏切换到其他文件夹。".to_owned()
+            }
+            DomainError::RecursiveCopy => "不能把文件夹复制到它自己的子文件夹。".to_owned(),
+            DomainError::InvalidRemote | DomainError::InvalidPath => {
+                "路径无效。请返回上一级后重试。".to_owned()
+            }
+            DomainError::InvalidTransition => "当前状态不允许复制。请关闭后重试。".to_owned(),
+        },
+        PlanError::Backend(error) => backend_message(error.kind),
+    }
+}
+
+fn backend_message(kind: olyvo_transfer::BackendErrorKind) -> String {
+    use olyvo_transfer::BackendErrorKind;
+    match kind {
+        BackendErrorKind::NotFound => "云端找不到要复制的项目。请刷新源文件夹后重试。".to_owned(),
+        BackendErrorKind::Failed => {
+            "rclone 无法读取云端目录。请检查网络连接与账号授权后重试。".to_owned()
+        }
+        BackendErrorKind::InvalidResponse => {
+            "rclone 返回了无法识别的数据。请确认 rclone 版本 >= 1.76.0 后重试。".to_owned()
+        }
+        BackendErrorKind::Io => {
+            "无法启动 rclone。请确认 rclone 已正确安装（rclone version 可用）后重试。".to_owned()
+        }
+        BackendErrorKind::Cancelled => "已取消读取，未开始复制。".to_owned(),
+    }
+}
+
+/// Runs the read-only planning pass. Call this off the UI thread.
+pub(crate) fn plan_with_backend<B: RemoteBackend>(
+    backend: &B,
+    request: &TransferRequest,
+    cancel: &CancelToken,
+) -> Result<TransferPlan, PlanFailure> {
+    plan(
+        backend,
+        request.source.clone(),
+        request.destination.clone(),
+        request.items.clone(),
+        cancel,
+        PlanOptions::default(),
+    )
+    .map_err(PlanFailure::from)
+}
+
+/// Planning against the real rclone backend. The dialog only sees this
+/// function, never the adapter.
+pub(crate) fn plan_remote(
+    request: &TransferRequest,
+    cancel: &CancelToken,
+) -> Result<TransferPlan, PlanFailure> {
+    plan_with_backend(&RcloneBackend::new(), request, cancel)
+}
+
+/// Journal history shown by the transfer dialog and the dock counters.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TransferHistory {
+    pub(crate) records: Vec<CopyRecord>,
+    pub(crate) load_error: Option<String>,
+    pub(crate) skipped_lines: usize,
+    /// Parsed events that could not be folded into a trustworthy record.
+    pub(crate) ignored_events: usize,
+    pub(crate) journal_path: Option<String>,
+}
+
+impl TransferHistory {
+    pub(crate) fn load(journal: Option<&TransferJournal>) -> Self {
+        let Some(journal) = journal else {
+            return Self {
+                load_error: Some(
+                    "无法定位本地数据目录，复制记录暂不可用。请检查 HOME 环境变量。".to_owned(),
+                ),
+                ..Self::default()
+            };
+        };
+        let journal_path = journal.path().display().to_string();
+        match journal.load() {
+            Ok(loaded) => Self {
+                skipped_lines: loaded.stats.skipped_lines,
+                ignored_events: loaded.ignored_events(),
+                records: loaded.records(),
+                load_error: None,
+                journal_path: Some(journal_path),
+            },
+            Err(error) => Self {
+                load_error: Some(format!(
+                    "无法读取本地传输记录（{error}）。请检查磁盘权限后重试。"
+                )),
+                journal_path: Some(journal_path),
+                ..Self::default()
+            },
+        }
+    }
+
+    pub(crate) fn interrupted_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.is_interrupted())
+            .count()
+    }
+
+    pub(crate) fn resumable_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.is_resumable())
+            .count()
+    }
+}
+
+/// Loads history from a journal handle, for a background executor.
+pub(crate) fn load_history(journal: Option<Arc<TransferJournal>>) -> TransferHistory {
+    TransferHistory::load(journal.as_deref())
+}
+
+/// Lifecycle of one owned task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Running => "进行中",
+            Self::Completed => "已完成",
+            Self::Failed => "未完成",
+            Self::Cancelled => "已取消",
+        }
+    }
+
+    pub(crate) fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+impl From<TransferState> for TaskState {
+    fn from(state: TransferState) -> Self {
+        match state {
+            TransferState::Completed => Self::Completed,
+            TransferState::Failed => Self::Failed,
+            TransferState::Cancelled => Self::Cancelled,
+            // Draft/AwaitingApproval/Queued/Running/Verifying never reach the
+            // service as a terminal outcome.
+            _ => Self::Running,
+        }
+    }
+}
+
+/// One issue with a short, user-facing explanation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskIssue {
+    pub(crate) path: String,
+    pub(crate) message: String,
+}
+
+/// Read-only view of one task, safe to render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskSnapshot {
+    pub(crate) id: TaskId,
+    pub(crate) run_id: String,
+    pub(crate) source: CloudPath,
+    pub(crate) destination: CloudPath,
+    pub(crate) state: TaskState,
+    pub(crate) phase: Option<TransferPhase>,
+    pub(crate) files_total: usize,
+    pub(crate) dirs_total: usize,
+    pub(crate) copied: usize,
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
+    pub(crate) pending: usize,
+    /// `None` when any planned file size is unknown.
+    pub(crate) bytes_total: Option<u64>,
+    /// Known bytes of files reported copied; a lower bound while running.
+    pub(crate) bytes_copied: Option<u64>,
+    pub(crate) current_item: Option<String>,
+    pub(crate) cancelling: bool,
+    pub(crate) elapsed_secs: u64,
+    pub(crate) issues: Vec<TaskIssue>,
+    pub(crate) journal_error: Option<String>,
+    pub(crate) checkpoint_failures: usize,
+    pub(crate) verification: VerificationLevel,
+}
+
+impl TaskSnapshot {
+    pub(crate) fn is_running(&self) -> bool {
+        self.state == TaskState::Running
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.state.is_terminal()
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.files_total + self.dirs_total
+    }
+
+    pub(crate) fn done(&self) -> usize {
+        self.copied + self.skipped + self.failed
+    }
+
+    pub(crate) fn progress_label(&self) -> String {
+        format!("已处理 {}/{}", self.done(), self.total())
+    }
+
+    pub(crate) fn phase_label(&self) -> &'static str {
+        match self.phase {
+            Some(TransferPhase::CreatingDirectories) => "正在创建文件夹",
+            Some(TransferPhase::Copying) => "正在复制",
+            Some(TransferPhase::Verifying) => "正在校验",
+            None if self.is_running() => "正在准备",
+            None => "已结束",
+        }
+    }
+
+    pub(crate) fn bytes_label(&self) -> String {
+        match (self.bytes_copied, self.bytes_total) {
+            (Some(copied), Some(total)) => {
+                format!(
+                    "{} / {}",
+                    crate::ui::human_bytes(copied),
+                    crate::ui::human_bytes(total)
+                )
+            }
+            _ => "大小未知".to_owned(),
+        }
+    }
+
+    pub(crate) fn verification_label(&self) -> &'static str {
+        match self.verification {
+            VerificationLevel::None => "未校验",
+            VerificationLevel::Presence => "已确认存在",
+            VerificationLevel::Size => "已校验大小",
+            VerificationLevel::Hash => "已校验内容哈希",
+        }
+    }
+}
+
+/// Why a task could not be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartFailure {
+    NoJournal,
+    WorkerUnavailable,
+}
+
+impl StartFailure {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NoJournal => {
+                "无法定位本地数据目录，复制不可用：没有本地记录就不会写入云端。请检查 HOME 环境变量后重启应用。"
+            }
+            Self::WorkerUnavailable => {
+                "无法启动后台复制线程。请重启应用后重试；本次没有写入任何云端文件。"
+            }
+        }
+    }
+}
+
+/// Result of one poll: whether anything repainted and which tasks ended.
+#[derive(Debug, Default)]
+pub(crate) struct PollReport {
+    pub(crate) changed: bool,
+    pub(crate) finished: Vec<TaskSnapshot>,
+}
+
+struct ItemState {
+    is_dir: bool,
+    bytes: Option<u64>,
+    status: CopyItemStatus,
+}
+
+struct TaskRecord {
+    snapshot: TaskSnapshot,
+    items: BTreeMap<String, ItemState>,
+    /// Per-item aggregates maintained incrementally, so item events are O(1)
+    /// and a large manifest is never rescanned on the UI thread. The full sum
+    /// is rebuilt only at start and once at the terminal outcome.
+    known_total_bytes: u64,
+    unknown_size_files: usize,
+    copied_known_bytes: u64,
+    copied_unknown_size_files: usize,
+    started: Instant,
+    finished_at: Option<Instant>,
+    cancel: CancelToken,
+    #[cfg(test)]
+    aggregate_recomputations: usize,
+}
+
+impl TaskRecord {
+    fn begin(id: TaskId, approved: &ApprovedTransfer) -> Self {
+        let snapshot = TaskSnapshot {
+            id,
+            run_id: approved.run_id().to_owned(),
+            source: approved.manifest().source.clone(),
+            destination: approved.manifest().destination.clone(),
+            state: TaskState::Running,
+            phase: None,
+            files_total: approved.manifest().files.len(),
+            dirs_total: approved.manifest().empty_directories.len(),
+            copied: 0,
+            skipped: 0,
+            failed: 0,
+            pending: 0,
+            bytes_total: None,
+            bytes_copied: None,
+            current_item: None,
+            cancelling: false,
+            elapsed_secs: 0,
+            issues: approved
+                .issues()
+                .iter()
+                .map(|issue| TaskIssue {
+                    path: issue.path.clone(),
+                    message: issue_message(&issue.reason).to_owned(),
+                })
+                .collect(),
+            journal_error: None,
+            checkpoint_failures: 0,
+            verification: approved.manifest().verification_level(),
+        };
+        let mut record = Self {
+            snapshot,
+            items: BTreeMap::new(),
+            known_total_bytes: 0,
+            unknown_size_files: 0,
+            copied_known_bytes: 0,
+            copied_unknown_size_files: 0,
+            started: Instant::now(),
+            finished_at: None,
+            cancel: CancelToken::new(),
+            #[cfg(test)]
+            aggregate_recomputations: 0,
+        };
+        record.rebuild_items(approved.manifest());
+        record
+    }
+
+    fn rebuild_items(&mut self, manifest: &TransferManifest) {
+        self.items.clear();
+        for file in &manifest.files {
+            self.items.insert(
+                file.relative_path.clone(),
+                ItemState {
+                    is_dir: false,
+                    bytes: file.bytes,
+                    status: file.status,
+                },
+            );
+        }
+        for directory in &manifest.empty_directories {
+            self.items.insert(
+                directory.relative_path.clone(),
+                ItemState {
+                    is_dir: true,
+                    bytes: None,
+                    status: directory.status,
+                },
+            );
+        }
+        self.recompute_aggregates();
+    }
+
+    /// Full scan, used only when the item set is (re)built.
+    fn recompute_aggregates(&mut self) {
+        #[cfg(test)]
+        {
+            self.aggregate_recomputations += 1;
+        }
+        let mut copied = 0;
+        let mut skipped = 0;
+        let mut failed = 0;
+        let mut pending = 0;
+        let mut known_total_bytes = 0_u64;
+        let mut unknown_size_files = 0;
+        let mut copied_known_bytes = 0_u64;
+        let mut copied_unknown_size_files = 0;
+        for item in self.items.values() {
+            match item.status {
+                CopyItemStatus::Copied => copied += 1,
+                CopyItemStatus::Skipped => skipped += 1,
+                CopyItemStatus::Failed => failed += 1,
+                CopyItemStatus::Pending => pending += 1,
+            }
+            if item.is_dir {
+                continue;
+            }
+            match item.bytes {
+                Some(bytes) => {
+                    known_total_bytes = known_total_bytes.saturating_add(bytes);
+                    if item.status == CopyItemStatus::Copied {
+                        copied_known_bytes = copied_known_bytes.saturating_add(bytes);
+                    }
+                }
+                None => {
+                    unknown_size_files += 1;
+                    if item.status == CopyItemStatus::Copied {
+                        copied_unknown_size_files += 1;
+                    }
+                }
+            }
+        }
+        self.known_total_bytes = known_total_bytes;
+        self.unknown_size_files = unknown_size_files;
+        self.copied_known_bytes = copied_known_bytes;
+        self.copied_unknown_size_files = copied_unknown_size_files;
+        self.snapshot.copied = copied;
+        self.snapshot.skipped = skipped;
+        self.snapshot.failed = failed;
+        self.snapshot.pending = pending;
+        self.snapshot.bytes_total = (unknown_size_files == 0).then_some(known_total_bytes);
+        self.snapshot.bytes_copied = (copied_unknown_size_files == 0).then_some(copied_known_bytes);
+    }
+
+    /// O(1) status update: counts and byte sums move with the one item, so a
+    /// copy→verify pair on a 200k-file manifest does not rescan the manifest.
+    fn update_item_status(&mut self, path: &str, status: CopyItemStatus) {
+        let Some(item) = self.items.get(path) else {
+            return;
+        };
+        let old = item.status;
+        if old == status {
+            return;
+        }
+        let (is_dir, bytes) = (item.is_dir, item.bytes);
+        bump_status(&mut self.snapshot, old, false);
+        bump_status(&mut self.snapshot, status, true);
+        if !is_dir {
+            match bytes {
+                Some(bytes) => {
+                    if old == CopyItemStatus::Copied {
+                        self.copied_known_bytes = self.copied_known_bytes.saturating_sub(bytes);
+                    }
+                    if status == CopyItemStatus::Copied {
+                        self.copied_known_bytes = self.copied_known_bytes.saturating_add(bytes);
+                    }
+                }
+                None => {
+                    if old == CopyItemStatus::Copied {
+                        self.copied_unknown_size_files =
+                            self.copied_unknown_size_files.saturating_sub(1);
+                    }
+                    if status == CopyItemStatus::Copied {
+                        self.copied_unknown_size_files += 1;
+                    }
+                }
+            }
+        }
+        if let Some(item) = self.items.get_mut(path) {
+            item.status = status;
+        }
+        self.snapshot.bytes_total =
+            (self.unknown_size_files == 0).then_some(self.known_total_bytes);
+        self.snapshot.bytes_copied =
+            (self.copied_unknown_size_files == 0).then_some(self.copied_known_bytes);
+    }
+
+    /// Applies one event; returns the final snapshot once the run is terminal.
+    fn apply(&mut self, event: TaskEvent, now: Instant) -> Option<TaskSnapshot> {
+        match event {
+            TaskEvent::Phase(phase) => {
+                self.snapshot.phase = Some(phase);
+                self.snapshot.current_item = None;
+            }
+            TaskEvent::ItemStarted { path } => {
+                self.snapshot.current_item = Some(path);
+            }
+            TaskEvent::ItemFinished { path, status } => {
+                self.update_item_status(&path, status);
+                if self.snapshot.current_item.as_deref() == Some(path.as_str()) {
+                    self.snapshot.current_item = None;
+                }
+            }
+            TaskEvent::Finished(outcome) => {
+                let outcome = *outcome;
+                self.finished_at = Some(now);
+                self.snapshot.elapsed_secs = now.saturating_duration_since(self.started).as_secs();
+                self.snapshot.state = TaskState::from(outcome.state);
+                self.snapshot.phase = None;
+                self.snapshot.current_item = None;
+                self.snapshot.cancelling = false;
+                self.snapshot.verification = outcome.verification_level();
+                self.snapshot.checkpoint_failures = outcome.checkpoint_failures;
+                self.snapshot.journal_error =
+                    outcome.journal_error.as_ref().map(journal_error_message);
+                self.snapshot.issues = outcome
+                    .issues
+                    .iter()
+                    .map(|issue| TaskIssue {
+                        path: issue.path.clone(),
+                        message: issue_message(&issue.reason).to_owned(),
+                    })
+                    .collect();
+                self.rebuild_items(&outcome.manifest);
+                return Some(self.snapshot.clone());
+            }
+        }
+        None
+    }
+}
+
+fn bump_status(snapshot: &mut TaskSnapshot, status: CopyItemStatus, add: bool) {
+    let counter = match status {
+        CopyItemStatus::Copied => &mut snapshot.copied,
+        CopyItemStatus::Skipped => &mut snapshot.skipped,
+        CopyItemStatus::Failed => &mut snapshot.failed,
+        CopyItemStatus::Pending => &mut snapshot.pending,
+    };
+    if add {
+        *counter += 1;
+    } else {
+        *counter = counter.saturating_sub(1);
+    }
+}
+
+enum TaskEvent {
+    Phase(TransferPhase),
+    ItemStarted {
+        path: String,
+    },
+    ItemFinished {
+        path: String,
+        status: CopyItemStatus,
+    },
+    Finished(Box<TransferOutcome>),
+}
+
+struct ServiceEvent {
+    task: TaskId,
+    event: TaskEvent,
+}
+
+struct ServiceObserver {
+    task: TaskId,
+    sender: Sender<ServiceEvent>,
+}
+
+impl TransferObserver for ServiceObserver {
+    fn phase(&self, phase: TransferPhase) {
+        let _ = self.sender.send(ServiceEvent {
+            task: self.task,
+            event: TaskEvent::Phase(phase),
+        });
+    }
+
+    fn item_started(&self, relative_path: &str, _is_dir: bool) {
+        let _ = self.sender.send(ServiceEvent {
+            task: self.task,
+            event: TaskEvent::ItemStarted {
+                path: relative_path.to_owned(),
+            },
+        });
+    }
+
+    fn item_finished(
+        &self,
+        relative_path: &str,
+        status: CopyItemStatus,
+        _verification: VerificationLevel,
+    ) {
+        let _ = self.sender.send(ServiceEvent {
+            task: self.task,
+            event: TaskEvent::ItemFinished {
+                path: relative_path.to_owned(),
+                status,
+            },
+        });
+    }
+}
+
+/// Owns every copy task that was approved in this app session.
+pub(crate) struct TransferService {
+    journal: Option<Arc<TransferJournal>>,
+    tasks: Vec<TaskRecord>,
+    events: Receiver<ServiceEvent>,
+    sender: Sender<ServiceEvent>,
+    next_task: TaskId,
+}
+
+impl TransferService {
+    pub(crate) fn open_default() -> Self {
+        Self::with_journal(TransferJournal::open_default().map(Arc::new))
+    }
+
+    /// Journal-backed service. `None` makes `start` refuse to run: no copy is
+    /// ever written without a local record.
+    pub(crate) fn with_journal(journal: Option<Arc<TransferJournal>>) -> Self {
+        let (sender, events) = mpsc::channel();
+        Self {
+            journal,
+            tasks: Vec::new(),
+            events,
+            sender,
+            next_task: 1,
+        }
+    }
+
+    pub(crate) fn journal_available(&self) -> bool {
+        self.journal.is_some()
+    }
+
+    pub(crate) fn journal_handle(&self) -> Option<Arc<TransferJournal>> {
+        self.journal.clone()
+    }
+
+    /// Starts an approved transfer. The task is owned here from now on; the
+    /// caller may drop every view that produced it.
+    pub(crate) fn start<B: RemoteBackend + Send + 'static>(
+        &mut self,
+        approved: ApprovedTransfer,
+        backend: B,
+    ) -> Result<TaskId, StartFailure> {
+        let Some(journal) = self.journal.clone() else {
+            return Err(StartFailure::NoJournal);
+        };
+        let id = self.next_task;
+        self.next_task = self.next_task.wrapping_add(1);
+        let record = TaskRecord::begin(id, &approved);
+        let cancel = record.cancel.clone();
+        self.tasks.push(record);
+        let sender = self.sender.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("olyvo-transfer-{id}"))
+            .spawn(move || {
+                let observer = ServiceObserver {
+                    task: id,
+                    sender: sender.clone(),
+                };
+                let outcome =
+                    approved.execute_with_observer(&backend, journal.as_ref(), &cancel, &observer);
+                let _ = sender.send(ServiceEvent {
+                    task: id,
+                    event: TaskEvent::Finished(Box::new(outcome)),
+                });
+            });
+        if let Err(error) = spawned {
+            if let Some(record) = self
+                .tasks
+                .iter_mut()
+                .find(|record| record.snapshot.id == id)
+            {
+                record.snapshot.state = TaskState::Failed;
+                record.snapshot.journal_error = Some(format!(
+                    "{}（{error}）",
+                    StartFailure::WorkerUnavailable.message()
+                ));
+            }
+            return Err(StartFailure::WorkerUnavailable);
+        }
+        Ok(id)
+    }
+
+    /// Requests cancellation. The task reports `Cancelled` only after the
+    /// engine returns, which is after the child process was killed and reaped.
+    pub(crate) fn cancel(&mut self, id: TaskId) -> bool {
+        let Some(record) = self
+            .tasks
+            .iter_mut()
+            .find(|record| record.snapshot.id == id)
+        else {
+            return false;
+        };
+        if !record.snapshot.is_running() || record.snapshot.cancelling {
+            return false;
+        }
+        record.cancel.cancel();
+        record.snapshot.cancelling = true;
+        true
+    }
+
+    /// Drains worker events and refreshes elapsed time. Call at ~2 Hz; the
+    /// elapsed second changes at 1 Hz, so the dock repaints at least that often
+    /// while a task runs.
+    pub(crate) fn poll(&mut self, now: Instant) -> PollReport {
+        let mut report = PollReport::default();
+        while let Ok(event) = self.events.try_recv() {
+            report.changed = true;
+            if let Some(record) = self
+                .tasks
+                .iter_mut()
+                .find(|record| record.snapshot.id == event.task)
+                && let Some(snapshot) = record.apply(event.event, now)
+            {
+                report.finished.push(snapshot);
+            }
+        }
+        for record in &mut self.tasks {
+            // A terminal task froze its elapsed time at the terminal event; a
+            // running task advances once per second on every poll.
+            let end = record.finished_at.unwrap_or(now);
+            let elapsed = end.saturating_duration_since(record.started).as_secs();
+            if record.snapshot.elapsed_secs != elapsed {
+                record.snapshot.elapsed_secs = elapsed;
+                report.changed = true;
+            }
+        }
+        self.prune();
+        report
+    }
+
+    pub(crate) fn tasks(&self) -> impl Iterator<Item = &TaskSnapshot> {
+        self.tasks.iter().map(|record| &record.snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task(&self, id: TaskId) -> Option<&TaskSnapshot> {
+        self.tasks
+            .iter()
+            .find(|record| record.snapshot.id == id)
+            .map(|record| &record.snapshot)
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|record| record.snapshot.is_running())
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history(&self) -> TransferHistory {
+        TransferHistory::load(self.journal.as_deref())
+    }
+
+    fn prune(&mut self) {
+        while self.tasks.len() > MAX_TASKS {
+            let Some(index) = self
+                .tasks
+                .iter()
+                .position(|record| record.snapshot.state.is_terminal())
+            else {
+                break;
+            };
+            self.tasks.remove(index);
+        }
+    }
+}
+
+impl Drop for TransferService {
+    fn drop(&mut self) {
+        // Best effort only: ask every running child to stop, but do not join.
+        // The adapter polls cancellation every 100 ms and kills+reaps the
+        // child; a process that exits first can leave rclone running. The
+        // journal already has `started`, so such a run is reported as
+        // interrupted on the next launch and is never presented as completed.
+        // The UI cancel path is unaffected: it waits for the engine outcome.
+        for record in &self.tasks {
+            if record.snapshot.is_running() {
+                record.cancel.cancel();
+            }
+        }
+    }
+}
+
+fn journal_error_message(failure: &JournalFailure) -> String {
+    let hint = match failure.kind {
+        std::io::ErrorKind::PermissionDenied => "请检查数据目录权限",
+        _ => "请检查磁盘空间与数据目录权限",
+    };
+    format!(
+        "本地传输记录写入失败。复制本身已经执行，请核对目标位置（{hint}）；重启后这条记录可能显示为中断。"
+    )
+}
+
+fn issue_message(reason: &IssueReason) -> &'static str {
+    match reason {
+        IssueReason::SizeMismatch { .. } => "目标已有同名但大小不同的项，未覆盖",
+        IssueReason::DestinationIsDirectory => "目标位置已有同名文件夹",
+        IssueReason::DestinationIsFile => "目标位置已有同名文件",
+        IssueReason::BlockedByFile => "上级路径是文件，无法创建",
+        IssueReason::MissingAtDestination => "复制后目标位置找不到该项",
+        IssueReason::HashMismatch => "内容哈希不一致",
+        IssueReason::BackendFailed { detail } if detail == EMPTY_DIRECTORY_UNSUPPORTED => {
+            "空文件夹无法创建（适配器暂不提供建目录能力）；文件项目仍会复制并校验"
+        }
+        IssueReason::BackendFailed { .. } => "rclone 未能完成该项",
+        IssueReason::VerificationFailed { .. } => "校验未能完成",
+        IssueReason::ItemFailed => "该项失败",
+        IssueReason::NotAttempted => "未尝试（复制已取消或失败）",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use olyvo_domain::CloudEntry;
+    use olyvo_transfer::{
+        BackendError, BackendErrorKind, CopyOutcome, DirectoryOutcome, RemoteObject,
+    };
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            Mutex,
+            atomic::{AtomicU32, Ordering},
+        },
+        time::Duration,
+    };
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "olyvo-transfer-service-{}-{name}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cloud(input: &str) -> CloudPath {
+        CloudPath::parse(input).unwrap()
+    }
+
+    fn file_root(name: &str, bytes: Option<u64>) -> CopyPreviewItem {
+        CopyPreviewItem {
+            name: name.to_owned(),
+            is_dir: false,
+            bytes,
+        }
+    }
+
+    fn folder_root(name: &str) -> CopyPreviewItem {
+        CopyPreviewItem {
+            name: name.to_owned(),
+            is_dir: true,
+            bytes: None,
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct FakeObject {
+        is_dir: bool,
+        bytes: Option<u64>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        objects: BTreeMap<String, FakeObject>,
+        copy_calls: Vec<String>,
+        started: usize,
+        reaped: usize,
+        delay: Duration,
+        fail_copy: Vec<String>,
+    }
+
+    /// A remote whose only mutation is a non-overwriting file copy.
+    #[derive(Clone, Default)]
+    struct FakeBackend {
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl FakeBackend {
+        fn file(&self, path: &str, bytes: u64) {
+            self.state.lock().unwrap().objects.insert(
+                cloud(path).as_rclone_arg(),
+                FakeObject {
+                    is_dir: false,
+                    bytes: Some(bytes),
+                },
+            );
+        }
+
+        /// A file whose size the backend cannot report.
+        fn file_unknown_size(&self, path: &str) {
+            self.state.lock().unwrap().objects.insert(
+                cloud(path).as_rclone_arg(),
+                FakeObject {
+                    is_dir: false,
+                    bytes: None,
+                },
+            );
+        }
+
+        fn dir(&self, path: &str) {
+            self.state.lock().unwrap().objects.insert(
+                cloud(path).as_rclone_arg(),
+                FakeObject {
+                    is_dir: true,
+                    bytes: None,
+                },
+            );
+        }
+
+        fn set_delay(&self, delay: Duration) {
+            self.state.lock().unwrap().delay = delay;
+        }
+
+        fn copy_calls(&self) -> Vec<String> {
+            self.state.lock().unwrap().copy_calls.clone()
+        }
+
+        fn reaped(&self) -> usize {
+            self.state.lock().unwrap().reaped
+        }
+
+        fn started(&self) -> usize {
+            self.state.lock().unwrap().started
+        }
+    }
+
+    impl RemoteBackend for FakeBackend {
+        fn list(
+            &self,
+            path: &CloudPath,
+            cancel: &CancelToken,
+        ) -> Result<Vec<CloudEntry>, BackendError> {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            let state = self.state.lock().unwrap();
+            let base = path.as_rclone_arg();
+            let prefix = if path.is_root() {
+                format!("{}:", path.remote())
+            } else {
+                format!("{base}/")
+            };
+            let mut entries: BTreeMap<String, CloudEntry> = BTreeMap::new();
+            for (key, object) in &state.objects {
+                let Some(rest) = key.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if rest.is_empty() {
+                    continue;
+                }
+                let (name, nested) = match rest.split_once('/') {
+                    Some((name, _)) => (name, true),
+                    None => (rest, false),
+                };
+                let is_dir = nested || object.is_dir;
+                let entry = entries.entry(name.to_owned()).or_insert(CloudEntry {
+                    name: name.to_owned(),
+                    is_dir,
+                    bytes: if is_dir { None } else { object.bytes },
+                    mime_type: None,
+                    modified_at: None,
+                });
+                if is_dir {
+                    entry.is_dir = true;
+                    entry.bytes = None;
+                }
+            }
+            Ok(entries.into_values().collect())
+        }
+
+        fn stat(
+            &self,
+            path: &CloudPath,
+            cancel: &CancelToken,
+        ) -> Result<Option<RemoteObject>, BackendError> {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .objects
+                .get(&path.as_rclone_arg())
+                .map(|object| RemoteObject {
+                    is_dir: object.is_dir,
+                    bytes: object.bytes,
+                }))
+        }
+
+        fn copy_file(
+            &self,
+            source: &CloudPath,
+            destination: &CloudPath,
+            cancel: &CancelToken,
+        ) -> Result<CopyOutcome, BackendError> {
+            let key = destination.as_rclone_arg();
+            let (delay, fail) = {
+                let mut state = self.state.lock().unwrap();
+                state.started += 1;
+                state.copy_calls.push(key.clone());
+                (state.delay, state.fail_copy.contains(&key))
+            };
+            if fail {
+                return Err(BackendError::failed("simulated failure"));
+            }
+            let mut remaining = delay;
+            while remaining > Duration::ZERO {
+                if cancel.is_cancelled() {
+                    // Mirrors the adapter: the child is killed and reaped
+                    // before the cancellation outcome is returned.
+                    self.state.lock().unwrap().reaped += 1;
+                    return Ok(CopyOutcome::Cancelled);
+                }
+                let step = remaining.min(Duration::from_millis(1));
+                thread::sleep(step);
+                remaining = remaining.saturating_sub(step);
+            }
+            if cancel.is_cancelled() {
+                self.state.lock().unwrap().reaped += 1;
+                return Ok(CopyOutcome::Cancelled);
+            }
+            let mut state = self.state.lock().unwrap();
+            if state.objects.contains_key(&key) {
+                return Ok(CopyOutcome::SkippedExisting);
+            }
+            let Some(source_object) = state.objects.get(&source.as_rclone_arg()).cloned() else {
+                return Err(BackendError::new(
+                    BackendErrorKind::NotFound,
+                    "source missing",
+                ));
+            };
+            state.objects.insert(
+                key,
+                FakeObject {
+                    is_dir: false,
+                    bytes: source_object.bytes,
+                },
+            );
+            Ok(CopyOutcome::Copied)
+        }
+
+        fn ensure_directory(
+            &self,
+            path: &CloudPath,
+            cancel: &CancelToken,
+        ) -> Result<DirectoryOutcome, BackendError> {
+            if cancel.is_cancelled() {
+                return Ok(DirectoryOutcome::Cancelled);
+            }
+            let mut state = self.state.lock().unwrap();
+            if let Some(object) = state.objects.get(&path.as_rclone_arg()) {
+                return if object.is_dir {
+                    Ok(DirectoryOutcome::Existing)
+                } else {
+                    Err(BackendError::failed("destination is a file"))
+                };
+            }
+            state.objects.insert(
+                path.as_rclone_arg(),
+                FakeObject {
+                    is_dir: true,
+                    bytes: None,
+                },
+            );
+            Ok(DirectoryOutcome::Created)
+        }
+    }
+
+    fn service_with_journal(dir: &Path) -> TransferService {
+        TransferService::with_journal(Some(Arc::new(TransferJournal::new(
+            dir.join("transfers.jsonl"),
+        ))))
+    }
+
+    fn run_until_terminal(service: &mut TransferService, timeout: Duration) -> TaskSnapshot {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let report = service.poll(Instant::now());
+            if let Some(snapshot) = report.finished.into_iter().next() {
+                return snapshot;
+            }
+            assert!(Instant::now() < deadline, "task did not finish in time");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn approved_half_copied_folder(backend: &FakeBackend) -> ApprovedTransfer {
+        // Source folder has two files; the destination already contains one of
+        // them, so a retry must copy only the missing file.
+        backend.dir("drive:folder");
+        backend.file("drive:folder/a.txt", 5);
+        backend.file("drive:folder/b.txt", 7);
+        backend.dir("backup:folder");
+        backend.file("backup:folder/a.txt", 5);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![folder_root("folder")],
+        };
+        plan_with_backend(backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve()
+    }
+
+    /// Stand-in for the approval dialog: it owns only the unapproved plan and
+    /// has no handle to a running task.
+    struct ApprovalSurface {
+        plan: Option<TransferPlan>,
+    }
+
+    impl ApprovalSurface {
+        fn new(plan: TransferPlan) -> Self {
+            Self { plan: Some(plan) }
+        }
+
+        fn approve(&mut self) -> ApprovedTransfer {
+            self.plan
+                .take()
+                .expect("approval is offered once")
+                .approve()
+        }
+    }
+
+    #[test]
+    fn a_running_task_finishes_after_its_approval_surface_is_dropped() {
+        let dir = temp_dir("ownership");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        backend.set_delay(Duration::from_millis(40));
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let plan = plan_with_backend(&backend, &request, &CancelToken::new()).unwrap();
+        let run_id = plan.run_id().to_owned();
+
+        // The dialog approves and is destroyed; the service keeps the task.
+        let mut surface = ApprovalSurface::new(plan);
+        let approved = surface.approve();
+        let id = service.start(approved, backend.clone()).unwrap();
+        drop(surface);
+        assert_eq!(service.active_count(), 1);
+        assert_eq!(service.task(id).unwrap().state, TaskState::Running);
+
+        let snapshot = run_until_terminal(&mut service, Duration::from_secs(5));
+        assert_eq!(snapshot.state, TaskState::Completed);
+        assert_eq!(snapshot.copied, 1);
+        assert_eq!(snapshot.done(), 1);
+        assert_eq!(snapshot.total(), 1);
+        assert_eq!(snapshot.bytes_copied, Some(5));
+        assert_eq!(snapshot.verification, VerificationLevel::Size);
+        assert_eq!(service.active_count(), 0);
+
+        let loaded = service.history();
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].id, run_id);
+        assert_eq!(
+            loaded.records[0].state,
+            olyvo_domain::CopyRecordState::Completed
+        );
+        assert!(loaded.load_error.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_counts_each_resolved_item_once() {
+        let dir = temp_dir("progress");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        backend.file("drive:b.txt", 9);
+        backend.set_delay(Duration::from_millis(20));
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5)), file_root("b.txt", Some(9))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+
+        // While the run is live the counts are monotonic and never exceed the
+        // planned total; the copy→verify pair does not double-count.
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let report = service.poll(Instant::now());
+            let snapshot = service.tasks().next().unwrap().clone();
+            seen.push((snapshot.done(), snapshot.total()));
+            assert!(snapshot.done() <= snapshot.total());
+            if let Some(finished) = report.finished.into_iter().next() {
+                assert_eq!(finished.state, TaskState::Completed);
+                assert_eq!(finished.done(), 2);
+                assert_eq!(finished.copied, 2);
+                assert_eq!(finished.bytes_copied, Some(14));
+                break;
+            }
+            assert!(Instant::now() < deadline, "task did not finish in time");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let max_done = seen.iter().map(|(done, _)| *done).max().unwrap();
+        assert_eq!(max_done, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_is_reported_only_after_the_child_is_reaped() {
+        let dir = temp_dir("cancel");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        backend.set_delay(Duration::from_millis(50));
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        let id = service.start(approved, backend.clone()).unwrap();
+
+        // Wait until the copy is actually in flight.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.started() == 0 {
+            assert!(Instant::now() < deadline, "copy never started");
+            service.poll(Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(service.cancel(id));
+        assert!(service.task(id).unwrap().cancelling);
+        assert_eq!(service.task(id).unwrap().state, TaskState::Running);
+
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+        // The fake only returns Cancelled after recording the reap.
+        assert!(backend.reaped() >= 1);
+        assert_eq!(finished.state, TaskState::Cancelled);
+        assert_eq!(finished.copied, 0);
+        assert_eq!(finished.pending, 1);
+        assert!(!finished.cancelling);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_failure_blocks_every_remote_write() {
+        let dir = temp_dir("journal-blocked");
+        // A file where the journal's parent must be makes the append fail.
+        let blocker = dir.join("blocked");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let mut service = TransferService::with_journal(Some(Arc::new(TransferJournal::new(
+            blocker.join("transfers.jsonl"),
+        ))));
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+        assert_eq!(finished.state, TaskState::Failed);
+        assert!(finished.journal_error.is_some());
+        assert_eq!(finished.copied, 0);
+        assert!(
+            backend.copy_calls().is_empty(),
+            "no remote write may happen without a local record"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_journal_refuses_to_start() {
+        let mut service = TransferService::with_journal(None);
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        assert_eq!(
+            service.start(approved, backend.clone()),
+            Err(StartFailure::NoJournal)
+        );
+        assert_eq!(service.active_count(), 0);
+        assert!(backend.copy_calls().is_empty());
+    }
+
+    #[test]
+    fn a_half_copied_folder_retries_only_the_missing_file() {
+        let backend = FakeBackend::default();
+        let approved = approved_half_copied_folder(&backend);
+        let manifest = approved.manifest();
+        assert_eq!(manifest.files.len(), 2);
+        let skipped: Vec<&str> = manifest.conflicts();
+        assert_eq!(skipped, vec!["folder/a.txt"]);
+        let pending: Vec<&str> = manifest
+            .files
+            .iter()
+            .filter(|file| file.status == CopyItemStatus::Pending)
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(pending, vec!["folder/b.txt"]);
+
+        let dir = temp_dir("retry");
+        let mut service = service_with_journal(&dir);
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+        assert_eq!(finished.state, TaskState::Completed);
+        assert_eq!(finished.skipped, 1);
+        assert_eq!(finished.copied, 1);
+        assert_eq!(backend.copy_calls(), vec!["backup:folder/b.txt".to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elapsed_updates_at_least_once_per_second_without_faking_progress() {
+        let dir = temp_dir("heartbeat");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        backend.set_delay(Duration::from_millis(1_200));
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+
+        let mut observed_elapsed = 0;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1_150) {
+            let report = service.poll(Instant::now());
+            let snapshot = service.tasks().next().unwrap();
+            assert_eq!(snapshot.state, TaskState::Running);
+            assert_eq!(snapshot.done(), 0, "no item finished yet");
+            if snapshot.elapsed_secs >= 1 {
+                observed_elapsed = snapshot.elapsed_secs;
+                assert!(report.changed);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            observed_elapsed >= 1,
+            "elapsed time must advance while a large item copies"
+        );
+
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+        assert_eq!(finished.state, TaskState::Completed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_sizes_stay_unknown_before_and_after_the_copy() {
+        let dir = temp_dir("unknown-size");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        // The backend genuinely cannot report this file's size.
+        backend.file_unknown_size("drive:a.txt");
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", None)],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        let record = TaskRecord::begin(1, &approved);
+        assert_eq!(record.snapshot.bytes_total, None);
+        assert_eq!(record.snapshot.bytes_copied, Some(0));
+        assert_eq!(record.snapshot.bytes_label(), "大小未知");
+
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+        assert_eq!(finished.state, TaskState::Completed);
+        assert_eq!(finished.copied, 1);
+        assert_eq!(finished.bytes_total, None);
+        assert_eq!(finished.bytes_copied, None);
+        assert_eq!(finished.bytes_label(), "大小未知");
+        assert_eq!(finished.verification, VerificationLevel::Presence);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_manifest_item_events_do_not_rescan_the_manifest() {
+        let backend = FakeBackend::default();
+        backend.dir("drive:folder");
+        const FILES: usize = 2_000;
+        let mut total = 0_u64;
+        for index in 0..FILES {
+            let bytes = (index as u64) + 1;
+            total += bytes;
+            backend.file(&format!("drive:folder/f{index:05}.txt"), bytes);
+        }
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![folder_root("folder")],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        let mut record = TaskRecord::begin(1, &approved);
+        assert_eq!(record.snapshot.pending, FILES);
+        let recomputations = record.aggregate_recomputations;
+
+        for index in 0..FILES {
+            let path = format!("folder/f{index:05}.txt");
+            record.apply(
+                TaskEvent::ItemFinished {
+                    path,
+                    status: CopyItemStatus::Copied,
+                },
+                Instant::now(),
+            );
+        }
+        // The verify pass reports the same items again: counts must not move
+        // and the manifest must not be scanned again.
+        for index in 0..FILES {
+            let path = format!("folder/f{index:05}.txt");
+            record.apply(
+                TaskEvent::ItemFinished {
+                    path,
+                    status: CopyItemStatus::Copied,
+                },
+                Instant::now(),
+            );
+        }
+        assert_eq!(
+            record.aggregate_recomputations, recomputations,
+            "item events must update aggregates in O(1), never rescan the manifest"
+        );
+        assert_eq!(record.snapshot.copied, FILES);
+        assert_eq!(record.snapshot.pending, 0);
+        assert_eq!(record.snapshot.bytes_total, Some(total));
+        assert_eq!(record.snapshot.bytes_copied, Some(total));
+    }
+
+    #[test]
+    fn dropping_the_service_requests_cancellation_and_reaps_best_effort() {
+        let dir = temp_dir("drop");
+        let journal_path = dir.join("transfers.jsonl");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        backend.set_delay(Duration::from_millis(1_500));
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.started() == 0 {
+            assert!(Instant::now() < deadline, "copy never started");
+            service.poll(Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Drop is best effort: it sets the token; the worker still observes it,
+        // kills/reaps and journals the cancelled outcome on its own thread.
+        drop(service);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while backend.reaped() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the worker did not observe the drop-time cancellation"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(100));
+        let records = TransferJournal::new(&journal_path)
+            .load()
+            .unwrap()
+            .records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, olyvo_domain::CopyRecordState::Cancelled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_failures_are_actionable_and_never_include_backend_detail() {
+        let failure = PlanFailure::from(PlanError::Domain(DomainError::SameSourceAndDestination));
+        assert!(failure.message().contains("同一个位置"));
+        let failure = PlanFailure::from(PlanError::Backend(BackendError::failed(
+            "raw stderr with a token",
+        )));
+        assert!(!failure.message().contains("raw stderr"));
+        assert!(failure.message().contains("rclone"));
+        assert_eq!(PlanFailure::Cancelled.message(), "已取消读取，未开始复制。");
+    }
+
+    #[test]
+    fn history_reports_missing_journal_instead_of_empty_success() {
+        let history = TransferHistory::load(None);
+        assert!(history.load_error.is_some());
+        assert!(history.records.is_empty());
+    }
+
+    #[test]
+    fn status_labels_are_stable() {
+        assert_eq!(TaskState::Running.label(), "进行中");
+        assert_eq!(TaskState::Completed.label(), "已完成");
+        assert_eq!(TaskState::Failed.label(), "未完成");
+        assert_eq!(TaskState::Cancelled.label(), "已取消");
+        assert!(TaskState::Completed.is_terminal());
+        assert!(!TaskState::Running.is_terminal());
+    }
+}

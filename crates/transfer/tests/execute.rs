@@ -6,13 +6,16 @@ use olyvo_domain::{
 };
 use olyvo_journal::TransferJournal;
 use olyvo_transfer::{
-    BackendCapabilities, CancelToken, HashKind, IssueReason, JournalSink, PlanOptions, plan,
-    retry_plan,
+    BackendCapabilities, CancelToken, HashKind, IssueReason, JournalSink, PlanOptions,
+    TransferObserver, TransferPhase, plan, retry_plan,
 };
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -987,4 +990,177 @@ fn crate_manifest_declares_no_forbidden_dependency() {
     assert!(!manifest.contains("olyvo-rclone"));
     assert!(!manifest.contains("gpui"));
     assert!(!manifest.contains("olyvo-desktop"));
+}
+
+/// One callback observed during a run, in arrival order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Observed {
+    Phase(TransferPhase),
+    Started(String, bool),
+    Finished(String, CopyItemStatus, VerificationLevel),
+}
+
+/// Records callbacks and, at the first item start, a snapshot of the journal.
+#[derive(Default)]
+struct RecordingObserver {
+    events: Mutex<Vec<Observed>>,
+    journal_path: Option<PathBuf>,
+    journal_at_first_start: Mutex<Option<String>>,
+}
+
+impl TransferObserver for RecordingObserver {
+    fn phase(&self, phase: TransferPhase) {
+        self.events.lock().unwrap().push(Observed::Phase(phase));
+    }
+
+    fn item_started(&self, relative_path: &str, is_dir: bool) {
+        if let Some(path) = &self.journal_path {
+            let mut snapshot = self.journal_at_first_start.lock().unwrap();
+            if snapshot.is_none() {
+                *snapshot = Some(fs::read_to_string(path).unwrap_or_default());
+            }
+        }
+        self.events
+            .lock()
+            .unwrap()
+            .push(Observed::Started(relative_path.to_owned(), is_dir));
+    }
+
+    fn item_finished(
+        &self,
+        relative_path: &str,
+        status: CopyItemStatus,
+        verification: VerificationLevel,
+    ) {
+        self.events.lock().unwrap().push(Observed::Finished(
+            relative_path.to_owned(),
+            status,
+            verification,
+        ));
+    }
+}
+
+#[test]
+fn observer_sees_phases_and_each_item_after_started_is_durable() {
+    let dir = temp_dir("observer");
+    let journal = journal_in(&dir);
+    let backend = FakeBackend::new();
+    backend.add_file("drive:a.txt", 5, "a");
+    backend.add_file("drive:b.txt", 9, "b");
+    backend.add_dir("drive:empty");
+    backend.fail_copy("backup:b.txt");
+    let observer = RecordingObserver {
+        journal_path: Some(journal.path().to_path_buf()),
+        ..RecordingObserver::default()
+    };
+
+    let outcome = plan(
+        &backend,
+        cloud("drive:"),
+        cloud("backup:"),
+        vec![
+            file_root("a.txt", Some(5)),
+            file_root("b.txt", Some(9)),
+            folder_root("empty"),
+        ],
+        &CancelToken::new(),
+        PlanOptions::default(),
+    )
+    .unwrap()
+    .approve()
+    .execute_with_observer(&backend, &journal, &CancelToken::new(), &observer);
+
+    assert_eq!(outcome.state, TransferState::Failed);
+    let events = observer.events.lock().unwrap().clone();
+
+    // The run reports the phase it is actually in, in order.
+    let phases: Vec<TransferPhase> = events
+        .iter()
+        .filter_map(|event| match event {
+            Observed::Phase(phase) => Some(*phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            TransferPhase::CreatingDirectories,
+            TransferPhase::Copying,
+            TransferPhase::Verifying
+        ]
+    );
+
+    // Every root started; the folder is flagged as a directory.
+    for (path, is_dir) in [("a.txt", false), ("b.txt", false), ("empty", true)] {
+        assert!(
+            events.contains(&Observed::Started(path.to_owned(), is_dir)),
+            "{path} must be announced before work starts"
+        );
+    }
+
+    // The copied file is reported at copy time and again when verification
+    // strengthens the evidence; the failed file never claims Copied.
+    assert!(events.contains(&Observed::Finished(
+        "a.txt".to_owned(),
+        CopyItemStatus::Copied,
+        VerificationLevel::None
+    )));
+    assert!(events.contains(&Observed::Finished(
+        "a.txt".to_owned(),
+        CopyItemStatus::Copied,
+        VerificationLevel::Size
+    )));
+    assert!(events.contains(&Observed::Finished(
+        "b.txt".to_owned(),
+        CopyItemStatus::Failed,
+        VerificationLevel::None
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        Observed::Finished(path, CopyItemStatus::Copied, _) if path == "b.txt"
+    )));
+
+    // No callback can precede the durable `started` event.
+    let snapshot = observer
+        .journal_at_first_start
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the first item start is observed");
+    assert!(snapshot.contains("\"event\":\"started\""), "{snapshot}");
+    assert!(!snapshot.contains("\"event\":\"finished\""), "{snapshot}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pre_cancelled_run_reports_no_progress_callbacks() {
+    let dir = temp_dir("observer-cancelled");
+    let journal = journal_in(&dir);
+    let backend = FakeBackend::new();
+    backend.add_file("drive:a.txt", 5, "a");
+    let observer = RecordingObserver::default();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+
+    let outcome = plan(
+        &backend,
+        cloud("drive:"),
+        cloud("backup:"),
+        vec![file_root("a.txt", Some(5))],
+        &CancelToken::new(),
+        PlanOptions::default(),
+    )
+    .unwrap()
+    .approve()
+    .execute_with_observer(&backend, &journal, &cancel, &observer);
+
+    assert_eq!(outcome.state, TransferState::Cancelled);
+    assert!(backend.copy_calls().is_empty());
+    assert!(
+        observer.events.lock().unwrap().is_empty(),
+        "a run that never started must not report fake progress"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

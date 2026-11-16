@@ -128,6 +128,45 @@ pub struct VerificationReport {
     pub cancelled: bool,
 }
 
+/// Ordered stages of an executed run.
+///
+/// A caller can show "creating folders", "copying" and "verifying" without
+/// inventing sub-stages: the engine reports a phase only when it starts one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferPhase {
+    CreatingDirectories,
+    Copying,
+    Verifying,
+}
+
+/// Read-only progress callbacks for one running transfer.
+///
+/// The engine reports only facts it observed: a phase change, the item it is
+/// about to work on, and the status/verification of a resolved item. There is
+/// deliberately no byte counter or percentage here, because the backend trait
+/// cannot report per-byte progress; a UI must show unknown bytes as unknown
+/// instead of fabricating a rate.
+///
+/// Callbacks run on the executing thread, not the UI thread. Implementations
+/// must be cheap and must not call back into the engine.
+pub trait TransferObserver {
+    fn phase(&self, _phase: TransferPhase) {}
+    fn item_started(&self, _relative_path: &str, _is_dir: bool) {}
+    fn item_finished(
+        &self,
+        _relative_path: &str,
+        _status: CopyItemStatus,
+        _verification: VerificationLevel,
+    ) {
+    }
+}
+
+/// Observer for callers that only need the final outcome.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopObserver;
+
+impl TransferObserver for NoopObserver {}
+
 impl ApprovedTransfer {
     /// Journals `started`, copies every pending item, verifies it, then journals
     /// the terminal state. Each resolved item also writes a checkpoint.
@@ -144,7 +183,25 @@ impl ApprovedTransfer {
         journal: &J,
         cancel: &CancelToken,
     ) -> TransferOutcome {
-        execute_approved(self, backend, journal, cancel)
+        self.execute_with_observer(backend, journal, cancel, &NoopObserver)
+    }
+
+    /// Same run as [`Self::execute`], with read-only progress callbacks.
+    ///
+    /// The journal order and wire tokens are unchanged: `started` is still the
+    /// first append and no observer callback can precede it.
+    pub fn execute_with_observer<
+        B: RemoteBackend,
+        J: JournalSink + ?Sized,
+        O: TransferObserver + ?Sized,
+    >(
+        self,
+        backend: &B,
+        journal: &J,
+        cancel: &CancelToken,
+        observer: &O,
+    ) -> TransferOutcome {
+        execute_approved(self, backend, journal, cancel, observer)
     }
 }
 
@@ -210,11 +267,12 @@ impl<'a, J: JournalSink + ?Sized> CheckpointWriter<'a, J> {
     }
 }
 
-fn execute_approved<B: RemoteBackend, J: JournalSink + ?Sized>(
+fn execute_approved<B: RemoteBackend, J: JournalSink + ?Sized, O: TransferObserver + ?Sized>(
     approved: ApprovedTransfer,
     backend: &B,
     journal: &J,
     cancel: &CancelToken,
+    observer: &O,
 ) -> TransferOutcome {
     let ApprovedTransfer {
         run_id,
@@ -243,34 +301,43 @@ fn execute_approved<B: RemoteBackend, J: JournalSink + ?Sized>(
     let mut checkpoints = CheckpointWriter::new(journal, &run_id);
     let mut cancelled = cancel.is_cancelled();
     if !cancelled {
+        observer.phase(TransferPhase::CreatingDirectories);
         cancelled = create_directories(
             backend,
             &mut manifest,
             &mut issues,
             cancel,
+            observer,
             &mut |path, status, verification| {
                 checkpoints.record(path, status, verification);
+                observer.item_finished(path, status, verification);
             },
         );
     }
     if !cancelled {
+        observer.phase(TransferPhase::Copying);
         cancelled = copy_files(
             backend,
             &mut manifest,
             &mut issues,
             cancel,
+            observer,
             &mut |path, status, verification| {
                 checkpoints.record(path, status, verification);
+                observer.item_finished(path, status, verification);
             },
         );
     }
     if !cancelled {
+        observer.phase(TransferPhase::Verifying);
         let report = verify_manifest_inner(
             backend,
             &mut manifest,
             cancel,
+            observer,
             &mut |path, status, verification| {
                 checkpoints.record(path, status, verification);
+                observer.item_finished(path, status, verification);
             },
         );
         merge_issues(&mut issues, report.issues);
@@ -310,11 +377,12 @@ fn execute_approved<B: RemoteBackend, J: JournalSink + ?Sized>(
     }
 }
 
-fn create_directories<B: RemoteBackend>(
+fn create_directories<B: RemoteBackend, O: TransferObserver + ?Sized>(
     backend: &B,
     manifest: &mut TransferManifest,
     issues: &mut Vec<TransferIssue>,
     cancel: &CancelToken,
+    observer: &O,
     checkpoint: &mut dyn FnMut(&str, CopyItemStatus, VerificationLevel),
 ) -> bool {
     for index in 0..manifest.empty_directories.len() {
@@ -325,6 +393,7 @@ fn create_directories<B: RemoteBackend>(
             continue;
         }
         let relative_path = manifest.empty_directories[index].relative_path.clone();
+        observer.item_started(&relative_path, true);
         let destination = match manifest.destination_path(&relative_path) {
             Ok(destination) => destination,
             Err(_) => {
@@ -383,11 +452,12 @@ fn create_directories<B: RemoteBackend>(
     false
 }
 
-fn copy_files<B: RemoteBackend>(
+fn copy_files<B: RemoteBackend, O: TransferObserver + ?Sized>(
     backend: &B,
     manifest: &mut TransferManifest,
     issues: &mut Vec<TransferIssue>,
     cancel: &CancelToken,
+    observer: &O,
     checkpoint: &mut dyn FnMut(&str, CopyItemStatus, VerificationLevel),
 ) -> bool {
     for index in 0..manifest.files.len() {
@@ -398,6 +468,7 @@ fn copy_files<B: RemoteBackend>(
             continue;
         }
         let relative_path = manifest.files[index].relative_path.clone();
+        observer.item_started(&relative_path, false);
         let source = match manifest.source_path(&relative_path) {
             Ok(source) => source,
             Err(_) => {
@@ -482,13 +553,14 @@ pub fn verify_manifest<B: RemoteBackend>(
     manifest: &mut TransferManifest,
     cancel: &CancelToken,
 ) -> VerificationReport {
-    verify_manifest_inner(backend, manifest, cancel, &mut |_, _, _| {})
+    verify_manifest_inner(backend, manifest, cancel, &NoopObserver, &mut |_, _, _| {})
 }
 
-fn verify_manifest_inner<B: RemoteBackend>(
+fn verify_manifest_inner<B: RemoteBackend, O: TransferObserver + ?Sized>(
     backend: &B,
     manifest: &mut TransferManifest,
     cancel: &CancelToken,
+    observer: &O,
     checkpoint: &mut dyn FnMut(&str, CopyItemStatus, VerificationLevel),
 ) -> VerificationReport {
     let capabilities = backend.capabilities();
@@ -501,23 +573,29 @@ fn verify_manifest_inner<B: RemoteBackend>(
                 cancelled: true,
             };
         }
+        let relative_path = manifest.files[index].relative_path.clone();
+        observer.item_started(&relative_path, false);
         match manifest.files[index].status {
             CopyItemStatus::Pending => {
                 manifest.files[index].status = CopyItemStatus::Failed;
-                let path = manifest.files[index].relative_path.clone();
-                issues.push(TransferIssue::new(path.clone(), IssueReason::NotAttempted));
+                issues.push(TransferIssue::new(
+                    relative_path.clone(),
+                    IssueReason::NotAttempted,
+                ));
                 checkpoint(
-                    &path,
+                    &relative_path,
                     CopyItemStatus::Failed,
                     manifest.files[index].verification,
                 );
                 continue;
             }
             CopyItemStatus::Failed => {
-                let path = manifest.files[index].relative_path.clone();
-                issues.push(TransferIssue::new(path.clone(), IssueReason::ItemFailed));
+                issues.push(TransferIssue::new(
+                    relative_path.clone(),
+                    IssueReason::ItemFailed,
+                ));
                 checkpoint(
-                    &path,
+                    &relative_path,
                     CopyItemStatus::Failed,
                     manifest.files[index].verification,
                 );
@@ -529,7 +607,6 @@ fn verify_manifest_inner<B: RemoteBackend>(
         // Recompute the level from this pass; a stale plan-time level must not
         // survive if the object has disappeared or changed since then.
         manifest.files[index].verification = VerificationLevel::None;
-        let relative_path = manifest.files[index].relative_path.clone();
         let Ok(source) = manifest.source_path(&relative_path) else {
             manifest.files[index].status = CopyItemStatus::Failed;
             issues.push(TransferIssue::new(
@@ -676,23 +753,29 @@ fn verify_manifest_inner<B: RemoteBackend>(
                 cancelled: true,
             };
         }
+        let relative_path = manifest.empty_directories[index].relative_path.clone();
+        observer.item_started(&relative_path, true);
         match manifest.empty_directories[index].status {
             CopyItemStatus::Pending => {
                 manifest.empty_directories[index].status = CopyItemStatus::Failed;
-                let path = manifest.empty_directories[index].relative_path.clone();
-                issues.push(TransferIssue::new(path.clone(), IssueReason::NotAttempted));
+                issues.push(TransferIssue::new(
+                    relative_path.clone(),
+                    IssueReason::NotAttempted,
+                ));
                 checkpoint(
-                    &path,
+                    &relative_path,
                     CopyItemStatus::Failed,
                     manifest.empty_directories[index].verification,
                 );
                 continue;
             }
             CopyItemStatus::Failed => {
-                let path = manifest.empty_directories[index].relative_path.clone();
-                issues.push(TransferIssue::new(path.clone(), IssueReason::ItemFailed));
+                issues.push(TransferIssue::new(
+                    relative_path.clone(),
+                    IssueReason::ItemFailed,
+                ));
                 checkpoint(
-                    &path,
+                    &relative_path,
                     CopyItemStatus::Failed,
                     manifest.empty_directories[index].verification,
                 );
@@ -702,7 +785,6 @@ fn verify_manifest_inner<B: RemoteBackend>(
         }
 
         manifest.empty_directories[index].verification = VerificationLevel::None;
-        let relative_path = manifest.empty_directories[index].relative_path.clone();
         let Ok(destination) = manifest.destination_path(&relative_path) else {
             manifest.empty_directories[index].status = CopyItemStatus::Failed;
             issues.push(TransferIssue::new(

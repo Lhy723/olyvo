@@ -1,0 +1,353 @@
+//! Concrete [`RemoteBackend`] over the rclone adapter.
+//!
+//! This is the composition boundary the transfer engine requires: the engine
+//! never names rclone, and views never call it. Every mutation is a
+//! non-overwriting `copyto`/`copy` (`--ignore-existing`); there is no delete,
+//! move, sync or overwrite request in this file, and a cancelled child is
+//! killed and reaped by the adapter before `Cancelled` is returned.
+//!
+//! `stat` lists the parent directory, because the adapter exposes listings
+//! rather than a single-object probe. Listings are cached only until the next
+//! mutation of that directory, so verification never reuses a pre-copy view.
+
+use olyvo_domain::{CloudEntry, CloudPath};
+use olyvo_rclone::{CopyOutcome as RcloneCopyOutcome, CopyRequest, RcloneClient, RcloneError};
+use olyvo_transfer::{
+    BackendError, BackendErrorKind, CancelToken, CopyOutcome, DirectoryOutcome, RemoteBackend,
+    RemoteObject,
+};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, MutexGuard},
+};
+
+/// Detail marker for the adapter's missing directory-creation capability.
+///
+/// It stays in memory only; the journal records the path, never this string.
+pub(crate) const EMPTY_DIRECTORY_UNSUPPORTED: &str =
+    "empty directories cannot be created through the adapter yet";
+
+pub(crate) struct RcloneBackend {
+    client: RcloneClient,
+    /// Name→entry indexes of parent directories used by `stat`, invalidated on
+    /// every write so verification never reads a pre-copy view. Indexing by
+    /// name keeps `stat` O(1) instead of cloning a whole directory per file.
+    listings: Mutex<HashMap<String, HashMap<String, CloudEntry>>>,
+}
+
+impl RcloneBackend {
+    pub(crate) fn new() -> Self {
+        Self::with_client(RcloneClient::new())
+    }
+
+    pub(crate) fn with_client(client: RcloneClient) -> Self {
+        Self {
+            client,
+            listings: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn listings(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, CloudEntry>>> {
+        // A poisoned cache only means slower stats; it never changes a result.
+        self.listings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn invalidate_parent(&self, path: &CloudPath) {
+        self.listings().remove(&path.parent().as_rclone_arg());
+    }
+}
+
+fn remote_object(entry: &CloudEntry) -> RemoteObject {
+    RemoteObject {
+        is_dir: entry.is_dir,
+        bytes: entry.bytes,
+    }
+}
+
+impl RemoteBackend for RcloneBackend {
+    fn list(
+        &self,
+        path: &CloudPath,
+        cancel: &CancelToken,
+    ) -> Result<Vec<CloudEntry>, BackendError> {
+        if cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        // A listing is a read; it is not cached because planning walks the
+        // source and the destination at different times.
+        self.client.list_directory(path).map_err(backend_error)
+    }
+
+    fn stat(
+        &self,
+        path: &CloudPath,
+        cancel: &CancelToken,
+    ) -> Result<Option<RemoteObject>, BackendError> {
+        if path.is_root() {
+            return Ok(Some(RemoteObject {
+                is_dir: true,
+                bytes: None,
+            }));
+        }
+        if cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        let parent = path.parent();
+        let name = path.relative_path().rsplit('/').next().unwrap_or_default();
+        let key = parent.as_rclone_arg();
+        if let Some(entries) = self.listings().get(&key) {
+            return Ok(entries.get(name).map(remote_object));
+        }
+        let entries = self.client.list_directory(&parent).map_err(backend_error)?;
+        let index: HashMap<String, CloudEntry> = entries
+            .into_iter()
+            .map(|entry| (entry.name.clone(), entry))
+            .collect();
+        let result = index.get(name).map(remote_object);
+        self.listings().insert(key, index);
+        Ok(result)
+    }
+
+    fn copy_file(
+        &self,
+        source: &CloudPath,
+        destination: &CloudPath,
+        cancel: &CancelToken,
+    ) -> Result<CopyOutcome, BackendError> {
+        if cancel.is_cancelled() {
+            return Ok(CopyOutcome::Cancelled);
+        }
+        let request = CopyRequest {
+            source: source.clone(),
+            destination: destination.clone(),
+            is_dir: false,
+        };
+        let outcome = self.client.copy_item(&request, cancel.flag());
+        self.invalidate_parent(destination);
+        match outcome.map_err(backend_error)? {
+            // `--ignore-existing` exits successfully without writing when the
+            // destination appeared after planning. The engine verifies the
+            // destination next, so that race is reported, never hidden.
+            RcloneCopyOutcome::Copied => Ok(CopyOutcome::Copied),
+            RcloneCopyOutcome::Cancelled => Ok(CopyOutcome::Cancelled),
+        }
+    }
+
+    fn ensure_directory(
+        &self,
+        path: &CloudPath,
+        cancel: &CancelToken,
+    ) -> Result<DirectoryOutcome, BackendError> {
+        if let Some(object) = self.stat(path, cancel)? {
+            return if object.is_dir {
+                Ok(DirectoryOutcome::Existing)
+            } else {
+                Err(BackendError::failed(
+                    "destination already exists as a file and is never replaced",
+                ))
+            };
+        }
+        if cancel.is_cancelled() {
+            return Ok(DirectoryOutcome::Cancelled);
+        }
+        // The adapter exposes no mkdir and its `copy` would not transfer an
+        // empty source directory. Report the gap instead of pretending the
+        // folder was created; files still copy and verify independently.
+        Err(BackendError::failed(EMPTY_DIRECTORY_UNSUPPORTED))
+    }
+}
+
+fn backend_error(error: RcloneError) -> BackendError {
+    match error {
+        // The adapter also uses `NotFound` for a missing executable; that is an
+        // environment failure, not a missing remote object.
+        RcloneError::NotFound => BackendError::new(
+            BackendErrorKind::Io,
+            "rclone executable is missing; install rclone and retry",
+        ),
+        RcloneError::CommandFailed(code) => BackendError::new(
+            BackendErrorKind::Failed,
+            format!("rclone exited with status {code:?}; no raw stderr is exposed"),
+        ),
+        RcloneError::Io(error) => BackendError::new(BackendErrorKind::Io, error.kind().to_string()),
+        RcloneError::InvalidResponse => BackendError::new(
+            BackendErrorKind::InvalidResponse,
+            "rclone returned unexpected data",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transfer_service::{TaskState, TransferRequest, plan_with_backend};
+    use olyvo_journal::TransferJournal;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "olyvo-rclone-backend-{}-{name}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cloud(input: &str) -> CloudPath {
+        CloudPath::parse(input).unwrap()
+    }
+
+    /// A shim that answers `lsjson` and records the exact `copyto` call plus
+    /// the journal as it looked at that moment. The destination list only
+    /// contains the file after a copy ran, so verification re-lists.
+    #[cfg(unix)]
+    fn shim(dir: &Path, journal: &Path) -> RcloneBackend {
+        use std::os::unix::fs::PermissionsExt;
+        let args = dir.join("args.txt");
+        let snapshot = dir.join("journal-at-copy.txt");
+        let copied = dir.join("copied");
+        let script = dir.join("rclone");
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{args}'\n\
+             if [ \"$1\" = \"lsjson\" ]; then\n\
+             \x20 case \"$4\" in\n\
+             \x20   backup:*)\n\
+             \x20     if [ -f '{copied}' ]; then\n\
+             \x20       printf '[{{\"Name\":\"a.txt\",\"Size\":5,\"IsDir\":false}}]\\n'\n\
+             \x20     else\n\
+             \x20       printf '[]\\n'\n\
+             \x20     fi\n\
+             \x20     ;;\n\
+             \x20   *)\n\
+             \x20     printf '[{{\"Name\":\"a.txt\",\"Size\":5,\"IsDir\":false}}]\\n'\n\
+             \x20     ;;\n\
+             \x20 esac\n\
+             \x20 exit 0\n\
+             fi\n\
+             cat '{journal}' > '{snapshot}' 2>/dev/null || true\n\
+             touch '{copied}'\n\
+             exit 0\n",
+            args = args.display(),
+            journal = journal.display(),
+            snapshot = snapshot.display(),
+            copied = copied.display(),
+        );
+        fs::write(&script, body).unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        RcloneBackend::with_client(RcloneClient::with_executable(script))
+    }
+
+    fn run_until_terminal(
+        service: &mut crate::transfer_service::TransferService,
+        timeout: Duration,
+    ) -> crate::transfer_service::TaskSnapshot {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let report = service.poll(Instant::now());
+            if let Some(snapshot) = report.finished.into_iter().next() {
+                return snapshot;
+            }
+            assert!(Instant::now() < deadline, "task did not finish in time");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_copies_through_rclone_with_started_durable_before_the_write() {
+        let dir = temp_dir("started-first");
+        let journal_path = dir.join("transfers.jsonl");
+        let backend = shim(&dir, &journal_path);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![olyvo_domain::CopyPreviewItem {
+                name: "a.txt".to_owned(),
+                is_dir: false,
+                bytes: Some(5),
+            }],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        let mut service = crate::transfer_service::TransferService::with_journal(Some(Arc::new(
+            TransferJournal::new(&journal_path),
+        )));
+        service.start(approved, backend).unwrap();
+
+        let finished = run_until_terminal(&mut service, Duration::from_secs(10));
+        assert_eq!(finished.state, TaskState::Completed);
+        assert_eq!(finished.copied, 1);
+        assert_eq!(finished.verification, olyvo_domain::VerificationLevel::Size);
+
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert!(args.contains("copyto"), "{args}");
+        assert!(args.contains("--ignore-existing"), "{args}");
+        assert!(args.contains("backup:a.txt"), "{args}");
+        assert!(
+            !args.contains("copy ") && !args.contains("sync") && !args.contains("delete"),
+            "only a non-overwriting copy may run: {args}"
+        );
+
+        let snapshot = fs::read_to_string(dir.join("journal-at-copy.txt")).unwrap();
+        assert!(snapshot.contains("\"event\":\"started\""), "{snapshot}");
+        assert!(
+            !snapshot.contains("\"event\":\"finished\""),
+            "the run must still be open at the first write: {snapshot}"
+        );
+
+        let records = TransferJournal::new(&journal_path)
+            .load()
+            .unwrap()
+            .records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, olyvo_domain::CopyRecordState::Completed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_directory_creation_reports_the_adapter_gap_without_writing() {
+        let dir = temp_dir("empty-dir");
+        let backend = shim(&dir, &dir.join("unused.jsonl"));
+        let result = backend.ensure_directory(&cloud("backup:empty"), &CancelToken::new());
+        match result {
+            Err(error) => {
+                assert_eq!(error.detail, EMPTY_DIRECTORY_UNSUPPORTED);
+                assert!(!error.detail.contains("stderr"));
+            }
+            other => panic!("expected an honest failure, got {other:?}"),
+        }
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert!(args.contains("lsjson"), "{args}");
+        assert!(!args.contains("copy"), "no write may be attempted: {args}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_errors_never_repeat_raw_detail() {
+        let error = backend_error(RcloneError::CommandFailed(Some(3)));
+        assert!(!error.detail.contains("token"));
+        assert_eq!(error.kind, BackendErrorKind::Failed);
+        let missing = backend_error(RcloneError::NotFound);
+        assert_eq!(missing.kind, BackendErrorKind::Io);
+    }
+}
