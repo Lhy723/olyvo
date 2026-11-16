@@ -28,8 +28,8 @@ use crate::session::{
 };
 use crate::settings::{self, UiPrefs};
 use crate::setup_model::{
-    CONFIG_COMMAND, CONFIG_URL, INSTALL_COMMAND, INSTALL_URL, OAUTH_MOCK_NOTICE, PRIVACY_NOTICE,
-    PROVIDER_HINT, SAFETY_NOTICE, SetupCommand, SetupStep, VERIFY_COMMAND,
+    BROKEN_NOTICE, CONFIG_COMMAND, CONFIG_URL, INSTALL_COMMAND, INSTALL_URL, OAUTH_MOCK_NOTICE,
+    PRIVACY_NOTICE, PROVIDER_HINT, SAFETY_NOTICE, SetupCommand, SetupStep, VERIFY_COMMAND,
 };
 use crate::store::SessionStore;
 use crate::transfer_service::{
@@ -2768,6 +2768,7 @@ impl OlyvoApp {
             .unwrap_or_else(|| SharedString::from("未检测到"));
         let remotes = match &setup.rclone {
             crate::setup_model::RcloneState::Missing
+            | crate::setup_model::RcloneState::Broken { .. }
             | crate::setup_model::RcloneState::Outdated { .. }
             | crate::setup_model::RcloneState::ReadyNoRemotes { .. } => None,
             crate::setup_model::RcloneState::HasRemotes { remotes, .. } => Some(remotes.clone()),
@@ -2800,6 +2801,7 @@ impl OlyvoApp {
         let needs_install = matches!(
             setup.rclone,
             crate::setup_model::RcloneState::Missing
+                | crate::setup_model::RcloneState::Broken { .. }
                 | crate::setup_model::RcloneState::Outdated { .. }
         );
         let step_card = if needs_install {
@@ -2826,9 +2828,12 @@ impl OlyvoApp {
             setup.rclone,
             crate::setup_model::RcloneState::Outdated { .. }
         );
+        let broken = matches!(setup.rclone, crate::setup_model::RcloneState::Broken { .. });
         let mut card_panel = card(
             if outdated {
                 "第二步：升级 rclone"
+            } else if broken {
+                "第二步：排查 rclone 可用性"
             } else {
                 "第二步：安装 rclone"
             },
@@ -2840,6 +2845,8 @@ impl OlyvoApp {
                 .text_color(cx.theme().foreground)
                 .child(if outdated {
                     "当前版本低于 Olyvo 要求的 v1.76.0，请先升级。应用不会自动下载或替换系统工具。"
+                } else if broken {
+                    BROKEN_NOTICE
                 } else {
                     "在你的 Mac 上安装 rclone。应用不会自动下载安装，也不会修改系统配置。"
                 }),

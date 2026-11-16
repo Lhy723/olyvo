@@ -344,12 +344,13 @@ impl SessionStore {
             SetupEffect::CopyCommand(command) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
             }
-            SetupEffect::LiveList { remote } => {
+            SetupEffect::LiveList { remote, generation } => {
                 let path = match olyvo_domain::CloudPath::root(&remote) {
                     Ok(path) => path,
                     Err(_) => {
                         let effects = self.state.apply(Command::Setup(SetupCommand::ProbeFailed {
                             failure: ProbeFailure::Unknown,
+                            generation,
                         }));
                         self.run_effects(effects, cx);
                         return;
@@ -373,8 +374,11 @@ impl SessionStore {
                             Err(RcloneError::InvalidResponse) => Some(ProbeFailure::Network),
                         };
                         let command = match failure {
-                            None => SetupCommand::ProbeSucceeded,
-                            Some(failure) => SetupCommand::ProbeFailed { failure },
+                            None => SetupCommand::ProbeSucceeded { generation },
+                            Some(failure) => SetupCommand::ProbeFailed {
+                                failure,
+                                generation,
+                            },
                         };
                         let effects = store.state.apply(Command::Setup(command));
                         store.run_effects(effects, cx);

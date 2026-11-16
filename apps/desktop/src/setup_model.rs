@@ -2,7 +2,8 @@
 //!
 //! This model never runs a subprocess, reads rclone configuration or touches
 //! credentials. It maps a read-only environment probe into four honest
-//! states, tracks the user's place in the guided steps, and records remote
+//! states (plus a broken-rclone case), tracks the user's place in the guided
+//! steps, and records remote
 //! selection as unverified until a caller supplies a successful live listing.
 //! Secrets and raw stderr are not representable in any command or event.
 
@@ -18,6 +19,11 @@ pub const CONFIG_URL: &str = "https://rclone.org/docs/";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RcloneState {
     Missing,
+    /// rclone exists but could not be run or its version could not be read.
+    /// Never claim a version comparison in this state.
+    Broken {
+        version: Option<String>,
+    },
     Outdated {
         version: Option<String>,
     },
@@ -31,9 +37,10 @@ pub enum RcloneState {
 }
 
 impl RcloneState {
-    /// Maps the adapter's probe plus our local version floor. A missing or
-    /// unparseable version on a ready probe is treated as outdated: the user
-    /// gets an actionable upgrade step instead of a silent success.
+    /// Maps the adapter's probe plus our local version floor. `Outdated` is
+    /// reserved for a successfully parsed version below the floor; an
+    /// unparseable version or a failed probe is `Broken`, with no version
+    /// comparison claimed.
     pub fn from_probe(
         version: Option<String>,
         remotes: Vec<String>,
@@ -44,8 +51,14 @@ impl RcloneState {
             return Self::Missing;
         }
         let parsed = version.as_deref().and_then(parse_version);
-        if command_failed || parsed.is_none_or(|parsed| parsed < MINIMUM_VERSION) {
+        // A genuinely parsed below-floor version is the only Outdated case,
+        // even if a later command also failed. Otherwise a probe failure or
+        // unreadable version is Broken, never a false version comparison.
+        if parsed.is_some_and(|parsed| parsed < MINIMUM_VERSION) {
             return Self::Outdated { version };
+        }
+        if command_failed || parsed.is_none() {
+            return Self::Broken { version };
         }
         if remotes.is_empty() {
             Self::ReadyNoRemotes { version }
@@ -57,7 +70,8 @@ impl RcloneState {
     pub fn version(&self) -> Option<&str> {
         match self {
             Self::Missing => None,
-            Self::Outdated { version }
+            Self::Broken { version }
+            | Self::Outdated { version }
             | Self::ReadyNoRemotes { version }
             | Self::HasRemotes { version, .. } => version.as_deref(),
         }
@@ -193,6 +207,7 @@ pub struct SetupState {
     pub probe: ProbeOutcome,
     pub copied: Option<&'static str>,
     pub indexing_offered: bool,
+    listing_generation: u64,
 }
 
 impl Default for SetupState {
@@ -205,6 +220,7 @@ impl Default for SetupState {
             probe: ProbeOutcome::Never,
             copied: None,
             indexing_offered: false,
+            listing_generation: 0,
         }
     }
 }
@@ -219,10 +235,17 @@ pub enum SetupCommand {
     CopyInstallCommand,
     CopyVerifyCommand,
     CopyConfigCommand,
-    SelectRemote { remote: String },
+    SelectRemote {
+        remote: String,
+    },
     RetryProbe,
-    ProbeSucceeded,
-    ProbeFailed { failure: ProbeFailure },
+    ProbeSucceeded {
+        generation: u64,
+    },
+    ProbeFailed {
+        failure: ProbeFailure,
+        generation: u64,
+    },
     Finish,
     Back,
 }
@@ -234,6 +257,7 @@ pub enum SetupEffect {
     CopyCommand(&'static str),
     LiveList {
         remote: String,
+        generation: u64,
     },
 }
 
@@ -262,26 +286,33 @@ impl SetupState {
                 if !self.rclone.remotes().contains(&remote) {
                     return Vec::new();
                 }
+                let generation = self.start_listing();
                 self.selected_remote = Some(remote.clone());
-                self.probe = ProbeOutcome::Listing;
-                self.indexing_offered = false;
-                vec![SetupEffect::LiveList { remote }]
+                vec![SetupEffect::LiveList { remote, generation }]
             }
             SetupCommand::RetryProbe => {
                 let Some(remote) = self.selected_remote.clone() else {
                     return Vec::new();
                 };
-                self.probe = ProbeOutcome::Listing;
-                self.indexing_offered = false;
-                vec![SetupEffect::LiveList { remote }]
+                let generation = self.start_listing();
+                vec![SetupEffect::LiveList { remote, generation }]
             }
-            SetupCommand::ProbeSucceeded => {
+            SetupCommand::ProbeSucceeded { generation } => {
+                if !self.is_current_listing(generation) {
+                    return Vec::new();
+                }
                 // The effect runner calls this only after a live listing.
                 self.probe = ProbeOutcome::Listed;
                 self.indexing_offered = true;
                 Vec::new()
             }
-            SetupCommand::ProbeFailed { failure } => {
+            SetupCommand::ProbeFailed {
+                failure,
+                generation,
+            } => {
+                if !self.is_current_listing(generation) {
+                    return Vec::new();
+                }
                 self.probe = ProbeOutcome::Failed(failure);
                 self.indexing_offered = false;
                 Vec::new()
@@ -298,24 +329,41 @@ impl SetupState {
         }
     }
 
+    fn start_listing(&mut self) -> u64 {
+        self.listing_generation = self.listing_generation.wrapping_add(1);
+        self.probe = ProbeOutcome::Listing;
+        self.indexing_offered = false;
+        self.listing_generation
+    }
+
+    fn is_current_listing(&self, generation: u64) -> bool {
+        self.listing_generation == generation && self.selected_remote.is_some()
+    }
+
     /// Applies a completed environment probe. Superseded request ids are
     /// filtered by the caller before this method runs.
     pub fn apply_probe(&mut self, rclone: RcloneState) -> Vec<SetupEffect> {
         self.probing = false;
         self.rclone = rclone.clone();
         self.step = match rclone {
-            RcloneState::Missing => SetupStep::Install,
-            RcloneState::Outdated { .. } => SetupStep::Install,
+            RcloneState::Missing | RcloneState::Broken { .. } | RcloneState::Outdated { .. } => {
+                SetupStep::Install
+            }
             RcloneState::ReadyNoRemotes { .. } => SetupStep::Configure,
             RcloneState::HasRemotes { .. } => SetupStep::Verify,
         };
+        // A refreshed environment supersedes any in-flight live listing; only
+        // the next explicit selection/retry can produce a connected card.
+        self.listing_generation = self.listing_generation.wrapping_add(1);
         if let Some(remote) = &self.selected_remote
             && !rclone.remotes().contains(remote)
         {
             self.selected_remote = None;
             self.probe = ProbeOutcome::Never;
-            self.indexing_offered = false;
+        } else {
+            self.probe = ProbeOutcome::Never;
         }
+        self.indexing_offered = false;
         Vec::new()
     }
 
@@ -334,11 +382,19 @@ pub const PROVIDER_HINT: &str = "支持 Google Drive、OneDrive、Dropbox、S3�
 pub const OAUTH_MOCK_NOTICE: &str = "应用内 OAuth/Keychain 流程当前为 mock，真机受保护 Keychain 写入返回 BLOCKED (-34018)：这里不会打开真实授权页，也不会创建账号。请通过终端 rclone config 添加云盘。";
 pub const PRIVACY_NOTICE: &str =
     "索引默认关闭，只在本机记录文件名；不会读取文件内容、哈希或缩略图。开启后仍只用于本机搜索。";
+pub const BROKEN_NOTICE: &str = "本机 rclone 暂时无法正常运行，或无法读取版本信息；这里不会把执行失败当作版本过低。请用“重新检测”重试，或查看官方安装说明。";
 pub const SAFETY_NOTICE: &str = "Olyvo 不会读取或显示 rclone 配置与令牌；复制只写入目标位置，同名默认跳过，不覆盖、不删除、不同步。";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_generation(effects: &[SetupEffect]) -> u64 {
+        match effects {
+            [SetupEffect::LiveList { generation, .. }] => *generation,
+            other => panic!("expected one live-list effect, got {other:?}"),
+        }
+    }
 
     #[test]
     fn four_environment_states_map_from_a_probe() {
@@ -373,15 +429,24 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_or_unparseable_version_is_outdated_not_success() {
-        assert!(matches!(
+    fn probe_failure_and_unparseable_version_are_broken_not_outdated() {
+        assert_eq!(
             RcloneState::from_probe(None, vec!["drive".into()], false, true),
-            RcloneState::Outdated { .. }
-        ));
-        assert!(matches!(
+            RcloneState::Broken { version: None }
+        );
+        assert_eq!(
             RcloneState::from_probe(Some("version".into()), vec![], false, false),
-            RcloneState::Outdated { .. }
-        ));
+            RcloneState::Broken {
+                version: Some("version".into())
+            }
+        );
+        // A parsed version below the floor is the only genuine Outdated case.
+        assert_eq!(
+            RcloneState::from_probe(Some("rclone v1.75.9".into()), vec![], false, true),
+            RcloneState::Outdated {
+                version: Some("rclone v1.75.9".into())
+            }
+        );
     }
 
     #[test]
@@ -424,18 +489,22 @@ mod tests {
             version: Some("rclone v1.76.0".into()),
             remotes: vec!["drive".into(), "backup".into()],
         });
+        let effects = state.apply(SetupCommand::SelectRemote {
+            remote: "drive".into(),
+        });
+        let generation = live_generation(&effects);
         assert_eq!(
-            state.apply(SetupCommand::SelectRemote {
-                remote: "drive".into()
-            }),
+            effects,
             vec![SetupEffect::LiveList {
-                remote: "drive".into()
+                remote: "drive".into(),
+                generation
             }]
         );
         assert!(!state.connected());
         assert_eq!(state.probe, ProbeOutcome::Listing);
         state.apply(SetupCommand::ProbeFailed {
             failure: ProbeFailure::Network,
+            generation,
         });
         assert!(!state.connected());
         assert!(!state.indexing_cta_visible());
@@ -446,7 +515,60 @@ mod tests {
             }),
             Vec::new()
         );
-        state.apply(SetupCommand::ProbeSucceeded);
+        let effects = state.apply(SetupCommand::SelectRemote {
+            remote: "drive".into(),
+        });
+        let generation = live_generation(&effects);
+        state.apply(SetupCommand::ProbeSucceeded { generation });
+        assert!(state.connected());
+    }
+
+    #[test]
+    fn a_stale_success_for_another_selection_cannot_connect_the_new_remote() {
+        let mut state = SetupState::default();
+        state.apply_probe(RcloneState::HasRemotes {
+            version: Some("rclone v1.76.0".into()),
+            remotes: vec!["drive".into(), "backup".into()],
+        });
+        let effects_a = state.apply(SetupCommand::SelectRemote {
+            remote: "drive".into(),
+        });
+        let gen_a = live_generation(&effects_a);
+        let effects_b = state.apply(SetupCommand::SelectRemote {
+            remote: "backup".into(),
+        });
+        let gen_b = live_generation(&effects_b);
+        assert_ne!(gen_a, gen_b);
+
+        // A's late success arrives after B was selected; it must be ignored.
+        state.apply(SetupCommand::ProbeSucceeded { generation: gen_a });
+        assert_eq!(state.selected_remote.as_deref(), Some("backup"));
+        assert_eq!(state.probe, ProbeOutcome::Listing);
+        assert!(!state.connected());
+        assert!(!state.indexing_cta_visible());
+
+        // B's own success still works.
+        state.apply(SetupCommand::ProbeSucceeded { generation: gen_b });
+        assert!(state.connected());
+    }
+
+    #[test]
+    fn repeated_selection_of_the_same_remote_invalidates_the_earlier_listing() {
+        let mut state = SetupState::default();
+        state.apply_probe(RcloneState::HasRemotes {
+            version: None,
+            remotes: vec!["drive".into()],
+        });
+        let first = live_generation(&state.apply(SetupCommand::SelectRemote {
+            remote: "drive".into(),
+        }));
+        let second = live_generation(&state.apply(SetupCommand::SelectRemote {
+            remote: "drive".into(),
+        }));
+        assert_ne!(first, second);
+        state.apply(SetupCommand::ProbeSucceeded { generation: first });
+        assert!(!state.connected());
+        state.apply(SetupCommand::ProbeSucceeded { generation: second });
         assert!(state.connected());
     }
 
@@ -458,11 +580,11 @@ mod tests {
             remotes: vec!["drive".into()],
         });
         assert!(!state.indexing_cta_visible());
-        state.apply(SetupCommand::SelectRemote {
+        let generation = live_generation(&state.apply(SetupCommand::SelectRemote {
             remote: "drive".into(),
-        });
+        }));
         assert!(!state.indexing_cta_visible());
-        state.apply(SetupCommand::ProbeSucceeded);
+        state.apply(SetupCommand::ProbeSucceeded { generation });
         assert!(state.indexing_cta_visible());
         assert!(PRIVACY_NOTICE.contains("默认关闭"));
     }
@@ -490,6 +612,7 @@ mod tests {
             PROVIDER_HINT,
             OAUTH_MOCK_NOTICE,
             PRIVACY_NOTICE,
+            BROKEN_NOTICE,
             SAFETY_NOTICE,
         ] {
             assert!(!notice.to_lowercase().contains("token"));
