@@ -8,6 +8,10 @@
 
 #![cfg(unix)]
 
+use olyvo_catalog::{
+    CancelToken, Catalog, CatalogError, CatalogErrorKind, EntryFlow, ListedEntry, ListingSource,
+    ProbeOutcome, ScanLimits, ScanRequest, ScanStatus,
+};
 use olyvo_domain::{CloudPath, CopyItemStatus, CopyJobItem, JournalEvent, TransferState};
 use olyvo_journal::TransferJournal;
 use std::fs;
@@ -91,13 +95,20 @@ impl Sandbox {
         fs::read_to_string(&self.args_log).ok()
     }
 
-    fn journal_path(&self) -> PathBuf {
+    fn olyvo_data_dir(&self) -> PathBuf {
         if cfg!(target_os = "macos") {
-            self.home
-                .join("Library/Application Support/Olyvo/transfers.jsonl")
+            self.home.join("Library/Application Support/Olyvo")
         } else {
-            self.data.join("olyvo/transfers.jsonl")
+            self.data.join("olyvo")
         }
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.olyvo_data_dir().join("transfers.jsonl")
+    }
+
+    fn catalog_path(&self) -> PathBuf {
+        self.olyvo_data_dir().join("catalog.sqlite3")
     }
 }
 
@@ -152,6 +163,128 @@ fn assert_read_only_argv(log: &str) {
     }
 }
 
+const CATALOG_REMOTE_SENTINEL: &str = "PRIVATE-REMOTE-SENTINEL";
+const CATALOG_NAME_SENTINEL: &str = "PRIVATE-FILENAME-SENTINEL";
+
+struct TestSource {
+    files: Vec<String>,
+    fail_after: Option<usize>,
+}
+
+impl ListingSource for TestSource {
+    fn probe_account(&mut self, _account: &str) -> Result<ProbeOutcome, CatalogError> {
+        Ok(ProbeOutcome::Present)
+    }
+
+    fn list_directory(
+        &mut self,
+        _account: &str,
+        _directory: &str,
+    ) -> Result<Vec<ListedEntry>, CatalogError> {
+        Ok(Vec::new())
+    }
+
+    fn scan_recursive(
+        &mut self,
+        _request: &ScanRequest<'_>,
+        visit: &mut dyn FnMut(ListedEntry) -> EntryFlow,
+    ) -> Result<(), CatalogError> {
+        for (index, file) in self.files.iter().enumerate() {
+            if self.fail_after == Some(index) {
+                return Err(CatalogError::new(CatalogErrorKind::Network));
+            }
+            let entry = ListedEntry::file(file.clone(), Some(1), Some(1_700_000_000));
+            if visit(entry) == EntryFlow::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Seeds four accounts: complete, partial, failed and never-scanned. Account
+/// names and indexed file names are sentinels so the CLI test can prove they
+/// never appear in `catalog status` output.
+fn seed_catalog(sandbox: &Sandbox) {
+    let mut catalog = Catalog::open(sandbox.olyvo_data_dir()).expect("open catalog");
+    catalog.set_indexing_enabled(true).expect("enable index");
+    let accounts = ["complete", "partial", "failed", "never"]
+        .map(|state| format!("{CATALOG_REMOTE_SENTINEL}-{state}"));
+    for account in &accounts {
+        catalog.register_account(account).expect("register");
+    }
+    for account in &accounts[..3] {
+        catalog
+            .set_account_enabled(account, true)
+            .expect("enable account");
+    }
+
+    let cancel = CancelToken::new();
+    let complete = catalog
+        .scan_account(
+            &accounts[0],
+            &mut TestSource {
+                files: vec![format!("{CATALOG_NAME_SENTINEL}-a.txt")],
+                fail_after: None,
+            },
+            ScanLimits::default(),
+            &cancel,
+        )
+        .expect("complete scan");
+    assert_eq!(complete.status, ScanStatus::Complete);
+
+    let partial = catalog
+        .scan_account(
+            &accounts[1],
+            &mut TestSource {
+                files: vec![
+                    format!("{CATALOG_NAME_SENTINEL}-b.txt"),
+                    "c.txt".to_owned(),
+                    "d.txt".to_owned(),
+                ],
+                fail_after: None,
+            },
+            ScanLimits {
+                max_entries: 1,
+                ..ScanLimits::default()
+            },
+            &cancel,
+        )
+        .expect("partial scan");
+    assert_eq!(partial.status, ScanStatus::Partial);
+
+    let failed = catalog
+        .scan_account(
+            &accounts[2],
+            &mut TestSource {
+                files: vec![format!("{CATALOG_NAME_SENTINEL}-e.txt"), "f.txt".to_owned()],
+                fail_after: Some(1),
+            },
+            ScanLimits::default(),
+            &cancel,
+        )
+        .expect("failed scan returns a report");
+    assert_eq!(failed.status, ScanStatus::Error);
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn data_dir_files(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 const HEALTHY_SHIM: &str = r#"if [ "$1" = "version" ]; then
   echo "rclone v1.76.0"
   exit 0
@@ -174,6 +307,8 @@ fn help_lists_read_only_commands() {
             "remotes",
             "ls",
             "plan-copy",
+            "catalog status",
+            "本地索引",
             "transfers",
             "只读",
             "不打印 rclone 配置内容",
@@ -744,6 +879,154 @@ fn transfers_requires_a_data_directory() {
         .env_remove("XDG_DATA_HOME")
         .env_remove("APPDATA")
         .args(["transfers"])
+        .output()
+        .unwrap();
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["无法定位本地数据目录", "HOME", "next:"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn catalog_status_reports_a_missing_index_without_creating_it() {
+    let sandbox = Sandbox::new("catalog-missing");
+    let output = sandbox.run(&["catalog", "status"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &[
+            "Olyvo 本地索引状态(只读",
+            "不访问网络或 rclone",
+            "数据库: 不存在(0 字节;尚未创建)",
+            "全局索引: 未启用(默认关闭)",
+            "账号: 0 个",
+            "next:",
+            "不会创建或迁移索引",
+        ],
+    );
+    assert!(
+        !sandbox.catalog_path().exists(),
+        "status must not create the index"
+    );
+    assert_no_secret_leak(&output);
+    assert!(
+        sandbox.args().is_none(),
+        "catalog status must not invoke rclone"
+    );
+}
+
+#[test]
+fn catalog_status_reports_mixed_states_without_names_or_writes() {
+    let sandbox = Sandbox::new("catalog-mixed");
+    seed_catalog(&sandbox);
+    let database = sandbox.catalog_path();
+    let before_bytes = fs::read(&database).expect("snapshot database");
+    let before_files = data_dir_files(&sandbox.olyvo_data_dir());
+
+    let output = sandbox.run(&["catalog", "status"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    let text = stdout(&output);
+    assert_contains(
+        &text,
+        &[
+            "数据库: 存在",
+            "全局索引: 已启用",
+            "账号: 4 个(已启用 3)",
+            "扫描状态: 未扫描 1 · 扫描中 0 · 已完成 1 · 部分 1 · 已取消 0 · 错误 1",
+            "已索引文件: 3 个 · 刷新队列目录: 3 个",
+            "最近扫描开始:",
+            "最近成功完成:",
+            "陈旧: 是(2 个已索引账号",
+            "部分索引: 是(2 个已索引账号",
+            "不打印文件名、路径或查询内容",
+        ],
+    );
+    assert!(
+        !text.contains(CATALOG_REMOTE_SENTINEL),
+        "remote names leaked:\n{text}"
+    );
+    assert!(
+        !text.contains(CATALOG_NAME_SENTINEL),
+        "indexed names leaked:\n{text}"
+    );
+    assert_eq!(
+        fs::read(&database).expect("unchanged database"),
+        before_bytes,
+        "catalog status must not write the database"
+    );
+    assert_eq!(
+        data_dir_files(&sandbox.olyvo_data_dir()),
+        before_files,
+        "catalog status must not create sidecars"
+    );
+    assert!(!sidecar(&database, "-wal").exists());
+    assert!(!sidecar(&database, "-shm").exists());
+    assert_no_secret_leak(&output);
+    assert!(
+        sandbox.args().is_none(),
+        "catalog status must not invoke rclone"
+    );
+}
+
+#[test]
+fn catalog_status_explains_a_corrupt_index_without_repairing_it() {
+    let sandbox = Sandbox::new("catalog-corrupt");
+    fs::create_dir_all(sandbox.olyvo_data_dir()).unwrap();
+    let database = sandbox.catalog_path();
+    fs::write(&database, b"not a SQLite database PRIVATE-SENTINEL").unwrap();
+    let before = fs::read(&database).unwrap();
+
+    let output = sandbox.run(&["catalog", "status"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stdout(&output),
+        &["无法读取", "可能已损坏", "next:", "未自动删除或重建索引"],
+    );
+    assert_eq!(fs::read(&database).unwrap(), before);
+    assert!(!sidecar(&database, "-wal").exists());
+    assert!(!sidecar(&database, "-shm").exists());
+    assert_no_secret_leak(&output);
+    assert!(
+        sandbox.args().is_none(),
+        "catalog status must not invoke rclone"
+    );
+}
+
+#[test]
+fn catalog_rejects_missing_or_unknown_subcommands() {
+    let sandbox = Sandbox::new("catalog-usage");
+    let output = sandbox.run(&["catalog"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stderr(&output),
+        &["参数不正确", "olyvo-cli catalog status", "next:"],
+    );
+
+    let output = sandbox.run(&["catalog", "search"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stderr(&output),
+        &["不支持的 catalog 子命令", "search", "next:"],
+    );
+
+    let output = sandbox.run(&["catalog", "status", "extra"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stderr(&output), &["不接受额外参数", "next:"]);
+    assert_no_secret_leak(&output);
+    assert!(
+        sandbox.args().is_none(),
+        "catalog command must not invoke rclone"
+    );
+}
+
+#[test]
+fn catalog_status_requires_a_data_directory() {
+    let sandbox = Sandbox::new("catalog-no-home");
+    let output = sandbox
+        .command()
+        .env_remove("HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("APPDATA")
+        .args(["catalog", "status"])
         .output()
         .unwrap();
     assert_eq!(exit_code(&output), 1);

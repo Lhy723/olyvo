@@ -19,7 +19,9 @@
 //! - scan/report types contain counts and enum tokens only, so they can be
 //!   logged without leaking queries, filenames or paths;
 //! - [`Catalog::clear`] deletes the database, `-wal` and `-shm` and recreates
-//!   an empty `0600` database.
+//!   an empty `0600` database;
+//! - [`Catalog::read_status`] opens an existing database read-only, never
+//!   creates, migrates or repairs it, and returns aggregate counts only.
 //!
 //! [`Catalog::open`] expects the Olyvo data directory; platform path discovery
 //! and the shared `ensure_data_dir()` helper belong to the composition root
@@ -31,6 +33,7 @@ mod grams;
 mod listing;
 mod scan;
 mod search;
+mod status;
 
 pub use db::{APPLICATION_ID, Catalog, SCHEMA_VERSION};
 pub use error::{CatalogError, CatalogErrorKind};
@@ -45,6 +48,7 @@ pub use scan::{
 pub use search::{
     MAX_RESULTS, RankTier, STALE_ACCOUNT_AGE_SECS, SearchHit, SearchOptions, SearchResponse,
 };
+pub use status::{AccountStatusCounts, CatalogStatus};
 
 /// Canonical file name of the catalog database inside the data directory.
 pub const DATABASE_FILE_NAME: &str = "catalog.sqlite3";

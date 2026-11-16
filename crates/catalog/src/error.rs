@@ -9,6 +9,8 @@ use std::{error::Error, fmt, io};
 /// Why a catalog operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogErrorKind {
+    /// The local index database has not been created yet.
+    Missing,
     /// Local storage or another I/O operation failed.
     Io,
     /// The data directory or database could not be read/written due to permissions.
@@ -55,7 +57,8 @@ impl CatalogErrorKind {
             Self::NotFound => "not_found",
             Self::InvalidResponse | Self::InvalidEntry => "invalid_response",
             Self::Cancelled => "cancelled",
-            Self::Io
+            Self::Missing
+            | Self::Io
             | Self::Permission
             | Self::Database
             | Self::Schema
@@ -71,6 +74,9 @@ impl CatalogErrorKind {
     /// Actionable, user-facing summary without any sensitive detail.
     pub fn message(self) -> &'static str {
         match self {
+            Self::Missing => {
+                "the local index has not been created yet; enable indexing in Olyvo to create it"
+            }
             Self::Io => "the local index could not be read or written",
             Self::Permission => {
                 "the local index directory is not accessible; check its permissions and try again"
@@ -244,6 +250,12 @@ mod tests {
             "invalid_response"
         );
         assert_eq!(CatalogErrorKind::Cancelled.as_token(), "cancelled");
+        assert_eq!(CatalogErrorKind::Missing.as_token(), "unknown");
+        assert!(
+            CatalogErrorKind::Missing
+                .message()
+                .contains("not been created")
+        );
     }
 
     #[test]

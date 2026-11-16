@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+olyvo-catalog.workspace = true
 olyvo-domain.workspace = true
 olyvo-journal.workspace = true
 olyvo-rclone.workspace = true

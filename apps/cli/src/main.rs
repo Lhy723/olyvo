@@ -1,3 +1,6 @@
+use olyvo_catalog::{
+    Catalog, CatalogError, CatalogErrorKind, CatalogStatus, STALE_ACCOUNT_AGE_SECS,
+};
 use olyvo_domain::{
     CloudPath, CopyPlan, CopyPreview, CopyPreviewItem, CopyRecordState, DomainError,
 };
@@ -24,6 +27,7 @@ fn run(args: &[String]) -> ExitCode {
         Some("remotes") => run_remotes(&client, &args[1..]),
         Some("ls") => run_ls(&client, &args[1..]),
         Some("plan-copy") => run_plan_copy(&client, &args[1..]),
+        Some("catalog") => run_catalog(&args[1..]),
         Some("transfers") => run_transfers(&args[1..]),
         Some("help" | "--help" | "-h") | None => {
             print_help();
@@ -375,6 +379,157 @@ fn report_preview_error(error: &DomainError) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Read-only view of the local catalog index. This path never opens the
+/// catalog for writing, never migrates, never creates the database and never
+/// invokes rclone or the network.
+fn run_catalog(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("status") => run_catalog_status(&args[1..]),
+        None => usage_error("catalog", "status", "catalog status"),
+        Some(subcommand) => {
+            eprintln!(
+                "Olyvo: 不支持的 catalog 子命令 `{}`。",
+                display_text(subcommand)
+            );
+            eprintln!("next: 运行 `olyvo-cli catalog status` 查看本地索引状态(只读)。");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_catalog_status(args: &[String]) -> ExitCode {
+    if !expect_no_args("catalog status", args) {
+        return ExitCode::FAILURE;
+    }
+    println!("Olyvo 本地索引状态(只读;不访问网络或 rclone)");
+    let Some(data_dir) = olyvo_journal::default_data_dir() else {
+        println!("status: 无法定位本地数据目录(HOME / XDG_DATA_HOME / APPDATA 均未设置)。");
+        println!("next: 设置 HOME 后重试;本命令不会创建索引。");
+        return ExitCode::FAILURE;
+    };
+    match Catalog::read_status(&data_dir) {
+        Ok(status) => {
+            print_catalog_status(&status);
+            ExitCode::SUCCESS
+        }
+        Err(error) if error.kind() == CatalogErrorKind::Missing => {
+            println!("数据库: 不存在(0 字节;尚未创建)");
+            println!("全局索引: 未启用(默认关闭)");
+            println!("账号: 0 个");
+            println!("已索引文件: 0 个 · 刷新队列目录: 0 个");
+            println!(
+                "next: 本地索引默认关闭且尚未创建;在 Olyvo 中启用索引后重试。本命令不会创建或迁移索引。"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            print_catalog_error(&error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_catalog_status(status: &CatalogStatus) {
+    println!("数据库: 存在({} 字节)", status.database_bytes);
+    println!(
+        "全局索引: {}",
+        if status.indexing_enabled {
+            "已启用"
+        } else {
+            "未启用(默认关闭)"
+        }
+    );
+    println!(
+        "账号: {} 个(已启用 {})",
+        status.accounts, status.enabled_accounts
+    );
+    let counts = status.status_counts;
+    println!(
+        "扫描状态: 未扫描 {} · 扫描中 {} · 已完成 {} · 部分 {} · 已取消 {} · 错误 {}",
+        counts.never,
+        counts.running,
+        counts.complete,
+        counts.partial,
+        counts.cancelled,
+        counts.error
+    );
+    println!(
+        "已索引文件: {} 个 · 刷新队列目录: {} 个",
+        status.entries, status.dirs
+    );
+    let now = unix_now();
+    println!(
+        "最近扫描开始: {}",
+        scan_time_label(status.last_scan_started_at, now)
+    );
+    println!(
+        "最近成功完成: {}",
+        scan_time_label(status.last_scan_finished_at, now)
+    );
+    let stale_days = STALE_ACCOUNT_AGE_SECS / 86_400;
+    println!(
+        "陈旧: {}",
+        if status.is_stale() {
+            format!(
+                "是({} 个已索引账号超过 {stale_days} 天未成功完成扫描或从未完成)",
+                status.stale_accounts
+            )
+        } else {
+            "否".to_owned()
+        }
+    );
+    println!(
+        "部分索引: {}",
+        if status.is_partial() {
+            format!(
+                "是({} 个已索引账号最后一次扫描未完成)",
+                status.partial_accounts
+            )
+        } else {
+            "否".to_owned()
+        }
+    );
+    println!("提示: 仅显示本地索引的汇总计数;不打印文件名、路径或查询内容。");
+}
+
+fn scan_time_label(at: Option<i64>, now: u64) -> String {
+    at.and_then(|value| u64::try_from(value).ok())
+        .map_or_else(|| "无记录".to_owned(), |value| elapsed_label(value, now))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn print_catalog_error(error: &CatalogError) {
+    let (reason, next) = match error.kind() {
+        CatalogErrorKind::Permission => (
+            "本地索引目录或数据库没有读取权限",
+            "next: 检查数据目录与索引文件的读取权限后重试;本命令未修改本地索引。",
+        ),
+        CatalogErrorKind::Schema => (
+            "本地索引结构不符或需要升级",
+            "next: 打开 Olyvo 让索引完成升级后重试;若仍失败,可在 Olyvo 中清除索引重建(不会影响云盘文件)。本命令未修改本地索引。",
+        ),
+        CatalogErrorKind::UnsupportedVersion => (
+            "本地索引由更新版本的 Olyvo 创建",
+            "next: 升级 Olyvo 后重试;不要删除或降级本地索引。本命令未修改本地索引。",
+        ),
+        CatalogErrorKind::Database => (
+            "本地索引数据库无法读取(可能已损坏)",
+            "next: 关闭其他 Olyvo 窗口后重试;若仍失败,可在 Olyvo 中清除索引重建(不会影响云盘文件)。本命令未自动删除或重建索引。",
+        ),
+        _ => (
+            "本地索引无法读取",
+            "next: 稍后重试;若仍失败,可在 Olyvo 中清除索引重建(不会影响云盘文件)。本命令未修改本地索引。",
+        ),
+    };
+    println!("status: {reason}。");
+    println!("{next}");
+}
+
 /// Read-only view of the local copy journal, including interrupted runs.
 fn run_transfers(args: &[String]) -> ExitCode {
     if !expect_no_args("transfers", args) {
@@ -626,6 +781,7 @@ fn print_help() {
     println!("  olyvo-cli remotes                      列出已配置的云盘(只读)");
     println!("  olyvo-cli ls <远程名:路径>              列出目录内容(只读)");
     println!("  olyvo-cli plan-copy <源目录> <目标目录>  只读预览目录复制(同名跳过)");
+    println!("  olyvo-cli catalog status               查看本地索引状态汇总(只读;不访问云盘)");
     println!("  olyvo-cli transfers                    查看本地复制记录与中断任务(只读)");
     println!();
     println!(
@@ -634,6 +790,9 @@ fn print_help() {
     println!("实际复制只能在桌面端通过确认对话框执行;重试会跳过同名文件,不会覆盖。");
     println!(
         "复制记录读取本地日志(macOS: ~/Library/Application Support/Olyvo;Linux: $XDG_DATA_HOME/olyvo)。"
+    );
+    println!(
+        "`catalog status` 只读取本地索引的汇总计数,不打印文件名、路径或查询内容;索引不存在时不会创建。"
     );
 }
 
