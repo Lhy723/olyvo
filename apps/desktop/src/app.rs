@@ -6,6 +6,10 @@
 //! journal/dialog wiring. The copy dialog is still the approval surface and is
 //! handed a pre-resolved [`CopySelection`] through one narrow adapter.
 
+use crate::accounts_model::{
+    AccountProvider, AccountsCommand, CONSENT_NOTICE, MOCK_NOTICE, NO_DELETE_NOTICE,
+    OnboardingFailure, OnboardingPhase,
+};
 use crate::browse::BrowsePane;
 use crate::copy_plan;
 use crate::feedback::{receipt_failure, summary_label};
@@ -264,6 +268,10 @@ impl OlyvoApp {
         if actions.notify {
             cx.notify();
         }
+    }
+
+    fn dispatch_accounts(&mut self, command: AccountsCommand, cx: &mut Context<Self>) {
+        self.dispatch(Command::Accounts(command), cx);
     }
 
     fn open_remote(&mut self, remote: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1689,10 +1697,10 @@ impl OlyvoApp {
     }
 
     fn render_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (connection, version, remotes) = {
+        let (state, version, remotes) = {
             let state = self.store.read(cx).state();
             (
-                state.connection().clone(),
+                state.accounts().clone(),
                 state
                     .rclone_version()
                     .map(SharedString::from)
@@ -1700,100 +1708,401 @@ impl OlyvoApp {
                 state.remotes().to_vec(),
             )
         };
-        let mut body = page("accounts", "账号", "由本机 rclone 提供", cx)
-            .child(
-                card("rclone", cx)
-                    .child(settings::info_row("rclone 版本", version, cx))
+        let theme = cx.theme();
+        let mut body = page(
+            "accounts",
+            "账号与登录",
+            "真实 OAuth/Keychain 尚未验证；此页只演示 UI、状态与错误流",
+            cx,
+        )
+        .child(Alert::info("accounts-mock-notice", MOCK_NOTICE).title("演示状态：不会连接真实账号"))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(NO_DELETE_NOTICE),
+        );
+
+        // Onboarding chooser and consent copy. Selecting a provider never opens
+        // a browser by itself: the credential gate must pass first.
+        let mut chooser = card("添加账号（mock）", cx);
+        for provider in AccountProvider::ALL {
+            let selected = state.selected_provider == Some(provider);
+            let start_provider = provider;
+            chooser = chooser.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        Button::new("accounts-recheck")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label("重新检测")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(Command::Probe, cx);
-                            })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_semibold().child(provider.label()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(provider.scope_summary()),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "accounts-select-{}",
+                            provider.as_str()
+                        )))
+                        .ghost()
+                        .small()
+                        .label(if selected { "已选择" } else { "选择" })
+                        .selected(selected)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch_accounts(
+                                AccountsCommand::SelectProvider(start_provider),
+                                cx,
+                            );
+                        })),
                     ),
-            )
+            );
+        }
+        let start_provider = state.selected_provider.unwrap_or(AccountProvider::Google);
+        chooser = chooser
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Olyvo 不读取、不显示 rclone 配置内容；账号的授权仍在 rclone 中完成。"),
-            );
-
-        match connection {
-            Connection::Ready => {
-                let mut list = card("存储位置", cx);
-                if remotes.is_empty() {
-                    list = list.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("还没有可用的存储位置。"),
-                    );
-                }
-                for remote in remotes {
-                    let name = remote.clone();
-                    list = list.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_3()
-                            .py_1()
-                            .child(
-                                Icon::new(IconName::Cloud)
-                                    .small()
-                                    .text_color(cx.theme().primary),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(cx.theme().foreground)
-                                    .child(remote),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("account-browse-{name}")))
-                                    .ghost()
-                                    .small()
-                                    .label("浏览")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_remote(name.clone(), window, cx);
-                                    })),
-                            ),
-                    );
-                }
-                body = body.child(list);
-            }
-            Connection::Probing => {
-                body = body.child(
-                    card("正在检测", cx).child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Spinner::new().small())
-                            .child("正在检测本地 rclone ..."),
+                    .text_color(theme.muted_foreground)
+                    .child(CONSENT_NOTICE),
+            )
+            .when_some(state.selected_provider, |this, provider| {
+                this.child(div().text_xs().text_color(theme.foreground).child(format!(
+                    "{}：{}",
+                    provider.label(),
+                    provider.consent_detail()
+                )))
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        Button::new("accounts-start-onboarding")
+                            .primary()
+                            .small()
+                            .label("开始添加（检查凭据存储）")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch_accounts(
+                                    AccountsCommand::StartOnboarding {
+                                        provider: start_provider,
+                                        email_hint: String::new(),
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("accounts-cancel-onboarding")
+                            .ghost()
+                            .small()
+                            .label("取消")
+                            .disabled(!state.onboarding.is_waiting())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch_accounts(AccountsCommand::CancelOnboarding, cx);
+                            })),
                     ),
+            );
+        body = body.child(chooser);
+
+        match &state.onboarding {
+            OnboardingPhase::Idle => {}
+            OnboardingPhase::CheckingCredentialStore => {
+                body = body.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Spinner::new().small())
+                        .child(div().text_sm().child("正在检查本机凭据存储…")),
                 );
             }
-            Connection::MissingRclone | Connection::Broken(_) | Connection::NoRemotes => {
-                let attention = match &connection {
-                    Connection::MissingRclone => "未检测到 rclone。请安装 rclone 后重新检测。",
-                    Connection::Broken(_) => {
-                        "rclone 命令执行失败。请检查安装与账号授权后重新检测。"
-                    }
-                    _ => "尚未配置任何云盘。请在 rclone 中添加账号后重新检测。",
-                };
-                body =
-                    body.child(card("需要处理", cx).child(
-                        Alert::warning("accounts-attention", attention).title("当前不可浏览"),
-                    ));
+            OnboardingPhase::WaitingForBrowser {
+                provider,
+                email_hint,
+            } => {
+                body = body.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Spinner::new().small())
+                        .child(div().text_sm().child(format!(
+                            "等待系统浏览器完成 {} 授权{}；不会在本机保存访问令牌。",
+                            provider.label(),
+                            if email_hint.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!("（{email_hint}）")
+                            }
+                        )))
+                        .child(
+                            Button::new("accounts-waiting-retry")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("重试")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch_accounts(AccountsCommand::RetryOnboarding, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("accounts-waiting-cancel")
+                                .ghost()
+                                .small()
+                                .icon(IconName::X)
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch_accounts(AccountsCommand::CancelOnboarding, cx);
+                                })),
+                        ),
+                );
+            }
+            OnboardingPhase::Failed(failure) => {
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            Alert::error("accounts-onboarding-error", failure.happened())
+                                .title(failure.title()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(failure.next_step()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .when(failure.retryable(), |this| {
+                                    this.child(
+                                        Button::new("accounts-error-retry")
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label("重试")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dispatch_accounts(
+                                                    AccountsCommand::RetryOnboarding,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("accounts-error-dismiss")
+                                        .ghost()
+                                        .small()
+                                        .label("知道了")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dispatch_accounts(
+                                                AccountsCommand::DismissFailure,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                );
+            }
+            OnboardingPhase::Connected { email, .. } => {
+                body = body.child(
+                    Alert::info(
+                        "accounts-onboarding-connected",
+                        format!("{email} 的授权步骤完成，但必须等 live probe 成功后才算已连接。"),
+                    )
+                    .title("正在验证账号"),
+                );
             }
         }
-        body.into_any_element()
+
+        let mut cards = card("账号卡片（live probe 决定状态）", cx);
+        if let Some(remote) = &state.last_disconnect {
+            cards = cards.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "已移除本地账号 {remote}；真实 Keychain 删除与提供方撤销尚未接线。"
+                    )),
+            );
+        }
+        if let Some(failure) = account_error(&state) {
+            cards = cards.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(failure.happened()),
+            );
+        }
+        if state.accounts.is_empty() {
+            cards = cards.child(div().text_sm().text_color(theme.muted_foreground).child(
+                "还没有 Olyvo 托管账号。本地 Keychain 条目或 rclone 配置本身都不算已连接。",
+            ));
+        }
+        for account in state.accounts.iter() {
+            let remote = account.remote.clone();
+            let browse_remote = remote.clone();
+            let reauth_remote = remote.clone();
+            let disconnect_remote = remote.clone();
+            let indexing_remote = remote.clone();
+            let enabled = account.indexing_enabled;
+            cards = cards
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(if account.is_connected() {
+                                IconName::CircleCheck
+                            } else {
+                                IconName::CircleDashed
+                            })
+                            .small()
+                            .text_color(if account.is_connected() {
+                                theme.success
+                            } else {
+                                theme.warning
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().font_semibold().child(format!(
+                                    "{} · {}",
+                                    account.provider.label(),
+                                    account.display_name
+                                )))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(account.scope_summary),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if account.is_connected() {
+                                            theme.success
+                                        } else {
+                                            theme.warning
+                                        })
+                                        .child(account.probe_label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("远程名 {}", account.remote)),
+                                ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("account-browse-{remote}")))
+                                .ghost()
+                                .small()
+                                .label("浏览")
+                                .disabled(!account.is_connected())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_remote(browse_remote.clone(), window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            Button::new(SharedString::from(format!("account-reauth-{remote}")))
+                                .ghost()
+                                .small()
+                                .label("重新授权")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch_accounts(
+                                        AccountsCommand::Reauth {
+                                            remote: reauth_remote.clone(),
+                                        },
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("account-disconnect-{remote}")))
+                                .ghost()
+                                .small()
+                                .label("断开连接")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch_accounts(
+                                        AccountsCommand::Disconnect {
+                                            remote: disconnect_remote.clone(),
+                                        },
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("account-index-{remote}")))
+                                .ghost()
+                                .small()
+                                .label(if enabled {
+                                    "关闭索引"
+                                } else {
+                                    "开启索引"
+                                })
+                                .disabled(!account.is_connected())
+                                .tooltip("索引为可选，默认关闭；仅记录文件名元数据")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let app = cx.entity();
+                                    app.update(cx, |app, cx| {
+                                        app.toggle_account_indexing(
+                                            indexing_remote.clone(),
+                                            !enabled,
+                                            cx,
+                                        );
+                                    });
+                                    this.dispatch_accounts(
+                                        AccountsCommand::SetIndexing {
+                                            remote: indexing_remote.clone(),
+                                            enabled: !enabled,
+                                        },
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+        }
+        body = body.child(cards);
+
+        body.child(
+            card("rclone 环境", cx)
+                .child(settings::info_row("rclone 版本", version, cx))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("accounts-recheck")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("重新检测")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(Command::Probe, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("本机 rclone 存储位置：{} 个", remotes.len())),
+                        ),
+                ),
+        )
+        .into_any_element()
     }
 
     fn render_transfers(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2913,6 +3222,13 @@ fn poll_actions(report: transfer_service::PollReport) -> PollActions {
             .into_iter()
             .map(|task| task.destination)
             .collect(),
+    }
+}
+
+fn account_error(state: &crate::accounts_model::AccountsState) -> Option<&OnboardingFailure> {
+    match &state.onboarding {
+        OnboardingPhase::Failed(failure) => Some(failure),
+        _ => None,
     }
 }
 
