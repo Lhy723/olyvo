@@ -14,6 +14,7 @@ mod index_model;
 mod onboarding_service;
 mod rclone_backend;
 mod receipt;
+mod recent_model;
 mod search;
 mod search_model;
 mod session;

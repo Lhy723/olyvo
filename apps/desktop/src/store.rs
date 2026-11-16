@@ -10,8 +10,11 @@
 
 use crate::accounts_model::AccountsCommand;
 use crate::catalog_service::{CatalogEvent, CatalogService};
+use crate::recent_model::RECENT_UI_LIMIT;
 use crate::search_model::{SEARCH_DEBOUNCE, SearchRequestId, group_search_hits};
-use crate::session::{Command, Connection, Effect, Event, ListError, Route, SessionState};
+use crate::session::{
+    Command, Connection, Effect, Event, ListError, RecentRequestId, Route, SessionState,
+};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use olyvo_catalog::CancelToken;
@@ -31,6 +34,8 @@ pub(crate) struct SessionStore {
     catalog: CatalogService,
     /// Cancellation tokens for searches that may still be running.
     search_tokens: BTreeMap<u64, CancelToken>,
+    /// Cancellation tokens for recent reads that may still be running.
+    recent_tokens: BTreeMap<u64, CancelToken>,
     /// The one debounce timer alive for the current query generation.
     scheduled_search: Option<SearchRequestId>,
 }
@@ -43,6 +48,7 @@ impl SessionStore {
             state: SessionState::new(initial_route),
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
             search_tokens: BTreeMap::new(),
+            recent_tokens: BTreeMap::new(),
             scheduled_search: None,
         }
     }
@@ -79,6 +85,7 @@ impl SessionStore {
                 continue;
             }
             self.release_finished_search(&event);
+            self.release_finished_recent(&event);
             let effects = self.state.apply_event(event);
             self.run_effects(effects, cx);
         }
@@ -96,16 +103,27 @@ impl SessionStore {
         self.changed(cx);
     }
 
-    /// Search tokens live only while their request is in flight. A finished
-    /// search (success, error or cancel) releases its token; clearing the index
-    /// cancels and drops every remaining one.
+    /// Search/recent tokens live only while their request is in flight. A
+    /// finished request releases its token; clearing the index cancels all.
     fn release_finished_search(&mut self, event: &Event) {
         match event {
             Event::SearchFinished { request, .. } => {
-                remove_search_token(&mut self.search_tokens, *request);
+                remove_token(&mut self.search_tokens, request.0);
             }
             Event::IndexCleared => {
-                cancel_search_tokens(&mut self.search_tokens);
+                cancel_tokens(&mut self.search_tokens);
+            }
+            _ => {}
+        }
+    }
+
+    fn release_finished_recent(&mut self, event: &Event) {
+        match event {
+            Event::RecentFinished { request, .. } => {
+                remove_token(&mut self.recent_tokens, request.0);
+            }
+            Event::IndexCleared => {
+                cancel_tokens(&mut self.recent_tokens);
             }
             _ => {}
         }
@@ -185,6 +203,11 @@ impl SessionStore {
                     if let Some(token) = self.search_tokens.remove(&request.0) {
                         token.cancel();
                     }
+                }
+                Effect::Recent { request } => {
+                    let token = CancelToken::new();
+                    self.recent_tokens.insert(request.0, token.clone());
+                    self.catalog.recent(request.0, RECENT_UI_LIMIT, token);
                 }
                 Effect::Accounts(effect) => self.run_accounts_effect(effect, cx),
             }
@@ -399,18 +422,22 @@ fn session_event(event: CatalogEvent) -> Option<Event> {
             request: SearchRequestId(request),
             result: result.map(group_search_hits),
         },
+        CatalogEvent::RecentFinished { request, result } => Event::RecentFinished {
+            request: RecentRequestId(request),
+            result,
+        },
         CatalogEvent::IndexCleared => Event::IndexCleared,
         CatalogEvent::Failed { action, failure } => Event::IndexFailure { action, failure },
     })
 }
 
-/// Removes the token of a search that finished, failed or was cancelled.
-fn remove_search_token(tokens: &mut BTreeMap<u64, CancelToken>, request: SearchRequestId) {
-    tokens.remove(&request.0);
+/// Removes the token of a finished request.
+fn remove_token(tokens: &mut BTreeMap<u64, CancelToken>, request: u64) {
+    tokens.remove(&request);
 }
 
-/// Cancels and forgets every in-flight search; used when the index is cleared.
-fn cancel_search_tokens(tokens: &mut BTreeMap<u64, CancelToken>) {
+/// Cancels and forgets every in-flight token; used when the index is cleared.
+fn cancel_tokens(tokens: &mut BTreeMap<u64, CancelToken>) {
     for token in tokens.values() {
         token.cancel();
     }
@@ -434,8 +461,7 @@ pub(crate) fn connection_label(connection: &Connection, cx: &App) -> (SharedStri
 mod tests {
     // Explicit imports only: a glob import would bring GPUI's test macro into
     // scope and shadow the standard `#[test]` attribute.
-    use super::{cancel_search_tokens, remove_search_token};
-    use crate::search_model::SearchRequestId;
+    use super::{cancel_tokens, remove_token};
     use olyvo_catalog::CancelToken;
     use std::collections::BTreeMap;
 
@@ -447,7 +473,7 @@ mod tests {
         tokens.insert(1, finished.clone());
         tokens.insert(2, running.clone());
 
-        remove_search_token(&mut tokens, SearchRequestId(1));
+        remove_token(&mut tokens, 1);
 
         assert_eq!(tokens.len(), 1);
         assert!(tokens.contains_key(&2));
@@ -463,7 +489,7 @@ mod tests {
         tokens.insert(1, first.clone());
         tokens.insert(2, second.clone());
 
-        cancel_search_tokens(&mut tokens);
+        cancel_tokens(&mut tokens);
 
         assert!(tokens.is_empty());
         assert!(first.is_cancelled());

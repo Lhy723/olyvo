@@ -73,6 +73,11 @@ enum CatalogCommand {
         query: String,
         cancel: CancelToken,
     },
+    Recent {
+        request: u64,
+        limit: usize,
+        cancel: CancelToken,
+    },
     Shutdown,
 }
 
@@ -93,6 +98,10 @@ pub(crate) enum CatalogEvent {
     SearchFinished {
         request: u64,
         result: Result<SearchResponse, IndexFailure>,
+    },
+    RecentFinished {
+        request: u64,
+        result: Result<olyvo_catalog::RecentFilesResponse, IndexFailure>,
     },
     IndexCleared,
     Failed {
@@ -132,6 +141,18 @@ impl fmt::Debug for CatalogEvent {
                     &result
                         .as_ref()
                         .map(|response| response.hits.len())
+                        .unwrap_or(0),
+                )
+                .field("failed", &result.is_err())
+                .finish(),
+            Self::RecentFinished { request, result } => formatter
+                .debug_struct("RecentFinished")
+                .field("request", request)
+                .field(
+                    "files",
+                    &result
+                        .as_ref()
+                        .map(|response| response.files.len())
                         .unwrap_or(0),
                 )
                 .field("failed", &result.is_err())
@@ -273,6 +294,17 @@ impl CatalogService {
         });
     }
 
+    /// Reads the bounded recent-files snapshot on the catalog worker. The
+    /// command carries its own request id and cancel token so superseded reads
+    /// are dropped in the store, exactly like search.
+    pub(crate) fn recent(&self, request: u64, limit: usize, cancel: CancelToken) {
+        let _ = self.commands.send(CatalogCommand::Recent {
+            request,
+            limit,
+            cancel,
+        });
+    }
+
     /// Stops the running scan (if any) without waiting for the worker loop.
     pub(crate) fn cancel_scan(&self) {
         self.scan.cancel();
@@ -350,6 +382,11 @@ impl Worker {
                 query,
                 cancel,
             } => self.search(request, &query, cancel),
+            CatalogCommand::Recent {
+                request,
+                limit,
+                cancel,
+            } => self.recent(request, limit, cancel),
         }
         false
     }
@@ -682,65 +719,55 @@ impl Worker {
         self.emit_snapshot();
     }
 
+    fn open_for_query(&mut self) -> Result<(), IndexFailure> {
+        if self.catalog.is_none() {
+            match self.index_state_readonly() {
+                Err(failure) => return Err(failure),
+                Ok(None) => return Err(IndexFailure::NotOptedIn),
+                Ok(Some((false, _))) => return Err(IndexFailure::NotOptedIn),
+                Ok(Some((true, _))) => self.ensure_open()?,
+            }
+        }
+        let catalog = self.catalog.as_ref().expect("opened above");
+        match catalog.indexing_enabled() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(IndexFailure::NotOptedIn),
+            Err(error) => Err(IndexFailure::from_kind(error.kind())),
+        }
+    }
+
     fn search(&mut self, request: u64, query: &str, cancel: CancelToken) {
         if cancel.is_cancelled() {
             return;
         }
-        if self.catalog.is_none() {
-            match self.index_state_readonly() {
-                Err(failure) => {
-                    let _ = self.events.send(CatalogEvent::SearchFinished {
-                        request,
-                        result: Err(failure),
-                    });
-                    return;
-                }
-                Ok(None) => {
-                    let _ = self.events.send(CatalogEvent::SearchFinished {
-                        request,
-                        result: Err(IndexFailure::NotOptedIn),
-                    });
-                    return;
-                }
-                Ok(Some((false, _))) => {
-                    let _ = self.events.send(CatalogEvent::SearchFinished {
-                        request,
-                        result: Err(IndexFailure::NotOptedIn),
-                    });
-                    return;
-                }
-                Ok(Some((true, _))) => {
-                    if let Err(failure) = self.ensure_open() {
-                        let _ = self.events.send(CatalogEvent::SearchFinished {
-                            request,
-                            result: Err(failure),
-                        });
-                        return;
-                    }
-                }
-            }
-        }
-        let catalog = self.catalog.as_ref().expect("opened above");
-        let enabled = match catalog.indexing_enabled() {
-            Ok(enabled) => enabled,
-            Err(error) => {
-                let _ = self.events.send(CatalogEvent::SearchFinished {
-                    request,
-                    result: Err(IndexFailure::from_kind(error.kind())),
-                });
-                return;
-            }
-        };
-        let result = if enabled {
-            catalog
+        let result = self.open_for_query().and_then(|()| {
+            self.catalog
+                .as_ref()
+                .expect("opened above")
                 .search(query, &SearchOptions::with_cancel(cancel))
                 .map_err(|error| IndexFailure::from_kind(error.kind()))
-        } else {
-            Err(IndexFailure::NotOptedIn)
-        };
+        });
         let _ = self
             .events
             .send(CatalogEvent::SearchFinished { request, result });
+    }
+
+    /// Read-only view over the existing local index. This never lists a remote
+    /// and never writes, so an empty index is reported honestly as empty.
+    fn recent(&mut self, request: u64, limit: usize, cancel: CancelToken) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let result = self.open_for_query().and_then(|()| {
+            self.catalog
+                .as_ref()
+                .expect("opened above")
+                .recent_files(limit)
+                .map_err(|error| IndexFailure::from_kind(error.kind()))
+        });
+        let _ = self
+            .events
+            .send(CatalogEvent::RecentFinished { request, result });
     }
 }
 
@@ -799,7 +826,7 @@ mod tests {
     use crate::index_model::{IndexAction, IndexFailure, IndexSnapshot};
     use olyvo_catalog::{
         AccountStatus, CancelToken, CatalogError, CatalogErrorKind, EntryFlow, ListedEntry,
-        ListingSource, ProbeOutcome, ScanRequest, ScanStatus, SearchResponse,
+        ListingSource, ProbeOutcome, RecentFilesResponse, ScanRequest, ScanStatus, SearchResponse,
     };
     use olyvo_domain::CloudPath;
     use std::{
@@ -1215,6 +1242,149 @@ mod tests {
             }
         )));
         service.shutdown();
+    }
+
+    #[test]
+    fn recent_reads_the_index_and_never_lists_a_remote() {
+        let source = FakeSource::new(vec![file("docs/report.pdf"), file("notes.txt")]);
+        let calls = source.calls.clone();
+        let (_dir, mut service) = enabled_service("recent", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        wait_for(&mut service, Duration::from_secs(10), |event| {
+            matches!(event, CatalogEvent::ScanFinished { .. })
+        });
+        let calls_after_scan = calls.load(Ordering::SeqCst);
+
+        service.recent(11, 20, CancelToken::new());
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::RecentFinished { request: 11, .. })
+        });
+        let response = events
+            .iter()
+            .find_map(|event| match event {
+                CatalogEvent::RecentFinished {
+                    request: 11,
+                    result: Ok(response),
+                } => Some(response.clone()),
+                _ => None,
+            })
+            .expect("recent response");
+        assert_eq!(response.files.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_after_scan);
+        service.shutdown();
+    }
+
+    #[test]
+    fn recent_requires_opt_in_and_reports_empty_without_fake_rows() {
+        let dir = TempDir::new("recent-off");
+        let source = FakeSource::new(vec![file("docs/report.pdf")]);
+        let calls = source.calls.clone();
+        let mut service = CatalogService::with_source(Some(dir.path()), Box::new(source));
+        service.recent(1, 20, CancelToken::new());
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::RecentFinished { request: 1, .. })
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CatalogEvent::RecentFinished {
+                request: 1,
+                result: Err(IndexFailure::NotOptedIn)
+            }
+        )));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!dir.path().join(olyvo_catalog::DATABASE_FILE_NAME).exists());
+        service.shutdown();
+
+        let (_dir, mut service) = enabled_service("recent-empty", FakeSource::new(Vec::new()));
+        service.recent(2, 20, CancelToken::new());
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::RecentFinished { request: 2, .. })
+        });
+        let empty_response = events.iter().any(|event| match event {
+            CatalogEvent::RecentFinished {
+                request: 2,
+                result: Ok(response),
+            } => response.files.is_empty(),
+            _ => false,
+        });
+        assert!(empty_response);
+        service.shutdown();
+    }
+
+    #[test]
+    fn a_disabled_index_refuses_recent_and_a_cancelled_request_is_dropped() {
+        let source = FakeSource::new(vec![file("docs/report.pdf")]);
+        let (_dir, mut service) = enabled_service("recent-off-after-scan", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        wait_for(&mut service, Duration::from_secs(10), |event| {
+            matches!(event, CatalogEvent::ScanFinished { .. })
+        });
+        service.set_indexing_enabled(false);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if !snapshot.enabled),
+        );
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        service.recent(9, 20, cancel);
+        // Cancelled commands emit no event; a fresh request still reports the
+        // typed gate failure.
+        service.recent(10, 20, CancelToken::new());
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::RecentFinished { request: 10, .. })
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CatalogEvent::RecentFinished {
+                request: 10,
+                result: Err(IndexFailure::NotOptedIn)
+            }
+        )));
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, CatalogEvent::RecentFinished { request: 9, .. }))
+        );
+        service.shutdown();
+    }
+
+    #[test]
+    fn recent_events_never_expose_paths_or_account_names() {
+        let event = CatalogEvent::RecentFinished {
+            request: 1,
+            result: Ok(RecentFilesResponse {
+                files: vec![olyvo_catalog::RecentFile {
+                    account: "PRIVATE-ACCOUNT-SENTINEL".to_owned(),
+                    path: "PRIVATE/PATH-SENTINEL/会议纪要.pdf".to_owned(),
+                    is_dir: false,
+                    size_bytes: Some(1),
+                    modified_at: None,
+                    indexed_at: 1,
+                }],
+                truncated: false,
+                partial: false,
+                stale: false,
+            }),
+        };
+        let debug = format!("{event:?}");
+        assert!(!debug.contains("PRIVATE-ACCOUNT-SENTINEL"));
+        assert!(!debug.contains("PRIVATE/PATH-SENTINEL"));
+        assert!(!debug.contains("会议纪要"));
+        assert!(debug.contains("files"));
     }
 
     #[test]

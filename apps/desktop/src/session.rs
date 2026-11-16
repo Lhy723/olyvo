@@ -8,6 +8,7 @@ use crate::accounts_model::{AccountsCommand, AccountsEffect, AccountsState, Mana
 use crate::index_model::{
     IndexAction, IndexFailure, IndexPhase, IndexScan, IndexSnapshot, ScanOutcome, index_phase,
 };
+use crate::recent_model::{RECENT_UI_LIMIT, RecentResults, group_recent_files};
 use crate::search_model::{
     SearchNotice, SearchRequestId, SearchResults, SearchStatus, hit_parent_path,
 };
@@ -857,6 +858,66 @@ impl SearchState {
     }
 }
 
+/// One recent-files generation. Incremented whenever the snapshot is
+/// requested; late or duplicate worker events for older ids are dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecentRequestId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecentStatus {
+    Idle,
+    Loading,
+    Ready,
+    Error,
+}
+
+/// Index-backed Recent state. Entries are a snapshot: actions must re-list the
+/// live parent folder, never write from these rows.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecentState {
+    status: RecentStatus,
+    request: Option<RecentRequestId>,
+    results: Option<RecentResults>,
+    error: Option<IndexFailure>,
+}
+
+impl Default for RecentState {
+    fn default() -> Self {
+        Self {
+            status: RecentStatus::Idle,
+            request: None,
+            results: None,
+            error: None,
+        }
+    }
+}
+
+impl fmt::Debug for RecentState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RecentState")
+            .field("status", &self.status)
+            .field("request", &self.request)
+            .field("results", &self.results)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RecentState {
+    pub fn status(&self) -> RecentStatus {
+        self.status
+    }
+
+    pub fn results(&self) -> Option<&RecentResults> {
+        self.results.as_ref()
+    }
+
+    pub fn error(&self) -> Option<IndexFailure> {
+        self.error
+    }
+}
+
 /// A search result waiting for its folder's live listing before it may be
 /// selected. It is only completed from a fresh listing, never from the index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -887,6 +948,8 @@ pub struct SessionState {
     last_scan: Option<(String, ScanOutcome)>,
     search: SearchState,
     next_search: u64,
+    recent: RecentState,
+    next_recent: u64,
     pending_reveal: Option<PendingReveal>,
     accounts: AccountsState,
 }
@@ -916,6 +979,8 @@ impl SessionState {
             last_scan: None,
             search: SearchState::default(),
             next_search: 0,
+            recent: RecentState::default(),
+            next_recent: 0,
             pending_reveal: None,
             accounts: AccountsState::default(),
         }
@@ -945,6 +1010,10 @@ impl SessionState {
 
     pub fn search(&self) -> &SearchState {
         &self.search
+    }
+
+    pub fn recent(&self) -> &RecentState {
+        &self.recent
     }
 
     pub fn accounts(&self) -> &AccountsState {
@@ -1159,6 +1228,7 @@ impl SessionState {
                 Vec::new()
             }
             Command::RevealHit { pane, hit } => self.reveal_hit(pane, hit),
+            Command::LoadRecent => self.load_recent(),
             Command::DismissIndexFailure => {
                 self.index_failure = None;
                 Vec::new()
@@ -1273,6 +1343,26 @@ impl SessionState {
                 }
                 Vec::new()
             }
+            Event::RecentFinished { request, result } => {
+                if self.recent.request != Some(request)
+                    || self.recent.status != RecentStatus::Loading
+                {
+                    return Vec::new();
+                }
+                match result {
+                    Ok(response) => {
+                        self.recent.status = RecentStatus::Ready;
+                        self.recent.results = Some(group_recent_files(response, RECENT_UI_LIMIT));
+                        self.recent.error = None;
+                    }
+                    Err(failure) => {
+                        self.recent.status = RecentStatus::Error;
+                        self.recent.results = None;
+                        self.recent.error = Some(failure);
+                    }
+                }
+                Vec::new()
+            }
             Event::IndexCleared => {
                 self.index = IndexSnapshot::default();
                 self.index_failure = None;
@@ -1282,6 +1372,7 @@ impl SessionState {
                 self.search.error = None;
                 self.search.status = SearchStatus::Idle;
                 self.search.request = None;
+                self.recent = RecentState::default();
                 Vec::new()
             }
             Event::IndexFailure { action, failure } => {
@@ -1408,11 +1499,13 @@ impl SessionState {
 
     fn apply_index_snapshot(&mut self, snapshot: IndexSnapshot) -> Vec<Effect> {
         let was_ready = self.can_search();
+        let was_enabled = self.index.enabled;
         self.index = snapshot;
         // A snapshot says nothing about whether the previous user action
         // succeeded: several commands emit `Failed` and then a snapshot. The
         // failure is cleared by an explicit dismissal or by starting a new
         // index action, never by a snapshot in the same batch.
+        let mut effects = Vec::new();
         if !was_ready
             && self.can_search()
             && !self.search.query.trim().is_empty()
@@ -1422,7 +1515,29 @@ impl SessionState {
             self.search.request = request;
             self.search.status = SearchStatus::Debouncing;
         }
-        Vec::new()
+        // A newly enabled index can answer Recent; a disabled one must drop
+        // its snapshot so no stale index rows are shown as current.
+        if !was_enabled && self.index.enabled {
+            effects.extend(self.load_recent());
+        } else if was_enabled && !self.index.enabled {
+            self.recent = RecentState::default();
+        }
+        effects
+    }
+
+    fn load_recent(&mut self) -> Vec<Effect> {
+        if !self.can_search() {
+            return Vec::new();
+        }
+        self.next_recent = self.next_recent.wrapping_add(1);
+        let request = RecentRequestId(self.next_recent);
+        self.recent = RecentState {
+            status: RecentStatus::Loading,
+            request: Some(request),
+            results: None,
+            error: None,
+        };
+        vec![Effect::Recent { request }]
     }
 
     /// Navigates the pane to the hit's parent folder and remembers the name to
@@ -1627,6 +1742,7 @@ pub enum Command {
         pane: PaneId,
         hit: SearchHit,
     },
+    LoadRecent,
     DismissIndexFailure,
     Probe,
     SetTransferSnapshot(TransferSnapshot),
@@ -1649,6 +1765,9 @@ pub enum Effect {
     },
     CancelSearch {
         request: SearchRequestId,
+    },
+    Recent {
+        request: RecentRequestId,
     },
     Accounts(AccountsEffect),
 }
@@ -1680,6 +1799,10 @@ pub enum Event {
         request: SearchRequestId,
         result: Result<SearchResults, IndexFailure>,
     },
+    RecentFinished {
+        request: RecentRequestId,
+        result: Result<olyvo_catalog::RecentFilesResponse, IndexFailure>,
+    },
     IndexCleared,
     IndexFailure {
         action: IndexAction,
@@ -1702,7 +1825,8 @@ impl From<AccountsEffect> for Effect {
 mod tests {
     use super::*;
     use crate::index_model::IndexAccount;
-    use olyvo_catalog::{AccountStatus, RankTier, ScanStatus};
+    use crate::recent_model::{RECENT_UI_LIMIT, RecentResults, group_recent_files};
+    use olyvo_catalog::{AccountStatus, RankTier, RecentFilesResponse, ScanStatus};
 
     fn entry(name: &str, is_dir: bool, bytes: Option<u64>) -> CloudEntry {
         CloudEntry {
@@ -2778,6 +2902,193 @@ mod tests {
                 .is_empty()
         );
         assert!(session.accounts().accounts[0].is_connected());
+    }
+
+    fn recent_response(paths: &[(&str, &str, Option<i64>, i64)]) -> RecentFilesResponse {
+        RecentFilesResponse {
+            files: paths
+                .iter()
+                .map(
+                    |(account, path, modified_at, indexed_at)| olyvo_catalog::RecentFile {
+                        account: (*account).to_owned(),
+                        path: (*path).to_owned(),
+                        is_dir: false,
+                        size_bytes: Some(10),
+                        modified_at: *modified_at,
+                        indexed_at: *indexed_at,
+                    },
+                )
+                .collect(),
+            truncated: false,
+            partial: false,
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn recent_is_not_requested_before_the_index_is_enabled() {
+        let mut session = SessionState::new(Route::Home);
+        assert!(session.apply(Command::LoadRecent).is_empty());
+        assert_eq!(
+            session.recent().status(),
+            crate::session::RecentStatus::Idle
+        );
+        assert!(session.recent().results().is_none());
+    }
+
+    #[test]
+    fn an_enabled_index_reloads_recent_and_drops_stale_responses() {
+        let mut session = SessionState::new(Route::Home);
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 2)],
+        )));
+        let results = session.recent().results().cloned();
+        assert!(results.is_none());
+        let effects = session.apply(Command::LoadRecent);
+        let Effect::Recent { request } = effects[0].clone() else {
+            panic!("recent must issue a bounded read");
+        };
+        assert_eq!(
+            session.recent().status(),
+            crate::session::RecentStatus::Loading
+        );
+
+        let stale = RecentRequestId(request.0 + 1);
+        session.apply_event(Event::RecentFinished {
+            request: stale,
+            result: Ok(recent_response(&[("drive", "stale.txt", Some(1), 1)])),
+        });
+        assert_eq!(
+            session.recent().status(),
+            crate::session::RecentStatus::Loading
+        );
+        assert!(session.recent().results().is_none());
+
+        let mut response = recent_response(&[
+            (
+                "drive",
+                "docs/2024/report.txt",
+                Some(1_700_000_000),
+                1_700_000_001,
+            ),
+            ("backup", "notes.txt", None, 1_699_913_600),
+        ]);
+        response.partial = true;
+        response.stale = true;
+        response.truncated = true;
+        session.apply_event(Event::RecentFinished {
+            request,
+            result: Ok(response),
+        });
+        assert_eq!(
+            session.recent().status(),
+            crate::session::RecentStatus::Ready
+        );
+        let results = session.recent().results().expect("recent results");
+        assert_eq!(results.days.len(), 2);
+        assert_eq!(results.days[0].rows[0].account, "drive");
+        assert_eq!(results.days[0].rows[0].name, "report.txt");
+        assert_eq!(results.days[1].rows[0].account, "backup");
+        assert_eq!(results.days[1].rows[0].effective_at(), 1_699_913_600);
+        assert!(results.days[1].rows[0].used_indexed_fallback());
+        assert!(results.partial && results.stale && results.truncated);
+    }
+
+    #[test]
+    fn disabling_or_clearing_the_index_drops_the_recent_snapshot() {
+        let mut session = enabled_session();
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 1)],
+        )));
+        let effects = session.apply(Command::LoadRecent);
+        let Effect::Recent { request } = effects[0].clone() else {
+            panic!("recent read expected");
+        };
+        session.apply_event(Event::RecentFinished {
+            request,
+            result: Ok(recent_response(&[("drive", "docs/a.txt", Some(1), 1)])),
+        });
+        assert!(session.recent().results().is_some());
+
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            false,
+            vec![index_account("drive", false, AccountStatus::Complete, 1)],
+        )));
+        assert!(session.recent().results().is_none());
+        assert_eq!(
+            session.recent().status(),
+            crate::session::RecentStatus::Idle
+        );
+
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 1)],
+        )));
+        let effects = session.apply(Command::LoadRecent);
+        let Effect::Recent { request } = effects[0].clone() else {
+            panic!("recent read expected");
+        };
+        session.apply_event(Event::RecentFinished {
+            request,
+            result: Ok(recent_response(&[("drive", "docs/a.txt", Some(1), 1)])),
+        });
+        session.apply_event(Event::IndexCleared);
+        assert!(session.recent().results().is_none());
+        assert_eq!(
+            session.recent().status(),
+            crate::session::RecentStatus::Idle
+        );
+    }
+
+    #[test]
+    fn recent_state_debug_omits_filenames_and_paths() {
+        let results: RecentResults = group_recent_files(
+            recent_response(&[("drive", "PRIVATE/PATH-SENTINEL/文件.txt", Some(1), 1)]),
+            RECENT_UI_LIMIT,
+        );
+        let state = crate::session::RecentState {
+            status: crate::session::RecentStatus::Ready,
+            request: Some(RecentRequestId(1)),
+            results: Some(results),
+            error: None,
+        };
+        let debug = format!("{state:?}");
+        assert!(!debug.contains("PRIVATE/PATH-SENTINEL"));
+        assert!(!debug.contains("文件"));
+        assert!(debug.contains("results"));
+    }
+
+    #[test]
+    fn recent_reveal_waits_for_the_live_listing_before_selecting() {
+        let results: RecentResults = group_recent_files(
+            recent_response(&[("drive", "docs/report.txt", Some(1), 1)]),
+            RECENT_UI_LIMIT,
+        );
+        let row = results.first_row().expect("recent row").clone();
+        let mut session = SessionState::new(Route::Recent);
+        let effects = session.apply(Command::RevealHit {
+            pane: PaneId::Primary,
+            hit: row.as_action_hit(),
+        });
+        let Effect::List { request, path } = effects[0].clone() else {
+            panic!("recent reveal must request a live listing");
+        };
+        assert_eq!(path.to_string(), "drive:docs");
+        assert_eq!(session.pane(PaneId::Primary).selection().len(), 0);
+
+        session.apply_event(Event::ListingFinished {
+            request,
+            result: Ok(vec![entry("report.txt", false, Some(1))]),
+        });
+        assert!(
+            session
+                .pane(PaneId::Primary)
+                .selection()
+                .contains("report.txt")
+        );
+        assert!(session.pane(PaneId::Primary).status().contains("已定位"));
     }
 
     #[test]

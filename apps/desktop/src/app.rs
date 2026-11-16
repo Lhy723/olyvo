@@ -16,6 +16,7 @@ use crate::feedback::{receipt_failure, summary_label};
 use crate::index_model::IndexFailure;
 use crate::rclone_backend::RcloneBackend;
 use crate::receipt;
+use crate::recent_model::RECENT_HOME_LIMIT;
 use crate::search as search_view;
 use crate::search_model::{self, SearchNotice, SearchStatus};
 use crate::session::{
@@ -292,6 +293,10 @@ impl OlyvoApp {
 
     fn poll_catalog(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.poll_catalog(cx));
+    }
+
+    fn load_recent(&mut self, cx: &mut Context<Self>) {
+        self.dispatch(Command::LoadRecent, cx);
     }
 
     fn enable_indexing(&mut self, cx: &mut Context<Self>) {
@@ -644,7 +649,7 @@ impl OlyvoApp {
             Route::Home => Some(SharedString::from("所有云盘，一个空间")),
             Route::Search => Some(SharedString::from("文件名搜索 · 结果按账号分组")),
             Route::Accounts => Some(SharedString::from("由本机 rclone 提供")),
-            Route::Recent => Some(SharedString::from("最近的本地复制记录")),
+            Route::Recent => Some(SharedString::from("索引最近文件与本地复制记录")),
             Route::Transfers => Some(SharedString::from("本地复制记录")),
             Route::Settings => Some(SharedString::from("外观与 rclone 环境")),
         };
@@ -1157,6 +1162,7 @@ impl OlyvoApp {
             interrupted,
             active,
             search,
+            recent,
         ) = {
             let state = self.store.read(cx).state();
             (
@@ -1177,6 +1183,7 @@ impl OlyvoApp {
                 state.transfer_snapshot().interrupted,
                 self.service.active_count(),
                 state.search().clone(),
+                state.recent().clone(),
             )
         };
 
@@ -1394,9 +1401,72 @@ impl OlyvoApp {
         }
         page = page.child(accounts);
 
+        if snapshot.enabled && matches!(recent.status(), crate::session::RecentStatus::Idle) {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |app, cx| app.load_recent(cx));
+            })
+            .detach();
+        }
+        let mut recent_files = card("最近修改的文件", cx);
+        let recent_actions = self.search_hit_actions(cx);
+        if snapshot.enabled {
+            match recent.status() {
+                crate::session::RecentStatus::Loading => {
+                    recent_files = recent_files.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .p_2()
+                            .child(Spinner::new().small())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("正在读取本地索引的最近文件…"),
+                            ),
+                    );
+                }
+                crate::session::RecentStatus::Error => {
+                    let message = recent
+                        .error()
+                        .map(|failure| failure.message().to_owned())
+                        .unwrap_or_else(|| "无法读取最近文件。".to_owned());
+                    recent_files = recent_files
+                        .child(Alert::error("home-recent-error", message).title("最近文件不可用"));
+                }
+                crate::session::RecentStatus::Ready => {
+                    if let Some(results) = recent.results() {
+                        recent_files = recent_files
+                            .child(search_view::recent_flags(results, cx))
+                            .child(search_view::recent_index_list(
+                                results,
+                                &recent_actions,
+                                true,
+                                cx,
+                            ));
+                    }
+                }
+                crate::session::RecentStatus::Idle => {}
+            }
+        } else {
+            recent_files = recent_files.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "索引关闭时不显示索引快照；下面的“最近复制”是本地复制记录，两者不会混合。",
+                    ),
+            );
+        }
+        page = page.child(recent_files);
+
         page = page.child(
             card("最近复制", cx)
-                .child(search_view::recent_list(&self.history.records, 3, cx))
+                .child(search_view::recent_list(
+                    &self.history.records,
+                    RECENT_HOME_LIMIT,
+                    cx,
+                ))
                 .child(
                     h_flex()
                         .gap_2()
@@ -1640,60 +1710,135 @@ impl OlyvoApp {
     }
 
     fn render_recent(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (snapshot, phase) = {
+        let (snapshot, phase, recent) = {
             let state = self.store.read(cx).state();
-            (state.index_snapshot().clone(), state.index_phase())
+            (
+                state.index_snapshot().clone(),
+                state.index_phase(),
+                state.recent().clone(),
+            )
         };
-        page("recent", "最近", "最近的本地复制记录", cx)
-            .child(
-                card("最近复制", cx)
-                    .child(search_view::recent_list(&self.history.records, 50, cx))
-                    .child(
+        let actions = self.search_hit_actions(cx);
+        if snapshot.enabled && matches!(recent.status(), crate::session::RecentStatus::Idle) {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |app, cx| app.load_recent(cx));
+            })
+            .detach();
+        }
+        let mut page = page("recent", "最近", "索引快照与本地复制记录", cx);
+        if snapshot.enabled {
+            let mut card_files = card("最近修改的文件", cx);
+            match recent.status() {
+                crate::session::RecentStatus::Loading => {
+                    card_files = card_files.child(
                         h_flex()
                             .gap_2()
+                            .items_center()
+                            .p_2()
+                            .child(Spinner::new().small())
                             .child(
-                                Button::new("recent-home")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::House)
-                                    .label("首页")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dispatch(Command::SetRoute(Route::Home), cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("recent-search")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Search)
-                                    .label("搜索文件")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dispatch(Command::SetRoute(Route::Search), cx);
-                                        this.focus_search(window, cx);
-                                    })),
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("正在读取本地索引的最近文件…"),
                             ),
-                    ),
-            )
-            .child(
-                card("索引状态", cx)
-                    .child(settings::info_row(
-                        "状态",
-                        SharedString::from(phase.label()),
-                        cx,
-                    ))
-                    .child(settings::info_row(
-                        "已收录",
-                        SharedString::from(format!("{} 个文件", snapshot.entries)),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("文件名级的“最近修改”排序需要 catalog 的 recent 查询，本版本尚未提供；这里只显示真实的本地复制记录，不会伪造文件列表。"),
-                    ),
-            )
-            .into_any_element()
+                    );
+                }
+                crate::session::RecentStatus::Error => {
+                    let message = recent
+                        .error()
+                        .map(|failure| failure.message().to_owned())
+                        .unwrap_or_else(|| "无法读取最近文件。".to_owned());
+                    card_files = card_files
+                        .child(Alert::error("recent-index-error", message).title("最近文件不可用"));
+                }
+                crate::session::RecentStatus::Ready => {
+                    if let Some(results) = recent.results() {
+                        card_files = card_files
+                            .child(search_view::recent_flags(results, cx))
+                            .child(search_view::recent_index_list(results, &actions, false, cx));
+                    }
+                }
+                crate::session::RecentStatus::Idle => {}
+            }
+            page = page.child(
+                card_files.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("recent-refresh")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("刷新快照")
+                                .on_click(cx.listener(|this, _, _, cx| this.load_recent(cx))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("只读取本地索引；显示与复制前会重新读取云端文件夹。"),
+                        ),
+                ),
+            );
+        } else {
+            let enable = Self::enable_index_handler(cx);
+            page = page.child(search_view::index_off_panel(cx, enable));
+        }
+
+        page.child(
+            card("最近复制", cx)
+                .child(search_view::recent_list(&self.history.records, 50, cx))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("recent-home")
+                                .ghost()
+                                .small()
+                                .icon(IconName::House)
+                                .label("首页")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(Command::SetRoute(Route::Home), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("recent-search")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Search)
+                                .label("搜索文件")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch(Command::SetRoute(Route::Search), cx);
+                                    this.focus_search(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            card("索引状态", cx)
+                .child(settings::info_row(
+                    "状态",
+                    SharedString::from(phase.label()),
+                    cx,
+                ))
+                .child(settings::info_row(
+                    "已收录",
+                    SharedString::from(format!("{} 个文件", snapshot.entries)),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if snapshot.enabled {
+                            "最近修改来自本地索引快照；按天分组，索引关闭或清除后不再显示。"
+                        } else {
+                            "索引关闭时没有文件名级的最近列表；这里只显示真实的本地复制记录，不会伪造文件列表。"
+                        }),
+                ),
+        )
+        .into_any_element()
     }
 
     fn render_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
