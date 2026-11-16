@@ -2262,7 +2262,7 @@ impl OlyvoApp {
             }
             header = header.child(cancel);
         } else {
-            if task.retryable() {
+            if task.retry_affordance() {
                 let retry = task.clone();
                 header = header.child(
                     Button::new(SharedString::from(format!("task-retry-{id}")))
@@ -2366,6 +2366,7 @@ impl OlyvoApp {
             );
 
         if let Some(receipt) = task.receipt()
+            && !task.journal_failure_is_primary()
             && let Some(panel) = receipt_failure(receipt)
         {
             row = row
@@ -2875,14 +2876,14 @@ fn cancel_candidate(tasks: &[TaskSnapshot]) -> Option<TaskId> {
 
 /// Most recent terminal run that still has something safe to retry.
 fn retry_candidate(tasks: &[TaskSnapshot]) -> Option<&TaskSnapshot> {
-    tasks.iter().rev().find(|task| task.retryable())
+    tasks.iter().rev().find(|task| task.retry_affordance())
 }
 
 /// Retry request from the roots the user approved. The receipt or the journal
 /// is never used as proof of a write; the approval dialog re-lists the
 /// destination before anything is copied.
 fn retry_request_from_task(task: &TaskSnapshot) -> Option<TransferRequest> {
-    if !task.retryable() {
+    if !task.retry_affordance() {
         return None;
     }
     Some(TransferRequest {

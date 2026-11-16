@@ -88,6 +88,32 @@ impl ReceiptView {
             .p_1()
             .child(self.render_header(cx));
 
+        if let Some(error) = &self.snapshot.journal_error {
+            body = body
+                .child(
+                    Alert::error("receipt-journal-error", SharedString::from(error.clone()))
+                        .title("本地记录失败"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("这是本地记录写入失败，不是云端复制失败；已写入的文件不会被删除，也不会因重试而自动覆盖。"),
+                );
+        }
+        if self.snapshot.checkpoint_failures > 0 {
+            body = body.child(
+                Alert::warning(
+                    "receipt-checkpoint-failures",
+                    format!(
+                        "{} 条逐项记录未能写入本地日志；最终状态仍由逐项校验决定，未记录的项不会被当作已完成。",
+                        self.snapshot.checkpoint_failures
+                    ),
+                )
+                .title("逐项记录不完整"),
+            );
+        }
+
         let Some(receipt) = self.snapshot.receipt() else {
             return body.child(
                 Alert::warning(
@@ -138,7 +164,13 @@ impl ReceiptView {
             );
         }
 
-        if let Some(panel) = receipt_failure(receipt) {
+        // A local journal failure before the first write is the whole story:
+        // the receipt has no failed items, so the domain fallback would call it
+        // an unclassified provider failure. Show the local cause instead and
+        // only keep a provider template when failed items actually exist.
+        if !self.snapshot.journal_failure_is_primary()
+            && let Some(panel) = receipt_failure(receipt)
+        {
             body = body.child(render_failure_panel("receipt-error-template", &panel, cx));
         }
 
@@ -409,7 +441,7 @@ pub(crate) fn open_receipt(
     snapshot: TaskSnapshot,
     on_retry: Option<RetryHandler>,
 ) {
-    let can_retry = on_retry.is_some() && snapshot.retryable();
+    let can_retry = on_retry.is_some() && snapshot.retry_affordance();
     let view = cx.new(|_| ReceiptView { snapshot });
     window.open_dialog(cx, move |dialog, _window, _cx| {
         let retry = on_retry.clone();

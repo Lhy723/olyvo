@@ -2139,6 +2139,16 @@ mod tests {
             session.apply(Command::SetRoute(route));
             assert!(session.dock_expanded(), "dock collapsed on {route:?}");
         }
+        session.apply(Command::ToggleDock);
+        assert!(
+            !session.dock_expanded(),
+            "a second toggle must collapse the dock"
+        );
+        session.apply(Command::ToggleDock);
+        assert!(
+            session.dock_expanded(),
+            "a third toggle must expand the dock again"
+        );
         assert_eq!(session.active_pane(), PaneId::Secondary);
 
         session.apply(Command::SetPaneLayout(PaneLayout::Single));

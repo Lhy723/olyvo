@@ -23,6 +23,11 @@ pub fn open_help(window: &mut Window, cx: &mut App) {
             "Ctrl-1", "Ctrl-2", "Ctrl-3", "Ctrl-F", "Ctrl-J", "Ctrl-,", "Ctrl-[", "Ctrl-]",
         )
     };
+    let (cancel_transfer, retry_transfer) = if is_mac {
+        ("Cmd-.", "Cmd-Shift-R")
+    } else {
+        ("Ctrl-.", "Ctrl-Shift-R")
+    };
     window.open_dialog(cx, move |dialog, _window, cx| {
         dialog
             .title("键盘快捷键")
@@ -50,6 +55,13 @@ pub fn open_help(window: &mut Window, cx: &mut App) {
                     ))
                     .child(shortcut_row("显示/隐藏详情", inspector, true, cx))
                     .child(shortcut_row("展开/收起传输栏", dock, true, cx))
+                    .child(shortcut_row("取消当前传输", cancel_transfer, true, cx))
+                    .child(shortcut_row(
+                        "重试未完成的传输（会重新确认）",
+                        retry_transfer,
+                        true,
+                        cx,
+                    ))
                     .child(shortcut_row(
                         "多选（点击/Cmd 或 Ctrl 点击/Shift 点击）",
                         "Cmd/Ctrl、Shift",

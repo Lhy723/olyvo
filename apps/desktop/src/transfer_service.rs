@@ -342,13 +342,40 @@ impl TaskSnapshot {
         }
     }
 
-    pub(crate) fn verification_label(&self) -> &'static str {
+    /// Effective verification for display. `VerificationLevel::Hash` is the
+    /// engine's observed level, but only a receipt whose backend advertised
+    /// SHA-256 may call it content verification; MD5-only and hash-less
+    /// backends are shown as size verification, matching the receipt rows.
+    fn effective_verification(&self) -> VerificationLevel {
         match self.verification {
+            VerificationLevel::Hash => self
+                .receipt()
+                .map(|receipt| receipt.hash_capability().strongest_verification())
+                // Without a receipt there is no capability evidence; never
+                // upgrade an unbacked Hash level into a content-hash claim.
+                .unwrap_or(VerificationLevel::Size),
+            level => level,
+        }
+    }
+
+    pub(crate) fn verification_label(&self) -> &'static str {
+        match self.effective_verification() {
             VerificationLevel::None => "未校验",
             VerificationLevel::Presence => "已确认存在",
             VerificationLevel::Size => "已校验大小",
             VerificationLevel::Hash => "已校验内容哈希",
         }
+    }
+
+    /// True when a local journal failure is the only terminal explanation: the
+    /// receipt has no failed items, so its `Unknown` provider fallback would
+    /// misattribute the cause. The journal message itself states whether any
+    /// file was written.
+    pub(crate) fn journal_failure_is_primary(&self) -> bool {
+        self.journal_error.is_some()
+            && self
+                .receipt()
+                .is_some_and(|receipt| receipt.summary().failed == 0)
     }
 
     /// Whether a retry may be offered. A completed run has nothing to retry;
@@ -357,6 +384,21 @@ impl TaskSnapshot {
     /// consent.
     pub(crate) fn retryable(&self) -> bool {
         !self.is_running() && self.state != TaskState::Completed && !self.roots.is_empty()
+    }
+
+    /// Retry affordance driven by the receipt's error template: when the
+    /// primary next step is re-authorize, refresh or choose another
+    /// destination, repeating the same copy is not the useful action. Runs
+    /// without an error template (cancel/partial) or with an unknown/network
+    /// failure still offer retry.
+    pub(crate) fn retry_affordance(&self) -> bool {
+        self.retryable()
+            && self
+                .receipt()
+                .and_then(TransferReceipt::error_template)
+                .is_none_or(|template| {
+                    template.next_step == olyvo_domain::NextStep::RetryUnfinished
+                })
     }
 
     /// Per-item receipt evidence, only after the run reached a terminal state.
@@ -615,8 +657,22 @@ impl TaskRecord {
                 self.snapshot.cancelling = false;
                 self.snapshot.verification = outcome.verification_level();
                 self.snapshot.checkpoint_failures = outcome.checkpoint_failures;
-                self.snapshot.journal_error =
-                    outcome.journal_error.as_ref().map(journal_error_message);
+                // A `started` append fails before any remote call, so no item
+                // is copied or failed. A terminal append fails after the run,
+                // where copied/failed items are evidence that it did run.
+                let any_remote_attempt =
+                    outcome.manifest.files.iter().any(|file| {
+                        matches!(file.status, CopyItemStatus::Copied | CopyItemStatus::Failed)
+                    }) || outcome.manifest.empty_directories.iter().any(|directory| {
+                        matches!(
+                            directory.status,
+                            CopyItemStatus::Copied | CopyItemStatus::Failed
+                        )
+                    });
+                self.snapshot.journal_error = outcome
+                    .journal_error
+                    .as_ref()
+                    .map(|failure| journal_error_message(failure, any_remote_attempt));
                 self.snapshot.issues = outcome
                     .issues
                     .iter()
@@ -901,14 +957,20 @@ impl Drop for TransferService {
     }
 }
 
-fn journal_error_message(failure: &JournalFailure) -> String {
+fn journal_error_message(failure: &JournalFailure, any_remote_attempt: bool) -> String {
     let hint = match failure.kind {
         std::io::ErrorKind::PermissionDenied => "请检查数据目录权限",
         _ => "请检查磁盘空间与数据目录权限",
     };
-    format!(
-        "本地传输记录写入失败。复制本身已经执行，请核对目标位置（{hint}）；重启后这条记录可能显示为中断。"
-    )
+    if any_remote_attempt {
+        format!(
+            "本地传输记录写入失败。复制已经执行，已确认写入的文件保留在目标位置；重启后这条记录可能显示为中断。请核对目标位置（{hint}）。"
+        )
+    } else {
+        format!(
+            "本地传输记录写入失败，复制没有开始：没有向云端写入任何文件。请处理本地记录问题后重试（{hint}）。"
+        )
+    }
 }
 
 /// Maps the backend's advertised hash kind to the receipt capability.
@@ -1470,7 +1532,25 @@ mod tests {
 
         let finished = run_until_terminal(&mut service, Duration::from_secs(5));
         assert_eq!(finished.state, TaskState::Failed);
-        assert!(finished.journal_error.is_some());
+        let error = finished
+            .journal_error
+            .as_deref()
+            .expect("journal error is surfaced");
+        assert!(error.contains("复制没有开始"), "{error}");
+        assert!(error.contains("没有向云端写入任何文件"), "{error}");
+        assert!(!error.contains("复制已经执行"), "{error}");
+        // The terminal snapshot carries both the receipt and the local failure.
+        let receipt = finished.receipt().expect("terminal receipt");
+        assert_eq!(receipt.summary().failed, 0);
+        assert_eq!(receipt.summary().not_started, 1);
+        assert!(
+            finished.journal_failure_is_primary(),
+            "a pre-write journal failure must suppress the provider-unknown fallback"
+        );
+        assert!(
+            finished.retry_affordance(),
+            "a pre-write journal failure can be retried after fixing local storage"
+        );
         assert_eq!(finished.copied, 0);
         assert!(
             backend.copy_calls().is_empty(),
@@ -1478,6 +1558,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_failure_messages_distinguish_pre_write_and_terminal_failures() {
+        let failure = JournalFailure {
+            kind: std::io::ErrorKind::PermissionDenied,
+            detail: "denied".to_owned(),
+        };
+        let before = journal_error_message(&failure, false);
+        assert!(before.contains("复制没有开始"), "{before}");
+        assert!(before.contains("没有向云端写入任何文件"), "{before}");
+        assert!(before.contains("数据目录权限"), "{before}");
+        assert!(!before.contains("复制已经执行"), "{before}");
+
+        let after = journal_error_message(&failure, true);
+        assert!(after.contains("复制已经执行"), "{after}");
+        assert!(after.contains("已确认写入"), "{after}");
+        assert!(after.contains("核对目标位置"), "{after}");
+        assert!(!after.contains("复制没有开始"), "{after}");
     }
 
     #[test]
@@ -1751,6 +1850,7 @@ mod tests {
         let finished = run_until_terminal(&mut service, Duration::from_secs(5));
 
         assert_eq!(finished.verification, VerificationLevel::Hash);
+        assert_eq!(finished.verification_label(), "已校验内容哈希");
         let receipt = finished.receipt().expect("terminal receipt");
         assert_eq!(receipt.hash_capability(), HashCapability::Sha256);
         assert_eq!(
@@ -1784,6 +1884,12 @@ mod tests {
 
         let receipt = finished.receipt().expect("terminal receipt");
         assert_eq!(receipt.hash_capability(), HashCapability::Md5Only);
+        // The engine observed `Hash` because MD5 is a non-None hash kind, but
+        // the task-level label must follow the receipt capability: MD5 is not
+        // a content-verification level, so it reads size verification.
+        assert_eq!(finished.verification, VerificationLevel::Hash);
+        assert_eq!(finished.verification_label(), "已校验大小");
+        assert!(!finished.verification_label().contains("内容哈希"));
         assert_eq!(
             receipt.items()[0].status(),
             olyvo_domain::ReceiptStatus::VerifiedSize
@@ -1854,6 +1960,10 @@ mod tests {
             .collect();
         assert_eq!(artifacts, vec!["folder/c.txt"]);
         let template = receipt.error_template().expect("failed run template");
+        assert!(
+            !finished.retry_affordance(),
+            "NotFound maps to Refresh, so retry is not the primary action"
+        );
         assert_eq!(template.cause, FailureCause::NotFound);
         assert_eq!(template.preserved.failed, 1);
         assert_eq!(template.preserved.skipped, 1);
