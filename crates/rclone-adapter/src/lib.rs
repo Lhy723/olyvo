@@ -118,6 +118,19 @@ impl From<RcloneFailure> for RcloneError {
     }
 }
 
+/// Payload-reduction switches for a recursive `lsjson` stream.
+///
+/// Both default to `false`, which keeps the historical argv
+/// (`lsjson -R <target>`) byte-for-byte identical. When enabled, the
+/// corresponding flag is appended; nothing else about the stream changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamingOptions {
+    /// Append `--files-only`: rclone omits directory rows.
+    pub files_only: bool,
+    /// Append `--no-mimetype`: rclone skips per-object MIME detection.
+    pub no_mimetype: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RcloneClient {
     executable: PathBuf,
@@ -372,16 +385,55 @@ impl RcloneClient {
     where
         F: FnMut(RecursiveEntry),
     {
+        self.stream_recursive_listing_with_options(
+            path,
+            StreamingOptions::default(),
+            timeout,
+            cancel,
+            on_entry,
+        )
+    }
+
+    /// [`Self::stream_recursive_listing`] with optional payload-reduction
+    /// flags.
+    ///
+    /// [`StreamingOptions::default`] produces exactly the argv of the plain
+    /// method; each enabled option only appends its flag. Line bounds,
+    /// cancellation, the stall timeout, envelope validation and kill-and-reap
+    /// are unchanged.
+    pub fn stream_recursive_listing_with_options<F>(
+        &self,
+        path: &CloudPath,
+        options: StreamingOptions,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        on_entry: F,
+    ) -> Result<StreamSummary, RcloneFailure>
+    where
+        F: FnMut(RecursiveEntry),
+    {
         let target = path.as_rclone_arg();
         stream_recursive_listing_with_env(
             &self.executable,
-            &["lsjson", "-R", target.as_str()],
+            &streaming_argv(&target, options),
             None,
             timeout,
             cancel,
             on_entry,
         )
     }
+}
+
+/// Base streaming argv plus the flags enabled in `options`, in a fixed order.
+pub(crate) fn streaming_argv(target: &str, options: StreamingOptions) -> Vec<&str> {
+    let mut args = vec!["lsjson", "-R", target];
+    if options.files_only {
+        args.push("--files-only");
+    }
+    if options.no_mimetype {
+        args.push("--no-mimetype");
+    }
+    args
 }
 
 pub(crate) fn stream_recursive_listing_with_env<F>(
@@ -1049,6 +1101,69 @@ mod tests {
             vec!["lsjson", "-R", "drive:my folder/file name.txt"]
         );
         cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_recursive_listing_with_options_appends_only_requested_flags() {
+        let output = "[\n{\"Path\":\"a.txt\",\"Name\":\"a.txt\",\"IsDir\":false,\"Size\":1}\n]";
+        let cases = [
+            (
+                StreamingOptions::default(),
+                vec!["lsjson", "-R", "drive:root"],
+            ),
+            (
+                StreamingOptions {
+                    files_only: true,
+                    no_mimetype: false,
+                },
+                vec!["lsjson", "-R", "drive:root", "--files-only"],
+            ),
+            (
+                StreamingOptions {
+                    files_only: false,
+                    no_mimetype: true,
+                },
+                vec!["lsjson", "-R", "drive:root", "--no-mimetype"],
+            ),
+            (
+                StreamingOptions {
+                    files_only: true,
+                    no_mimetype: true,
+                },
+                vec![
+                    "lsjson",
+                    "-R",
+                    "drive:root",
+                    "--files-only",
+                    "--no-mimetype",
+                ],
+            ),
+        ];
+        for (index, (options, expected)) in cases.iter().enumerate() {
+            let (client, script, args_file) =
+                copy_script(&format!("stream-options-{index}"), &stream_body(output, 0));
+            let path = CloudPath::parse("drive:root").unwrap();
+            let summary = client
+                .stream_recursive_listing_with_options(
+                    &path,
+                    *options,
+                    Duration::from_secs(2),
+                    &AtomicBool::new(false),
+                    |_entry| {},
+                )
+                .unwrap();
+            assert_eq!(
+                summary,
+                StreamSummary {
+                    entries: 1,
+                    skipped_lines: 0
+                }
+            );
+            let recorded = std::fs::read_to_string(&args_file).unwrap();
+            assert_eq!(recorded.lines().collect::<Vec<_>>(), *expected);
+            cleanup_copy_script(&script, &args_file);
+        }
     }
 
     #[cfg(unix)]

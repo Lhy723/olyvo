@@ -22,8 +22,8 @@
 
 use crate::{
     CopyOutcome, CopyRequest, DEFAULT_TIMEOUT, MAX_CAPTURE_BYTES, MINIMUM_RCLONE_VERSION,
-    RcloneClient, RcloneFailure, RcloneVersion, RecursiveEntry, StreamSummary, parse, process,
-    stream_recursive_listing_with_env,
+    RcloneClient, RcloneFailure, RcloneVersion, RecursiveEntry, StreamSummary, StreamingOptions,
+    parse, process, stream_recursive_listing_with_env,
 };
 use olyvo_domain::{CloudEntry, CloudPath};
 use serde::Serialize;
@@ -680,12 +680,43 @@ impl ManagedRclone {
     where
         F: FnMut(RecursiveEntry),
     {
+        self.stream_recursive_listing_with_options(
+            path,
+            StreamingOptions::default(),
+            timeout,
+            cancel,
+            on_entry,
+        )
+    }
+
+    /// Managed [`RcloneClient::stream_recursive_listing_with_options`].
+    ///
+    /// `--config=` stays in its historical position; enabled options append
+    /// their flags after it.
+    pub fn stream_recursive_listing_with_options<F>(
+        &self,
+        path: &CloudPath,
+        options: StreamingOptions,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        on_entry: F,
+    ) -> Result<StreamSummary, ManagedError>
+    where
+        F: FnMut(RecursiveEntry),
+    {
         let account = self.account_for(path.remote())?;
         let env = self.environment_for(&[account])?;
         let target = path.as_rclone_arg();
+        let mut args = vec!["lsjson", "-R", target.as_str(), "--config="];
+        if options.files_only {
+            args.push("--files-only");
+        }
+        if options.no_mimetype {
+            args.push("--no-mimetype");
+        }
         stream_recursive_listing_with_env(
             &self.executable,
-            &["lsjson", "-R", target.as_str(), "--config="],
+            &args,
             Some(env.vars()),
             timeout,
             cancel,
@@ -1722,6 +1753,48 @@ exit 0
         assert_token_payload(&map, "olyvo_google_acct_1", GOOGLE_TOKEN, SystemTime::now());
         assert_argv_safe(&shim.args(), GOOGLE_TOKEN, None);
         assert_eq!(shim.calls(), ["lsjson"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_stream_with_options_appends_flags_after_config() {
+        let shim = Shim::default("stream-options");
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let path = CloudPath::parse("olyvo_google_acct_1:root").unwrap();
+        let summary = managed
+            .stream_recursive_listing_with_options(
+                &path,
+                StreamingOptions {
+                    files_only: true,
+                    no_mimetype: true,
+                },
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+                |_entry| {},
+            )
+            .unwrap();
+        assert_eq!(
+            summary,
+            StreamSummary {
+                entries: 2,
+                skipped_lines: 0
+            }
+        );
+        assert_eq!(
+            shim.args(),
+            vec![
+                "lsjson",
+                "-R",
+                "olyvo_google_acct_1:root",
+                "--config=",
+                "--files-only",
+                "--no-mimetype"
+            ]
+        );
+        assert_argv_safe(&shim.args(), GOOGLE_TOKEN, None);
+        assert_no_config_or_token_files(&shim, GOOGLE_TOKEN);
     }
 
     #[cfg(unix)]
