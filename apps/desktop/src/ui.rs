@@ -1,6 +1,6 @@
 //! Small rendering helpers shared by the window and the browsing pane.
 
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
 pub(crate) fn centered_panel(panel: impl IntoElement) -> Stateful<Div> {
@@ -15,31 +15,6 @@ pub(crate) fn centered_panel(panel: impl IntoElement) -> Stateful<Div> {
         .justify_center()
         .p_6()
         .child(panel)
-}
-
-pub(crate) fn guide_panel() -> Div {
-    v_flex().w(px(560.)).gap_4()
-}
-
-pub(crate) fn guide_step(index: u8, text: impl Into<SharedString>, cx: &App) -> Div {
-    let text: SharedString = text.into();
-    h_flex()
-        .w_full()
-        .items_start()
-        .gap_2()
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(cx.theme().primary)
-                .child(format!("{index}.")),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().foreground)
-                .child(text),
-        )
 }
 
 pub(crate) fn command_chip(command: &'static str, cx: &App) -> Div {
