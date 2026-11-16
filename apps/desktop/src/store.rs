@@ -2,12 +2,21 @@
 //! every command goes through the reducer, and the resulting probe/listing
 //! requests run on the background executor with their request id attached, so
 //! a late result for a superseded navigation is dropped by the reducer.
+//!
+//! The local index lives behind [`CatalogService`]: this store sends index
+//! commands, drains service events on the UI timer and applies them as session
+//! events. A search is sent only after the 150 ms debounce, and a new query
+//! cancels the in-flight [`CancelToken`] before it starts another one.
 
+use crate::catalog_service::{CatalogEvent, CatalogService};
+use crate::search_model::{SEARCH_DEBOUNCE, SearchRequestId, group_search_hits};
 use crate::session::{Command, Connection, Effect, Event, ListError, Route, SessionState};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
+use olyvo_catalog::CancelToken;
 use olyvo_domain::CloudEntry;
 use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
+use std::collections::BTreeMap;
 
 /// Emitted after every state change so views can repaint and the window can
 /// persist the current route.
@@ -18,6 +27,11 @@ pub(crate) enum StoreEvent {
 
 pub(crate) struct SessionStore {
     state: SessionState,
+    catalog: CatalogService,
+    /// Cancellation tokens for searches that may still be running.
+    search_tokens: BTreeMap<u64, CancelToken>,
+    /// The one debounce timer alive for the current query generation.
+    scheduled_search: Option<SearchRequestId>,
 }
 
 impl EventEmitter<StoreEvent> for SessionStore {}
@@ -26,6 +40,9 @@ impl SessionStore {
     pub(crate) fn new(initial_route: Route) -> Self {
         Self {
             state: SessionState::new(initial_route),
+            catalog: CatalogService::new(olyvo_journal::default_data_dir()),
+            search_tokens: BTreeMap::new(),
+            scheduled_search: None,
         }
     }
 
@@ -36,8 +53,102 @@ impl SessionStore {
     pub(crate) fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
         let effects = self.state.apply(command);
         self.run_effects(effects, cx);
-        cx.notify();
-        cx.emit(StoreEvent::Changed);
+        self.schedule_search(cx);
+        self.changed(cx);
+    }
+
+    /// Drains index-worker events. Called from the UI timer; never blocks.
+    ///
+    /// Several commands emit `Failed` and then a `Snapshot` in that order. A
+    /// snapshot must never erase the failure message ("clear failed, data may
+    /// still exist"), so failures are buffered and applied after every other
+    /// event in this batch.
+    pub(crate) fn poll_catalog(&mut self, cx: &mut Context<Self>) {
+        let events = self.catalog.poll();
+        if events.is_empty() {
+            return;
+        }
+        let mut failures = Vec::new();
+        for catalog_event in events {
+            let Some(event) = session_event(catalog_event) else {
+                continue;
+            };
+            if let Event::IndexFailure { action, failure } = &event {
+                failures.push((*action, *failure));
+                continue;
+            }
+            self.release_finished_search(&event);
+            let effects = self.state.apply_event(event);
+            self.run_effects(effects, cx);
+        }
+        // Rare edge: two failing index actions in one batch. Their snapshots
+        // are already applied above; failures are applied in arrival order, so
+        // the last failure wins. A later action re-clears it via
+        // `begin_index_action`, and the banner can always be dismissed.
+        for (action, failure) in failures {
+            let effects = self
+                .state
+                .apply_event(Event::IndexFailure { action, failure });
+            self.run_effects(effects, cx);
+        }
+        self.schedule_search(cx);
+        self.changed(cx);
+    }
+
+    /// Search tokens live only while their request is in flight. A finished
+    /// search (success, error or cancel) releases its token; clearing the index
+    /// cancels and drops every remaining one.
+    fn release_finished_search(&mut self, event: &Event) {
+        match event {
+            Event::SearchFinished { request, .. } => {
+                remove_search_token(&mut self.search_tokens, *request);
+            }
+            Event::IndexCleared => {
+                cancel_search_tokens(&mut self.search_tokens);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn set_indexing_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.begin_index_action();
+        self.catalog.set_indexing_enabled(enabled);
+        self.changed(cx);
+    }
+
+    pub(crate) fn set_account_indexing(
+        &mut self,
+        remote: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_index_action();
+        self.catalog.set_account_enabled(remote, enabled);
+        self.changed(cx);
+    }
+
+    pub(crate) fn start_index_scan(&mut self, cx: &mut Context<Self>) {
+        self.begin_index_action();
+        self.catalog.start_scan();
+        self.changed(cx);
+    }
+
+    pub(crate) fn cancel_index_scan(&mut self, cx: &mut Context<Self>) {
+        self.catalog.cancel_scan();
+        self.changed(cx);
+    }
+
+    pub(crate) fn clear_index(&mut self, cx: &mut Context<Self>) {
+        self.begin_index_action();
+        self.catalog.clear_index();
+        self.changed(cx);
+    }
+
+    /// A new index action starts from a clean message: a previous failure stays
+    /// visible until the user retries or dismisses it, never disappears merely
+    /// because a snapshot arrived.
+    fn begin_index_action(&mut self) {
+        let _ = self.state.apply(Command::DismissIndexFailure);
     }
 
     fn run_effects(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
@@ -64,8 +175,49 @@ impl SessionStore {
                     })
                     .detach();
                 }
+                Effect::Search { request, query } => {
+                    let token = CancelToken::new();
+                    self.search_tokens.insert(request.0, token.clone());
+                    self.catalog.search(request.0, query, token);
+                }
+                Effect::CancelSearch { request } => {
+                    if let Some(token) = self.search_tokens.remove(&request.0) {
+                        token.cancel();
+                    }
+                }
             }
         }
+    }
+
+    /// Starts the one debounce timer for the current query generation. The
+    /// reducer drops the request if the query changes before it fires.
+    fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.state.pending_search() else {
+            return;
+        };
+        if self.scheduled_search == Some(request) {
+            return;
+        }
+        self.scheduled_search = Some(request);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let _ = this.update(cx, |store, cx| store.fire_search(request, cx));
+        })
+        .detach();
+    }
+
+    fn fire_search(&mut self, request: SearchRequestId, cx: &mut Context<Self>) {
+        if self.scheduled_search == Some(request) {
+            self.scheduled_search = None;
+        }
+        let effects = self.state.apply(Command::BeginSearch { request });
+        self.run_effects(effects, cx);
+        self.changed(cx);
+    }
+
+    fn changed(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        cx.emit(StoreEvent::Changed);
     }
 
     fn finish_probe(
@@ -80,6 +232,7 @@ impl SessionStore {
             RcloneStatus::ExecutableMissing => Connection::MissingRclone,
             RcloneStatus::CommandFailed(code) => Connection::Broken(code),
         };
+        let remotes = probe.remotes.clone();
         let effects = self.state.apply_event(Event::ProbeFinished {
             request,
             connection,
@@ -87,8 +240,11 @@ impl SessionStore {
             remotes: probe.remotes,
         });
         self.run_effects(effects, cx);
-        cx.notify();
-        cx.emit(StoreEvent::Changed);
+        // The account list is display data for the index cards; the worker
+        // only stores it and never creates a database from it.
+        self.catalog.set_known_remotes(remotes.clone());
+        self.catalog.refresh_status(remotes);
+        self.changed(cx);
     }
 
     fn finish_listing(
@@ -107,9 +263,36 @@ impl SessionStore {
             .state
             .apply_event(Event::ListingFinished { request, result });
         self.run_effects(effects, cx);
-        cx.notify();
-        cx.emit(StoreEvent::Changed);
+        self.changed(cx);
     }
+}
+
+fn session_event(event: CatalogEvent) -> Option<Event> {
+    Some(match event {
+        CatalogEvent::Snapshot(snapshot) => Event::IndexSnapshot(snapshot),
+        CatalogEvent::ScanStarted { remote } => Event::ScanStarted { remote },
+        CatalogEvent::ScanProgress { entries } => Event::ScanProgress { entries },
+        CatalogEvent::ScanFinished { remote, outcome } => Event::ScanFinished { remote, outcome },
+        CatalogEvent::SearchFinished { request, result } => Event::SearchFinished {
+            request: SearchRequestId(request),
+            result: result.map(group_search_hits),
+        },
+        CatalogEvent::IndexCleared => Event::IndexCleared,
+        CatalogEvent::Failed { action, failure } => Event::IndexFailure { action, failure },
+    })
+}
+
+/// Removes the token of a search that finished, failed or was cancelled.
+fn remove_search_token(tokens: &mut BTreeMap<u64, CancelToken>, request: SearchRequestId) {
+    tokens.remove(&request.0);
+}
+
+/// Cancels and forgets every in-flight search; used when the index is cleared.
+fn cancel_search_tokens(tokens: &mut BTreeMap<u64, CancelToken>) {
+    for token in tokens.values() {
+        token.cancel();
+    }
+    tokens.clear();
 }
 
 /// Small helper so shell code can show the probe version without importing
@@ -122,5 +305,46 @@ pub(crate) fn connection_label(connection: &Connection, cx: &App) -> (SharedStri
         Connection::MissingRclone => (SharedString::from("未检测到 rclone"), theme.danger),
         Connection::Broken(_) => (SharedString::from("rclone 不可用"), theme.danger),
         Connection::NoRemotes => (SharedString::from("尚未配置云盘"), theme.warning),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports only: a glob import would bring GPUI's test macro into
+    // scope and shadow the standard `#[test]` attribute.
+    use super::{cancel_search_tokens, remove_search_token};
+    use crate::search_model::SearchRequestId;
+    use olyvo_catalog::CancelToken;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_finished_search_releases_only_its_token() {
+        let mut tokens = BTreeMap::new();
+        let finished = CancelToken::new();
+        let running = CancelToken::new();
+        tokens.insert(1, finished.clone());
+        tokens.insert(2, running.clone());
+
+        remove_search_token(&mut tokens, SearchRequestId(1));
+
+        assert_eq!(tokens.len(), 1);
+        assert!(tokens.contains_key(&2));
+        assert!(!finished.is_cancelled());
+        assert!(!running.is_cancelled());
+    }
+
+    #[test]
+    fn clearing_the_index_cancels_every_remaining_token() {
+        let mut tokens = BTreeMap::new();
+        let first = CancelToken::new();
+        let second = CancelToken::new();
+        tokens.insert(1, first.clone());
+        tokens.insert(2, second.clone());
+
+        cancel_search_tokens(&mut tokens);
+
+        assert!(tokens.is_empty());
+        assert!(first.is_cancelled());
+        assert!(second.is_cancelled());
     }
 }

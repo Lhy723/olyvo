@@ -1,0 +1,1438 @@
+//! Application-level owner of the local filename index.
+//!
+//! One dedicated OS thread owns the [`Catalog`] and the rclone-backed
+//! [`ListingSource`]. Nothing in a view touches SQLite, rclone or the listing
+//! trait directly: views dispatch commands and read [`IndexSnapshot`]s from the
+//! session, exactly like the transfer service owns copy tasks.
+//!
+//! Safety rules enforced here:
+//!
+//! - opening the catalog creates the database, so it happens only for an
+//!   explicit opt-in, a query over an existing index or a clear. A status
+//!   check first uses [`Catalog::read_status`], which never creates or migrates
+//!   anything; when the database already exists this worker also opens it to
+//!   read per-account rows, and that open may apply a pending migration or mark
+//!   an interrupted scan as partial. The privacy promise is unchanged: a user
+//!   who never opted in never gets a database, and a disabled index never lists
+//!   a remote;
+//! - no listing is requested before both the global and the account opt-in are
+//!   on; the [`Catalog`] enforces the same rule a second time;
+//! - a scan reports counts only, is cancellable from the UI through a shared
+//!   [`CancelToken`] (the catalog checks it every few milliseconds) and never
+//!   claims completeness for a cancelled/limited/error run;
+//! - search results and scan reports are never logged; their `Debug` output is
+//!   counts and enum tokens only.
+//!
+//! A `Catalog` handle is not `Sync`, and a recursive scan runs on the same
+//! handle, so a search issued while a scan is running waits for the scan thread
+//! to return. The UI shows that state honestly ("正在索引") and offers cancel
+//! instead of pretending the index can answer during the first build.
+
+use crate::index_model::{
+    IndexAccount, IndexAction, IndexFailure, IndexSnapshot, ScanOutcome, scan_error_from_token,
+};
+use olyvo_catalog::{
+    AccountStatus, CancelToken, Catalog, CatalogError, CatalogErrorKind, EntryFlow, ListedEntry,
+    ListingSource, ProbeOutcome, STALE_ACCOUNT_AGE_SECS, ScanLimits, ScanRequest, ScanStatus,
+    SearchOptions, SearchResponse,
+};
+use olyvo_catalog_rclone::RcloneListingSource;
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Scan progress is pushed at most this often; a completed row batch supplies
+/// the count in between.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Commands the UI sends to the index worker.
+enum CatalogCommand {
+    RefreshStatus {
+        remotes: Vec<String>,
+    },
+    SetKnownRemotes(Vec<String>),
+    SetIndexingEnabled {
+        enabled: bool,
+    },
+    SetAccountEnabled {
+        remote: String,
+        enabled: bool,
+    },
+    StartScan,
+    ClearIndex,
+    Search {
+        request: u64,
+        query: String,
+        cancel: CancelToken,
+    },
+    Shutdown,
+}
+
+/// Events the worker sends back. `SearchFinished` carries the raw response;
+/// `Debug` prints hit counts only.
+pub(crate) enum CatalogEvent {
+    Snapshot(IndexSnapshot),
+    ScanStarted {
+        remote: String,
+    },
+    ScanProgress {
+        entries: u64,
+    },
+    ScanFinished {
+        remote: String,
+        outcome: ScanOutcome,
+    },
+    SearchFinished {
+        request: u64,
+        result: Result<SearchResponse, IndexFailure>,
+    },
+    IndexCleared,
+    Failed {
+        action: IndexAction,
+        failure: IndexFailure,
+    },
+}
+
+impl fmt::Debug for CatalogEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Snapshot(snapshot) => formatter
+                .debug_struct("Snapshot")
+                .field("available", &snapshot.available)
+                .field("enabled", &snapshot.enabled)
+                .field("entries", &snapshot.entries)
+                .field("accounts", &snapshot.accounts.len())
+                .finish(),
+            Self::ScanStarted { remote } => formatter
+                .debug_struct("ScanStarted")
+                .field("remote_len", &remote.chars().count())
+                .finish(),
+            Self::ScanProgress { entries } => formatter
+                .debug_struct("ScanProgress")
+                .field("entries", entries)
+                .finish(),
+            Self::ScanFinished { remote, outcome } => formatter
+                .debug_struct("ScanFinished")
+                .field("remote_len", &remote.chars().count())
+                .field("outcome", outcome)
+                .finish(),
+            Self::SearchFinished { request, result } => formatter
+                .debug_struct("SearchFinished")
+                .field("request", request)
+                .field(
+                    "hits",
+                    &result
+                        .as_ref()
+                        .map(|response| response.hits.len())
+                        .unwrap_or(0),
+                )
+                .field("failed", &result.is_err())
+                .finish(),
+            Self::IndexCleared => formatter.write_str("IndexCleared"),
+            Self::Failed { action, failure } => formatter
+                .debug_struct("Failed")
+                .field("action", action)
+                .field("failure", failure)
+                .finish(),
+        }
+    }
+}
+
+/// Cancellation handle shared with the window. The UI can stop a running scan
+/// without waiting for the worker to poll its command channel.
+#[derive(Default)]
+struct ScanControl {
+    cancel: Mutex<Option<CancelToken>>,
+}
+
+impl ScanControl {
+    fn begin(&self, token: CancelToken) {
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(token);
+    }
+
+    fn finish(&self) {
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    fn cancel(&self) {
+        if let Some(token) = self
+            .cancel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
+    }
+}
+
+/// UI-side handle. Cheap to keep in the session store; dropping it asks the
+/// worker to stop but never blocks the closing window on a remote listing.
+pub(crate) struct CatalogService {
+    commands: Sender<CatalogCommand>,
+    events: Receiver<CatalogEvent>,
+    scan: Arc<ScanControl>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl CatalogService {
+    /// Production service: the rclone adapter supplies the listing source.
+    pub(crate) fn new(data_dir: Option<PathBuf>) -> Self {
+        Self::spawn(data_dir, Box::new(RcloneListingSource::new()))
+    }
+
+    /// Test/service-injection constructor: any listing source can be used, so
+    /// the opt-in and scan tests never spawn rclone.
+    #[cfg(test)]
+    pub(crate) fn with_source(
+        data_dir: Option<PathBuf>,
+        source: Box<dyn ListingSource + Send>,
+    ) -> Self {
+        Self::spawn(data_dir, source)
+    }
+
+    fn spawn(data_dir: Option<PathBuf>, source: Box<dyn ListingSource + Send>) -> Self {
+        let (commands, command_rx) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        let scan = Arc::new(ScanControl::default());
+        let worker_scan = scan.clone();
+        let worker = thread::Builder::new()
+            .name("olyvo-catalog".to_owned())
+            .spawn(move || {
+                Worker {
+                    data_dir,
+                    source,
+                    catalog: None,
+                    known_remotes: Vec::new(),
+                    events: event_tx,
+                    scan: worker_scan,
+                }
+                .run(command_rx);
+            })
+            .expect("failed to spawn the catalog worker");
+        let service = Self {
+            commands,
+            events,
+            scan,
+            worker: Some(worker),
+        };
+        // Read-only: this must not create the database (see the module docs).
+        service.refresh_status(Vec::new());
+        service
+    }
+
+    pub(crate) fn refresh_status(&self, remotes: Vec<String>) {
+        let _ = self
+            .commands
+            .send(CatalogCommand::RefreshStatus { remotes });
+    }
+
+    pub(crate) fn set_known_remotes(&self, remotes: Vec<String>) {
+        let _ = self.commands.send(CatalogCommand::SetKnownRemotes(remotes));
+    }
+
+    pub(crate) fn set_indexing_enabled(&self, enabled: bool) {
+        let _ = self
+            .commands
+            .send(CatalogCommand::SetIndexingEnabled { enabled });
+    }
+
+    pub(crate) fn set_account_enabled(&self, remote: String, enabled: bool) {
+        let _ = self
+            .commands
+            .send(CatalogCommand::SetAccountEnabled { remote, enabled });
+    }
+
+    pub(crate) fn start_scan(&self) {
+        let _ = self.commands.send(CatalogCommand::StartScan);
+    }
+
+    pub(crate) fn clear_index(&self) {
+        let _ = self.commands.send(CatalogCommand::ClearIndex);
+    }
+
+    pub(crate) fn search(&self, request: u64, query: String, cancel: CancelToken) {
+        let _ = self.commands.send(CatalogCommand::Search {
+            request,
+            query,
+            cancel,
+        });
+    }
+
+    /// Stops the running scan (if any) without waiting for the worker loop.
+    pub(crate) fn cancel_scan(&self) {
+        self.scan.cancel();
+    }
+
+    /// Drains worker events. Called from the UI timer; never blocks.
+    pub(crate) fn poll(&mut self) -> Vec<CatalogEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    /// Deterministic shutdown for tests (and a future explicit app teardown).
+    #[cfg(test)]
+    pub(crate) fn shutdown(mut self) {
+        self.scan.cancel();
+        let _ = self.commands.send(CatalogCommand::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for CatalogService {
+    fn drop(&mut self) {
+        self.scan.cancel();
+        let _ = self.commands.send(CatalogCommand::Shutdown);
+        // Joining would freeze the closing window behind a remote listing; the
+        // adapter kills and reaps its child on cancellation and the process is
+        // exiting anyway. Dropping the handle detaches the worker thread.
+        if let Some(worker) = self.worker.take() {
+            drop(worker);
+        }
+    }
+}
+
+struct Worker {
+    data_dir: Option<PathBuf>,
+    source: Box<dyn ListingSource + Send>,
+    catalog: Option<Catalog>,
+    known_remotes: Vec<String>,
+    events: Sender<CatalogEvent>,
+    scan: Arc<ScanControl>,
+}
+
+impl Worker {
+    fn run(mut self, commands: Receiver<CatalogCommand>) {
+        while let Ok(command) = commands.recv() {
+            if self.handle(command) {
+                break;
+            }
+        }
+    }
+
+    fn handle(&mut self, command: CatalogCommand) -> bool {
+        match command {
+            CatalogCommand::Shutdown => return true,
+            CatalogCommand::RefreshStatus { remotes } => {
+                self.known_remotes = remotes;
+                self.emit_snapshot();
+            }
+            CatalogCommand::SetKnownRemotes(remotes) => {
+                self.known_remotes = remotes;
+            }
+            CatalogCommand::SetIndexingEnabled { enabled } => self.set_indexing_enabled(enabled),
+            CatalogCommand::SetAccountEnabled { remote, enabled } => {
+                self.set_account_enabled(&remote, enabled)
+            }
+            CatalogCommand::StartScan => self.start_scan(),
+            CatalogCommand::ClearIndex => self.clear_index(),
+            CatalogCommand::Search {
+                request,
+                query,
+                cancel,
+            } => self.search(request, &query, cancel),
+        }
+        false
+    }
+
+    fn fail(&self, action: IndexAction, failure: IndexFailure) {
+        let _ = self.events.send(CatalogEvent::Failed { action, failure });
+    }
+
+    fn emit_snapshot(&mut self) {
+        let snapshot = self.build_snapshot();
+        let _ = self.events.send(CatalogEvent::Snapshot(snapshot));
+    }
+
+    /// Opens (and creates) the catalog. Only called for an explicit opt-in,
+    /// query over an existing index, or a clear.
+    fn ensure_open(&mut self) -> Result<(), IndexFailure> {
+        if self.catalog.is_some() {
+            return Ok(());
+        }
+        let Some(data_dir) = self.data_dir.clone() else {
+            return Err(IndexFailure::NoDataDir);
+        };
+        let catalog =
+            Catalog::open(data_dir).map_err(|error| IndexFailure::from_kind(error.kind()))?;
+        self.catalog = Some(catalog);
+        Ok(())
+    }
+
+    /// Reads the persisted opt-in without creating, migrating or repairing the
+    /// database. `None` means the database does not exist yet.
+    fn index_state_readonly(&self) -> Result<Option<(bool, u64)>, IndexFailure> {
+        let Some(data_dir) = &self.data_dir else {
+            return Err(IndexFailure::NoDataDir);
+        };
+        match Catalog::read_status(data_dir) {
+            Ok(status) => Ok(Some((status.indexing_enabled, status.entries))),
+            Err(error) if error.kind() == CatalogErrorKind::Missing => Ok(None),
+            Err(error) => Err(IndexFailure::from_kind(error.kind())),
+        }
+    }
+
+    fn build_snapshot(&mut self) -> IndexSnapshot {
+        let (enabled, entries) = match self.index_state_readonly() {
+            Err(_) => return IndexSnapshot::default(),
+            Ok(None) => return self.snapshot_from_known(false, false, 0),
+            Ok(Some((enabled, entries))) => (enabled, entries),
+        };
+        match self.catalog_rows() {
+            Ok((mut accounts, entries, enabled)) => {
+                self.merge_known_remotes(&mut accounts);
+                IndexSnapshot {
+                    available: true,
+                    enabled,
+                    entries,
+                    accounts,
+                }
+            }
+            Err(_) => self.snapshot_from_known(true, enabled, entries),
+        }
+    }
+
+    fn snapshot_from_known(&self, available: bool, enabled: bool, entries: u64) -> IndexSnapshot {
+        let mut accounts: Vec<IndexAccount> = self
+            .known_remotes
+            .iter()
+            .map(|remote| IndexAccount {
+                remote: remote.clone(),
+                enabled: false,
+                status: AccountStatus::Never,
+                entry_count: 0,
+                stale: false,
+                scan_error: None,
+            })
+            .collect();
+        accounts.sort_by(|left, right| left.remote.cmp(&right.remote));
+        IndexSnapshot {
+            available,
+            enabled,
+            entries,
+            accounts,
+        }
+    }
+
+    fn merge_known_remotes(&self, accounts: &mut Vec<IndexAccount>) {
+        for remote in &self.known_remotes {
+            if !accounts.iter().any(|account| &account.remote == remote) {
+                accounts.push(IndexAccount {
+                    remote: remote.clone(),
+                    enabled: false,
+                    status: AccountStatus::Never,
+                    entry_count: 0,
+                    stale: false,
+                    scan_error: None,
+                });
+            }
+        }
+        accounts.sort_by(|left, right| left.remote.cmp(&right.remote));
+    }
+
+    fn catalog_rows(&mut self) -> Result<(Vec<IndexAccount>, u64, bool), IndexFailure> {
+        self.ensure_open()?;
+        let catalog = self.catalog.as_ref().expect("just opened");
+        let now = now_secs();
+        let accounts = catalog
+            .accounts()
+            .map_err(|error| IndexFailure::from_kind(error.kind()))?;
+        let stats = catalog
+            .index_stats()
+            .map_err(|error| IndexFailure::from_kind(error.kind()))?;
+        let rows = accounts
+            .into_iter()
+            .map(|account| {
+                let stale =
+                    account.entry_count > 0 && account.is_stale(now, STALE_ACCOUNT_AGE_SECS);
+                IndexAccount {
+                    remote: account.remote,
+                    enabled: account.enabled,
+                    status: account.status,
+                    entry_count: account.entry_count.max(0) as u64,
+                    stale,
+                    scan_error: account.scan_error.and_then(scan_error_from_token),
+                }
+            })
+            .collect();
+        Ok((rows, stats.entries, stats.indexing_enabled))
+    }
+
+    fn set_indexing_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if let Err(failure) = self.ensure_open() {
+                self.fail(IndexAction::ToggleIndexing, failure);
+                return;
+            }
+            let remotes = self.known_remotes.clone();
+            let result = {
+                let catalog = self.catalog.as_mut().expect("opened above");
+                catalog.set_indexing_enabled(true).and_then(|()| {
+                    for remote in &remotes {
+                        catalog.register_account(remote)?;
+                    }
+                    Ok(())
+                })
+            };
+            if let Err(error) = result {
+                self.fail(
+                    IndexAction::ToggleIndexing,
+                    IndexFailure::from_kind(error.kind()),
+                );
+            }
+            self.emit_snapshot();
+            return;
+        }
+
+        // Turning indexing off must not create an index.
+        match self.index_state_readonly() {
+            Err(failure) => self.fail(IndexAction::ToggleIndexing, failure),
+            Ok(None) => {}
+            Ok(Some(_)) => match self.ensure_open() {
+                Err(failure) => self.fail(IndexAction::ToggleIndexing, failure),
+                Ok(()) => {
+                    let result = self
+                        .catalog
+                        .as_mut()
+                        .expect("opened above")
+                        .set_indexing_enabled(false);
+                    if let Err(error) = result {
+                        self.fail(
+                            IndexAction::ToggleIndexing,
+                            IndexFailure::from_kind(error.kind()),
+                        );
+                    }
+                }
+            },
+        }
+        self.emit_snapshot();
+    }
+
+    fn set_account_enabled(&mut self, remote: &str, enabled: bool) {
+        match self.index_state_readonly() {
+            Err(failure) => self.fail(IndexAction::ToggleAccount, failure),
+            Ok(None) => self.fail(IndexAction::ToggleAccount, IndexFailure::NotOptedIn),
+            Ok(Some((false, _))) => self.fail(IndexAction::ToggleAccount, IndexFailure::NotOptedIn),
+            Ok(Some((true, _))) => {
+                if let Err(failure) = self.ensure_open() {
+                    self.fail(IndexAction::ToggleAccount, failure);
+                    return;
+                }
+                let result = {
+                    let catalog = self.catalog.as_mut().expect("opened above");
+                    catalog
+                        .register_account(remote)
+                        .and_then(|_| catalog.set_account_enabled(remote, enabled).map(|_| ()))
+                };
+                if let Err(error) = result {
+                    self.fail(
+                        IndexAction::ToggleAccount,
+                        IndexFailure::from_kind(error.kind()),
+                    );
+                }
+            }
+        }
+        self.emit_snapshot();
+    }
+
+    fn start_scan(&mut self) {
+        match self.index_state_readonly() {
+            Err(failure) => {
+                self.fail(IndexAction::Scan, failure);
+                return;
+            }
+            Ok(None) | Ok(Some((false, _))) => {
+                self.fail(IndexAction::Scan, IndexFailure::NotOptedIn);
+                return;
+            }
+            Ok(Some((true, _))) => {}
+        }
+        if let Err(failure) = self.ensure_open() {
+            self.fail(IndexAction::Scan, failure);
+            return;
+        }
+        let mut catalog = self.catalog.take().expect("opened above");
+        let remotes: Vec<String> = match catalog.accounts() {
+            Ok(accounts) => accounts
+                .into_iter()
+                .filter(|account| account.enabled)
+                .map(|account| account.remote)
+                .collect(),
+            Err(error) => {
+                self.catalog = Some(catalog);
+                self.fail(IndexAction::Scan, IndexFailure::from_kind(error.kind()));
+                self.emit_snapshot();
+                return;
+            }
+        };
+        if remotes.is_empty() {
+            self.catalog = Some(catalog);
+            self.fail(IndexAction::Scan, IndexFailure::NotOptedIn);
+            self.emit_snapshot();
+            return;
+        }
+
+        let cancel = CancelToken::new();
+        self.scan.begin(cancel.clone());
+        for remote in remotes {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let _ = self.events.send(CatalogEvent::ScanStarted {
+                remote: remote.clone(),
+            });
+            let outcome = {
+                let mut progress = ProgressSource {
+                    inner: &mut *self.source,
+                    events: self.events.clone(),
+                    seen: Arc::new(AtomicU64::new(0)),
+                    last_sent: Instant::now(),
+                };
+                match catalog.scan_account(&remote, &mut progress, ScanLimits::default(), &cancel) {
+                    Ok(report) => ScanOutcome {
+                        status: report.status,
+                        entries: report.entries_seen,
+                        limit_hit: report.limit_hit.is_some(),
+                        failure: report.error_kind.map(IndexFailure::from_kind),
+                    },
+                    Err(error) => ScanOutcome {
+                        status: if error.kind() == CatalogErrorKind::Cancelled {
+                            ScanStatus::Cancelled
+                        } else {
+                            ScanStatus::Error
+                        },
+                        entries: 0,
+                        limit_hit: false,
+                        failure: Some(IndexFailure::from_kind(error.kind())),
+                    },
+                }
+            };
+            let _ = self
+                .events
+                .send(CatalogEvent::ScanFinished { remote, outcome });
+        }
+        self.scan.finish();
+        self.catalog = Some(catalog);
+        self.emit_snapshot();
+    }
+
+    fn clear_index(&mut self) {
+        match self.index_state_readonly() {
+            Err(failure) => {
+                self.fail(IndexAction::Clear, failure);
+                return;
+            }
+            Ok(None) => {
+                self.catalog = None;
+                let _ = self.events.send(CatalogEvent::IndexCleared);
+                self.emit_snapshot();
+                return;
+            }
+            Ok(Some(_)) => {}
+        }
+        let taken = self.catalog.take();
+        let cleared = match taken {
+            Some(catalog) => catalog.clear(),
+            None => match self.data_dir.clone() {
+                Some(data_dir) => match Catalog::open(data_dir) {
+                    Ok(catalog) => catalog.clear(),
+                    Err(error) => Err(error),
+                },
+                None => {
+                    self.fail(IndexAction::Clear, IndexFailure::NoDataDir);
+                    return;
+                }
+            },
+        };
+        match cleared {
+            Ok(catalog) => {
+                self.catalog = Some(catalog);
+                let _ = self.events.send(CatalogEvent::IndexCleared);
+            }
+            Err(error) => {
+                let failure = IndexFailure::from_kind(error.kind());
+                // Reopen so the service stays usable; never claim the data is
+                // gone when a file could not be deleted.
+                self.catalog = self
+                    .data_dir
+                    .clone()
+                    .and_then(|data_dir| Catalog::open(data_dir).ok());
+                self.fail(IndexAction::Clear, failure);
+            }
+        }
+        self.emit_snapshot();
+    }
+
+    fn search(&mut self, request: u64, query: &str, cancel: CancelToken) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if self.catalog.is_none() {
+            match self.index_state_readonly() {
+                Err(failure) => {
+                    let _ = self.events.send(CatalogEvent::SearchFinished {
+                        request,
+                        result: Err(failure),
+                    });
+                    return;
+                }
+                Ok(None) => {
+                    let _ = self.events.send(CatalogEvent::SearchFinished {
+                        request,
+                        result: Err(IndexFailure::NotOptedIn),
+                    });
+                    return;
+                }
+                Ok(Some((false, _))) => {
+                    let _ = self.events.send(CatalogEvent::SearchFinished {
+                        request,
+                        result: Err(IndexFailure::NotOptedIn),
+                    });
+                    return;
+                }
+                Ok(Some((true, _))) => {
+                    if let Err(failure) = self.ensure_open() {
+                        let _ = self.events.send(CatalogEvent::SearchFinished {
+                            request,
+                            result: Err(failure),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        let catalog = self.catalog.as_ref().expect("opened above");
+        let enabled = match catalog.indexing_enabled() {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                let _ = self.events.send(CatalogEvent::SearchFinished {
+                    request,
+                    result: Err(IndexFailure::from_kind(error.kind())),
+                });
+                return;
+            }
+        };
+        let result = if enabled {
+            catalog
+                .search(query, &SearchOptions::with_cancel(cancel))
+                .map_err(|error| IndexFailure::from_kind(error.kind()))
+        } else {
+            Err(IndexFailure::NotOptedIn)
+        };
+        let _ = self
+            .events
+            .send(CatalogEvent::SearchFinished { request, result });
+    }
+}
+
+/// Counts streamed rows and forwards a throttled `ScanProgress` event. The
+/// catalog's own scan report remains the authority on entries seen/indexed.
+struct ProgressSource<'a> {
+    inner: &'a mut dyn ListingSource,
+    events: Sender<CatalogEvent>,
+    seen: Arc<AtomicU64>,
+    last_sent: Instant,
+}
+
+impl ListingSource for ProgressSource<'_> {
+    fn probe_account(&mut self, account: &str) -> Result<ProbeOutcome, CatalogError> {
+        self.inner.probe_account(account)
+    }
+
+    fn list_directory(
+        &mut self,
+        account: &str,
+        directory: &str,
+    ) -> Result<Vec<ListedEntry>, CatalogError> {
+        self.inner.list_directory(account, directory)
+    }
+
+    fn scan_recursive(
+        &mut self,
+        request: &ScanRequest<'_>,
+        visit: &mut dyn FnMut(ListedEntry) -> EntryFlow,
+    ) -> Result<(), CatalogError> {
+        let events = self.events.clone();
+        let seen = self.seen.clone();
+        let mut last_sent = self.last_sent;
+        self.inner.scan_recursive(request, &mut |entry| {
+            let flow = visit(entry);
+            let count = seen.fetch_add(1, Ordering::Relaxed) + 1;
+            if last_sent.elapsed() >= PROGRESS_INTERVAL {
+                last_sent = Instant::now();
+                let _ = events.send(CatalogEvent::ScanProgress { entries: count });
+            }
+            flow
+        })
+    }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports only: sibling GPUI modules must not shadow `#[test]`.
+    use super::{CatalogEvent, CatalogService};
+    use crate::index_model::{IndexAction, IndexFailure, IndexSnapshot};
+    use olyvo_catalog::{
+        AccountStatus, CancelToken, CatalogError, CatalogErrorKind, EntryFlow, ListedEntry,
+        ListingSource, ProbeOutcome, ScanRequest, ScanStatus, SearchResponse,
+    };
+    use olyvo_domain::CloudPath;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[derive(Clone)]
+    struct FakeSource {
+        files: Arc<Vec<ListedEntry>>,
+        calls: Arc<AtomicUsize>,
+        row_delay: Duration,
+        /// Return this error after visiting `after` rows (0 fails immediately).
+        fail_after: Option<(usize, CatalogErrorKind)>,
+    }
+
+    impl FakeSource {
+        fn new(files: Vec<ListedEntry>) -> Self {
+            Self {
+                files: Arc::new(files),
+                calls: Arc::new(AtomicUsize::new(0)),
+                row_delay: Duration::ZERO,
+                fail_after: None,
+            }
+        }
+
+        fn with_delay(files: Vec<ListedEntry>, row_delay: Duration) -> Self {
+            Self {
+                files: Arc::new(files),
+                calls: Arc::new(AtomicUsize::new(0)),
+                row_delay,
+                fail_after: None,
+            }
+        }
+
+        fn failing(files: Vec<ListedEntry>, kind: CatalogErrorKind) -> Self {
+            Self::failing_after(files, 0, kind)
+        }
+
+        fn failing_after(files: Vec<ListedEntry>, after: usize, kind: CatalogErrorKind) -> Self {
+            Self {
+                files: Arc::new(files),
+                calls: Arc::new(AtomicUsize::new(0)),
+                row_delay: Duration::ZERO,
+                fail_after: Some((after, kind)),
+            }
+        }
+    }
+
+    impl ListingSource for FakeSource {
+        fn probe_account(&mut self, _account: &str) -> Result<ProbeOutcome, CatalogError> {
+            Ok(ProbeOutcome::Present)
+        }
+
+        fn list_directory(
+            &mut self,
+            _account: &str,
+            _directory: &str,
+        ) -> Result<Vec<ListedEntry>, CatalogError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.files.as_ref().clone())
+        }
+
+        fn scan_recursive(
+            &mut self,
+            request: &ScanRequest<'_>,
+            visit: &mut dyn FnMut(ListedEntry) -> EntryFlow,
+        ) -> Result<(), CatalogError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut visited = 0_usize;
+            for entry in self.files.iter() {
+                if let Some((after, kind)) = self.fail_after
+                    && visited >= after
+                {
+                    return Err(CatalogError::new(kind));
+                }
+                if request.cancel.is_cancelled() {
+                    return Err(CatalogError::new(CatalogErrorKind::Cancelled));
+                }
+                if !self.row_delay.is_zero() {
+                    thread::sleep(self.row_delay);
+                }
+                visited = visited.saturating_add(1);
+                if visit(entry.clone()) == EntryFlow::Stop {
+                    return Ok(());
+                }
+            }
+            if let Some((after, kind)) = self.fail_after
+                && visited >= after
+            {
+                return Err(CatalogError::new(kind));
+            }
+            Ok(())
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "olyvo-desktop-catalog-{tag}-{}-{unique}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn file(path: &str) -> ListedEntry {
+        ListedEntry::file(path, Some(10), Some(100))
+    }
+
+    fn wait_for(
+        service: &mut CatalogService,
+        timeout: Duration,
+        predicate: impl Fn(&CatalogEvent) -> bool,
+    ) -> Vec<CatalogEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            for event in service.poll() {
+                let matched = predicate(&event);
+                seen.push(event);
+                if matched {
+                    return seen;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for a catalog event; seen: {seen:?}");
+    }
+
+    /// Accumulates events until the whole stream satisfies `done`. Used when
+    /// an operation emits a terminal event and a snapshot in that order.
+    fn wait_until(
+        service: &mut CatalogService,
+        timeout: Duration,
+        done: impl Fn(&[CatalogEvent]) -> bool,
+    ) -> Vec<CatalogEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            seen.extend(service.poll());
+            if done(&seen) {
+                return seen;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for a catalog state; seen: {seen:?}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn last_snapshot(events: &[CatalogEvent]) -> IndexSnapshot {
+        events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                CatalogEvent::Snapshot(snapshot) => Some(snapshot.clone()),
+                _ => None,
+            })
+            .expect("a snapshot event")
+    }
+
+    fn enabled_service(tag: &str, source: FakeSource) -> (TempDir, CatalogService) {
+        let dir = TempDir::new(tag);
+        let mut service = CatalogService::with_source(Some(dir.path()), Box::new(source));
+        service.refresh_status(vec!["drive".to_owned()]);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.len() == 1),
+        );
+        service.set_indexing_enabled(true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.enabled),
+        );
+        (dir, service)
+    }
+
+    #[test]
+    fn no_listing_or_database_before_opt_in() {
+        let dir = TempDir::new("no-opt-in");
+        let source = FakeSource::new(vec![file("docs/report.pdf")]);
+        let calls = source.calls.clone();
+        let mut service = CatalogService::with_source(Some(dir.path()), Box::new(source));
+
+        service.refresh_status(vec!["drive".to_owned()]);
+        let events = wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.len() == 1),
+        );
+        let snapshot = last_snapshot(&events);
+        assert!(!snapshot.available);
+        assert!(!snapshot.enabled);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!dir.path().join(olyvo_catalog::DATABASE_FILE_NAME).exists());
+
+        service.start_scan();
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                CatalogEvent::Failed {
+                    action: IndexAction::Scan,
+                    ..
+                }
+            )
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CatalogEvent::Failed {
+                action: IndexAction::Scan,
+                failure: IndexFailure::NotOptedIn
+            }
+        )));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!dir.path().join(olyvo_catalog::DATABASE_FILE_NAME).exists());
+        service.shutdown();
+    }
+
+    #[test]
+    fn enabling_and_scanning_reports_progress_and_writes_rows() {
+        let source = FakeSource::new(vec![
+            file("docs/report.pdf"),
+            file("notes.txt"),
+            file("会议纪要.pdf"),
+        ]);
+        let calls = source.calls.clone();
+        let (_dir, mut service) = enabled_service("scan", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+
+        service.start_scan();
+        let events = wait_until(&mut service, Duration::from_secs(10), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::ScanFinished { .. }))
+                && events.iter().any(
+                    |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.entries == 3),
+                )
+        });
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                CatalogEvent::ScanFinished { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .expect("scan outcome");
+        assert_eq!(outcome.status, ScanStatus::Complete);
+        assert_eq!(outcome.entries, 3);
+        assert!(!outcome.limit_hit);
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+
+        let snapshot = last_snapshot(&events);
+        assert!(snapshot.available);
+        assert!(snapshot.enabled);
+        assert_eq!(snapshot.entries, 3);
+        let account = snapshot.account("drive").expect("account row");
+        assert_eq!(account.status, AccountStatus::Complete);
+        assert_eq!(account.entry_count, 3);
+        service.shutdown();
+    }
+
+    #[test]
+    fn a_cancelled_scan_is_not_reported_as_complete() {
+        let files: Vec<ListedEntry> = (0..80)
+            .map(|index| file(&format!("docs/file-{index:03}.txt")))
+            .collect();
+        let source = FakeSource::with_delay(files, Duration::from_millis(5));
+        let (_dir, mut service) = enabled_service("cancel", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::ScanStarted { .. })
+        });
+        thread::sleep(Duration::from_millis(40));
+        service.cancel_scan();
+        let events = wait_until(&mut service, Duration::from_secs(10), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::ScanFinished { .. }))
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        CatalogEvent::Snapshot(snapshot)
+                            if snapshot.accounts.iter().any(|account| {
+                                account.status == AccountStatus::Cancelled
+                            })
+                    )
+                })
+        });
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                CatalogEvent::ScanFinished { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .expect("scan outcome");
+        assert_eq!(outcome.status, ScanStatus::Cancelled);
+        assert!(!outcome.is_complete());
+        let snapshot = last_snapshot(&events);
+        let account = snapshot.account("drive").expect("account row");
+        assert_eq!(account.status, AccountStatus::Cancelled);
+        // A cancelled first scan keeps the rows it already wrote and never
+        // calls them complete.
+        assert!(snapshot.entries < 80);
+        service.shutdown();
+    }
+
+    #[test]
+    fn search_uses_the_index_and_never_lists_a_remote() {
+        let source = FakeSource::new(vec![file("docs/report.pdf"), file("notes.txt")]);
+        let calls = source.calls.clone();
+        let (_dir, mut service) = enabled_service("search", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        wait_for(&mut service, Duration::from_secs(10), |event| {
+            matches!(event, CatalogEvent::ScanFinished { .. })
+        });
+        let calls_after_scan = calls.load(Ordering::SeqCst);
+
+        service.search(7, "report".to_owned(), CancelToken::new());
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::SearchFinished { request: 7, .. })
+        });
+        let response = events
+            .iter()
+            .find_map(|event| match event {
+                CatalogEvent::SearchFinished {
+                    request: 7,
+                    result: Ok(response),
+                } => Some(response.clone()),
+                _ => None,
+            })
+            .expect("search response");
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].name, "report.pdf");
+        assert_eq!(response.hits[0].path, "docs/report.pdf");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_after_scan,
+            "a search must never list a remote"
+        );
+        service.shutdown();
+    }
+
+    #[test]
+    fn a_disabled_index_refuses_to_search() {
+        let source = FakeSource::new(vec![file("docs/report.pdf")]);
+        let (_dir, mut service) = enabled_service("search-off", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        wait_for(&mut service, Duration::from_secs(10), |event| {
+            matches!(event, CatalogEvent::ScanFinished { .. })
+        });
+        service.set_indexing_enabled(false);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if !snapshot.enabled),
+        );
+        service.search(9, "report".to_owned(), CancelToken::new());
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::SearchFinished { request: 9, .. })
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CatalogEvent::SearchFinished {
+                request: 9,
+                result: Err(IndexFailure::NotOptedIn)
+            }
+        )));
+        service.shutdown();
+    }
+
+    #[test]
+    fn clear_removes_rows_and_turns_indexing_off() {
+        let source = FakeSource::new(vec![file("docs/report.pdf")]);
+        let (_dir, mut service) = enabled_service("clear", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        wait_for(&mut service, Duration::from_secs(10), |event| {
+            matches!(event, CatalogEvent::ScanFinished { .. })
+        });
+
+        service.clear_index();
+        let events = wait_until(&mut service, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::IndexCleared))
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        CatalogEvent::Snapshot(snapshot)
+                            if snapshot.available && !snapshot.enabled && snapshot.entries == 0
+                    )
+                })
+        });
+        let snapshot = last_snapshot(&events);
+        assert!(snapshot.available);
+        assert!(!snapshot.enabled);
+        assert_eq!(snapshot.entries, 0);
+        assert_eq!(snapshot.accounts.len(), 1);
+        assert_eq!(snapshot.accounts[0].entry_count, 0);
+        assert_eq!(snapshot.accounts[0].status, AccountStatus::Never);
+
+        // A second clear is idempotent and still reports success.
+        service.clear_index();
+        wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::IndexCleared)
+        });
+        service.shutdown();
+    }
+
+    #[test]
+    fn service_events_never_expose_search_text_or_paths() {
+        let response = SearchResponse {
+            hits: vec![olyvo_catalog::SearchHit {
+                entry_id: 1,
+                account_id: 1,
+                account: "drive".to_owned(),
+                path: "Secret/会议纪要.pdf".to_owned(),
+                name: "会议纪要.pdf".to_owned(),
+                is_dir: false,
+                size_bytes: Some(1),
+                modified_at: None,
+                indexed_at: 1,
+                tier: olyvo_catalog::RankTier::Prefix,
+            }],
+            truncated: false,
+            fallback_used: false,
+            cancelled: false,
+            partial: false,
+            stale: false,
+        };
+        let event = CatalogEvent::SearchFinished {
+            request: 1,
+            result: Ok(response),
+        };
+        let debug = format!("{event:?}");
+        assert!(!debug.contains("会议纪要"));
+        assert!(!debug.contains("Secret"));
+        assert!(debug.contains("hits"));
+    }
+
+    #[test]
+    fn a_scan_failure_keeps_an_actionable_reason() {
+        let source = FakeSource::failing(vec![file("docs/report.pdf")], CatalogErrorKind::Network);
+        let (_dir, mut service) = enabled_service("scan-failure", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        let events = wait_until(&mut service, Duration::from_secs(10), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::ScanFinished { .. }))
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        CatalogEvent::Snapshot(snapshot)
+                            if snapshot
+                                .accounts
+                                .iter()
+                                .any(|account| account.status == AccountStatus::Error)
+                    )
+                })
+        });
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                CatalogEvent::ScanFinished { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .expect("scan outcome");
+        assert_eq!(outcome.status, ScanStatus::Error);
+        assert_eq!(outcome.failure, Some(IndexFailure::Network));
+        assert!(
+            outcome
+                .failure_message()
+                .is_some_and(|message| message.contains("无法访问云盘"))
+        );
+
+        let snapshot = last_snapshot(&events);
+        let account = snapshot.account("drive").expect("account row");
+        assert_eq!(account.status, AccountStatus::Error);
+        assert_eq!(account.scan_error, Some(IndexFailure::Network));
+        service.shutdown();
+    }
+
+    #[test]
+    fn a_scan_failure_after_a_flush_keeps_partial_rows_and_says_so() {
+        let files: Vec<ListedEntry> = (0..1_001)
+            .map(|index| file(&format!("docs/file-{index:04}.txt")))
+            .collect();
+        let source = FakeSource::failing_after(files, 1_001, CatalogErrorKind::InvalidResponse);
+        let (_dir, mut service) = enabled_service("scan-flush-failure", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        let events = wait_until(&mut service, Duration::from_secs(10), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::ScanFinished { .. }))
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        CatalogEvent::Snapshot(snapshot)
+                            if snapshot
+                                .accounts
+                                .iter()
+                                .any(|account| account.status == AccountStatus::Error)
+                    )
+                })
+        });
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                CatalogEvent::ScanFinished { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .expect("scan outcome");
+        assert_eq!(outcome.status, ScanStatus::Error);
+        assert_eq!(outcome.failure, Some(IndexFailure::InvalidResponse));
+        let message = outcome.failure_message().expect("a failure message");
+        assert!(message.contains("部分索引仍保留"), "{message}");
+        assert!(!message.contains("没有写入"), "{message}");
+
+        let snapshot = last_snapshot(&events);
+        assert!(
+            snapshot.entries >= 1_000,
+            "rows flushed before the failure must be retained: {}",
+            snapshot.entries
+        );
+        let account = snapshot.account("drive").expect("account row");
+        assert_eq!(account.status, AccountStatus::Error);
+        assert!(account.entry_count >= 1_000);
+        assert_eq!(account.scan_error, Some(IndexFailure::InvalidResponse));
+        let detail = account.detail_label();
+        assert!(detail.contains("部分索引仍保留"), "{detail}");
+        assert!(!detail.contains("没有写入"), "{detail}");
+        service.shutdown();
+    }
+
+    #[test]
+    fn new_index_modules_never_log_user_data() {
+        // Dynamic needles keep this test's own source from containing them.
+        let needles = [
+            format!("{}ln!", "print"),
+            format!("{}ln!", "eprint"),
+            format!("{}!", "dbg"),
+            format!("{}::info!", "log"),
+            format!("{}::warn!", "log"),
+            format!("{}::debug!", "log"),
+            format!("{}::error!", "log"),
+            format!("{}::trace!", "log"),
+            format!("{}::", "tracing"),
+        ];
+        for (name, source) in [
+            ("catalog_service.rs", include_str!("catalog_service.rs")),
+            ("search_model.rs", include_str!("search_model.rs")),
+            ("index_model.rs", include_str!("index_model.rs")),
+            ("search.rs", include_str!("search.rs")),
+            ("app.rs", include_str!("app.rs")),
+            ("store.rs", include_str!("store.rs")),
+            ("session.rs", include_str!("session.rs")),
+        ] {
+            for needle in &needles {
+                assert!(
+                    !source.contains(needle.as_str()),
+                    "{name} must not contain log/print output ({needle})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsupported_remote_name_still_builds_a_path_error() {
+        // Guards the documented gap: CloudPath rejects some legal rclone names.
+        assert!(CloudPath::root("my drive").is_err());
+    }
+}

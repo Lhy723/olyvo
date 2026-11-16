@@ -4422,6 +4422,8 @@ name = "olyvo-desktop"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "olyvo-catalog",
+ "olyvo-catalog-rclone",
  "olyvo-domain",
  "olyvo-journal",
  "olyvo-rclone",
