@@ -4,7 +4,7 @@
 
 > Project reset · 2026-11-15 · Rust 1.99.1 / GPUI Kit 0.9.0 / rclone 1.76.0
 >
-> **当前状态：桌面端是单窗口 shell + 服务拥有的复制路径（W5A/M11、W3/M21、W4D/M27 已合入；main `a0cb02c`），不是 v1；后端已先行落地。** 已实现原生 GPUI 单窗口外壳（SessionStore、侧栏路由、Browse 的 Kit DataTable 多选/键盘/过滤/排序、可选详情面板、双栏高级开关、窗口大小与路由恢复）、rclone 检测、`TransferService` 拥有的逐文件复制（per-file manifest、逐项进度、取消、live 传输坞、持久化记录、中断恢复、重试需再次确认）、只读 CLI（含 `catalog status`），以及 `olyvo-transfer`（逐项 checkpoint）、`olyvo-catalog` + `olyvo-catalog-rclone`（扫描使用 `--files-only --no-mimetype`）、`olyvo-credentials`、`olyvo-oauth`、adapter 受管 env builder 与非破坏性 `mkdir`（W4D），以及 domain 的 capability-aware receipt/error-template 模型（R1A，仅内存、不写 journal、不 derive serde）；`cargo test --workspace` 为 **514 passed / 1 ignored（desktop 52、adapter 81）**。**尚未实现或未接线**：应用内 OAuth 引导、下载打开、收据/部分产物界面（模型已合入）、打包签名、DnD/IME、空目录 desktop 接线（W4D 只提供 adapter API）；C3/U3（搜索 + 首页/最近）进行中（M26，未合入）；桌面仍未接线 catalog/credentials/oauth。P0-1/P0-3/P0-4 已由 W3 在代码与服务测试层面处理，但 GUI close/cancel/retry/progress 未在屏幕上验证，因此不宣称已关闭。R1A/M22、W4C/M23、C4/M24、W3/M21、W4D/M27 已 merged；U5/O5 已解除前置。真实 GUI、OAuth 流程、Keychain roundtrip 与 1M benchmark 均未验证；Cmd/Shift-click、Shift+arrow、Cmd+A、sort-with-selection、双击、过滤、copy dialog、双栏 toggle、inspector 未在屏幕上观察。产品方向已由项目所有者定为 **B：搜索优先的多云工作台**（ADR-0007），桌面端保留 GPUI Kit、重写外壳与编排层。
+> **当前状态：桌面端是单窗口 shell + 服务拥有的复制路径 + 可选本地索引搜索（W5A/M11、W3/M21、W4D/M27、C3/U3/M26、C5/M29 已合入；main `3d24134`），不是 v1；后端已先行落地。** 已实现原生 GPUI 单窗口外壳（SessionStore、侧栏路由、Browse 的 Kit DataTable 多选/键盘/过滤/排序、可选详情面板、双栏高级开关、窗口大小与路由恢复）、rclone 检测、`TransferService` 拥有的逐文件复制（per-file manifest、逐项进度、取消、live 传输坞、持久化记录、中断恢复、重试需再次确认）、Home/Search 的本地文件名搜索（默认关闭的总开关 + 逐账号开关、隐私 CTA、索引状态/开始/取消/禁用/清除、150 ms 防抖、结果按账号分组且每组最多 50 条、过期/不完整/截断提示；定位或复制前先重新读取云端文件夹，复制仍走 W3 审批对话框）、Recent 的真实本地复制记录、Cmd-K 聚焦搜索、只读 CLI（含 `catalog status`），以及 `olyvo-transfer`（逐项 checkpoint）、`olyvo-catalog` + `olyvo-catalog-rclone`（扫描使用 `--files-only --no-mimetype`；C5 新增只读 `recent_files` 查询：按 `COALESCE(modified_at, indexed_at) DESC` 排序、上限 200、带 truncated/partial/stale，Debug 脱敏）、`olyvo-credentials`、`olyvo-oauth`、adapter 受管 env builder 与非破坏性 `mkdir`（W4D），以及 domain 的 capability-aware receipt/error-template 模型（R1A，仅内存、不写 journal、不 derive serde）；`cargo test --workspace` 为 **573 passed / 1 ignored（catalog 73、desktop 103、adapter 81）**。**尚未实现或未接线**：应用内 OAuth 引导（O5）、下载打开、收据/部分产物界面与空目录接线（U5）、打包签名、DnD/IME（U6）；credentials/oauth 仍未接线。**已知限制**：C5 `recent_files` 后端已合并，但 Home/Recent 仍只显示本地复制记录，需 U3 接线；CloudPath 拒绝含空格/`+`/`@`/非 ASCII 的导入 remote 名，这类账号的搜索结果无法定位或复制；扫描与搜索共用一个 Catalog 句柄，扫描期间搜索会等待（界面如实显示并提供取消）；Cmd-K 仅单测覆盖、未在 GUI 观察。P0-1/P0-3/P0-4 已由 W3 在代码与服务测试层面处理，但 GUI close/cancel/retry/progress 未在屏幕上验证，因此不宣称已关闭。R1A/M22、W4C/M23、C4/M24、W3/M21、W4D/M27、C3/U3、C5/M29 已 merged；U5/O5/U6 与 C5 UI 接线为下一波。真实 GUI、OAuth 流程、Keychain roundtrip 与 1M benchmark 均未验证；Cmd/Shift-click、Shift+arrow、Cmd+A、sort-with-selection、双击、过滤、copy dialog、双栏 toggle、inspector 以及 Home/Search/索引界面未在屏幕上观察。产品方向已由项目所有者定为 **B：搜索优先的多云工作台**（ADR-0007），桌面端保留 GPUI Kit、重写外壳与编排层。
 
 ## 产品方向
 
@@ -45,19 +45,19 @@ cargo run -p olyvo-desktop
 
 Linux 需要 GPUI Kit 官方文档列出的图形/字体/媒体依赖；Windows 需要 Visual Studio C++ Build Tools。v1 只对 macOS 做发布与 QA，Windows/Linux 保留代码路径但不承诺支持。详见 [开发环境](docs/DEVELOPMENT.md)。
 
-> 桌面端目前是单窗口 shell + 服务拥有的复制路径（W5A/M11、W3/M21 已合入）；搜索 UI、OAuth 引导、首页/最近、收据/部分产物界面尚未实现，catalog/credentials/oauth 尚未接线；复制确认对话框只负责审批，任务由 `TransferService` 持有。**不要把它当成已完成的多云工作台。**
+> 桌面端目前是单窗口 shell + 服务拥有的复制路径 + 可选的本地索引搜索（W5A/M11、W3/M21、C3/U3/M26 已合入）；搜索默认关闭，需在首页显式启用并为账号单独打开。OAuth 引导、下载打开、收据/部分产物界面、空目录接线与打包尚未实现；C5 的只读 recent 查询已合并，但 Home/Recent 仍显示本地复制记录，尚未接线；复制确认对话框只负责审批，任务由 `TransferService` 持有，索引与扫描由 `CatalogService` 持有。**不要把它当成已完成的多云工作台。**
 
 ## 目录结构
 
 ```text
-apps/desktop/            GPUI Kit 原生界面（当前：单窗口 shell + Browse/详情/设置 + TransferService/live dock；复制对话框仅审批；目标：完整工作台）
+apps/desktop/            GPUI Kit 原生界面（当前：单窗口 shell + Home/Search/Recent + Browse/详情/设置 + TransferService/live dock + CatalogService；C5 recent 查询尚未接线到 Recent；复制对话框仅审批；目标：完整工作台）
 apps/cli/                只读 CLI：doctor / remotes / ls / plan-copy / transfers / catalog status
 apps/oauth-spike/        非发布 spike：签名/Keychain/rclone 探针与 runbook
 crates/domain/           CloudPath、CopyPlan/CopyPreview、TransferManifest、JournalEvent/CopyRecord、Receipt/ErrorTemplate
 crates/journal/          本地传输日志 transfers.jsonl：格式头、轮转/flock、item_finished、折叠恢复
 crates/rclone-adapter/   子进程调用 rclone（listremotes/lsjson + copy-only 复制 + 受管 env builder + 非破坏性 mkdir/W4D）
 crates/transfer/         无 UI 传输引擎：manifest → approve → execute → verify → retry
-crates/catalog/          SQLite FTS5 + 中文 bigram + 扫描生命周期
+crates/catalog/          SQLite FTS5 + 中文 bigram + 扫描生命周期（经 CatalogService 接线）
 crates/catalog-rclone/   catalog 的 ListingSource 与 rclone 流式 adapter 的组合层
 crates/credentials/      macOS data-protection Keychain 存储（无明文回退）
 crates/oauth/            PKCE/loopback/exchange/refresh/revoke 协议层（无 token 存储）
@@ -68,7 +68,7 @@ docs/                    PRD、设计、架构、安全、决策、路线图、�
 .github/workflows/       CI：headless（Ubuntu）+ mac-workspace（workspace tests/clippy）
 ```
 
-上述 crate 均已在 main 实现。桌面已通过 `TransferService` 调用 `olyvo-transfer`；仍未接线 `catalog`/`catalog-rclone`/`credentials`/`oauth`（C3/O5 是后续接线，W3 已合并解除前置）。详见 [架构](docs/ARCHITECTURE.md)。
+上述 crate 均已在 main 实现。桌面已通过 `TransferService` 调用 `olyvo-transfer`，并通过 `CatalogService` 调用 `catalog`/`catalog-rclone`；C5 的 `recent_files` 只读查询尚未被 Home/Recent 消费；仍未接线 `credentials`/`oauth`（O5 onboarding）。详见 [架构](docs/ARCHITECTURE.md)。
 
 ## 质量命令
 
@@ -79,7 +79,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 python3 scripts/check_scaffold.py
 ```
 
-CI 有两个 job：`headless`（Ubuntu：scaffold、fmt、domain/journal/rclone/cli 测试与 clippy）和 `mac-workspace`（macOS：`cargo test --workspace` + workspace clippy，514 tests，desktop 52）。Ubuntu job 仍不运行 transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike，这是已知缺口；合并前请本地跑 `cargo test --workspace`。真实 GUI 验证需要在有屏幕录制权限的机器上人工观察；W5A 单窗口 shell 虽已合入，本次文档更新未启动窗口，Cmd/Shift-click、Shift+arrow、Cmd+A、sort-with-selection、双击、过滤、copy dialog、双栏 toggle、inspector 均未在屏幕上验证。
+CI 有两个 job：`headless`（Ubuntu：scaffold、fmt、domain/journal/rclone/cli 测试与 clippy）和 `mac-workspace`（macOS：`cargo test --workspace` + workspace clippy，573 tests，catalog 73，desktop 103）。Ubuntu job 仍不运行 transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike，这是已知缺口；合并前请本地跑 `cargo test --workspace`。真实 GUI 验证需要在有屏幕录制权限的机器上人工观察；W5A 单窗口 shell 与 C3/U3 搜索界面虽已合入，本次文档更新未启动窗口，Cmd/Shift-click、Shift+arrow、Cmd+A、sort-with-selection、双击、过滤、copy dialog、双栏 toggle、inspector、Home/Search/索引界面与 Cmd-K 均未在屏幕上验证。
 
 ## 本地数据
 
@@ -88,7 +88,7 @@ CI 有两个 job：`headless`（Ubuntu：scaffold、fmt、domain/journal/rclone/
 - `transfers.jsonl`：复制记录（仅路径、项目名与状态，不含文件内容与凭据）。
 - `settings.txt`：仅主题。
 - `window.txt`：窗口大小与最后使用的路由（不含凭据）。
-- `catalog.sqlite3`：可选的本地文件名索引（后端与 bridge 已实现，尚未接线到 UI）；默认关闭，只存元数据。`olyvo-cli catalog status` 只读汇总，不会创建或迁移数据库。
+- `catalog.sqlite3`：可选的本地文件名索引（C3/U3 起由 `CatalogService` 接线到 Home/Search；C5/M29 新增只读 `recent_files` 查询，尚未被 Home/Recent 消费）；默认关闭，只存元数据。`olyvo-cli catalog status` 只读汇总，不会创建或迁移数据库。
 - `transfers.jsonl.1`/`.2` 与 `transfers.jsonl.lock`：轮转段与追加锁，均为 `0600`。
 
 权限：目录 `0700`，journal/轮转段/锁/catalog 文件 `0600`（已实现）；`settings.txt` 与 `window.txt` 仍跟随 umask（已知缺口）。删除数据目录只会清空界面设置、复制历史与索引，不会影响任何云端文件。卸载应用不会自动删除钥匙串条目；请先“断开账号”。真实 Keychain 写入仍 BLOCKED（`-34018`），需要签名 build 与 provisioning profile。
