@@ -34,13 +34,70 @@ pub(crate) struct BrowsePane {
     filter_value: String,
     table: Entity<TableState<BrowseTableDelegate>>,
     focus_handle: FocusHandle,
-    /// Set while this view writes the table's own selection, so the resulting
-    /// table event is not dispatched back into the session.
-    syncing_selection: bool,
+    /// The one programmatic selection event this view expects the table to
+    /// emit after writing the focus row. GPUI delivers emits after the
+    /// deferred sync callback returns, so this must outlive the callback.
+    echo: EchoTracker,
     /// Last sort applied to the table header; a change refreshes the header
     /// without touching user-resized column widths on every other event.
     last_sort: Option<Sort>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The selection event a programmatic `TableState` write will emit. Stored so
+/// the table subscription can ignore exactly that echo once; without it a
+/// Cmd/Shift selection would be collapsed back to a single row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionEcho {
+    Row(usize),
+    Clear,
+}
+
+#[derive(Debug, Default)]
+struct EchoTracker {
+    expected: Option<SelectionEcho>,
+}
+
+impl EchoTracker {
+    fn expect_row(&mut self, row: usize) {
+        self.expected = Some(SelectionEcho::Row(row));
+    }
+
+    fn expect_clear(&mut self) {
+        self.expected = Some(SelectionEcho::Clear);
+    }
+
+    fn consume(&mut self, echo: SelectionEcho) -> bool {
+        if self.expected == Some(echo) {
+            self.expected = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Returns true when `event` is the echo of this view's own table write and
+/// must not reach the session; any other event is a real user action.
+fn is_programmatic_echo(echo: &mut EchoTracker, event: &TableEvent) -> bool {
+    match event {
+        TableEvent::SelectRow(row) => echo.consume(SelectionEcho::Row(*row)),
+        TableEvent::ClearSelection => echo.consume(SelectionEcho::Clear),
+        _ => false,
+    }
+}
+
+/// The table write needed to move the Kit's single selection to the session
+/// focus row, if any. Shared by the view and the regression harness so the
+/// expected echo is derived from the same decision.
+fn table_write_for(current: Option<usize>, desired: Option<usize>) -> Option<SelectionEcho> {
+    if current == desired {
+        return None;
+    }
+    Some(match desired {
+        Some(row) => SelectionEcho::Row(row),
+        None => SelectionEcho::Clear,
+    })
 }
 
 /// Table adapter: every cell reads the session, so the table never owns a
@@ -368,7 +425,7 @@ impl BrowsePane {
                 &table,
                 window,
                 |this, _table, event: &TableEvent, window, cx| {
-                    if this.syncing_selection {
+                    if is_programmatic_echo(&mut this.echo, event) {
                         return;
                     }
                     let command = match event {
@@ -413,7 +470,7 @@ impl BrowsePane {
             filter_value: String::new(),
             table,
             focus_handle,
-            syncing_selection: false,
+            echo: EchoTracker::default(),
             last_sort: None,
             _subscriptions: subscriptions,
         }
@@ -458,21 +515,28 @@ impl BrowsePane {
 
     /// Mirrors the session's focus row into the table's own single selection,
     /// so keyboard navigation continues from the row the user last touched.
-    /// The table repaints on every session change; its header is rebuilt only
-    /// when the sort changed, which keeps user-resized widths intact.
+    /// Each write records the selection event the table will emit later; the
+    /// subscription consumes exactly that echo instead of treating it as a
+    /// user click. The table repaints on every session change; its header is
+    /// rebuilt only when the sort changed, which keeps user-resized widths.
     fn sync_table_state(&mut self, cx: &mut Context<Self>) {
         let (desired, sort) = {
             let pane = self.store.read(cx).state().pane(self.pane);
             (pane.focus_position(), pane.sort())
         };
         let current = self.table.read(cx).selected_row();
-        if current != desired {
-            self.syncing_selection = true;
-            self.table.update(cx, |table, cx| match desired {
-                Some(row) => table.set_selection(TableSelection::Row(row), cx),
-                None => table.clear_selection(cx),
-            });
-            self.syncing_selection = false;
+        match table_write_for(current, desired) {
+            Some(SelectionEcho::Row(row)) => {
+                self.echo.expect_row(row);
+                self.table.update(cx, |table, cx| {
+                    table.set_selection(TableSelection::Row(row), cx)
+                });
+            }
+            Some(SelectionEcho::Clear) => {
+                self.echo.expect_clear();
+                self.table.update(cx, |table, cx| table.clear_selection(cx));
+            }
+            None => {}
         }
         // Repaint on every session change; rebuild the header only when the
         // sort changed, so unrelated events keep user-resized column widths.
@@ -828,5 +892,264 @@ impl Render for BrowsePane {
             .child(self.render_header(cx))
             .child(self.render_body(cx))
             .child(self.render_footer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports only: the parent's `gpui_kit::*` glob would otherwise
+    // shadow the standard `#[test]` attribute with GPUI's test macro.
+    use super::{EchoTracker, SelectionEcho, is_programmatic_echo, table_write_for};
+    use crate::session::{
+        ClickModifiers, Command, Effect, Event, FocusMovement, PaneId, Route, SessionState,
+        SortColumn,
+    };
+    use gpui_kit::component::table::TableEvent;
+    use olyvo_domain::{CloudEntry, CloudPath};
+    use std::collections::VecDeque;
+
+    fn entry(name: &str, bytes: u64) -> CloudEntry {
+        CloudEntry {
+            name: name.to_owned(),
+            is_dir: false,
+            bytes: Some(bytes),
+            mime_type: None,
+            modified_at: None,
+        }
+    }
+
+    /// Names sort alphabetically; sizes sort in the reverse order, so sorting
+    /// moves the focused row.
+    fn five_entries() -> Vec<CloudEntry> {
+        vec![
+            entry("alpha", 50),
+            entry("bravo", 10),
+            entry("charlie", 40),
+            entry("delta", 20),
+            entry("echo", 30),
+        ]
+    }
+
+    /// Models the parts of `BrowsePane` that matter for the programmatic-echo
+    /// regression: the real session reducer, the real echo tracker, the Kit
+    /// table's single selection, and the effect queue that delivers table
+    /// events after the deferred sync callback returns.
+    struct TableHarness {
+        session: SessionState,
+        echo: EchoTracker,
+        table_row: Option<usize>,
+        pending: VecDeque<TableEvent>,
+    }
+
+    impl TableHarness {
+        fn new(entries: Vec<CloudEntry>) -> Self {
+            let mut session = SessionState::new(Route::Browse);
+            let effects = session.apply(Command::Navigate {
+                pane: PaneId::Primary,
+                path: CloudPath::parse("drive:Test").unwrap(),
+            });
+            let Effect::List { request, .. } = effects[0].clone() else {
+                panic!("navigate must request a listing");
+            };
+            session.apply_event(Event::ListingFinished {
+                request,
+                result: Ok(entries),
+            });
+            Self {
+                session,
+                echo: EchoTracker::default(),
+                table_row: None,
+                pending: VecDeque::new(),
+            }
+        }
+
+        fn selection_len(&self) -> usize {
+            self.session.pane(PaneId::Primary).selection().len()
+        }
+
+        fn focus_position(&self) -> Option<usize> {
+            self.session.pane(PaneId::Primary).focus_position()
+        }
+
+        /// The write half of `BrowsePane::sync_table_state`: record the echo
+        /// before the Kit table queues it.
+        fn sync(&mut self) {
+            let desired = self.focus_position();
+            match table_write_for(self.table_row, desired) {
+                Some(SelectionEcho::Row(row)) => {
+                    self.echo.expect_row(row);
+                    self.table_row = Some(row);
+                    self.pending.push_back(TableEvent::SelectRow(row));
+                }
+                Some(SelectionEcho::Clear) => {
+                    self.echo.expect_clear();
+                    self.table_row = None;
+                    self.pending.push_back(TableEvent::ClearSelection);
+                }
+                None => {}
+            }
+        }
+
+        /// The effect flush: table events reach the subscription only after
+        /// the deferred sync callback has returned.
+        fn flush(&mut self) {
+            while let Some(event) = self.pending.pop_front() {
+                if is_programmatic_echo(&mut self.echo, &event) {
+                    continue;
+                }
+                match event {
+                    TableEvent::SelectRow(row) => {
+                        self.session.apply(Command::ClickRow {
+                            pane: PaneId::Primary,
+                            row,
+                            modifiers: ClickModifiers {
+                                command: false,
+                                shift: false,
+                            },
+                        });
+                        self.sync();
+                    }
+                    TableEvent::ClearSelection => {
+                        self.session.apply(Command::ClearSelection {
+                            pane: PaneId::Primary,
+                        });
+                        self.sync();
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// A plain Kit row click: the table selects the row and queues the
+        /// matching `SelectRow` event.
+        fn click(&mut self, row: usize) {
+            self.table_row = Some(row);
+            self.pending.push_back(TableEvent::SelectRow(row));
+        }
+
+        /// A Cmd/Shift click. `select_on_modifier_click(false)` means the Kit
+        /// table emits no row event here; the delegate dispatches directly.
+        fn modified_click(&mut self, row: usize, command: bool, shift: bool) {
+            self.session.apply(Command::ClickRow {
+                pane: PaneId::Primary,
+                row,
+                modifiers: ClickModifiers { command, shift },
+            });
+            self.sync();
+        }
+
+        fn extend(&mut self, movement: FocusMovement) {
+            self.session.apply(Command::MoveFocus {
+                pane: PaneId::Primary,
+                movement,
+                extend: true,
+            });
+            self.sync();
+        }
+
+        fn select_all(&mut self) {
+            self.session.apply(Command::SelectAll {
+                pane: PaneId::Primary,
+            });
+            self.sync();
+        }
+
+        fn sort(&mut self, column: SortColumn) {
+            self.session.apply(Command::SortBy {
+                pane: PaneId::Primary,
+                column,
+            });
+            self.sync();
+        }
+    }
+
+    #[test]
+    fn command_click_selection_survives_the_programmatic_echo() {
+        let mut harness = TableHarness::new(five_entries());
+        harness.click(0);
+        harness.flush();
+        assert_eq!(harness.selection_len(), 1);
+
+        harness.modified_click(2, true, false);
+        assert_eq!(harness.selection_len(), 2);
+
+        // The sync's SelectRow(2) arrives after the deferred callback returns.
+        harness.flush();
+        assert_eq!(harness.selection_len(), 2);
+        assert_eq!(harness.focus_position(), Some(2));
+    }
+
+    #[test]
+    fn shift_click_range_survives_the_programmatic_echo() {
+        let mut harness = TableHarness::new(five_entries());
+        harness.click(0);
+        harness.flush();
+
+        harness.modified_click(3, false, true);
+        assert_eq!(harness.selection_len(), 4);
+
+        harness.flush();
+        assert_eq!(harness.selection_len(), 4);
+        assert_eq!(harness.focus_position(), Some(3));
+    }
+
+    #[test]
+    fn shift_arrow_extension_survives_the_programmatic_echo() {
+        let mut harness = TableHarness::new(five_entries());
+        harness.click(0);
+        harness.flush();
+
+        harness.extend(FocusMovement::Down);
+        assert_eq!(harness.selection_len(), 2);
+
+        harness.flush();
+        assert_eq!(harness.selection_len(), 2);
+        assert_eq!(harness.focus_position(), Some(1));
+    }
+
+    #[test]
+    fn select_all_without_a_focus_survives_the_programmatic_echo() {
+        let mut harness = TableHarness::new(five_entries());
+        assert_eq!(harness.focus_position(), None);
+
+        harness.select_all();
+        assert_eq!(harness.selection_len(), 5);
+
+        harness.flush();
+        assert_eq!(harness.selection_len(), 5);
+        assert_eq!(harness.focus_position(), Some(4));
+    }
+
+    #[test]
+    fn sorting_a_multi_selection_keeps_every_row() {
+        let mut harness = TableHarness::new(five_entries());
+        harness.click(0);
+        harness.flush();
+        harness.modified_click(2, true, false);
+        harness.flush();
+        assert_eq!(harness.selection_len(), 2);
+
+        harness.sort(SortColumn::Size);
+        // Size ascending: bravo(10), delta(20), echo(30), charlie(40), alpha(50).
+        // The focused "charlie" moved to row 3 and "alpha" to row 4.
+        assert_eq!(harness.focus_position(), Some(3));
+        harness.flush();
+        assert_eq!(harness.selection_len(), 2);
+    }
+
+    #[test]
+    fn a_genuine_row_event_after_an_expected_echo_is_still_dispatched() {
+        let mut harness = TableHarness::new(five_entries());
+        harness.click(0);
+        harness.flush();
+
+        harness.modified_click(2, true, false);
+        // A real click arrives before the programmatic echo is delivered.
+        harness.click(4);
+        harness.flush();
+
+        // The expected Row(2) echo is ignored, then Row(4) selects one row.
+        assert_eq!(harness.selection_len(), 1);
+        assert_eq!(harness.focus_position(), Some(4));
     }
 }
