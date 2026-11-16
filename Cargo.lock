@@ -4400,6 +4400,7 @@ dependencies = [
 name = "olyvo-cli"
 version = "0.1.0"
 dependencies = [
+ "olyvo-catalog",
  "olyvo-domain",
  "olyvo-journal",
  "olyvo-rclone",
