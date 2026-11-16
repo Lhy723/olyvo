@@ -35,6 +35,7 @@ pub fn authorize_commands(outcome: AuthorizeOutcome, reauth: bool) -> Vec<Accoun
             account_id,
             email,
             remote,
+            probe_at_unix,
             ..
         } => vec![
             AccountsCommand::BrowserOpened,
@@ -43,6 +44,7 @@ pub fn authorize_commands(outcome: AuthorizeOutcome, reauth: bool) -> Vec<Accoun
                     account_id,
                     email,
                     remote,
+                    probe_at_unix,
                 }
             } else {
                 AccountsCommand::Succeeded {
@@ -108,6 +110,7 @@ mod tests {
                 email: "user@example.com".to_owned(),
                 remote: "olyvo_google_acct".to_owned(),
                 expires_at_unix: None,
+                probe_at_unix: 42,
             },
             false,
         );

@@ -116,6 +116,9 @@ pub enum AuthorizeOutcome {
         email: String,
         remote: String,
         expires_at_unix: Option<u64>,
+        /// Recorded after the managed live probe succeeded. This is the only
+        /// evidence the reducer needs to mark an existing account connected.
+        probe_at_unix: u64,
     },
     Failed {
         step: GatewayStep,
@@ -753,6 +756,7 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
             email,
             remote,
             expires_at_unix,
+            probe_at_unix: unix_now(),
         }
     }
 

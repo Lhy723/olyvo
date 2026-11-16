@@ -420,6 +420,7 @@ pub enum AccountsCommand {
         account_id: String,
         email: String,
         remote: String,
+        probe_at_unix: u64,
     },
     Failed(OnboardingFailure),
     ProbeStarted {
@@ -509,6 +510,7 @@ impl AccountsState {
             }
             AccountsCommand::CredentialGateFailed(failure) => {
                 self.browser_allowed = false;
+                self.reauth_identity = None;
                 self.onboarding = OnboardingPhase::Failed(failure.clone());
                 Vec::new()
             }
@@ -560,6 +562,7 @@ impl AccountsState {
                 account_id,
                 email,
                 remote,
+                probe_at_unix,
             } => {
                 self.browser_allowed = false;
                 self.onboarding = OnboardingPhase::Connected {
@@ -575,11 +578,11 @@ impl AccountsState {
                     account.account_id = account_id;
                     account.display_name = email;
                     account.needs_reauth = false;
-                    // The fresh authorization already completed a live probe;
-                    // preserve a Success state but never invent one from local data.
-                    if !matches!(account.probe, ProbeStatus::Success { .. }) {
-                        account.probe = ProbeStatus::Checking;
-                    }
+                    // The gateway already completed the managed live probe
+                    // before returning success; use that evidence directly.
+                    account.probe = ProbeStatus::Success {
+                        at_unix: probe_at_unix,
+                    };
                 }
                 Vec::new()
             }
@@ -603,6 +606,7 @@ impl AccountsState {
                     return Vec::new();
                 }
                 self.browser_allowed = false;
+                self.reauth_identity = None;
                 self.onboarding = OnboardingPhase::CheckingCredentialStore;
                 vec![AccountsEffect::CheckCredentialStore]
             }
@@ -949,12 +953,92 @@ mod tests {
             account_id: "acct-1".to_owned(),
             email: "new@example.com".to_owned(),
             remote: "olyvo_google_acct-1".to_owned(),
+            probe_at_unix: 42,
         });
         assert!(effects.is_empty(), "reauth must not seed a new live probe");
         assert_eq!(state.accounts.len(), 1);
         assert_eq!(state.accounts[0].remote, "olyvo_google_acct-1");
         assert_eq!(state.accounts[0].display_name, "new@example.com");
         assert!(state.reauth_identity.is_none());
+    }
+
+    #[test]
+    fn reauthorized_connects_an_account_that_needed_reauth() {
+        let mut state = AccountsState::default();
+        state.apply(AccountsCommand::Succeeded {
+            account_id: "acct-1".to_owned(),
+            email: "old@example.com".to_owned(),
+            remote: "olyvo_google_acct-1".to_owned(),
+        });
+        state.apply(AccountsCommand::ProbeFailed {
+            remote: "olyvo_google_acct-1".to_owned(),
+            failure: OnboardingFailure::ReauthorizationRequired,
+        });
+        assert!(!state.accounts[0].is_connected());
+        assert!(state.accounts[0].needs_reauth);
+        state.set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+            "acct-1",
+            "olyvo_google_acct-1",
+        ));
+        let effects = state.apply(AccountsCommand::Reauthorized {
+            account_id: "acct-1".to_owned(),
+            email: "new@example.com".to_owned(),
+            remote: "olyvo_google_acct-1".to_owned(),
+            probe_at_unix: 99,
+        });
+        assert!(effects.is_empty(), "no second probe should be emitted");
+        assert_eq!(state.accounts.len(), 1);
+        assert_eq!(state.accounts[0].remote, "olyvo_google_acct-1");
+        assert!(state.accounts[0].is_connected());
+        assert!(!state.accounts[0].needs_reauth);
+        assert_ne!(state.accounts[0].probe_label(), "正在 live probe…");
+        assert_eq!(state.accounts[0].probe_label(), "已通过 live probe");
+    }
+
+    #[test]
+    fn reauth_gate_failure_and_retry_clear_the_stale_identity() {
+        let mut state = AccountsState::default();
+        state.apply(AccountsCommand::Succeeded {
+            account_id: "acct-1".to_owned(),
+            email: "user@example.com".to_owned(),
+            remote: "olyvo_google_acct-1".to_owned(),
+        });
+        let effects = state.apply(AccountsCommand::Reauth {
+            remote: "olyvo_google_acct-1".to_owned(),
+            account_id: "acct-1".to_owned(),
+        });
+        assert!(effects.contains(&AccountsEffect::CheckCredentialStore));
+        assert!(effects.contains(&AccountsEffect::Reauth {
+            remote: "olyvo_google_acct-1".to_owned(),
+            account_id: "acct-1".to_owned(),
+        }));
+        // SessionStore applies the Reauth effect by storing this identity.
+        state.set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+            "acct-1",
+            "olyvo_google_acct-1",
+        ));
+        assert!(state.reauth_identity.is_some());
+        state.apply(AccountsCommand::CredentialGateFailed(
+            OnboardingFailure::CredentialBlocked {
+                status: Some(-34018),
+            },
+        ));
+        assert!(state.reauth_identity.is_none());
+        let retry = state.apply(AccountsCommand::RetryOnboarding);
+        assert_eq!(retry, vec![AccountsEffect::CheckCredentialStore]);
+        assert!(state.reauth_identity.is_none());
+        let browser = state.apply(AccountsCommand::CredentialGatePassed);
+        assert_eq!(
+            browser,
+            vec![AccountsEffect::OpenBrowser {
+                provider: AccountProvider::Google,
+                email_hint: "user@example.com".to_owned(),
+            }]
+        );
+        assert!(
+            state.reauth_identity.is_none(),
+            "retry after a blocked gate must not remain a reauthorization"
+        );
     }
 
     #[test]
