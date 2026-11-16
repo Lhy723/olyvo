@@ -7,9 +7,11 @@ mod app;
 mod browse;
 mod copy_plan;
 mod help;
+mod rclone_backend;
 mod session;
 mod settings;
 mod store;
+mod transfer_service;
 mod transfers;
 #[cfg(test)]
 mod transfers_tests;

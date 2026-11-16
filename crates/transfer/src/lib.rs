@@ -26,7 +26,8 @@ pub use backend::{
     DirectoryOutcome, HashKind, RemoteBackend, RemoteObject,
 };
 pub use engine::{
-    JournalFailure, JournalSink, TransferOutcome, VerificationReport, verify_manifest,
+    JournalFailure, JournalSink, NoopObserver, TransferObserver, TransferOutcome, TransferPhase,
+    VerificationReport, verify_manifest,
 };
 pub use issue::{IssueReason, TransferIssue};
 pub use plan::{ApprovedTransfer, PlanError, PlanOptions, TransferPlan, plan, retry_plan};

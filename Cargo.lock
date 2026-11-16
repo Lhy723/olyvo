@@ -4425,6 +4425,7 @@ dependencies = [
  "olyvo-domain",
  "olyvo-journal",
  "olyvo-rclone",
+ "olyvo-transfer",
 ]
 
 [[package]]

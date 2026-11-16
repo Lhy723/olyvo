@@ -8,11 +8,13 @@
 
 use crate::browse::BrowsePane;
 use crate::copy_plan;
+use crate::rclone_backend::RcloneBackend;
 use crate::session::{
     Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
 };
 use crate::settings::{self, UiPrefs};
 use crate::store::SessionStore;
+use crate::transfer_service::{self, TaskSnapshot, TaskState, TransferRequest, TransferService};
 use crate::transfers::{self, TransferHistory};
 use crate::ui::{
     centered_panel, command_chip, format_modified, guide_panel, guide_step, human_bytes,
@@ -33,19 +35,22 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::CloudPath;
-use olyvo_journal::TransferJournal;
+use std::time::{Duration, Instant};
 
 /// Width of the right-hand inspector when open.
 const INSPECTOR_WIDTH: Pixels = px(300.);
 /// DESIGN.md layout: sidebar 220 px, main content min 480 px.
 const SIDEBAR_WIDTH: Pixels = px(220.);
+/// Transfer events are drained at 2 Hz; elapsed time repaints at 1 Hz.
+const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) struct OlyvoApp {
     store: Entity<SessionStore>,
     browse: [Entity<BrowsePane>; 2],
-    /// Local durable copy journal; `None` when no per-user data directory exists.
-    journal: Option<TransferJournal>,
+    /// Owns running copy tasks, their cancellation tokens and the journal.
+    service: TransferService,
     history: TransferHistory,
+    history_generation: u64,
     last_persisted_route: Route,
     /// Last observed window bounds. Kept because `on_app_quit` runs after the
     /// window is gone, so geometry must be remembered before that.
@@ -62,7 +67,6 @@ impl OlyvoApp {
             cx.new(|cx| BrowsePane::new(window, cx, PaneId::Secondary, store.clone())),
         ];
 
-        let journal = TransferJournal::open_default();
         let route_subscription = cx.observe(&store, |this, store, cx| {
             let route = store.read(cx).state().route();
             if route != this.last_persisted_route {
@@ -94,15 +98,32 @@ impl OlyvoApp {
             async {}
         });
 
+        // Drains service events and repaints while a task runs. This is the
+        // only timer the service needs: item events wake it immediately, and
+        // elapsed time advances once per second.
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TRANSFER_POLL_INTERVAL).await;
+                let update = this.update(cx, |app, cx| {
+                    app.poll_transfers(cx);
+                });
+                if update.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut app = Self {
             store,
             browse,
-            journal,
+            service: TransferService::open_default(),
             history: TransferHistory::default(),
+            history_generation: 0,
             last_persisted_route: initial_route,
             last_bounds: window.bounds(),
             _subscriptions: vec![route_subscription, bounds_subscription, quit_subscription],
         };
+        poll.detach();
         app.refresh_history(cx);
         app
     }
@@ -132,25 +153,55 @@ impl OlyvoApp {
     }
 
     fn refresh_history(&mut self, cx: &mut Context<Self>) {
-        self.history = TransferHistory::load(self.journal.as_ref());
+        self.history_generation = self.history_generation.wrapping_add(1);
+        let generation = self.history_generation;
+        let handle = self.service.journal_handle();
+        let work = cx.background_spawn(async move { transfer_service::load_history(handle) });
+        cx.spawn(async move |this, cx| {
+            let history = work.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.history_generation != generation {
+                    return;
+                }
+                app.apply_history(history, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_history(&mut self, history: TransferHistory, cx: &mut Context<Self>) {
         let snapshot = TransferSnapshot {
-            total: self.history.records.len(),
-            interrupted: self.history.interrupted_count(),
-            resumable: self.history.resumable_count(),
-            load_error: self
-                .history
-                .load_error
-                .as_ref()
-                .map(|message| message.to_string()),
-            skipped_lines: self.history.skipped_lines,
-            ignored_events: self.history.ignored_events,
-            journal_path: self
-                .history
-                .journal_path
-                .as_ref()
-                .map(|path| path.to_string()),
+            total: history.records.len(),
+            interrupted: history.interrupted_count(),
+            resumable: history.resumable_count(),
+            load_error: history.load_error.clone(),
+            skipped_lines: history.skipped_lines,
+            ignored_events: history.ignored_events,
+            journal_path: history.journal_path.clone(),
         };
+        self.history = history;
         self.dispatch(Command::SetTransferSnapshot(snapshot), cx);
+    }
+
+    /// Drains service events. A terminal task refreshes the pane that still
+    /// shows its destination (never a different folder the user navigated to)
+    /// and reloads the journal in the background.
+    fn poll_transfers(&mut self, cx: &mut Context<Self>) {
+        let report = self.service.poll(Instant::now());
+        if report.finished.is_empty() {
+            return;
+        }
+        self.refresh_history(cx);
+        for finished in &report.finished {
+            for pane in PaneId::ALL {
+                let shows_destination = self.store.read(cx).state().pane(pane).location()
+                    == Some(&finished.destination);
+                if shows_destination {
+                    self.dispatch(Command::Refresh { pane }, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn open_remote(&mut self, remote: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -164,64 +215,65 @@ impl OlyvoApp {
     }
 
     /// Narrow copy adapter: the session resolves source, destination and items;
-    /// the existing confirmation dialog and journal wiring stay untouched.
+    /// the approval dialog shows the per-file plan and the app-owned service
+    /// owns the run from approval onward.
     fn open_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(selection) = self.store.read(cx).state().copy_selection() else {
             return;
         };
-        let destination_pane = self.store.read(cx).state().destination();
-        let journal = self.journal.clone();
+        let request = TransferRequest {
+            source: selection.source,
+            destination: selection.destination,
+            items: selection.items,
+        };
+        let journal_available = self.service.journal_available();
         let this = cx.entity().downgrade();
         copy_plan::open_copy_plan(
             window,
             cx,
-            selection.source,
-            selection.destination,
-            selection.items,
-            journal,
-            move |_window, cx| {
-                if let Some(app) = this.upgrade() {
-                    app.update(cx, |app, cx| {
-                        app.refresh_history(cx);
-                        app.dispatch(
-                            Command::Refresh {
-                                pane: destination_pane,
-                            },
-                            cx,
-                        );
-                    });
-                }
-            },
+            request,
+            journal_available,
+            move |approved, _window, cx| Self::start_approved(&this, approved, cx),
         );
+    }
+
+    fn start_approved(
+        owner: &WeakEntity<Self>,
+        approved: olyvo_transfer::ApprovedTransfer,
+        cx: &mut App,
+    ) -> Result<(), SharedString> {
+        let Some(app) = owner.upgrade() else {
+            return Err(SharedString::from("窗口正在关闭，未开始复制。"));
+        };
+        app.update(cx, |app, cx| {
+            let result = app
+                .service
+                .start(approved, RcloneBackend::new())
+                .map(|_| ())
+                .map_err(|failure| SharedString::from(failure.message()));
+            cx.notify();
+            result
+        })
     }
 
     fn open_transfer_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let journal = self.journal.clone();
         let history = self.history.clone();
+        let journal_available = self.service.journal_available();
         transfers::open_transfer_center(window, cx, history, move |record, window, cx| {
             window.close_dialog(cx);
-            let (source, destination) = (record.source.clone(), record.destination.clone());
-            let items = transfers::retry_preview_items(&record);
-            let journal = journal.clone();
+            let request = TransferRequest {
+                source: record.source.clone(),
+                destination: record.destination.clone(),
+                items: transfers::retry_preview_items(&record),
+            };
             let this = this.clone();
             copy_plan::open_copy_plan(
                 window,
                 cx,
-                source,
-                destination,
-                items,
-                journal,
-                move |_window, cx| {
-                    if let Some(app) = this.upgrade() {
-                        app.update(cx, |app, cx| {
-                            app.refresh_history(cx);
-                            for pane in PaneId::ALL {
-                                app.dispatch(Command::Refresh { pane }, cx);
-                            }
-                        });
-                    }
-                },
+                request,
+                journal_available,
+                move |approved, _window, cx| Self::start_approved(&this, approved, cx),
             );
         });
     }
@@ -766,8 +818,9 @@ impl OlyvoApp {
             )
         };
 
-        page("home", "首页", "所有云盘，一个空间", cx)
-            .child(
+        let mut page = page("home", "首页", "所有云盘，一个空间", cx);
+        let active = self.service.active_count();
+        page = page.child(
                 h_flex()
                     .w_full()
                     .items_start()
@@ -826,6 +879,11 @@ impl OlyvoApp {
                     .child(
                         card("传输", cx)
                             .child(settings::info_row(
+                                "进行中",
+                                SharedString::from(active.to_string()),
+                                cx,
+                            ))
+                            .child(settings::info_row(
                                 "记录",
                                 SharedString::from(transfers.total.to_string()),
                                 cx,
@@ -855,8 +913,8 @@ impl OlyvoApp {
                             .text_color(cx.theme().muted_foreground)
                             .child("最近文件与全局搜索依赖本地索引（C1–C3）与隐私开关，本里程碑没有接线，也不会偷偷建立索引。浏览页的过滤框只筛选当前文件夹。"),
                     ),
-            )
-            .into_any_element()
+            );
+        page.into_any_element()
     }
 
     fn render_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1015,15 +1073,23 @@ impl OlyvoApp {
             let state = self.store.read(cx).state();
             state.transfer_snapshot().clone()
         };
-        let mut body = page("transfers", "传输", "本地复制记录", cx);
+        let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
+        let active = tasks.iter().filter(|task| task.is_running()).count();
+        let mut body = page("transfers", "传输", "后台任务与本地复制记录", cx);
         if let Some(error) = &snapshot.load_error {
             body = body.child(
-                Alert::error("transfers-load-error", error.clone()).title("无法读取本地传输记录"),
+                Alert::error("transfers-load-error", SharedString::from(error.clone()))
+                    .title("无法读取本地传输记录"),
             );
         }
         body = body
             .child(
                 card("记录概览", cx)
+                    .child(settings::info_row(
+                        "进行中",
+                        SharedString::from(active.to_string()),
+                        cx,
+                    ))
                     .child(settings::info_row(
                         "记录总数",
                         SharedString::from(snapshot.total.to_string()),
@@ -1080,12 +1146,26 @@ impl OlyvoApp {
             )
             .child(
                 card("传输队列", cx)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("非模态传输队列与实时进度由 W3/U5 接入；本里程碑保留现有确认对话框和本地记录，任务所有权仍在对话框。"),
-                    )
+                    .child(settings::info_row(
+                        "进行中",
+                        SharedString::from(active.to_string()),
+                        cx,
+                    ))
+                    .when(tasks.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("当前没有进行中的任务。批准复制后，任务由后台传输服务持有；切换页面或关闭对话框都不会取消。"),
+                        )
+                    })
+                    .when(!tasks.is_empty(), |this| {
+                        let mut list = v_flex().w_full().gap_2();
+                        for task in &tasks {
+                            list = list.child(self.render_task_row(task, cx));
+                        }
+                        this.child(list)
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -1288,17 +1368,26 @@ impl OlyvoApp {
 
     fn render_dock(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (snapshot, expanded) = {
+        let muted = theme.muted_foreground;
+        let (expanded, snapshot) = {
             let state = self.store.read(cx).state();
-            (state.transfer_snapshot().clone(), state.dock_expanded())
+            (state.dock_expanded(), state.transfer_snapshot().clone())
         };
-        let summary = if snapshot.total == 0 {
-            SharedString::from("暂无进行中的传输")
+        let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
+        let active = tasks.iter().filter(|task| task.is_running()).count();
+        let ended = tasks.len() - active;
+        let summary = if active > 0 {
+            if ended > 0 {
+                format!("{active} 个进行中 · {ended} 个已结束")
+            } else {
+                format!("{active} 个进行中")
+            }
+        } else if ended > 0 {
+            format!("{ended} 个已结束")
+        } else if snapshot.interrupted > 0 {
+            format!("{} 个中断记录", snapshot.interrupted)
         } else {
-            SharedString::from(format!(
-                "{} 条记录 · {} 中断 · {} 可重试",
-                snapshot.total, snapshot.interrupted, snapshot.resumable
-            ))
+            "暂无进行中的传输".to_owned()
         };
         let header_row = h_flex()
             .w_full()
@@ -1351,9 +1440,9 @@ impl OlyvoApp {
                         IconName::ChevronUp
                     })
                     .tooltip(if expanded {
-                        "收起传输占位"
+                        "收起传输任务"
                     } else {
-                        "展开传输占位"
+                        "展开传输任务"
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(Command::ToggleDock, cx);
@@ -1365,17 +1454,167 @@ impl OlyvoApp {
             .flex_shrink_0()
             .child(header_row)
             .when(expanded, |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("队列占位：非模态任务、进度与取消由 W3/U5 接入；当前复制仍在确认对话框内执行并写入本地记录。"),
-                )
+                let mut list: Stateful<Div> = v_flex()
+                    .id("dock-tasks")
+                    .w_full()
+                    .gap_2()
+                    .p_3()
+                    .max_h(px(280.))
+                    .overflow_y_scroll();
+                if tasks.is_empty() {
+                    list = list.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("当前没有进行中的任务。任务由后台传输服务持有；切换到其他页面或关闭对话框都不会取消。"),
+                    );
+                }
+                for task in &tasks {
+                    list = list.child(self.render_task_row(task, cx));
+                }
+                this.child(list)
             })
             .into_any_element()
+    }
+
+    /// One live task row, shared by the dock and the Transfers page.
+    fn render_task_row(&self, task: &TaskSnapshot, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (icon, color) = task_state_style(task.state, cx);
+        let mut header = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(Icon::new(icon).small().text_color(color))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(color)
+                    .child(task.state.label()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .child(SharedString::from(format!(
+                        "{} → {}",
+                        task.source, task.destination
+                    ))),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("已用 {}s", task.elapsed_secs)),
+            );
+        let id = task.id;
+        if task.is_running() {
+            let label = if task.cancelling {
+                "正在取消…"
+            } else {
+                "取消"
+            };
+            let mut cancel = Button::new(SharedString::from(format!("task-cancel-{id}")))
+                .small()
+                .danger()
+                .icon(IconName::X)
+                .label(label)
+                .disabled(task.cancelling);
+            if !task.cancelling {
+                cancel = cancel.on_click(cx.listener(move |this, _, _, cx| {
+                    this.service.cancel(id);
+                    cx.notify();
+                }));
+            }
+            header = header.child(cancel);
+        }
+
+        let mut details = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(SharedString::from(if task.is_running() {
+                format!("{} · {}", task.phase_label(), task.progress_label())
+            } else {
+                task.progress_label()
+            }))
+            .child("·")
+            .child(SharedString::from(task.bytes_label()));
+        if let Some(current) = &task.current_item {
+            details = details.child("·").child(
+                div()
+                    .min_w_0()
+                    .max_w(px(360.))
+                    .truncate()
+                    .font_family(theme.mono_font_family.clone())
+                    .child(SharedString::from(format!("正在处理 {current}"))),
+            );
+        }
+
+        let mut row = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .p_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .child(header)
+            .child(details)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(format!(
+                        "已复制 {} · 跳过 {} · 失败 {} · 待处理 {}",
+                        task.copied, task.skipped, task.failed, task.pending
+                    )))
+                    .when(task.is_terminal(), |this| {
+                        this.child(SharedString::from(format!(
+                            "校验：{}",
+                            task.verification_label()
+                        )))
+                    }),
+            );
+
+        if let Some(message) = &task.journal_error {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(SharedString::from(message.clone())),
+            );
+        }
+        if task.checkpoint_failures > 0 {
+            row = row.child(div().text_xs().text_color(theme.warning).child(format!(
+                "{} 条逐项记录未能写入；最终状态仍由校验决定。",
+                task.checkpoint_failures
+            )));
+        }
+        for issue in task.issues.iter().take(3) {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(SharedString::from(format!(
+                        "{}：{}",
+                        issue.path, issue.message
+                    ))),
+            );
+        }
+        row
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1397,7 +1636,12 @@ impl OlyvoApp {
             Connection::Broken(_) => SharedString::from("rclone 暂不可用"),
             Connection::NoRemotes => SharedString::from("尚未配置任何云盘"),
         };
-        let transfer_text = if snapshot.interrupted > 0 {
+        let transfer_text = if self.service.active_count() > 0 {
+            SharedString::from(format!(
+                "{} 个传输进行中 · 后台继续",
+                self.service.active_count()
+            ))
+        } else if snapshot.interrupted > 0 {
             SharedString::from(format!("{} 个中断任务", snapshot.interrupted))
         } else if snapshot.total > 0 {
             SharedString::from(format!("{} 条传输记录", snapshot.total))
@@ -1762,6 +2006,16 @@ fn route_icon(route: Route) -> IconName {
         Route::Transfers => IconName::ListChecks,
         Route::Settings => IconName::Settings,
         Route::Browse => IconName::FolderOpen,
+    }
+}
+
+fn task_state_style(state: TaskState, cx: &App) -> (IconName, Hsla) {
+    let theme = cx.theme();
+    match state {
+        TaskState::Running => (IconName::CircleDashed, theme.primary),
+        TaskState::Completed => (IconName::CircleCheck, theme.success),
+        TaskState::Failed => (IconName::CircleX, theme.danger),
+        TaskState::Cancelled => (IconName::CircleMinus, theme.warning),
     }
 }
 

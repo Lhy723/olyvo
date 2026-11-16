@@ -29,6 +29,14 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
+
+    /// The shared flag, for adapters whose process loop polls an `AtomicBool`.
+    ///
+    /// A backend must still kill and reap any child before reporting
+    /// [`crate::CopyOutcome::Cancelled`]; the flag only requests it.
+    pub fn flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
 }
 
 /// The kind of object found at a destination path.
