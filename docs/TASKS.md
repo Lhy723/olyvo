@@ -2,17 +2,17 @@
 
 > Agents: choose **one** task at a time. One Task ID per branch/PR. Mark a task done only with commands, tests or on-screen evidence that match its acceptance. The default branch remains non-destructive: no delete, move, overwrite or sync.
 >
-> Status: reset 2026-11-15 (direction B, ADR-0007); merged-wave status refreshed 2026-11-16. The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
+> Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after W5A/M11 merged at `4305210`. The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
-## Current state (2026-11-16, main `268d003`)
+## Current state (2026-11-16, main `4305210`)
 
-- **Works:** native GPUI window; rclone detection; two-pane browse with history/filter/sort/selection; copy-only execution with confirmation, skip-on-conflict, cancellation, presence/size verification; durable `transfers.jsonl` with interruption recovery and retry-after-confirmation; read-only CLI. **433 tests pass** on main `268d003` with `cargo test --workspace` (catalog 54, catalog-rclone 36, cli 38, credentials 37, desktop 16, domain 44, journal 36, oauth 68, oauth-spike 13, rclone 69, transfer 22; 1 ignored 1M benchmark).
-- **Merged backend, not yet wired to the app:** `olyvo-transfer` (per-file manifest, per-item checkpoints, plan/approve/execute/verify/retry), `olyvo-catalog` + `olyvo-catalog-rclone` (SQLite FTS5 + real streaming listing bridge), `olyvo-credentials` (Keychain store), `olyvo-oauth` (protocol crate) and the adapter’s managed-account env builder. `apps/oauth-spike` is a non-shipping proof of concept. The desktop still uses the dialog-owned copy path in `apps/desktop/src/copy_plan.rs` and calls none of these services; the CLI has no OAuth or catalog command.
+- **Works (implemented; GUI not observed in this docs pass):** native GPUI single-window shell (`OlyvoApp`/`SessionStore`); sidebar routes Home/Search/Accounts/Recent/Transfers/Settings/Browse, 44 px toolbar and status bar; rclone detection; Browse on the Kit `DataTable`/`TableState` with history, filter, sort, multi-select (click/Cmd/Shift), keyboard navigation including Shift+arrow/Home/End/PageUp/PageDown, Cmd-A, a two-pane advanced toggle and an optional inspector; window size/route persistence; copy-only execution with confirmation, skip-on-conflict, cancellation, presence/size verification; durable `transfers.jsonl` with interruption recovery and retry-after-confirmation; read-only CLI. **459 tests pass** on main `4305210` with `cargo test --workspace` (catalog 54, catalog-rclone 36, cli 38, credentials 37, desktop 42, domain 44, journal 36, oauth 68, oauth-spike 13, rclone 69, transfer 22; 1 ignored 1M benchmark). **No window was launched for this docs pass:** Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, the copy dialog, the two-pane toggle and the inspector are covered by unit tests or code inspection only, not by on-screen observation.
+- **Merged backend, not yet wired to the app:** `olyvo-transfer` (per-file manifest, per-item checkpoints, plan/approve/execute/verify/retry), `olyvo-catalog` + `olyvo-catalog-rclone` (SQLite FTS5 + real streaming listing bridge), `olyvo-credentials` (Keychain store), `olyvo-oauth` (protocol crate) and the adapter’s managed-account env builder. `apps/oauth-spike` is a non-shipping proof of concept. The desktop still uses the dialog-owned copy path in `apps/desktop/src/copy_plan.rs` and calls none of these services; the CLI has no OAuth or catalog command (`catalog status` is C4, started, not merged).
 - **Not trustworthy in the app:** folder copy completion/retry (P0-1 — the engine now has per-item checkpoints, but W3 has not wired it); task ownership during a copy (P0-3); progress (P0-4). Remote names with spaces/`+`/`@` (P0-2) are fixed in the adapter.
-- **Missing:** O5 onboarding UI, search UI, home/recent, download/open, background transfer dock, receipts, multi-select, packaging/signing; W3 desktop wiring. The only build mission still in progress is M11/W5A (shell/session store/browse); M16 (this docs branch) is in review.
-- **Quality gaps:** the Ubuntu CI job omits transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike (the macOS job runs the full workspace); catalog uses crate-local `0700`/`0600` helpers; `settings.txt` still follows the umask; the desktop is still the pre-reset shell. The real-hardware Keychain probe is **BLOCKED (`-34018`)**; managed copy only targets managed remotes (imported destinations are a gap); catalog can only address managed `olyvo_` remote names until the domain remote grammar accepts imported names.
+- **Missing:** O5 onboarding UI, search UI (C3), Home/recent content (U3), `catalog status` (C4, started), download/open, background transfer dock (U5), receipts UI (R1A model started), packaging/signing, DnD and Chinese IME QA. W3 desktop wiring is started as M21; W5A/M11 (shell/session store/browse) is merged.
+- **Quality gaps:** the Ubuntu CI job omits transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike (the macOS job runs the full workspace); catalog uses crate-local `0700`/`0600` helpers; `settings.txt` and `window.txt` still follow the umask; the real-hardware Keychain probe is **BLOCKED (`-34018`)**; managed copy only targets managed remotes (imported destinations are a gap); catalog can only address managed `olyvo_` remote names until the domain remote grammar accepts imported names.
 
-### Merged waves (2026-11-16)
+### Waves and in-flight missions (2026-11-16)
 
 | Wave | Mission | Status | Evidence on main |
 | --- | --- | --- | --- |
@@ -20,13 +20,16 @@
 | W1B — journal + CI | M9 | **merged** | `olyvo-journal` 36 tests after W2B: format header, legacy read, 1 MiB rotation with 2 retained segments and checkpoint carry-over, exclusive `.lock` flock, `0700`/`0600`, parent fsync. |
 | W1C — CLI diagnostics | M14 | **merged** | `olyvo-cli` 38 tests: exit codes, Chinese actionable messages, no config/stderr/token output, version/name warnings, `plan-copy` reuses `CopyPreview`. |
 | W2 + W2B — transfer engine + per-item journal | M10, M15 | **merged** (`a4433d9` for W2B) | `olyvo-transfer` 22 tests: per-file manifest, explicit approve, `started` before the first write, per-item `item_finished` checkpoints, per-file verification/retry, empty dirs, cancellation, capability-aware hash. `domain` 44 / `journal` 36 tests cover checkpoint fold, duplicate vs ignored semantics and the 20k-checkpoint regression; format v1 is unchanged. |
-| W4 + W4B — catalog + adapter bridge | M12, M19 | **merged** (`718c834` for W4B) | `olyvo-catalog` 54 tests + 1 ignored 1M benchmark; `olyvo-catalog-rclone` 36 tests (8 unit + 19 shell-shim source + 9 catalog integration) implements `ListingSource` over the adapter stream. Adapter `--no-mimetype`/`--files-only` remain an efficiency follow-up; catalog can only address managed `olyvo_` names (imported names with spaces/`+`/`@` fail `CloudPath`). |
+| W4 + W4B — catalog + adapter bridge | M12, M19 | **merged** (`718c834` for W4B) | `olyvo-catalog` 54 tests + 1 ignored 1M benchmark; `olyvo-catalog-rclone` 36 tests (8 unit + 19 shell-shim source + 9 catalog integration) implements `ListingSource` over the adapter stream. Adapter `--no-mimetype`/`--files-only` remain an efficiency follow-up (W4C started); catalog can only address managed `olyvo_` names (imported names with spaces/`+`/`@` fail `CloudPath`). |
 | W6 — OAuth signing/Keychain spike | M13 | **merged** `82ca2b2` | `crates/credentials` + `apps/oauth-spike`. Real machine: **signing BLOCKED**, **Keychain BLOCKED `-34018`**, rclone env probe PASS. 13 spike tests. |
 | O2 — OAuth protocol crate | M17 | **merged** `76a6b83` | `crates/oauth` 68 tests: provider configs, PKCE S256/state/loopback/CSP, exchange/refresh/revoke, Microsoft rotation and Google/Dropbox retention, offline mock HTTP; own redacting `SecretString`; no credentials/GPUI/rclone dependency. No real accounts. |
 | O3 — credentials productionization | M18 | **merged** `bcc4a75` | `olyvo-credentials` 37 tests: `probe_write` gate, attributes-only `list`, closed schema 1, no file/env fallback. Live Keychain roundtrip still BLOCKED. |
 | O4 — managed-account env builder | M20 | **merged** `268d003` | Adapter 69 tests total (24 new): `ManagedEnvBuilder` cleared env + exactly `PATH`/`HOME`/`TMPDIR` + generated `RCLONE_CONFIG_OLYVO_*`; token JSON only `access_token`/`token_type`/`expiry`; `--config=`; absolute rclone; typed expiry; no refresh token or MS/Dropbox client secret. **Gap:** managed copy only targets managed remotes in the session; an imported rclone destination is rejected. |
-| W5A — shell/session store | M11 | **in progress** | Branch not merged; the shell on main is still the two-pane dialog UI. |
-| W3 — desktop task ownership | — | **not started** | Depends on W2/W2B (merged) and W5A (in progress). |
+| W5A — shell/session store/browse | M11 | **merged** `4305210` | `apps/desktop/src/session.rs` (18 tests) + `store.rs`: `SessionStore`/`SessionState`/`Command`/`Effect`/`Event`, routes, pane layout, per-pane path/history/selection/filter/sort, request IDs, interrupted-banner state, copy-selection adapter. `browse.rs` (6 tests): Kit `DataTable`/`TableState`, three sortable columns, filter, multi-select, keyboard extension, two-pane toggle. `EchoTracker` records the one selection event a programmatic `TableState` write will emit and ignores exactly that echo, so Cmd/Shift-click, Shift+arrow, Cmd-A and sort-with-selection survive. `app.rs`: single-window shell, sidebar/toolbar/routes, inspector, dock placeholder; `observe_window_bounds` remembers bounds for `on_app_quit` (Cmd-Q runs after the window is gone) and `window.txt` restores size/route (min 960×600, default 1180×760). Desktop 42 tests. **GUI unverified** (see the list above). |
+| W3 — desktop task ownership/progress | M21 | **started, not merged** | Branch `feat/w3-desktop-transfer-service-ownership`; service-owned transfer, per-item progress and dialog close paths are not on main. Depends on W2/W2B and W5A (now merged). **W3 is a prerequisite for C3/U3/U5/O5.** |
+| R1A — verification receipt model | M22 | **started, not merged** | Branch `feat/r1a-verification-receipt-model`; receipt levels/error-template domain model only; no UI. |
+| W4C — streaming options flags | M23 | **started, not merged** | Branch `feat/w4c-streaming-options-flags`; adapter `--files-only`/`--no-mimetype` options for the catalog scan. |
+| C4 — CLI catalog status | M24 | **started, not merged** | Branch `feat/c4-cli-catalog-status`; read-only `olyvo-cli catalog status`; no write path. |
 
 ## P0 — close before building new surfaces
 
@@ -36,7 +39,7 @@ Evidence: exact-name folder conflicts are treated as one item (`crates/domain/sr
 
 Acceptance: folders expand to a per-file manifest; verification is per file (presence/kind/size, hash when supported); a retry retries only unconfirmed files and never skips the whole folder; the summary distinguishes partial/failed/skipped; regression test with a half-copied folder and a destination that already contains some files; no silent overwrite.
 
-**Update 2026-11-16:** the UI-free `olyvo-transfer` engine (W2) meets this at the crate level — folder expansion into files plus explicit empty directories, per-file presence/size/hash verification, `retry_plan` over unconfirmed files, and a half-copied-folder retry test. The desktop still uses the old dialog-owned path, so P0-1 remains **open in the app** until W3 wires the engine. Do not close it from crate tests alone.
+**Update 2026-11-16 (post-M11):** the UI-free `olyvo-transfer` engine (W2) meets this at the crate level — folder expansion into files plus explicit empty directories, per-file presence/size/hash verification, `retry_plan` over unconfirmed files, and a half-copied-folder retry test. The desktop still uses the old dialog-owned path, so P0-1 remains **open in the app** until W3 (M21, started) wires the engine. Do not close it from crate tests alone.
 
 ### P0-2 — Legal rclone remote names break the whole app
 
@@ -52,7 +55,7 @@ Evidence: `CopyPlanState` is owned by the dialog; gpui-component’s Dialog defa
 
 Acceptance: the transfer task is owned by an application-level service, not a view; navigating away or closing/collapsing the dialog/dock does not cancel or detach it; if a close path exists during a run, it is either disabled or explicitly asks “keep running in the background”; tests prove the task finishes and journals after the dialog is dropped.
 
-**Update 2026-11-16: still open.** `olyvo-transfer` can own a run outside any view, but `apps/desktop` still manages the task in the dialog. W3 (depends on W2, merged) must move ownership into a service; W5A (M11) is rebuilding the shell in parallel and is not merged.
+**Update 2026-11-16 (post-M11): still open.** `olyvo-transfer` can own a run outside any view, but `apps/desktop` still manages the task in the dialog (`copy_plan.rs`); the W5A shell merged without moving it. W3 (M21, started on a branch, not merged) must move ownership into an application service. The shell rewrite is no longer the blocker.
 
 ### P0-4 — Progress is nominal and the copy blocks the window
 
@@ -60,7 +63,7 @@ Evidence: `run_copy` returns once after the whole run; `apply_copy_results` upda
 
 Acceptance: progress updates at ≥1 Hz during a run; per-item `N/M` always; bytes/total when known; speed/ETA only from a trustworthy source, otherwise explicitly indeterminate; no fake 100% before verification; cancellation confirms only after the child is killed and reaped; browsing remains usable during a copy. The minimum is a close-to-background path (P0-3) or a non-modal progress surface; the full dock is U5. Phase 1 may keep the existing dialog as the approval surface only if it can be dismissed without detaching the task.
 
-**Update 2026-11-16: still open in the app.** The engine now returns per-file statuses/verification levels and journals per-item `item_finished` checkpoints, but the desktop does not consume them and still reports once per run. No progress-rate, bytes/ETA or dock claim may be made until W3.
+**Update 2026-11-16 (post-M11): still open in the app.** The engine now returns per-file statuses/verification levels and journals per-item `item_finished` checkpoints, but the desktop does not consume them and still reports once per run. W3 (M21) is started and owns the service/progress wiring; no progress-rate, bytes/ETA or dock claim may be made until it merges and is observed on screen.
 
 ## Cross-cutting gaps
 
@@ -76,7 +79,7 @@ Status 2026-11-16: **closed for the journal and the catalog; credentials use the
 
 Deviation: `crates/catalog` carries its own private-mode helpers (`crates/catalog/src/db.rs`) instead of calling the journal helper, and does not depend on `olyvo-journal`. The invariant is the same; a shared helper remains an optional cleanup, not a data-safety gap.
 
-Still open: `settings.txt` is still written with `fs::write` in `apps/desktop/src/settings.rs`, so its mode follows the umask (the directory is `0700` once the journal opens). F4’s “journal/settings” scope is therefore not fully complete; F4 remains partially open until the settings write uses the shared `0600` helper.
+Still open: `settings.txt` and `window.txt` are still written with `fs::write` in `apps/desktop/src/settings.rs`, so their modes follow the umask (the directory is `0700` once the journal opens). `window.txt` was added by W5A/M11 to persist window size and route. F4’s “journal/settings” scope is therefore not fully complete; F4 remains partially open until both writes use the shared `0600` helper.
 
 ### G-KIT — GPUI Kit 0.9.1 security upgrade (secondary)
 
@@ -112,7 +115,7 @@ Status 2026-11-16: **merged (W1B/M9).** Job names are `headless` and `mac-worksp
 
 Scope: shared `ensure_data_dir()` (journal/settings; catalog reuses it), `0700`/`0600`, chmod existing; tests under a temporary `HOME`. Acceptance as G-DATA.
 
-Status 2026-11-16: **merged for the journal (W1B/M9); partially open.** The journal directory/segments/lock are `0700`/`0600`; `settings.txt` still uses `fs::write` and follows the umask. Catalog enforces the same modes with crate-local helpers instead of the shared function; see G-DATA.
+Status 2026-11-16: **merged for the journal (W1B/M9); partially open.** The journal directory/segments/lock are `0700`/`0600`; `settings.txt` and `window.txt` still use `fs::write` and follow the umask. Catalog enforces the same modes with crate-local helpers instead of the shared function; see G-DATA.
 
 ### F5 — Journal hardening
 
@@ -126,7 +129,7 @@ Scope: minimal changes to `apps/desktop` to use the F1 service; remove task owne
 
 Acceptance: dropping the dialog does not lose the run; closing it leaves browsing usable; progress updates; closing the app still leaves a recoverable journal; tests for the reducer/service boundary; on-screen check of close/cancel/retry.
 
-Status 2026-11-16: **not started (W3).** Depends on W2 (merged) and W5A/M11 (in progress). P0-1/P0-3/P0-4 stay open until this lands and is observed on screen.
+Status 2026-11-16 (post-M11): **started as W3/M21 on `feat/w3-desktop-transfer-service-ownership`, not merged.** Depends on W2 (merged) and W5A/M11 (merged `4305210`). P0-1/P0-3/P0-4 stay open until this lands and is observed on screen.
 
 ## Phase 2 — Catalog and search (backend)
 
@@ -148,11 +151,11 @@ Status 2026-11-16: **merged backend (W4/M12) and bridge (W4B/M19, `718c834`).** 
 
 ### C3 — Search presentation and acceptance
 
-Scope: search route/field/results grouped by account, stale/partial banner, result actions with revalidation, loading/empty/error states, performance test at 10k/1M, privacy and accessibility tests. Depends C2 and U2; can run parallel with O5.
+Scope: search route/field/results grouped by account, stale/partial banner, result actions with revalidation, loading/empty/error states, performance test at 10k/1M, privacy and accessibility tests. Depends C2, U2 (merged `4305210`) and W3 (started); O5 also waits on W3.
 
 Acceptance: p95 ≤120 ms at 1M warm in the UI path; first results ≤200 ms after 150 ms debounce; query cancellation ≤100 ms; every action revalidates; no filename/path in logs; screenshot QA; Chinese 2-character queries work.
 
-Status 2026-11-16: **not started.** Backend and bridge are merged; the shell (U2/M11) is in progress. The 1M benchmark remains an ignored test and was not re-run in this docs pass.
+Status 2026-11-16 (post-M11): **not started.** Backend and bridge are merged and the shell (U2/M11) is merged, but C3 depends on W3 (M21, started) for the service boundary; U3/U5/O5 share that prerequisite. The 1M benchmark remains an ignored test and was not re-run in this docs pass.
 
 **T06 is folded into C1–C3.** Its approved defaults (off by default, filename metadata only, local SQLite, one-click clear, no contents, ADR before implementation) are binding acceptance criteria, not a separate task. ADR-0010 records them.
 
@@ -186,9 +189,9 @@ Status 2026-11-16: **merged `268d003` (M20).** `olyvo-rclone` has 69 tests (24 n
 
 ### O5 — Onboarding UI
 
-Provider chooser, consent copy (read scopes vs write scopes: copy destination only; Google read-only; OneDrive/Dropbox write scopes technically permit delete/move, but Olyvo enforces no delete/move/overwrite in code/argv, not scope), waiting state, account cards (provider, display name, live status, scope summary), re-auth, disconnect, error states; no token in view models (sentinel test); on-screen QA. Depends O4 and U2.
+Provider chooser, consent copy (read scopes vs write scopes: copy destination only; Google read-only; OneDrive/Dropbox write scopes technically permit delete/move, but Olyvo enforces no delete/move/overwrite in code/argv, not scope), waiting state, account cards (provider, display name, live status, scope summary), re-auth, disconnect, error states; no token in view models (sentinel test); on-screen QA. Depends O4, U2 (merged) and W3 (started).
 
-Status 2026-11-16: **not started.** O2/O3/O4 are merged, but there is no onboarding UI and the real Keychain path is still blocked (`-34018`).
+Status 2026-11-16 (post-M11): **not started.** O2/O3/O4 are merged and the shell (U2/M11) is merged, but O5 waits on W3 (M21) for the desktop service boundary; there is no onboarding UI and the real Keychain path is still blocked (`-34018`).
 
 ## Phase 4 — Single-window shell
 
@@ -196,27 +199,37 @@ Status 2026-11-16: **not started.** O2/O3/O4 are merged, but there is no onboard
 
 Single owner of routes, accounts, panes, selection, search, inspector, dock snapshots and banners; `Command`/`Effect`/`Event`; request IDs; no per-view generations; unit tests for navigation/selection/dock state.
 
-Status 2026-11-16: **in progress on the W5A/M11 branch, not merged.**
+Status 2026-11-16: **merged `4305210` (W5A/M11).** `SessionStore`/`SessionState` implement routes, pane layout/active pane, per-pane path/history/selection/filter/sort, request IDs, inspector/dock/banner state and the copy-selection adapter; 18 session tests. Not yet: accounts/search state and transfer-service integration (W3/O5/C3).
 
 ### U2 — Window shell
 
 Sidebar (Home/Search/Accounts/Recent/Transfers/Settings), 44 px toolbar, route container, inspector container (closed by default), dock container, status bar; min 960×600, default 1180×760; window size/route persistence; no static title; theme tokens.
 
+Status 2026-11-16: **merged `4305210` (W5A/M11).** The sidebar, toolbar, routes, inspector, dock placeholder and status bar exist; `window.txt` restores size and route, with `observe_window_bounds` + `on_app_quit` covering Cmd-Q. Persistence is unit-tested; the window and its contents were **not observed** in this docs pass.
+
 ### U3 — Home, search UI, recent
 
-Home search field, recent files, account cards, continue; search results grouped, stale/partial banner, actions with revalidation; privacy CTA when indexing is off. Depends C2, U2.
+Home search field, recent files, account cards, continue; search results grouped, stale/partial banner, actions with revalidation; privacy CTA when indexing is off. Depends C2, U2 and W3 (started).
+
+Status 2026-11-16: **not started.** Home currently renders account/rclone/transfer summary cards; Search and Recent are explicit “not wired” placeholders. V1 search/recent waits on W3 (M21, started) and C3.
 
 ### U4 — Browse and two-pane advanced mode
 
 Single-window table, multi-select (click/Cmd/Shift), keyboard navigation, history, filter/sort, empty/error states, inspector; two-pane toggle with independent panes; selection survives mode changes. 10k-row test.
 
+Status 2026-11-16: **partially merged `4305210` (W5A/M11).** Browse uses the Kit `DataTable`/`TableState` with sortable columns, filter, click/Cmd/Shift multi-select, keyboard extension, history, empty/error states, inspector and a two-pane toggle; the 10k-row test is in `session.rs`. **GUI unverified:** Cmd/Shift-click, Shift+arrow, Cmd-A, sort-with-selection, double-click, filter, copy dialog, two-pane toggle and inspector were not observed on screen. DnD/IME remain U6.
+
 ### U5 — Transfer dock and receipt surface
 
-Non-modal dock rows with source/destination, state, progress, bytes/speed/ETA when available, cancel/retry/details; receipt surface with verification levels and partial artifacts; survives route changes; screenshot QA. Depends F1, F6.
+Non-modal dock rows with source/destination, state, progress, bytes/speed/ETA when available, cancel/retry/details; receipt surface with verification levels and partial artifacts; survives route changes; screenshot QA. Depends F1, F6 and R1A (started).
+
+Status 2026-11-16: **not started beyond the placeholder dock.** F1 is merged, but F6/W3 (M21) and R1A (M22) are started and not merged; the dock currently shows a transfer snapshot and opens the existing history dialog.
 
 ### U6 — DnD spike and Chinese IME QA
 
 1–2 week spike: 3 selected rows to the other pane, folder row/empty-space hit testing, cancel/escape, multi-select preserved. If it passes, add DnD as an enhancement; if not, record the deferral and keep the keyboard path. IME QA: filter → results → preview → destination picker; no stale Pinyin candidate window. **DnD is not release-blocking for the keyboard baseline; IME QA is mandatory for G4 and release.**
+
+Status 2026-11-16: **not started.** No DnD spike and no Chinese IME QA run; the W5A multi-select/table does not change that. Do not claim either until observed on screen.
 
 ## Phase 5 — Receipts, download/open, packaging, release QA
 
@@ -252,7 +265,7 @@ No task may start a still-unapproved capability. Provider write scopes beyond th
 
 ## Suggested next wave (build missions, no code in this reset)
 
-These are the first build missions after this documentation reset. Each has a disjoint primary scope, a reviewable diff and verifiable acceptance. **Status 2026-11-16 on main `268d003`: W1A, W1B, W1C, W2+W2B, W4+W4B, W6, O2, O3 and O4 are merged; W5A/M11 is the only build mission still in progress; W3 has not started; M16 (this docs branch) is in review.**
+These are the first build missions after this documentation reset. Each has a disjoint primary scope, a reviewable diff and verifiable acceptance. **Status 2026-11-16 on main `4305210`: W1A, W1B, W1C, W2+W2B, W4+W4B, W5A/M11, W6, O2, O3 and O4 are merged; W3/M21, R1A/M22, W4C/M23 and C4/M24 are started on branches and not merged; W3 is the prerequisite for C3/U3/U5/O5.**
 
 ### W1 — Foundation hardening (F2 + F3 + F4, optionally F5)
 
@@ -281,8 +294,8 @@ These are the first build missions after this documentation reset. Each has a di
 
 - **Scope:** `apps/desktop` service/reducer wiring, dialog close paths, progress subscription; no new routes.
 - **Deliverable:** closing the dialog does not detach the task; progress at ≥1 Hz; cancel/retry still safe.
-- **Acceptance:** unit tests for the service boundary; on-screen close/cancel/retry; no regression in the 16 desktop tests; P0-1/P0-3/P0-4 close only with on-screen evidence.
-- **Depends:** W2/W2B (merged) and W5A/M11 (in progress). **Status:** not started.
+- **Acceptance:** unit tests for the service boundary; on-screen close/cancel/retry; no regression in the 42 desktop tests; P0-1/P0-3/P0-4 close only with on-screen evidence.
+- **Depends:** W2/W2B (merged) and W5A/M11 (merged `4305210`). **Status:** **started as M21 on `feat/w3-desktop-transfer-service-ownership`, not merged.** **W3 is a prerequisite for C3/U3/U5/O5.**
 
 ### W4 — Catalog core and scan (C1 + C2)
 
@@ -305,8 +318,8 @@ These are the first build missions after this documentation reset. Each has a di
 - **Scope:** `apps/desktop` only (new shell modules), reuse backend; no OAuth/search UI yet.
 - **Deliverable:** SessionStore/reducer, single-window routes, sidebar/toolbar/status bar, Browse with multi-select/keyboard/history, optional inspector, two-pane advanced toggle.
 - **Acceptance:** 10k rows; route/selection preservation; keyboard map; screenshot QA; no permanent empty inspector; no task ownership in views.
-- **Depends:** W3 (dock/service contract). **Blocks:** U3/U5/O5.
-- **Status:** in progress as W5A/M11 (shell/session store/browse), not merged; W3 is still ahead.
+- **Depends:** W2/W2B (merged) for read paths; W3/M21 consumes this shell. **Blocks:** U3/U5/O5 through W3.
+- **Status:** **merged `4305210` as W5A/M11.** Delivered `SessionStore`/reducer/effects, single-window routes, sidebar/toolbar/status bar, Browse on the Kit `DataTable` with multi-select/keyboard/history/filter/sort, optional inspector and two-pane toggle; 42 desktop tests. **Partial against this section:** the copy task is still dialog-owned (W3), the dock is a placeholder, Search/Recent are not wired, and **no on-screen observation** was made: Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, copy dialog, two-pane toggle and inspector remain unverified on screen.
 
 ### W6 — OAuth signed-build + Keychain spike (O1)
 
@@ -334,20 +347,21 @@ These are the first build missions after this documentation reset. Each has a di
 - **Deliverable:** cleared env + allowlist, generated `RCLONE_CONFIG_OLYVO_*`, short-lived access token, `--config=`, absolute rclone; no refresh token.
 - **Status:** **merged `268d003` (M20).** Adapter 69 tests (24 new). Managed copy only targets managed remotes in the session; imported destinations are a gap.
 
-Later waves (not next): O5 onboarding UI; C3/U3/U5 after W5; R1/R2 after U5; R3/R4 after G1–G4 and the signing/rclone approvals. O1–O4 are merged.
+Later waves (not next): O5 onboarding UI; C3/U3/U5 after W3; R1A is the receipt model (started), the receipt UI and R2 follow U5; R3/R4 after G1–G4 and the signing/rclone approvals. DnD/IME (U6), packaging (R3) and a live Keychain roundtrip remain pending. O1–O4 are merged.
 
 ## Docs follow-ups gated on open missions (2026-11-16)
 
-These are deliberately **not** written as delivered until the owning branch merges and its tests run on main:
+These are deliberately **not** written as delivered until the owning branch merges and its tests run on main. Status after the W5A merge and the D3 docs pass:
 
-1. **M11/W5A (shell/session store/browse):** the only build mission still in progress. Update `docs/ARCHITECTURE.md` → “Desktop state ownership”, `docs/TASKS.md` U1/U2/U4 and P0-3, `docs/DESIGN.md` if the observed shell differs, and `CHANGELOG.md`; add screenshot evidence or state that no on-screen observation was possible.
-2. **W3 (desktop ownership/progress):** close P0-1/P0-3/P0-4 only after the service wiring and an on-screen close/cancel/retry check; update DESIGN/TASKS/CHANGELOG with the observed behavior.
+1. **M11/W5A (shell/session store/browse):** **resolved by the D3 docs pass** — ARCHITECTURE/TASKS/DEVELOPMENT/DESIGN/CHANGELOG record `4305210`, the DataTable/EchoTracker/geometry work and the 459-test baseline. No on-screen observation was possible, so Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, copy dialog, two-pane toggle and inspector remain unverified.
+2. **W3 (desktop ownership/progress):** started as M21, not merged. Close P0-1/P0-3/P0-4 only after the service wiring and an on-screen close/cancel/retry check; update DESIGN/TASKS/CHANGELOG with the observed behavior.
 3. **O5 (onboarding UI):** wire `olyvo-oauth` + `olyvo-credentials` + the managed env builder into the desktop; record that a signed build/entitlement is required before any Keychain claim.
 4. **C3 and the 1M benchmark:** the 1M benchmark is an ignored test and was not re-run in the 2026-11-16 docs passes. Re-run `cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture` before repeating M12's numbers; C3 must add the p95/UI-path evidence and query-cancellation test.
 5. **CI gap:** extend the Ubuntu `headless` job to the portable crates (`olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials`, `olyvo-oauth`) and the `olyvo-oauth-spike` binary, or add a separate portable job. The desktop build stays macOS-only.
 6. **Live Keychain:** the O1/M13 and O3/M18 code is merged, but no signed build with a provisioning profile has round-tripped a data-protection Keychain item (`-34018`). Do not claim credential storage is end-to-end verified until that run succeeds.
 7. **Imported destinations:** managed rclone copies target only managed remotes in the session; `ManagedRclone::copy_item` rejects imported rclone destinations. Catalog can also only address managed `olyvo_` names until the domain remote-name grammar accepts imported names. Record the supported path rather than implying imported-destination parity.
-8. **Adapter flags:** `--no-mimetype`/`--files-only` are an efficiency follow-up for the catalog stream; the current bridge filters directory rows in `catalog-rclone` and does not change adapter argv.
+8. **Adapter flags:** `--no-mimetype`/`--files-only` are W4C (M23, started, not merged) for the catalog stream; the current bridge filters directory rows in `catalog-rclone` and does not change adapter argv.
+9. **R1A/W4C/C4 (started, not merged):** when they land, update the receipt vocabulary/error-template docs (R1A), the adapter argv/flag docs (W4C) and the CLI command/help/data tables for `catalog status` (C4). Do not document any of them as available before the branch merges and its tests run on main.
 
 ## Historical record (pre-reset, 2026-11-08 → 2026-11-15)
 

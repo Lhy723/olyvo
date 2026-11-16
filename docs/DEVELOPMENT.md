@@ -1,6 +1,6 @@
 # Local development
 
-Status: reset 2026-11-15 (direction B); crate status refreshed 2026-11-16. `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth` exist on main; `apps/oauth-spike` is a non-shipping spike. The only build mission still in progress is M11/W5A (desktop shell). This guide describes the toolchain and the rules that apply to every task.
+Status: reset 2026-11-15 (direction B); status refreshed 2026-11-16 after W5A/M11 merged at `4305210`. `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth` exist on main; `apps/oauth-spike` is a non-shipping spike. The desktop is now the merged single-window shell (SessionStore + Browse); the dialog still owns the copy task. W3/M21, R1A/M22, W4C/M23 and C4/M24 are started on branches and not merged. This guide describes the toolchain and the rules that apply to every task.
 
 ## Versions
 
@@ -20,7 +20,7 @@ Do not install a second, independently versioned GPUI crate; GPUI Kit already pi
 ## Crates and boundaries
 
 ```
-apps/desktop        GPUI Kit shell + SessionStore (views hold no tokens)
+apps/desktop        GPUI Kit single-window shell + SessionStore/effects (copy still dialog-owned; views hold no tokens)
 apps/cli            read-only diagnostics
 apps/oauth-spike    non-shipping signing/Keychain/rclone probe (workspace member)
 crates/domain       pure models, no I/O
@@ -83,7 +83,7 @@ cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocaptu
 cargo check -p olyvo-desktop
 ```
 
-On main `268d003`, `cargo test --workspace` passes **433 tests** and ignores 1 benchmark: catalog 54, catalog-rclone 36, cli 38, credentials 37, desktop 16, domain 44, journal 36, oauth 68, oauth-spike 13, rclone 69, transfer 22. Catalog performance work is opt-in: the normal suite has the golden-recall and search-smoke tests, while the 1M benchmark is `#[ignore]` and 10k/100k measurements are local or nightly. Security sentinel tests run in the normal workspace test target. The credentials live-Keychain test uses a unique service and passes with an actionable blocked result on this machine; it needs no account or env var, but a real roundtrip is **not** available here (`-34018`).
+On main `4305210`, `cargo test --workspace` passes **459 tests** and ignores 1 benchmark: catalog 54, catalog-rclone 36, cli 38, credentials 37, desktop 42, domain 44, journal 36, oauth 68, oauth-spike 13, rclone 69, transfer 22. Catalog performance work is opt-in: the normal suite has the golden-recall and search-smoke tests, while the 1M benchmark is `#[ignore]` and 10k/100k measurements are local or nightly. Security sentinel tests run in the normal workspace test target. The credentials live-Keychain test uses a unique service and passes with an actionable blocked result on this machine; it needs no account or env var, but a real roundtrip is **not** available here (`-34018`).
 
 ## CI requirements
 
@@ -115,7 +115,7 @@ If a test cannot run (missing platform permission, no account), say which and wh
 
 ## Testing notes
 
-- `cargo test --workspace` needs no accounts and no network; it covers domain invariants, the journal (format/rotation/locking/permissions/folding/corruption, `item_finished` checkpoints), the adapter (argv/exit codes/cancellation/streaming, managed env allowlist), the transfer engine (fake backend/checkpoints), the catalog (fake `ListingSource`), the catalog-rclone shell shim, credentials (in-memory fake + Keychain attribute/query construction), OAuth mock HTTP, the oauth-spike helpers, and desktop logic (journal-before-write via a shell shim, retry previews, labels).
+- `cargo test --workspace` needs no accounts and no network; it covers domain invariants, the journal (format/rotation/locking/permissions/folding/corruption, `item_finished` checkpoints), the adapter (argv/exit codes/cancellation/streaming, managed env allowlist), the transfer engine (fake backend/checkpoints), the catalog (fake `ListingSource`), the catalog-rclone shell shim, credentials (in-memory fake + Keychain attribute/query construction), OAuth mock HTTP, the oauth-spike helpers, and desktop logic: the pure `SessionState` reducer (routes, history, selection, filter/sort, 10k rows, inspector/dock state, stale results), the Browse `EchoTracker` regressions, window-preference parsing, and copy safety (journal-before-write via a shell shim, retry previews, labels).
 - The copy-ordering test uses a temporary shell shim in place of rclone (`RcloneClient::with_executable`), so it works on any machine with `/bin/sh`.
 - Transfer tests (`crates/transfer/tests/`) use the fake backend in `tests/support/mod.rs` and a temporary journal. They assert `started` is on disk before the first remote call, a half-copied folder retries only unconfirmed files, cancellation stops writes, a corrupt journal is never auto-resumed, per-item checkpoint failures are reported without faking completion, and a journal failure before the first write performs zero backend calls.
 - Catalog tests (`crates/catalog/tests/`) use a fake `ListingSource` and temporary data directories. `golden_recall` compares bigram recall against `LIKE` on a fixed 200-name set; `scan_lifecycle` covers opt-in, generation cleanup, refresh limits/failures, startup `partial`, disconnect cleanup and clear; `permissions` is Unix-only. `crates/catalog-rclone/tests/` adds 36 tests over a fake rclone shell shim (stream, cancel, exit codes, malformed/truncated/oversized lines, directory filtering).
@@ -125,7 +125,7 @@ If a test cannot run (missing platform permission, no account), say which and wh
 - The 1M benchmark is `#[ignore]` and must be run explicitly in release: `cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture`. It is not part of `cargo test --workspace` and is not run by CI. Record the machine, SQLite version, dataset seed and date when quoting numbers.
 - Known pitfall: files that glob-import the Kit (`use gpui_kit::*;`) must not host a `mod tests` with `use super::*;` — GPUI’s re-exported `test` macro shadows `#[test]` and the compiler reports a recursion-limit error. Put such tests in their own module file with explicit imports (see `apps/desktop/src/transfers_tests.rs`).
 - Enabling `gpui-kit/test-support` for headless UI tests currently fails dependency resolution: `gpui-fast v0.1.13` requires `taffy =0.15.0` while the pinned `gpui-pre 0.3.11` resolves `taffy 0.15.1`. Re-check after a Kit/GPUI release; do not downgrade taffy for the app just to run tests. Until then, UI acceptance needs on-screen observation.
-- GUI verification needs a human or a machine with screen-recording permission. Without it, report the window as present via the CoreGraphics window list and **do not** claim the content was observed. The 2026-11-16 docs passes changed no UI and observed no window; the OAuth/Keychain result is a command-line spike, not a GUI flow.
+- GUI verification needs a human or a machine with screen-recording permission. Without it, report the window as present via the CoreGraphics window list and **do not** claim the content was observed. The W5A single-window shell merged at `4305210`, but the D3 docs pass launched no window: Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, the copy dialog, the two-pane toggle and the inspector remain unverified on screen. The OAuth/Keychain result is a command-line spike, not a GUI flow.
 - Fault injection is part of acceptance for transfer work: kill during copy, network drop, quota, revoked token, corrupted journal line, unwritable journal, half-copied folder. The engine tests cover the journal and half-copied-folder cases with a fake backend; real-provider fault injection remains W3/R4.
 
 ## Local data
@@ -138,6 +138,7 @@ Resolved by `olyvo_journal::default_data_dir()`:
 | `transfers.jsonl.1`, `.2` | Rotated segments, 1 MiB rotation, two retained. Active runs are carried into the new current file before rotation. | `0600` |
 | `transfers.jsonl.lock` | Exclusive append lock; no data. | `0600` |
 | `settings.txt` | Theme mode only. | follows the umask (open item; target `0600`) |
+| `window.txt` | Window width/height and last route (W5A/M11); no credentials. | follows the umask (open item; target `0600`) |
 | `catalog.sqlite3` (+`-wal`, `-shm`) | Opt-in filename index (backend and bridge implemented). Migration backups `catalog.sqlite3.backup-*` may appear during an upgrade. | `0600`, directory `0700` |
 | `logs/` | Planned redacted diagnostics; no names/paths/queries/tokens. | `0600` |
 
