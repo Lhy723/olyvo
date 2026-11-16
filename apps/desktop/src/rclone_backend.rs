@@ -2,16 +2,20 @@
 //!
 //! This is the composition boundary the transfer engine requires: the engine
 //! never names rclone, and views never call it. Every mutation is a
-//! non-overwriting `copyto`/`copy` (`--ignore-existing`); there is no delete,
-//! move, sync or overwrite request in this file, and a cancelled child is
-//! killed and reaped by the adapter before `Cancelled` is returned.
+//! non-overwriting `copyto`/`copy` (`--ignore-existing`) or an idempotent
+//! `mkdir` for a planned empty directory; there is no delete, move, sync or
+//! overwrite request in this file, and a cancelled child is killed and reaped
+//! by the adapter before `Cancelled` is returned.
 //!
 //! `stat` lists the parent directory, because the adapter exposes listings
 //! rather than a single-object probe. Listings are cached only until the next
 //! mutation of that directory, so verification never reuses a pre-copy view.
 
 use olyvo_domain::{CloudEntry, CloudPath};
-use olyvo_rclone::{CopyOutcome as RcloneCopyOutcome, CopyRequest, RcloneClient, RcloneError};
+use olyvo_rclone::{
+    CopyOutcome as RcloneCopyOutcome, CopyRequest, DEFAULT_TIMEOUT, MkdirOutcome, RcloneClient,
+    RcloneError,
+};
 use olyvo_transfer::{
     BackendError, BackendErrorKind, CancelToken, CopyOutcome, DirectoryOutcome, RemoteBackend,
     RemoteObject,
@@ -20,12 +24,6 @@ use std::{
     collections::HashMap,
     sync::{Mutex, MutexGuard},
 };
-
-/// Detail marker for the adapter's missing directory-creation capability.
-///
-/// It stays in memory only; the journal records the path, never this string.
-pub(crate) const EMPTY_DIRECTORY_UNSUPPORTED: &str =
-    "empty directories cannot be created through the adapter yet";
 
 pub(crate) struct RcloneBackend {
     client: RcloneClient,
@@ -152,10 +150,29 @@ impl RemoteBackend for RcloneBackend {
         if cancel.is_cancelled() {
             return Ok(DirectoryOutcome::Cancelled);
         }
-        // The adapter exposes no mkdir and its `copy` would not transfer an
-        // empty source directory. Report the gap instead of pretending the
-        // folder was created; files still copy and verify independently.
-        Err(BackendError::failed(EMPTY_DIRECTORY_UNSUPPORTED))
+        // Non-destructive, idempotent `rclone mkdir`; cancellation kills and
+        // reaps the child inside the adapter. `mkdir` only creates the target
+        // directory and never deletes, moves or overwrites an object.
+        let outcome = self
+            .client
+            .create_directory_bounded(path, DEFAULT_TIMEOUT, cancel.flag())
+            .map_err(|failure| backend_error(RcloneError::from(failure)))?;
+        let directory = directory_outcome(outcome);
+        if directory == DirectoryOutcome::Created {
+            // The parent listing that said "missing" is now stale; the
+            // verification pass must re-list instead of reusing it.
+            self.invalidate_parent(path);
+        }
+        Ok(directory)
+    }
+}
+
+/// `Ensured` means the directory exists after an idempotent `mkdir`; because
+/// the caller already observed it missing, that is a creation for this run.
+fn directory_outcome(outcome: MkdirOutcome) -> DirectoryOutcome {
+    match outcome {
+        MkdirOutcome::Ensured => DirectoryOutcome::Created,
+        MkdirOutcome::Cancelled => DirectoryOutcome::Cancelled,
     }
 }
 
@@ -212,15 +229,17 @@ mod tests {
         CloudPath::parse(input).unwrap()
     }
 
-    /// A shim that answers `lsjson` and records the exact `copyto` call plus
-    /// the journal as it looked at that moment. The destination list only
-    /// contains the file after a copy ran, so verification re-lists.
+    /// A shim that answers `lsjson`, records every argv, creates a marker on
+    /// `mkdir` and records the journal as it looked at the first copy. The
+    /// destination listing only contains the file after a copy ran and the
+    /// empty directory only after `mkdir` ran, so verification re-lists.
     #[cfg(unix)]
     fn shim(dir: &Path, journal: &Path) -> RcloneBackend {
         use std::os::unix::fs::PermissionsExt;
         let args = dir.join("args.txt");
         let snapshot = dir.join("journal-at-copy.txt");
         let copied = dir.join("copied");
+        let made_dir = dir.join("mkdir-done");
         let script = dir.join("rclone");
         let body = format!(
             "#!/bin/sh\n\
@@ -228,16 +247,25 @@ mod tests {
              if [ \"$1\" = \"lsjson\" ]; then\n\
              \x20 case \"$4\" in\n\
              \x20   backup:*)\n\
+             \x20     printf '['\n\
+             \x20     sep=''\n\
              \x20     if [ -f '{copied}' ]; then\n\
-             \x20       printf '[{{\"Name\":\"a.txt\",\"Size\":5,\"IsDir\":false}}]\\n'\n\
-             \x20     else\n\
-             \x20       printf '[]\\n'\n\
+             \x20       printf '%s{{\"Name\":\"a.txt\",\"Size\":5,\"IsDir\":false}}' \"$sep\"\n\
+             \x20       sep=','\n\
              \x20     fi\n\
+             \x20     if [ -f '{made_dir}' ]; then\n\
+             \x20       printf '%s{{\"Name\":\"empty\",\"Size\":-1,\"IsDir\":true}}' \"$sep\"\n\
+             \x20     fi\n\
+             \x20     printf ']\\n'\n\
              \x20     ;;\n\
              \x20   *)\n\
              \x20     printf '[{{\"Name\":\"a.txt\",\"Size\":5,\"IsDir\":false}}]\\n'\n\
              \x20     ;;\n\
              \x20 esac\n\
+             \x20 exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"mkdir\" ]; then\n\
+             \x20 touch '{made_dir}'\n\
              \x20 exit 0\n\
              fi\n\
              cat '{journal}' > '{snapshot}' 2>/dev/null || true\n\
@@ -247,6 +275,7 @@ mod tests {
             journal = journal.display(),
             snapshot = snapshot.display(),
             copied = copied.display(),
+            made_dir = made_dir.display(),
         );
         fs::write(&script, body).unwrap();
         let mut permissions = fs::metadata(&script).unwrap().permissions();
@@ -325,21 +354,83 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn empty_directory_creation_reports_the_adapter_gap_without_writing() {
+    fn empty_directory_is_created_with_mkdir_and_is_idempotent() {
         let dir = temp_dir("empty-dir");
         let backend = shim(&dir, &dir.join("unused.jsonl"));
-        let result = backend.ensure_directory(&cloud("backup:empty"), &CancelToken::new());
-        match result {
-            Err(error) => {
-                assert_eq!(error.detail, EMPTY_DIRECTORY_UNSUPPORTED);
-                assert!(!error.detail.contains("stderr"));
-            }
-            other => panic!("expected an honest failure, got {other:?}"),
-        }
+        let path = cloud("backup:empty");
+
+        assert_eq!(
+            backend.ensure_directory(&path, &CancelToken::new()),
+            Ok(DirectoryOutcome::Created)
+        );
         let args = fs::read_to_string(dir.join("args.txt")).unwrap();
-        assert!(args.contains("lsjson"), "{args}");
-        assert!(!args.contains("copy"), "no write may be attempted: {args}");
+        assert!(
+            args.lines().any(|line| line == "mkdir backup:empty"),
+            "mkdir must run with the exact remote path: {args}"
+        );
+        for forbidden in ["copyto", "copy ", "sync", "delete", "move", "purge"] {
+            assert!(
+                !args.contains(forbidden),
+                "no destructive or copy command may run for a directory: {args}"
+            );
+        }
+
+        // The second call sees the directory in a fresh listing (the parent
+        // cache was invalidated after mkdir) and writes nothing more.
+        assert_eq!(
+            backend.ensure_directory(&path, &CancelToken::new()),
+            Ok(DirectoryOutcome::Existing)
+        );
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert_eq!(
+            args.matches("mkdir backup:empty").count(),
+            1,
+            "an existing directory must not be re-created: {args}"
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_mkdir_maps_to_a_typed_error_without_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("empty-fail");
+        let args = dir.join("args.txt");
+        let script = dir.join("rclone");
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{args}'\n\
+             if [ \"$1\" = \"lsjson\" ]; then printf '[]\\n'; exit 0; fi\n\
+             echo 'SECRET-STDERR' >&2\n\
+             exit 4\n",
+            args = args.display(),
+        );
+        fs::write(&script, body).unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        let backend = RcloneBackend::with_client(RcloneClient::with_executable(script));
+
+        let error = backend
+            .ensure_directory(&cloud("backup:empty"), &CancelToken::new())
+            .unwrap_err();
+        assert_eq!(error.kind, BackendErrorKind::Failed);
+        assert!(!error.detail.contains("SECRET-STDERR"), "{error:?}");
+        let args = fs::read_to_string(&args).unwrap();
+        assert!(args.contains("mkdir backup:empty"), "{args}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mkdir_outcomes_map_to_generic_directory_outcomes() {
+        assert_eq!(
+            directory_outcome(MkdirOutcome::Ensured),
+            DirectoryOutcome::Created
+        );
+        assert_eq!(
+            directory_outcome(MkdirOutcome::Cancelled),
+            DirectoryOutcome::Cancelled
+        );
     }
 
     #[test]

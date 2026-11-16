@@ -2133,6 +2133,22 @@ mod tests {
         session.apply(Command::SetActivePane(PaneId::Secondary));
         assert!(session.inspector_open());
         assert!(session.dock_expanded());
+        // The dock is shell state, not route state: navigating while it is
+        // expanded must neither collapse nor reset it.
+        for route in [Route::Home, Route::Search, Route::Accounts, Route::Browse] {
+            session.apply(Command::SetRoute(route));
+            assert!(session.dock_expanded(), "dock collapsed on {route:?}");
+        }
+        session.apply(Command::ToggleDock);
+        assert!(
+            !session.dock_expanded(),
+            "a second toggle must collapse the dock"
+        );
+        session.apply(Command::ToggleDock);
+        assert!(
+            session.dock_expanded(),
+            "a third toggle must expand the dock again"
+        );
         assert_eq!(session.active_pane(), PaneId::Secondary);
 
         session.apply(Command::SetPaneLayout(PaneLayout::Single));
