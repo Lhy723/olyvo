@@ -8,8 +8,13 @@
 //! Safety rules enforced here:
 //!
 //! - opening the catalog creates the database, so it happens only for an
-//!   explicit opt-in, a query over an existing index or a clear; a status read
-//!   uses [`Catalog::read_status`], which never creates or migrates anything;
+//!   explicit opt-in, a query over an existing index or a clear. A status
+//!   check first uses [`Catalog::read_status`], which never creates or migrates
+//!   anything; when the database already exists this worker also opens it to
+//!   read per-account rows, and that open may apply a pending migration or mark
+//!   an interrupted scan as partial. The privacy promise is unchanged: a user
+//!   who never opted in never gets a database, and a disabled index never lists
+//!   a remote;
 //! - no listing is requested before both the global and the account opt-in are
 //!   on; the [`Catalog`] enforces the same rule a second time;
 //! - a scan reports counts only, is cancellable from the UI through a shared
@@ -23,7 +28,9 @@
 //! to return. The UI shows that state honestly ("正在索引") and offers cancel
 //! instead of pretending the index can answer during the first build.
 
-use crate::index_model::{IndexAccount, IndexAction, IndexFailure, IndexSnapshot, ScanOutcome};
+use crate::index_model::{
+    IndexAccount, IndexAction, IndexFailure, IndexSnapshot, ScanOutcome, scan_error_from_token,
+};
 use olyvo_catalog::{
     AccountStatus, CancelToken, Catalog, CatalogError, CatalogErrorKind, EntryFlow, ListedEntry,
     ListingSource, ProbeOutcome, STALE_ACCOUNT_AGE_SECS, ScanLimits, ScanRequest, ScanStatus,
@@ -414,6 +421,7 @@ impl Worker {
                 status: AccountStatus::Never,
                 entry_count: 0,
                 stale: false,
+                scan_error: None,
             })
             .collect();
         accounts.sort_by(|left, right| left.remote.cmp(&right.remote));
@@ -434,6 +442,7 @@ impl Worker {
                     status: AccountStatus::Never,
                     entry_count: 0,
                     stale: false,
+                    scan_error: None,
                 });
             }
         }
@@ -461,6 +470,7 @@ impl Worker {
                     status: account.status,
                     entry_count: account.entry_count.max(0) as u64,
                     stale,
+                    scan_error: account.scan_error.and_then(scan_error_from_token),
                 }
             })
             .collect();
@@ -602,6 +612,7 @@ impl Worker {
                         status: report.status,
                         entries: report.entries_seen,
                         limit_hit: report.limit_hit.is_some(),
+                        failure: report.error_kind.map(IndexFailure::from_kind),
                     },
                     Err(error) => ScanOutcome {
                         status: if error.kind() == CatalogErrorKind::Cancelled {
@@ -611,6 +622,7 @@ impl Worker {
                         },
                         entries: 0,
                         limit_hit: false,
+                        failure: Some(IndexFailure::from_kind(error.kind())),
                     },
                 }
             };
@@ -806,6 +818,7 @@ mod tests {
         files: Arc<Vec<ListedEntry>>,
         calls: Arc<AtomicUsize>,
         row_delay: Duration,
+        fail_scan: Option<CatalogErrorKind>,
     }
 
     impl FakeSource {
@@ -814,6 +827,7 @@ mod tests {
                 files: Arc::new(files),
                 calls: Arc::new(AtomicUsize::new(0)),
                 row_delay: Duration::ZERO,
+                fail_scan: None,
             }
         }
 
@@ -822,6 +836,16 @@ mod tests {
                 files: Arc::new(files),
                 calls: Arc::new(AtomicUsize::new(0)),
                 row_delay,
+                fail_scan: None,
+            }
+        }
+
+        fn failing(files: Vec<ListedEntry>, kind: CatalogErrorKind) -> Self {
+            Self {
+                files: Arc::new(files),
+                calls: Arc::new(AtomicUsize::new(0)),
+                row_delay: Duration::ZERO,
+                fail_scan: Some(kind),
             }
         }
     }
@@ -846,6 +870,9 @@ mod tests {
             visit: &mut dyn FnMut(ListedEntry) -> EntryFlow,
         ) -> Result<(), CatalogError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(kind) = self.fail_scan {
+                return Err(CatalogError::new(kind));
+            }
             for entry in self.files.iter() {
                 if request.cancel.is_cancelled() {
                     return Err(CatalogError::new(CatalogErrorKind::Cancelled));
@@ -1249,6 +1276,54 @@ mod tests {
         assert!(!debug.contains("会议纪要"));
         assert!(!debug.contains("Secret"));
         assert!(debug.contains("hits"));
+    }
+
+    #[test]
+    fn a_scan_failure_keeps_an_actionable_reason() {
+        let source = FakeSource::failing(vec![file("docs/report.pdf")], CatalogErrorKind::Network);
+        let (_dir, mut service) = enabled_service("scan-failure", source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.iter().any(|account| account.enabled)),
+        );
+        service.start_scan();
+        let events = wait_until(&mut service, Duration::from_secs(10), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::ScanFinished { .. }))
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        CatalogEvent::Snapshot(snapshot)
+                            if snapshot
+                                .accounts
+                                .iter()
+                                .any(|account| account.status == AccountStatus::Error)
+                    )
+                })
+        });
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                CatalogEvent::ScanFinished { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .expect("scan outcome");
+        assert_eq!(outcome.status, ScanStatus::Error);
+        assert_eq!(outcome.failure, Some(IndexFailure::Network));
+        assert!(
+            outcome
+                .failure_message()
+                .is_some_and(|message| message.contains("无法访问云盘"))
+        );
+
+        let snapshot = last_snapshot(&events);
+        let account = snapshot.account("drive").expect("account row");
+        assert_eq!(account.status, AccountStatus::Error);
+        assert_eq!(account.scan_error, Some(IndexFailure::Network));
+        service.shutdown();
     }
 
     #[test]

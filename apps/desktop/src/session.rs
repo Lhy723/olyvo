@@ -1146,6 +1146,7 @@ impl SessionState {
             }
             Command::SetSearchQuery(query) => self.set_search_query(query),
             Command::BeginSearch { request } => self.begin_search(request),
+            Command::RetrySearch => self.retry_search(),
             Command::SetSearchNotice(notice) => {
                 self.search.notice = notice;
                 Vec::new()
@@ -1324,6 +1325,28 @@ impl SessionState {
         Some(SearchRequestId(self.next_search))
     }
 
+    fn retry_search(&mut self) -> Vec<Effect> {
+        if self.search.query.trim().is_empty()
+            || matches!(
+                self.search.status,
+                SearchStatus::Loading | SearchStatus::Debouncing
+            )
+            || !self.can_search()
+        {
+            return Vec::new();
+        }
+        let request = self.arm_search();
+        self.search.request = request;
+        self.search.status = if request.is_some() {
+            SearchStatus::Debouncing
+        } else {
+            SearchStatus::Idle
+        };
+        self.search.error = None;
+        self.search.notice = None;
+        Vec::new()
+    }
+
     fn begin_search(&mut self, request: SearchRequestId) -> Vec<Effect> {
         if self.search.status != SearchStatus::Debouncing || self.search.request != Some(request) {
             return Vec::new();
@@ -1345,7 +1368,10 @@ impl SessionState {
     fn apply_index_snapshot(&mut self, snapshot: IndexSnapshot) -> Vec<Effect> {
         let was_ready = self.can_search();
         self.index = snapshot;
-        self.index_failure = None;
+        // A snapshot says nothing about whether the previous user action
+        // succeeded: several commands emit `Failed` and then a snapshot. The
+        // failure is cleared by an explicit dismissal or by starting a new
+        // index action, never by a snapshot in the same batch.
         if !was_ready
             && self.can_search()
             && !self.search.query.trim().is_empty()
@@ -1554,6 +1580,7 @@ pub enum Command {
     BeginSearch {
         request: SearchRequestId,
     },
+    RetrySearch,
     SetSearchNotice(Option<SearchNotice>),
     RevealHit {
         pane: PaneId,
@@ -2296,6 +2323,7 @@ mod tests {
             status,
             entry_count,
             stale: false,
+            scan_error: None,
         }
     }
 
@@ -2553,6 +2581,7 @@ mod tests {
                 status: ScanStatus::Partial,
                 entries: 42,
                 limit_hit: true,
+                failure: None,
             },
         });
         assert!(session.scanning().is_none());
@@ -2597,6 +2626,53 @@ mod tests {
         assert!(action.message(failure).contains("无法继续建立索引"));
         session.apply(Command::DismissIndexFailure);
         assert!(session.index_failure().is_none());
+    }
+
+    #[test]
+    fn a_snapshot_never_clears_a_recorded_index_failure() {
+        let mut session = SessionState::new(Route::Home);
+        session.apply_event(Event::IndexFailure {
+            action: IndexAction::Clear,
+            failure: IndexFailure::ClearFailed,
+        });
+        assert!(session.index_failure().is_some());
+        // A snapshot in the same poll batch must not erase the "data may still
+        // exist" message.
+        session.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 10)],
+        )));
+        assert_eq!(
+            session.index_failure(),
+            Some((IndexAction::Clear, IndexFailure::ClearFailed))
+        );
+    }
+
+    #[test]
+    fn retry_search_arms_the_same_query_after_a_failure() {
+        let mut session = enabled_session();
+        session.apply(Command::SetSearchQuery("report".to_owned()));
+        let request = session.pending_search().unwrap();
+        session.apply(Command::BeginSearch { request });
+        session.apply_event(Event::SearchFinished {
+            request,
+            result: Err(IndexFailure::Network),
+        });
+        assert_eq!(session.search().status(), SearchStatus::Error);
+
+        assert!(session.apply(Command::RetrySearch).is_empty());
+        assert_eq!(session.search().status(), SearchStatus::Debouncing);
+        assert!(session.search().error().is_none());
+        let retry = session.pending_search().unwrap();
+        assert_ne!(retry, request);
+        let effects = session.apply(Command::BeginSearch { request: retry });
+        assert_eq!(
+            effects,
+            vec![Effect::Search {
+                request: retry,
+                query: "report".to_owned(),
+            }]
+        );
     }
 
     #[test]

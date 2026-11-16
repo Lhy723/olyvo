@@ -115,6 +115,21 @@ impl IndexAction {
     }
 }
 
+/// Maps the redacted `accounts.scan_error` token persisted by the catalog to an
+/// actionable failure. Unknown tokens stay `None` rather than inventing a
+/// reason.
+pub fn scan_error_from_token(token: &str) -> Option<IndexFailure> {
+    Some(match token {
+        "auth" => IndexFailure::Auth,
+        "quota" => IndexFailure::Quota,
+        "network" => IndexFailure::Network,
+        "not_found" => IndexFailure::NotFound,
+        "invalid_response" => IndexFailure::InvalidResponse,
+        "cancelled" => IndexFailure::Cancelled,
+        _ => return None,
+    })
+}
+
 /// One account row shown by Home and the accounts page. The remote name is the
 /// same display value the sidebar already shows; no token or e-mail is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +139,8 @@ pub struct IndexAccount {
     pub status: AccountStatus,
     pub entry_count: u64,
     pub stale: bool,
+    /// Last persisted scan failure token, mapped to an actionable reason.
+    pub scan_error: Option<IndexFailure>,
 }
 
 impl IndexAccount {
@@ -168,6 +185,7 @@ impl IndexSnapshot {
                 status: AccountStatus::Never,
                 entry_count: 0,
                 stale: false,
+                scan_error: None,
             })
     }
 
@@ -260,6 +278,9 @@ pub struct ScanOutcome {
     pub status: ScanStatus,
     pub entries: u64,
     pub limit_hit: bool,
+    /// Why the scan ended as cancelled/error, when the source or database gave
+    /// a typed reason. Counts and enum tokens only.
+    pub failure: Option<IndexFailure>,
 }
 
 impl ScanOutcome {
@@ -274,6 +295,11 @@ impl ScanOutcome {
 
     pub fn is_complete(self) -> bool {
         self.status == ScanStatus::Complete
+    }
+
+    /// Actionable reason for a non-complete outcome, if one was reported.
+    pub fn failure_message(self) -> Option<&'static str> {
+        self.failure.map(IndexFailure::message)
     }
 }
 
@@ -290,6 +316,7 @@ mod tests {
             status,
             entry_count: entries,
             stale: false,
+            scan_error: None,
         }
     }
 
@@ -391,6 +418,7 @@ mod tests {
                 status: ScanStatus::Complete,
                 entries: 1,
                 limit_hit: false,
+                failure: None,
             }
             .is_complete()
         );
@@ -403,6 +431,7 @@ mod tests {
                 status,
                 entries: 1,
                 limit_hit: status == ScanStatus::Partial,
+                failure: None,
             };
             assert!(!outcome.is_complete());
             assert!(!outcome.label().is_empty());

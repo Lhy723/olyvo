@@ -7,7 +7,7 @@
 //! every color comes from theme tokens.
 
 use crate::index_model::{IndexAccount, IndexPhase, IndexScan, IndexSnapshot, ScanOutcome};
-use crate::search_model::{SearchNotice, SearchResults};
+use crate::search_model::{SEARCH_GROUP_CAP, SearchNotice, SearchResults};
 use crate::ui::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -21,7 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_catalog::SearchHit;
+use olyvo_catalog::{MAX_RESULTS, SearchHit};
 use olyvo_domain::{CopyRecord, CopyRecordState};
 use std::rc::Rc;
 
@@ -230,7 +230,15 @@ pub(crate) fn index_status_panel(
                 } else {
                     theme.warning
                 })
-                .child(format!("最近一次：{} · {}", remote, outcome.label())),
+                .child(format!(
+                    "最近一次：{} · {}{}",
+                    remote,
+                    outcome.label(),
+                    outcome
+                        .failure_message()
+                        .map(|message| format!(" · {message}"))
+                        .unwrap_or_default()
+                )),
         );
     }
     if snapshot.any_stale() {
@@ -406,7 +414,7 @@ pub(crate) fn result_flags(results: &SearchResults, _cx: &App) -> Div {
         flags = flags.child(
             Alert::info(
                 "search-truncated",
-                "结果太多，只显示了前 200 个；请输入更具体的关键词。",
+                format!("结果太多，只显示了前 {MAX_RESULTS} 个；请输入更具体的关键词。"),
             )
             .title("结果已截断"),
         );
@@ -474,7 +482,7 @@ pub(crate) fn render_results(results: &SearchResults, actions: &HitActions, cx: 
                         div()
                             .text_xs()
                             .text_color(cx.theme().warning)
-                            .child("只显示前 50 个"),
+                            .child(format!("只显示前 {SEARCH_GROUP_CAP} 个")),
                     )
                 }),
         );

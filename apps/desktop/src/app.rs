@@ -1080,6 +1080,7 @@ impl OlyvoApp {
             transfers_total,
             interrupted,
             active,
+            search,
         ) = {
             let state = self.store.read(cx).state();
             (
@@ -1099,6 +1100,7 @@ impl OlyvoApp {
                 state.transfer_snapshot().total,
                 state.transfer_snapshot().interrupted,
                 self.service.active_count(),
+                state.search().clone(),
             )
         };
 
@@ -1134,6 +1136,76 @@ impl OlyvoApp {
                             })),
                     ),
             );
+
+        if snapshot.enabled && !search.query().trim().is_empty() {
+            let (line, retry, show_results) = match search.status() {
+                SearchStatus::Loading | SearchStatus::Debouncing => {
+                    (Some("正在搜索…".to_owned()), false, false)
+                }
+                SearchStatus::Error => (
+                    Some(
+                        search
+                            .error()
+                            .map(|failure| failure.message().to_owned())
+                            .unwrap_or_else(|| "搜索失败。".to_owned()),
+                    ),
+                    true,
+                    false,
+                ),
+                SearchStatus::Ready => {
+                    let results = search.results();
+                    if results.is_none_or(|results| results.is_empty()) {
+                        (Some("没有匹配的文件名。".to_owned()), false, false)
+                    } else {
+                        (
+                            Some(format!(
+                                "找到 {} 个匹配结果。",
+                                results.map(|results| results.hit_count).unwrap_or(0)
+                            )),
+                            false,
+                            true,
+                        )
+                    }
+                }
+                SearchStatus::Idle => (None, false, false),
+            };
+            if let Some(line) = line {
+                let mut row = h_flex().w_full().gap_2().items_center().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(line)),
+                );
+                if retry {
+                    row = row.child(
+                        Button::new("home-search-retry")
+                            .ghost()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("重试")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::RetrySearch, cx);
+                            })),
+                    );
+                }
+                if show_results {
+                    row = row.child(
+                        Button::new("home-search-results")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Search)
+                            .label("查看结果")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Command::SetRoute(Route::Search), cx);
+                            })),
+                    );
+                }
+                page = page.child(row);
+            }
+        }
 
         if let Some((action, failure)) = index_failure {
             page = page.child(
