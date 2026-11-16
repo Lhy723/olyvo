@@ -22,8 +22,8 @@
 
 use crate::{
     CopyOutcome, CopyRequest, DEFAULT_TIMEOUT, MAX_CAPTURE_BYTES, MINIMUM_RCLONE_VERSION,
-    RcloneClient, RcloneFailure, RcloneVersion, RecursiveEntry, StreamSummary, StreamingOptions,
-    parse, process, stream_recursive_listing_with_env,
+    MkdirOutcome, RcloneClient, RcloneFailure, RcloneVersion, RecursiveEntry, StreamSummary,
+    StreamingOptions, parse, process, stream_recursive_listing_with_env,
 };
 use olyvo_domain::{CloudEntry, CloudPath};
 use serde::Serialize;
@@ -667,6 +667,42 @@ impl ManagedRclone {
                     return Err(ManagedError::Rclone(RcloneFailure::Io(err)));
                 }
             }
+        }
+    }
+
+    /// Create one directory in a managed remote without replacing anything.
+    ///
+    /// Runs `rclone mkdir <remote:path> --config=` with the cleared,
+    /// allowlisted environment; the short-lived token stays in the child
+    /// environment and never enters argv. rclone's `mkdir` is idempotent, so
+    /// [`MkdirOutcome::Ensured`] means the directory exists afterwards, not
+    /// that this call created it.
+    ///
+    /// This closes the empty-directory gap for managed copies: the desktop
+    /// backend can route transfer's `ensure_directory` here once a managed
+    /// session exists. A cancelled or timed-out child is killed and reaped.
+    pub fn create_directory(
+        &self,
+        path: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<MkdirOutcome, ManagedError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(MkdirOutcome::Cancelled);
+        }
+        let account = self.account_for(path.remote())?;
+        let env = self.environment_for(&[account])?;
+        let target = path.as_rclone_arg();
+        match process::run_null_stdio(
+            &self.executable,
+            &["mkdir", target.as_str(), "--config="],
+            Some(env.vars()),
+            timeout,
+            cancel,
+        ) {
+            Ok(_) => Ok(MkdirOutcome::Ensured),
+            Err(RcloneFailure::Cancelled) => Ok(MkdirOutcome::Cancelled),
+            Err(failure) => Err(ManagedError::Rclone(failure)),
         }
     }
 
@@ -1509,7 +1545,7 @@ exit 0
     fn assert_argv_safe(args: &[String], token: &str, secret: Option<&str>) {
         assert!(!args.is_empty());
         assert!(
-            ["version", "lsjson", "copy", "copyto"].contains(&args[0].as_str()),
+            ["version", "lsjson", "mkdir", "copy", "copyto"].contains(&args[0].as_str()),
             "unexpected subcommand {}",
             args[0]
         );
@@ -1878,6 +1914,94 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    fn managed_mkdir_uses_env_only_config() {
+        let shim = Shim::default("mkdir");
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let path = CloudPath::parse("olyvo_google_acct_1:backup/empty dir").unwrap();
+        let outcome = managed
+            .create_directory(&path, Duration::from_secs(2), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(outcome, MkdirOutcome::Ensured);
+        assert_eq!(
+            shim.args(),
+            vec!["mkdir", "olyvo_google_acct_1:backup/empty dir", "--config="]
+        );
+        assert_argv_safe(&shim.args(), GOOGLE_TOKEN, None);
+        let map = shim.env();
+        assert_allowlisted(
+            &map,
+            &expected_names("olyvo_google_acct_1", &["TYPE", "TOKEN", "CLIENT_ID"]),
+        );
+        assert_token_payload(&map, "olyvo_google_acct_1", GOOGLE_TOKEN, SystemTime::now());
+        assert_no_config_or_token_files(&shim, GOOGLE_TOKEN);
+        assert_eq!(shim.calls(), ["mkdir"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_mkdir_reports_exit_code_without_stderr() {
+        let shim = Shim::new(
+            "mkdir-exit",
+            "if [ \"$1\" = version ]; then echo 'rclone v1.76.0'; exit 0; fi\n\
+             printf '%s\\n' \"$@\" > \"$root/args.txt\"\n\
+             echo 'SECRET-STDERR' >&2\n\
+             exit 3",
+        );
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let path = CloudPath::parse("olyvo_google_acct_1:backup/empty").unwrap();
+        let error = managed
+            .create_directory(&path, Duration::from_secs(2), &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ManagedError::Rclone(RcloneFailure::CommandFailed(Some(3)))
+        ));
+        assert!(!error.to_string().contains("SECRET-STDERR"));
+        assert_argv_safe(&shim.args(), GOOGLE_TOKEN, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_mkdir_precancelled_does_not_spawn() {
+        let shim = Shim::default("mkdir-precancel");
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let path = CloudPath::parse("olyvo_google_acct_1:backup/empty").unwrap();
+        let outcome = managed
+            .create_directory(&path, Duration::from_secs(2), &AtomicBool::new(true))
+            .unwrap();
+        assert_eq!(outcome, MkdirOutcome::Cancelled);
+        assert!(shim.calls().is_empty());
+        assert!(!shim.path("args.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_mkdir_times_out() {
+        let shim = Shim::new(
+            "mkdir-timeout",
+            "if [ \"$1\" = version ]; then echo 'rclone v1.76.0'; exit 0; fi\nexec sleep 0.3",
+        );
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let path = CloudPath::parse("olyvo_google_acct_1:backup/empty").unwrap();
+        let error = managed
+            .create_directory(&path, Duration::from_millis(50), &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ManagedError::Rclone(RcloneFailure::TimedOut { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cross_cloud_copy_injects_both_managed_remotes() {
         let shim = Shim::default("cross-cloud");
         let google = live_account(ManagedProvider::Google)
@@ -1995,6 +2119,10 @@ exit 0
 
         let foreign = CloudPath::parse("drive:docs").unwrap();
         match managed.list_directory(&foreign, Duration::from_secs(2), &AtomicBool::new(false)) {
+            Err(ManagedError::UnknownRemote(remote)) => assert_eq!(remote, "drive"),
+            other => panic!("expected UnknownRemote, got {other:?}"),
+        }
+        match managed.create_directory(&foreign, Duration::from_secs(2), &AtomicBool::new(false)) {
             Err(ManagedError::UnknownRemote(remote)) => assert_eq!(remote, "drive"),
             other => panic!("expected UnknownRemote, got {other:?}"),
         }
