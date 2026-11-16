@@ -8,6 +8,13 @@ use std::{
     fmt,
 };
 
+mod receipt;
+
+pub use receipt::{
+    ErrorObject, ErrorTemplate, FailureCause, HashCapability, NextStep, PartialArtifacts,
+    ReceiptItem, ReceiptState, ReceiptStatus, ReceiptSummary, TransferReceipt,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
     InvalidRemote,
