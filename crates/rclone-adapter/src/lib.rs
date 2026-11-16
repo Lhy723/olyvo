@@ -1,5 +1,6 @@
 //! Safe rclone command adapter.
-//! Copy-only, non-overwriting mutations; no shell; no raw secrets in errors.
+//! Copy and mkdir only; non-overwriting mutations; no shell; no raw secrets in
+//! errors.
 
 mod managed;
 mod parse;
@@ -280,6 +281,52 @@ impl RcloneClient {
         }
     }
 
+    /// Create one remote directory without deleting or replacing anything.
+    ///
+    /// Runs `rclone mkdir <remote:path>` with an argument vector (never a
+    /// shell) and null stdio; a stalled child is killed and reaped. rclone's
+    /// `mkdir` is idempotent, so [`MkdirOutcome::Ensured`] means the directory
+    /// exists afterwards, not that this call created it. A caller that needs
+    /// created-versus-existing state must `stat` first.
+    ///
+    /// This fills the gap that transfer's `ensure_directory` reported as
+    /// unsupported: the desktop backend can call
+    /// [`Self::create_directory_bounded`] (to keep cancellation) so planned
+    /// empty folders are actually created, while file contents keep flowing
+    /// through [`Self::copy_item`].
+    pub fn create_directory(&self, path: &CloudPath) -> Result<MkdirOutcome, RcloneError> {
+        self.create_directory_bounded(path, DEFAULT_TIMEOUT, &AtomicBool::new(false))
+            .map_err(RcloneError::from)
+    }
+
+    /// Bounded, cancellable [`Self::create_directory`].
+    ///
+    /// A cancelled or timed-out child is killed and reaped before returning;
+    /// cancellation is reported as [`MkdirOutcome::Cancelled`], matching
+    /// [`Self::copy_item`].
+    pub fn create_directory_bounded(
+        &self,
+        path: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<MkdirOutcome, RcloneFailure> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(MkdirOutcome::Cancelled);
+        }
+        let target = path.as_rclone_arg();
+        match process::run_null_stdio(
+            &self.executable,
+            &["mkdir", target.as_str()],
+            None,
+            timeout,
+            cancel,
+        ) {
+            Ok(_) => Ok(MkdirOutcome::Ensured),
+            Err(RcloneFailure::Cancelled) => Ok(MkdirOutcome::Cancelled),
+            Err(failure) => Err(failure),
+        }
+    }
+
     /// Best-effort environment snapshot. Never exposes stderr or config contents.
     pub fn probe(&self) -> RcloneProbe {
         self.probe_with_timeout(DEFAULT_TIMEOUT, &AtomicBool::new(false))
@@ -517,6 +564,19 @@ pub struct CopyRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyOutcome {
     Copied,
+    Cancelled,
+}
+
+/// Outcome of one non-destructive directory creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MkdirOutcome {
+    /// `rclone mkdir` succeeded and the directory exists afterwards.
+    ///
+    /// rclone's `mkdir` is idempotent: this does not claim the directory was
+    /// newly created. A caller that needs created-versus-existing state must
+    /// check for the directory first.
+    Ensured,
+    /// No child was started, or a running child was killed and reaped.
     Cancelled,
 }
 
@@ -917,6 +977,132 @@ mod tests {
             "olyvo-nonexistent-rclone-copy",
         ));
         let result = client.copy_item(&file_copy_request(), &AtomicBool::new(false));
+        assert!(matches!(result, Err(RcloneError::NotFound)));
+    }
+
+    #[cfg(unix)]
+    fn directory_path() -> CloudPath {
+        CloudPath::parse("drive:backup/empty dir").unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_directory_passes_only_the_target_path() {
+        let (client, script, args_file) =
+            copy_script("mkdir-args", "printf '%s\\n' \"$@\" > '{args}'\nexit 0");
+        let outcome = client.create_directory(&directory_path()).unwrap();
+        assert_eq!(outcome, MkdirOutcome::Ensured);
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        // Exactly the subcommand and one path: no flag, no second path, and
+        // unmanaged calls never pass a config location.
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["mkdir", "drive:backup/empty dir"]
+        );
+        for forbidden in [
+            "sync",
+            "delete",
+            "move",
+            "purge",
+            "copy",
+            "--config",
+            "--rc",
+            "authorize",
+        ] {
+            assert!(
+                !recorded.contains(forbidden),
+                "mkdir argv must not contain {forbidden}: {recorded}"
+            );
+        }
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_directory_reports_non_zero_exit_without_stderr() {
+        let (client, script, args_file) = copy_script(
+            "mkdir-exit",
+            "printf '%s\\n' \"$@\" > '{args}'\necho 'SECRET-STDERR' >&2\nexit 4",
+        );
+        let error = client.create_directory(&directory_path()).unwrap_err();
+        assert!(matches!(error, RcloneError::CommandFailed(Some(4))));
+        assert!(!error.to_string().contains("SECRET-STDERR"));
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_directory_skips_spawn_when_precancelled() {
+        let (client, script, args_file) = copy_script(
+            "mkdir-precancel",
+            "printf '%s\\n' \"$@\" > '{args}'\nexit 0",
+        );
+        let outcome = client
+            .create_directory_bounded(
+                &directory_path(),
+                Duration::from_secs(2),
+                &AtomicBool::new(true),
+            )
+            .unwrap();
+        assert_eq!(outcome, MkdirOutcome::Cancelled);
+        assert!(!args_file.exists());
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_directory_times_out_and_reaps_the_child() {
+        let (client, script) = probe_script("mkdir-timeout", "exec sleep 0.3");
+        let result = client.create_directory_bounded(
+            &directory_path(),
+            Duration::from_millis(50),
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, Err(RcloneFailure::TimedOut { .. })));
+        cleanup_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_directory_cancel_kills_a_running_child() {
+        let (client, _script, args_file) = copy_script(
+            "mkdir-cancel",
+            "printf '%s\\n' \"$@\" > '{args}'\ndir=$(dirname '{args}')\ntouch \"$dir/started\"\nsleep 2\ntouch \"$dir/finished\"\nexit 0",
+        );
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let worker = {
+            let client = client.clone();
+            let cancel = std::sync::Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                client.create_directory_bounded(
+                    &CloudPath::parse("drive:backup/empty dir").unwrap(),
+                    Duration::from_secs(10),
+                    &cancel,
+                )
+            })
+        };
+        let dir = args_file.parent().unwrap().to_path_buf();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("started").exists() {
+            assert!(Instant::now() < deadline, "mkdir shim never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.store(true, Ordering::Relaxed);
+        let result = worker.join().unwrap();
+        assert!(matches!(result, Ok(MkdirOutcome::Cancelled)));
+        assert!(
+            !dir.join("finished").exists(),
+            "the cancelled child must be killed before returning"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_directory_reports_missing_executable() {
+        let client = RcloneClient::with_executable(std::path::PathBuf::from(
+            "olyvo-nonexistent-rclone-mkdir",
+        ));
+        let result = client.create_directory(&CloudPath::parse("drive:backup").unwrap());
         assert!(matches!(result, Err(RcloneError::NotFound)));
     }
 

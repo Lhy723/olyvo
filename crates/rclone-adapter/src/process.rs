@@ -65,22 +65,62 @@ pub(crate) fn spawn_with_env(
     command.spawn().map_err(spawn_error)
 }
 
-/// Spawn with all three standard streams null. Copy commands never expose
+/// Spawn with all three standard streams null.
+///
+/// `env` is either the inherited environment (`None`) or a cleared environment
+/// populated exactly from `env` (`Some`). Copy and mkdir commands never expose
 /// stdout or stderr because either may contain paths or credentials.
+pub(crate) fn spawn_null_stdio(
+    executable: &Path,
+    args: &[&str],
+    env: Option<&[(OsString, OsString)]>,
+) -> Result<Child, RcloneFailure> {
+    let mut command = Command::new(executable);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(env) = env {
+        command
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (name, value)));
+    }
+    command.spawn().map_err(spawn_error)
+}
+
+/// [`spawn_null_stdio`] with a mandatory cleared environment.
 pub(crate) fn spawn_null_stdio_with_env(
     executable: &Path,
     args: &[&str],
     env: &[(OsString, OsString)],
 ) -> Result<Child, RcloneFailure> {
-    let mut command = Command::new(executable);
-    command
-        .args(args)
-        .env_clear()
-        .envs(env.iter().map(|(name, value)| (name, value)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command.spawn().map_err(spawn_error)
+    spawn_null_stdio(executable, args, Some(env))
+}
+
+/// Run one command with null stdio and no captured output, bounded by a
+/// deadline and a cancellation flag.
+///
+/// Used by mutations such as `mkdir` that only need the exit status: no child
+/// output is ever read, and a cancelled or timed-out child is killed and
+/// reaped before this returns. A non-zero exit is [`RcloneFailure::CommandFailed`].
+pub(crate) fn run_null_stdio(
+    executable: &Path,
+    args: &[&str],
+    env: Option<&[(OsString, OsString)]>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<ExitStatus, RcloneFailure> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RcloneFailure::Cancelled);
+    }
+    let mut child = spawn_null_stdio(executable, args, env)?;
+    let status = wait_bounded(&mut child, timeout, cancel)?;
+    if status.success() {
+        Ok(status)
+    } else {
+        Err(RcloneFailure::CommandFailed(status.code()))
+    }
 }
 
 fn spawn_error(err: io::Error) -> RcloneFailure {
