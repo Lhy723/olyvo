@@ -4424,8 +4424,10 @@ dependencies = [
  "gpui-kit",
  "olyvo-catalog",
  "olyvo-catalog-rclone",
+ "olyvo-credentials",
  "olyvo-domain",
  "olyvo-journal",
+ "olyvo-oauth",
  "olyvo-rclone",
  "olyvo-transfer",
 ]

@@ -3,6 +3,7 @@
 
 #![recursion_limit = "256"]
 
+mod account_gateway;
 mod accounts_model;
 mod app;
 mod browse;

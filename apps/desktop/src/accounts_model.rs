@@ -78,7 +78,6 @@ impl AccountProvider {
 /// Consent copy shared by every provider (SECURITY.md "consent screen").
 pub const CONSENT_NOTICE: &str = "Olyvo 没有服务器。刷新令牌仅存于本机受保护 Keychain，访问令牌只在内存中；断开连接会删除本机凭据并尽力在提供方撤销。卸载应用不会自动删除 Keychain 项。";
 pub const NO_DELETE_NOTICE: &str = "Olyvo 只使用 copy/copyto 与 --ignore-existing：不会删除、移动、覆盖或同步任何文件；OneDrive/Dropbox 的宽泛写范围仅用于复制目标。";
-pub const MOCK_NOTICE: &str = "此页面只演示 UI 与状态流：不会打开真实授权页、不会写入 Keychain、不会创建账号。真实 OAuth/Keychain 流程尚未验证。";
 
 /// Approved display scope strings. These are the exact approved tokens from
 /// ADR-0009; the real `ProviderConfig::default_scopes()` remains the authority
@@ -143,9 +142,12 @@ pub enum OnboardingFailure {
     ConsentRequired { code: String },
     NetworkRetryable,
     RcloneMissing,
+    ProviderRejected { code: String },
     InvalidCallback { reason: &'static str },
     BrowserUnavailable,
     Configuration,
+    MissingClientId,
+    MissingRedirectUri,
 }
 
 impl OnboardingFailure {
@@ -157,15 +159,21 @@ impl OnboardingFailure {
             Self::ConsentRequired { .. } => "需要额外同意或管理员批准",
             Self::NetworkRetryable => "网络暂时不可用",
             Self::RcloneMissing => "未检测到 rclone",
+            Self::ProviderRejected { .. } => "提供方拒绝了授权请求",
             Self::InvalidCallback { .. } => "授权回调被拒绝",
             Self::BrowserUnavailable => "无法打开系统浏览器",
-            Self::Configuration => "当前构建不能开始授权",
+            Self::Configuration | Self::MissingClientId | Self::MissingRedirectUri => {
+                "当前构建不能开始授权"
+            }
         }
     }
 
     /// What happened, without raw provider or system output.
     pub fn happened(&self) -> String {
         match self {
+            Self::CredentialBlocked { status: Some(-34018) } => {
+                crate::account_gateway::SIGNED_BUILD_MESSAGE.to_owned()
+            }
             Self::CredentialBlocked { status: Some(code) } => format!(
                 "受保护 Keychain 写入探测失败（OSStatus {code}）。当前构建没有数据保护权限，因此没有打开浏览器，也没有保存任何凭据。"
             ),
@@ -187,6 +195,9 @@ impl OnboardingFailure {
             Self::RcloneMissing => {
                 "本机没有可用的 rclone；无法完成 live probe，账号不能显示为已连接。".to_owned()
             }
+            Self::ProviderRejected { code } => format!(
+                "提供方拒绝了令牌请求（{code}）；账号未连接，未写入任何凭据。"
+            ),
             Self::InvalidCallback { reason } => format!(
                 "回调未通过校验（{reason}）；本地监听已关闭，没有交换授权码，也没有保存凭据。"
             ),
@@ -196,12 +207,19 @@ impl OnboardingFailure {
             Self::Configuration => {
                 "当前构建没有已批准的提供方客户端配置；没有发起授权，也没有写入任何凭据。".to_owned()
             }
+            Self::MissingClientId => crate::account_gateway::MISSING_CLIENT_ID_MESSAGE.to_owned(),
+            Self::MissingRedirectUri => {
+                crate::account_gateway::MISSING_REDIRECT_MESSAGE.to_owned()
+            }
         }
     }
 
     /// What state was preserved and what the user should do next.
     pub fn next_step(&self) -> &'static str {
         match self {
+            Self::CredentialBlocked {
+                status: Some(-34018),
+            } => crate::account_gateway::SIGNED_BUILD_NEXT,
             Self::CredentialBlocked { .. } => {
                 "下一步：安装带有数据保护 Keychain entitlement 和匹配 provisioning profile 的签名 .app，然后重新打开账号页；当前没有 plaintext 回退。"
             }
@@ -218,6 +236,9 @@ impl OnboardingFailure {
             Self::RcloneMissing => {
                 "下一步：安装 rclone ≥ 1.76.0 后重新检测；在 live probe 成功前不能标记已连接。"
             }
+            Self::ProviderRejected { .. } => {
+                "下一步：检查提供方注册与权限配置后重试；不要手动填入客户端密钥。"
+            }
             Self::InvalidCallback { .. } => "下一步：重新开始授权；不要复用浏览器中的回调链接。",
             Self::BrowserUnavailable => {
                 "下一步：确认默认浏览器可用后重试；不会在应用内展示授权页。"
@@ -225,6 +246,7 @@ impl OnboardingFailure {
             Self::Configuration => {
                 "下一步：等待带有已批准客户端注册与签名渠道的构建；不要手动填入客户端密钥。"
             }
+            Self::MissingClientId | Self::MissingRedirectUri => crate::account_gateway::CONFIG_NEXT,
         }
     }
 
@@ -236,6 +258,7 @@ impl OnboardingFailure {
                 | Self::ConsentRequired { .. }
                 | Self::InvalidCallback { .. }
                 | Self::BrowserUnavailable
+                | Self::ProviderRejected { .. }
         )
     }
 }
@@ -397,6 +420,10 @@ pub enum AccountsCommand {
     Disconnect {
         remote: String,
     },
+    Disconnected {
+        remote: String,
+        revoke: String,
+    },
     DismissFailure,
 }
 
@@ -415,6 +442,7 @@ pub enum AccountsEffect {
     },
     Disconnect {
         remote: String,
+        account_id: String,
     },
 }
 
@@ -568,14 +596,21 @@ impl AccountsState {
                 ]
             }
             AccountsCommand::Disconnect { remote } => {
+                let account_id = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.remote == remote)
+                    .map(|a| a.account_id.clone())
+                    .unwrap_or_default();
                 self.accounts.retain(|account| account.remote != remote);
-                self.last_disconnect = Some(remote.clone());
-                if let OnboardingPhase::Connected { account_id, .. } = &self.onboarding
-                    && self.accounts.iter().all(|a| &a.account_id != account_id)
-                {
-                    self.onboarding = OnboardingPhase::Idle;
-                }
-                vec![AccountsEffect::Disconnect { remote }]
+                vec![AccountsEffect::Disconnect {
+                    remote: remote.clone(),
+                    account_id,
+                }]
+            }
+            AccountsCommand::Disconnected { remote, revoke } => {
+                self.last_disconnect = Some(format!("{remote}：{revoke}"));
+                Vec::new()
             }
             AccountsCommand::DismissFailure => {
                 if matches!(self.onboarding, OnboardingPhase::Failed(_)) {
@@ -797,6 +832,13 @@ mod tests {
             email: "user@example.com".to_owned(),
             remote: "olyvo_dropbox_acct-1".to_owned(),
         });
+        if let Some(account) = state
+            .accounts
+            .iter_mut()
+            .find(|account| account.remote == "olyvo_dropbox_acct-1")
+        {
+            account.account_id = "acct-1".to_owned();
+        }
         let reauth = state.apply(AccountsCommand::Reauth {
             remote: "olyvo_dropbox_acct-1".to_owned(),
         });
@@ -810,7 +852,8 @@ mod tests {
         assert_eq!(
             disconnect,
             vec![AccountsEffect::Disconnect {
-                remote: "olyvo_dropbox_acct-1".to_owned()
+                remote: "olyvo_dropbox_acct-1".to_owned(),
+                account_id: "acct-1".to_owned(),
             }]
         );
         assert!(state.accounts.is_empty());

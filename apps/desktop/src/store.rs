@@ -20,7 +20,7 @@ use gpui_kit::*;
 use olyvo_catalog::CancelToken;
 use olyvo_domain::CloudEntry;
 use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Emitted after every state change so views can repaint and the window can
 /// persist the current route.
@@ -36,6 +36,9 @@ pub(crate) struct SessionStore {
     search_tokens: BTreeMap<u64, CancelToken>,
     /// Cancellation tokens for recent reads that may still be running.
     recent_tokens: BTreeMap<u64, CancelToken>,
+    /// The real OAuth/credential/managed-rclone gateway. All calls are blocking
+    /// and run on the background executor; no token enters this store.
+    accounts: Arc<dyn crate::account_gateway::AccountGateway>,
     /// The one debounce timer alive for the current query generation.
     scheduled_search: Option<SearchRequestId>,
 }
@@ -49,6 +52,7 @@ impl SessionStore {
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
             search_tokens: BTreeMap::new(),
             recent_tokens: BTreeMap::new(),
+            accounts: Arc::new(crate::account_gateway::production_gateway()),
             scheduled_search: None,
         }
     }
@@ -215,11 +219,10 @@ impl SessionStore {
         }
     }
 
-    /// Runs one account effect on a background task. The default gateway is a
-    /// mock that refuses to open a browser or touch Keychain; no token, secret
-    /// or provider response is ever copied into session state. The live probe
-    /// uses the real rclone client so a connected card can only come from a
-    /// successful remote listing.
+    /// Runs one account effect on a background task. The gateway owns all
+    /// OAuth, Keychain and managed-rclone calls; only safe command values come
+    /// back to the reducer. The browser gate is still enforced here: no
+    /// authorization may start unless a fresh credential-gate pass occurred.
     fn run_accounts_effect(
         &mut self,
         effect: crate::accounts_model::AccountsEffect,
@@ -228,97 +231,121 @@ impl SessionStore {
         use crate::accounts_model::AccountsEffect;
         match effect {
             AccountsEffect::CheckCredentialStore => {
-                let gate = crate::onboarding_service::MockBlockedCredentialGate;
-                let work = cx.background_spawn(async move {
-                    crate::onboarding_service::CredentialGateProbe::probe_write(&gate)
-                });
+                let accounts = self.accounts.clone();
+                let work = cx.background_spawn(async move { accounts.probe_credentials() });
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
                         let command = crate::onboarding_service::credential_gate_command(result);
-                        store.dispatch(Command::Accounts(command), cx);
+                        let effects = store.state.apply(Command::Accounts(command));
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
                     });
                 })
                 .detach();
             }
-            AccountsEffect::OpenBrowser { .. } => {
-                // Effect-boundary guard: only a fresh, successful credential
-                // gate may open a browser. No production caller dispatches
-                // BrowserOpened, and the mock gateway never launches a browser.
+            AccountsEffect::OpenBrowser {
+                provider,
+                email_hint,
+            } => {
                 if !self.state.accounts().browser_permitted() {
-                    self.state
-                        .apply(Command::Accounts(AccountsCommand::CredentialGateFailed(
-                            crate::accounts_model::OnboardingFailure::CredentialBlocked {
-                                status: Some(-34018),
-                            },
-                        )));
+                    let effects =
+                        self.state
+                            .apply(Command::Accounts(AccountsCommand::CredentialGateFailed(
+                                crate::accounts_model::OnboardingFailure::CredentialUnavailable,
+                            )));
+                    self.run_effects(effects, cx);
                     self.changed(cx);
                     return;
                 }
-                // The mock browser never opens and never issues a callback.
-                // A real flow needs the approved manifest wiring mission.
-                let effects = self
-                    .state
-                    .apply(Command::Accounts(AccountsCommand::BrowserFailed));
-                self.run_effects(effects, cx);
-                self.changed(cx);
+                let accounts = self.accounts.clone();
+                let work =
+                    cx.background_spawn(async move { accounts.authorize(provider, &email_hint) });
+                cx.spawn(async move |this, cx| {
+                    let outcome = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let commands = crate::onboarding_service::authorize_commands(outcome);
+                        for command in commands {
+                            let effects = store.state.apply(Command::Accounts(command));
+                            store.run_effects(effects, cx);
+                        }
+                        store.changed(cx);
+                    });
+                })
+                .detach();
             }
-            AccountsEffect::Reauth { .. } => {
-                // Reauth is only a marker for the real gateway; it never
-                // opens a browser by itself.
-                self.changed(cx);
+            AccountsEffect::Reauth { remote } => {
+                let account_id = self
+                    .state
+                    .accounts()
+                    .accounts
+                    .iter()
+                    .find(|account| account.remote == remote)
+                    .map(|account| account.account_id.clone())
+                    .unwrap_or_default();
+                let accounts = self.accounts.clone();
+                let probe_remote = remote.clone();
+                let work =
+                    cx.background_spawn(
+                        async move { accounts.probe_live(&probe_remote, &account_id) },
+                    );
+                cx.spawn(async move |this, cx| {
+                    let outcome = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let command = crate::onboarding_service::probe_command(outcome);
+                        let effects = store.state.apply(Command::Accounts(command));
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
             }
             AccountsEffect::ProbeLive { remote } => {
-                self.probe_live_account(remote.clone(), cx);
+                self.probe_live_account(remote, cx);
             }
-            AccountsEffect::Disconnect { remote } => {
-                // Local metadata only in this UI slice: the real gateway will
-                // delete the Keychain item and revoke before calling cleanup.
-                let _ = remote;
+            AccountsEffect::Disconnect { remote, account_id } => {
+                let accounts = self.accounts.clone();
+                let disconnect_remote = remote.clone();
+                let work = cx.background_spawn(async move {
+                    accounts.disconnect(&disconnect_remote, &account_id)
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let commands = crate::onboarding_service::disconnect_commands(outcome);
+                        for command in commands {
+                            let effects = store.state.apply(Command::Accounts(command));
+                            store.run_effects(effects, cx);
+                        }
+                        store.changed(cx);
+                    });
+                })
+                .detach();
             }
         }
     }
 
     fn probe_live_account(&mut self, remote: String, cx: &mut Context<Self>) {
-        let effects = self
+        let account_id = self
+            .state
+            .accounts()
+            .accounts
+            .iter()
+            .find(|account| account.remote == remote)
+            .map(|account| account.account_id.clone())
+            .unwrap_or_default();
+        let started = self
             .state
             .apply(Command::Accounts(AccountsCommand::ProbeStarted {
                 remote: remote.clone(),
             }));
-        self.run_effects(effects, cx);
-        let probe_remote = remote.clone();
-        let work = cx.background_spawn(async move {
-            let path = match olyvo_domain::CloudPath::root(&probe_remote) {
-                Ok(path) => path,
-                Err(_) => {
-                    return Err(crate::accounts_model::OnboardingFailure::InvalidCallback {
-                        reason: "invalid remote name",
-                    });
-                }
-            };
-            match RcloneClient::new().list_directory(&path) {
-                Ok(_) => Ok(()),
-                Err(RcloneError::NotFound) => {
-                    Err(crate::accounts_model::OnboardingFailure::RcloneMissing)
-                }
-                Err(RcloneError::CommandFailed(_) | RcloneError::InvalidResponse) => {
-                    Err(crate::accounts_model::OnboardingFailure::NetworkRetryable)
-                }
-                Err(RcloneError::Io(_)) => {
-                    Err(crate::accounts_model::OnboardingFailure::RcloneMissing)
-                }
-            }
-        });
+        self.run_effects(started, cx);
+        let accounts = self.accounts.clone();
+        let work = cx.background_spawn(async move { accounts.probe_live(&remote, &account_id) });
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let outcome = work.await;
             let _ = this.update(cx, |store, cx| {
-                let command = match result {
-                    Ok(()) => AccountsCommand::ProbeSucceeded {
-                        remote,
-                        at_unix: crate::ui::unix_now(),
-                    },
-                    Err(failure) => AccountsCommand::ProbeFailed { remote, failure },
-                };
+                let command = crate::onboarding_service::probe_command(outcome);
                 let effects = store.state.apply(Command::Accounts(command));
                 store.run_effects(effects, cx);
                 store.changed(cx);

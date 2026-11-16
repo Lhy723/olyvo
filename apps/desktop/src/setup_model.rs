@@ -379,7 +379,6 @@ impl SetupState {
 }
 
 pub const PROVIDER_HINT: &str = "支持 Google Drive、OneDrive、Dropbox、S3、WebDAV 等 rclone 后端；具体可用范围由你在终端的 rclone 配置决定。";
-pub const OAUTH_MOCK_NOTICE: &str = "应用内 OAuth/Keychain 流程当前为 mock，真机受保护 Keychain 写入返回 BLOCKED (-34018)：这里不会打开真实授权页，也不会创建账号。请通过终端 rclone config 添加云盘。";
 pub const PRIVACY_NOTICE: &str =
     "索引默认关闭，只在本机记录文件名；不会读取文件内容、哈希或缩略图。开启后仍只用于本机搜索。";
 pub const BROKEN_NOTICE: &str = "本机 rclone 暂时无法正常运行，或无法读取版本信息；这里不会把执行失败当作版本过低。请用“重新检测”重试，或查看官方安装说明。";
@@ -610,7 +609,6 @@ mod tests {
             VERIFY_COMMAND,
             CONFIG_COMMAND,
             PROVIDER_HINT,
-            OAUTH_MOCK_NOTICE,
             PRIVACY_NOTICE,
             BROKEN_NOTICE,
             SAFETY_NOTICE,
