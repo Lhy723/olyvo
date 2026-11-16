@@ -4,6 +4,7 @@
 //! multi-selection and stale-result handling are unit-tested without a window.
 //! [`crate::store::SessionStore`] owns one of these and executes the effects.
 
+use crate::accounts_model::{AccountsCommand, AccountsEffect, AccountsState, ManagedAccount};
 use crate::index_model::{
     IndexAction, IndexFailure, IndexPhase, IndexScan, IndexSnapshot, ScanOutcome, index_phase,
 };
@@ -887,6 +888,7 @@ pub struct SessionState {
     search: SearchState,
     next_search: u64,
     pending_reveal: Option<PendingReveal>,
+    accounts: AccountsState,
 }
 
 impl SessionState {
@@ -915,6 +917,7 @@ impl SessionState {
             search: SearchState::default(),
             next_search: 0,
             pending_reveal: None,
+            accounts: AccountsState::default(),
         }
     }
 
@@ -942,6 +945,10 @@ impl SessionState {
 
     pub fn search(&self) -> &SearchState {
         &self.search
+    }
+
+    pub fn accounts(&self) -> &AccountsState {
+        &self.accounts
     }
 
     /// Whether a query may be sent to the catalog. The index must exist and
@@ -1168,6 +1175,7 @@ impl SessionState {
                 self.interrupted_dismissed = true;
                 Vec::new()
             }
+            Command::Accounts(command) => self.apply_accounts_command(command),
         }
     }
 
@@ -1280,7 +1288,29 @@ impl SessionState {
                 self.index_failure = Some((action, failure));
                 Vec::new()
             }
+            Event::AccountsAccountsSeeded { accounts } => {
+                // seeding only adds display shells, never a connected badge.
+                for account in accounts {
+                    if !self
+                        .accounts
+                        .accounts
+                        .iter()
+                        .any(|a| a.remote == account.remote)
+                    {
+                        self.accounts.accounts.push(account);
+                    }
+                }
+                Vec::new()
+            }
         }
+    }
+
+    fn apply_accounts_command(&mut self, command: AccountsCommand) -> Vec<Effect> {
+        self.accounts
+            .apply(command)
+            .into_iter()
+            .map(Effect::from)
+            .collect()
     }
 
     fn set_search_query(&mut self, query: String) -> Vec<Effect> {
@@ -1590,6 +1620,7 @@ pub enum Command {
     Probe,
     SetTransferSnapshot(TransferSnapshot),
     DismissInterruptedBanner,
+    Accounts(AccountsCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1608,6 +1639,7 @@ pub enum Effect {
     CancelSearch {
         request: SearchRequestId,
     },
+    Accounts(AccountsEffect),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1642,6 +1674,17 @@ pub enum Event {
         action: IndexAction,
         failure: IndexFailure,
     },
+    #[allow(dead_code)]
+    AccountsAccountsSeeded {
+        accounts: Vec<ManagedAccount>,
+    },
+}
+
+/// Adapter from the account reducer's effects to the shell effect type.
+impl From<AccountsEffect> for Effect {
+    fn from(effect: AccountsEffect) -> Self {
+        Effect::Accounts(effect)
+    }
 }
 
 #[cfg(test)]

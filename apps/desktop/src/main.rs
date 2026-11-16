@@ -3,6 +3,7 @@
 
 #![recursion_limit = "256"]
 
+mod accounts_model;
 mod app;
 mod browse;
 mod catalog_service;
@@ -10,6 +11,7 @@ mod copy_plan;
 mod feedback;
 mod help;
 mod index_model;
+mod onboarding_service;
 mod rclone_backend;
 mod receipt;
 mod search;
