@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — 2026-11-16 (W4D/M27 merged; adapter mkdir)
+
+- **Adapter mkdir (W4D/M27, merged `a0cb02c`).** Added non-destructive, idempotent `RcloneClient::create_directory`/`create_directory_bounded` (`rclone mkdir <remote:path>`) and the managed `ManagedRclone::create_directory` variant with the cleared allowlist and `--config=`; typed timeout/cancel/exit handling, no shell, no overwrite/delete/move. 10 new adapter tests (81 total); workspace **514 passed, 1 ignored**. This is the empty-directory wiring API; the desktop `RcloneBackend`/transfer do not call it yet — wiring is a follow-up, not complete.
+- **Docs refreshed:** TASKS/ARCHITECTURE/DEVELOPMENT/ROADMAP/PRODUCT/AGENT_HANDOFF/README/AGENTS/DECISIONS/DESIGN/SECURITY record main `a0cb02c`, W3/M21 and W4D/M27 merged, 514 tests (desktop 52, transfer 24, adapter 81), C3/U3 in progress as M26, U5/O5 unblocked, and no on-screen claim. Older CHANGELOG entries are unchanged; this entry supersedes their W3-in-review / pre-W4D counts.
+- **Verification:** `python3 scripts/check_scaffold.py` PASS; `cargo fmt --all -- --check` clean; `cargo test --workspace` **514 passed, 1 ignored**; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+
+## Unreleased — 2026-11-16 (W3/M21 merged; transfer service, live progress/dock)
+
+- **Desktop transfer service (W3/M21, merged `08fb224`).** Added `apps/desktop/src/transfer_service.rs`: an app-owned `TransferService` runs approved copies on their own thread over the per-file `olyvo-transfer` engine (`RcloneBackend`), journals through `olyvo-journal`, and reports per-item progress/phase/bytes (bytes only when every planned size is known) with elapsed time at ≥1 Hz. `copy_plan.rs` is now approval-only; closing the dialog does not cancel or detach a run (`a_running_task_finishes_after_its_approval_surface_is_dropped`). Cancel is reported only after kill+reap; retry re-plans unconfirmed files; the dock/Transfers route render live task rows. Transfer tests 24 (19 execute + 5 plan), desktop 52; workspace **504 passed, 1 ignored**.
+- **P0 wording:** P0-1/P0-3/P0-4 are addressed in code and service tests, but the GUI close/cancel/retry/progress flow was not observed, so they are not marked closed on screen evidence. P0-2 remains fixed in the adapter.
+- **Docs refreshed:** TASKS/ARCHITECTURE/DEVELOPMENT/ROADMAP/PRODUCT/AGENT_HANDOFF/README/AGENTS/DECISIONS/DESIGN/SECURITY record main `08fb224`, W3 merged, 504 tests (desktop 52, transfer 24), C3/U3/U5/O5 unblocked, and no on-screen claim. Older CHANGELOG entries are unchanged; this entry supersedes their W3-in-review status.
+- **Verification:** `python3 scripts/check_scaffold.py` PASS; `cargo fmt --all -- --check` clean; `cargo test --workspace` **504 passed, 1 ignored**; `cargo clippy --workspace --all-targets -- -D warnings` clean.
+
 ## Unreleased — 2026-11-16 (R1A/W4C/C4 merged; D3/M25 docs refresh)
 
 *This entry supersedes the earlier 2026-11-16 M11-only entry below for the R1A/W4C/C4 status.*

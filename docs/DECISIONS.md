@@ -226,7 +226,7 @@ Consequences: signing/notarization is a macOS problem; the data-protection Keych
 
 This note records what is actually pinned and used, not what was planned. A transitive entry in `Cargo.lock` is not approval, and a branch pin is not a merge.
 
-On main `f836f60` (W1A/W1B/W1C/W2+W2B/W4+W4B/W5A/W6/O2/O3/O4/R1A/W4C/C4 merged):
+On main `a0cb02c` (W1A/W1B/W1C/W2+W2B/W3/W4+W4B/W4C/W4D/W5A/W6/O2/O3/O4/R1A/C4 merged):
 
 | Direct dependency | Pin | Used by | License | Status |
 | --- | --- | --- | --- | --- |
@@ -247,7 +247,7 @@ On main `f836f60` (W1A/W1B/W1C/W2+W2B/W4+W4B/W5A/W6/O2/O3/O4/R1A/W4C/C4 merged):
 
 The credentials crate uses **`security-framework-sys` directly** (raw `SecItem*` FFI with `OSX_10_15`); `security-framework 3.7.0` remains a transitive dependency of GPUI Kit and is not a direct credentials dependency. `crates/credentials` does **not** depend on `olyvo-domain`; it owns its own zeroizing `SecretString`. `olyvo-catalog-rclone` is a workspace composition crate (W4B/M19) depending only on `olyvo-catalog`, `olyvo-domain` and `olyvo-rclone`; it adds no external dependency. `olyvo-oauth` owns a redacting `SecretString` and does not depend on `olyvo-credentials`, rclone, GPUI or SQLite.
 
-No branch-only direct pins remain after the M15/M17/M19/M20 merges. W5A/M11, R1A/M22, W4C/M23 and C4/M24 add no new external dependency (C4 uses the workspace `olyvo-catalog` read-only API); confirm this record again when W3 merges.
+No branch-only direct pins remain after the M15/M17/M19/M20 merges. W5A/M11, R1A/M22, W4C/M23, C4/M24, W3/M21 and W4D/M27 add no new external dependency (C4 uses the workspace `olyvo-catalog` read-only API; W3 uses the workspace `olyvo-transfer` crate; W4D only adds adapter subprocess code).
 
 Not approved and not present as direct dependencies: SQLCipher, any telemetry/crash-reporting crate, and any rclone bundling change. Adding one needs the approval from the table below.
 

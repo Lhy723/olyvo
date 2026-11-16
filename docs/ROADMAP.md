@@ -14,21 +14,21 @@ Direction: **B — multi-cloud workbench, search first** (ADR-0007). macOS first
 | Packaging | Not implemented. No `.app`, entitlements, notarization or updater. |
 | Quality gates | `cargo test --workspace` passes locally, but CI runs only domain/rclone/CLI and only `cargo check` for desktop; journal/desktop tests are not in CI. |
 
-## State after the first merged waves (2026-11-16, main `f836f60`)
+## State after the first merged waves (2026-11-16, main `a0cb02c`)
 
-| Area | State on main `f836f60` |
+| Area | State on main `a0cb02c` |
 | --- | --- |
-| Backend | `domain`, `journal`, `rclone-adapter` plus `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth`; **492 workspace tests** (catalog 65, catalog-rclone 36, cli 43, credentials 37, desktop 42, domain 59, journal 36, oauth 68, oauth-spike 13, rclone 71, transfer 22) + 1 ignored benchmark. |
-| Adapter | Remote-name parsing independent of `CloudPath` (spaces/`+`/`@`/Unicode), bounded timeouts/cancel, streaming `lsjson -R`, typed errors (W1A/M8); managed env builder with allowlist/short-lived token (O4/M20); optional `StreamingOptions { files_only, no_mimetype }` (W4C/M23), 71 adapter tests. Catalog scans use both flags. |
-| Copy | The app still uses the dialog-owned path; `olyvo-transfer` implements per-file manifest/execute/verify/retry with per-item checkpoints but is **not wired** (W3/M21 completed and in review, not merged). P0-1/P0-3/P0-4 open in the app; P0-2 fixed. |
-| Receipts | `crates/domain` receipt/error-template model merged (R1A/M22): fixed vocabulary, typed causes/next steps, partial artifacts; in-memory only, never journaled, no serde; 15 tests (domain 59 total). The receipt UI/dock is not built. |
-| Catalog/search | Backend + `catalog-rclone` bridge implemented (W4/M12, W4B/M19); read-only `catalog status` merged (C4/M24) and scans use `--files-only --no-mimetype` (W4C/M23); no search UI. Imported remote names are not addressable. |
+| Backend | `domain`, `journal`, `rclone-adapter` plus `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth`; **514 workspace tests** (catalog 65, catalog-rclone 36, cli 43, credentials 37, desktop 52, domain 59, journal 36, oauth 68, oauth-spike 13, rclone 81, transfer 24) + 1 ignored benchmark. |
+| Adapter | Remote-name parsing independent of `CloudPath` (spaces/`+`/`@`/Unicode), bounded timeouts/cancel, streaming `lsjson -R`, typed errors (W1A/M8); managed env builder with allowlist/short-lived token (O4/M20); optional `StreamingOptions { files_only, no_mimetype }` (W4C/M23); non-destructive `create_directory`/`rclone mkdir` unmanaged+managed (W4D/M27), 81 adapter tests. Catalog scans use both flags. Empty-directory desktop wiring is a follow-up. |
+| Copy | The desktop uses W3/M21's `TransferService`: per-file manifest/execute/verify/retry, journal, per-item progress, cancel-after-reap and dialog-drop survival; `copy_plan.rs` is approval-only and the dock shows live tasks. P0-1/P0-3/P0-4 are code-addressed; their GUI close/cancel/retry/progress acceptance is unobserved, so they are not screen-closed. P0-2 fixed. |
+| Receipts | `crates/domain` receipt/error-template model merged (R1A/M22): fixed vocabulary, typed causes/next steps, partial artifacts; in-memory only, never journaled, no serde; 15 tests (domain 59 total). The receipt UI/dock surface is not built. |
+| Catalog/search | Backend + `catalog-rclone` bridge implemented (W4/M12, W4B/M19); read-only `catalog status` merged (C4/M24) and scans use `--files-only --no-mimetype` (W4C/M23); C3/U3 are in progress as M26, not merged. Imported remote names are not addressable. |
 | Journal | Format header, 1 MiB rotation + 2 segments, flock, `0700`/`0600`, parent fsync (W1B/M9); `item_finished` checkpoints, duplicate/ignored semantics and 20k linear-fold regression (W2B/M15). |
 | Credentials | Implemented (W6/M13 + O3/M18): Keychain store, `probe_write`, attributes-only `list`, closed schema 1, no plaintext fallback; 37 tests. Live Keychain **BLOCKED (`-34018`)** without a provisioning profile. |
 | OAuth | `crates/oauth` protocol implemented (68 tests) and `apps/oauth-spike` (13 tests) on main; no onboarding UI (O5), real accounts or provider registrations. |
-| Shell | W5A/M11 merged `4305210`: single-window shell, `SessionStore`/reducer/effects, Browse on the Kit `DataTable` with multi-select/keyboard/filter/sort, `EchoTracker`, optional inspector, two-pane toggle, dock placeholder and `window.txt` geometry/route restore. **GUI unobserved**; copy is still dialog-owned. |
+| Shell | W5A/M11 merged `4305210`: single-window shell, `SessionStore`/reducer/effects, Browse on the Kit `DataTable` with multi-select/keyboard/filter/sort, `EchoTracker`, optional inspector, two-pane toggle and `window.txt` geometry/route restore; W3 added a live service-backed transfer dock. **GUI unobserved.** |
 | CI | `headless` (Ubuntu: domain/journal/rclone/cli) + `mac-workspace` (full workspace); transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike are not on the Ubuntu job yet. |
-| Partial | `settings.txt` and `window.txt` still follow the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs passes; the Keychain has no successful real roundtrip; managed copy/imported destinations are a gap; no on-screen shell QA. |
+| Partial | `settings.txt` and `window.txt` still follow the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs passes; the Keychain has no successful real roundtrip; managed copy/imported destinations are a gap; no on-screen shell or transfer QA. |
 
 ## Phase 0 — Reset (this change)
 
@@ -49,7 +49,7 @@ Exit gate **G1**:
 - Per-file manifest and per-item journal events exist; a retried folder resumes unconfirmed files, not the folder as a unit.
 - No UI redesign yet; the existing dialog may remain as the approval surface, but the task survives it.
 
-Status 2026-11-16 (post-M11): **not met.** P0-2 is fixed in the adapter; the per-file engine, per-item checkpoints, journal hardening and CI workspace tests exist. The desktop is not wired: W3/M21 is completed and in review, not merged; `settings.txt` and `window.txt` still follow the umask. G1 stays open until W3 lands with on-screen evidence.
+Status 2026-11-16 (post-M11): **code-level gates met; on-screen gate open.** P0-2 is fixed in the adapter; W3/M21 merged the per-file engine, application-owned transfer service, per-item progress, per-item checkpoints, journal hardening and CI workspace tests into the desktop. P0-1/P0-3/P0-4 are addressed in code and service tests, but the GUI close/cancel/retry/progress flows were not observed, so G1 stays open on screen evidence. `settings.txt` and `window.txt` still follow the umask.
 
 Estimate reference: the architecture audit estimated the desktop rewrite at 25–35 person-days and A at 15–20; Phase 1 is the safety foundation, not the rewrite. No separate estimate is asserted here.
 
@@ -68,7 +68,7 @@ Exit gate **G2** (backend):
 - `olyvo-catalog` has no GPUI/rclone/network dependency; logs contain no query, filename or path; DB/WAL/SHM are `0600`.
 - Cancel scan ≤1 s; crash during scan becomes `partial` and does not delete rows; no automatic resume.
 
-Status 2026-11-16 (post-M11): **backend goals met per M12; not independently re-run.** 65 catalog tests plus 36 catalog-rclone bridge tests cover migration/permissions/scan lifecycle/golden recall/streaming/cancel and the read-only status path; M12 reported the 1M targets (scan 61,743 rows/s, DB 154.6 MiB, p95 24.0–93.5 ms, cancel 0.12 ms). The 1M benchmark is not in CI and was not re-run by the 2026-11-16 docs passes. The bridge is merged, CLI `catalog status` is merged (C4/M24) and adapter `--no-mimetype`/`--files-only` is merged (W4C/M23) and used by the scan; the search UI (C3) waits on W3/M21 (completed/in review), and imported-name addressing remains open.
+Status 2026-11-16 (post-M11): **backend goals met per M12; not independently re-run.** 65 catalog tests plus 36 catalog-rclone bridge tests cover migration/permissions/scan lifecycle/golden recall/streaming/cancel and the read-only status path; M12 reported the 1M targets (scan 61,743 rows/s, DB 154.6 MiB, p95 24.0–93.5 ms, cancel 0.12 ms). The 1M benchmark is not in CI and was not re-run by the 2026-11-16 docs passes. The bridge is merged, CLI `catalog status` is merged (C4/M24) and adapter `--no-mimetype`/`--files-only` is merged (W4C/M23) and used by the scan; the search UI (C3) is in progress as M26 (`feat/c3u3-search-and-home`, not merged), and imported-name addressing remains open.
 
 User-facing search is not closed until **G4** (the shell and search UI exist). Do not claim a search feature from a backend benchmark.
 
@@ -87,7 +87,7 @@ Exit gate **G3**:
 - Re-auth/denied/network/quota/keychain-unavailable states each have an actionable message.
 - Non-macOS shows “not supported on this platform yet”, with no plaintext fallback.
 
-Status 2026-11-16 (post-M11): **not met.** `crates/credentials` (37 tests), `crates/oauth` (68 tests) and the adapter managed env builder (71 adapter tests) are merged, but the real-hardware Keychain returns `-34018` without a provisioning profile, so no signed-build roundtrip is verified. `apps/oauth-spike` reports signing BLOCKED, Keychain BLOCKED and rclone env PASS. There is no onboarding UI (O5) or real-account flow; O5 waits on W3/M21 (completed/in review). Managed copy only targets managed remotes (imported destinations are a gap). G3 stays open.
+Status 2026-11-16 (post-M11): **not met.** `crates/credentials` (37 tests), `crates/oauth` (68 tests) and the adapter managed env builder (81 adapter tests after W4D) are merged, but the real-hardware Keychain returns `-34018` without a provisioning profile, so no signed-build roundtrip is verified. `apps/oauth-spike` reports signing BLOCKED, Keychain BLOCKED and rclone env PASS. There is no onboarding UI (O5) or real-account flow; O5 is unblocked (W3 merged `08fb224`) but not started. Managed copy only targets managed remotes (imported destinations are a gap). G3 stays open.
 
 ## Phase 4 — Single-window shell and information architecture
 
@@ -105,7 +105,7 @@ Exit gate **G4**:
 - DnD spike passes or is explicitly deferred; the keyboard path remains complete either way.
 - On-screen macOS QA with screenshots/observations; if screen recording is unavailable, the task stays open.
 
-Status 2026-11-16 (post-M11): **not met.** W5A/M11 merged the single-window shell, `SessionStore` and Browse at `4305210`, so the app is no longer the two-pane bootstrap. G4 is still open: Home/Search/Recent are placeholders; the copy task is dialog-owned and the dock is not live; U6 DnD/IME was not run; and **no on-screen QA was performed** (Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, copy dialog, two-pane toggle and inspector remain unverified). C3/U3/U5/O5 wait on W3/M21, which is completed and in review, not merged.
+Status 2026-11-16 (post-M11): **not met.** W5A/M11 merged the single-window shell, `SessionStore` and Browse at `4305210`, and W3/M21 merged the service-owned copy path and live dock at `08fb224`, so the app is no longer the two-pane/dialog-owned bootstrap. G4 is still open: C3/U3 are in progress as M26 and Home/Search/Recent are still placeholders on main; the receipt/partial-artifact surface is not built; U6 DnD/IME was not run; and **no on-screen QA was performed** (Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, copy dialog, two-pane toggle, inspector, and GUI close/cancel/retry/progress remain unverified). U5/O5 are unblocked.
 
 ## Phase 5 — Receipts, download/open, packaging and release QA
 
@@ -134,7 +134,7 @@ Status 2026-11-16 (post-M11): **not met.** R1A/M22 (verification receipt model) 
 | --- | --- | --- |
 | F2 adapter hardening | — | F1, F3, F4 |
 | F1 transfer engine | F2 streaming/trait for end-to-end fixtures | F3, F4 |
-| F6 desktop wiring (W3) | F1, U1/U2 (merged `4305210`); W3 completed/in review | F5, R1A (merged `625801b`) |
+| F6 desktop wiring (W3) | F1, U1/U2 (merged `4305210`); W3 merged `08fb224` | F5, R1A (merged `625801b`) |
 | C1 catalog core | — (fixtures) | F1/F2 |
 | C2 scan lifecycle | C1, F2 streaming, F4 permissions | F6 |
 | C4 CLI catalog status | merged `f836f60`; C1 read-only status API | — |
@@ -143,11 +143,11 @@ Status 2026-11-16 (post-M11): **not met.** R1A/M22 (verification receipt model) 
 | O2 OAuth crate | approvals recorded; mock HTTP; integration needs O1 | O3 |
 | O3 credentials crate | approvals recorded; O1 for real Keychain; fake tests | O2 |
 | O4 managed env | O2, O3, F2 absolute path | C2 |
-| O5 onboarding UI | O4, U1/U2 (merged), W3 | U3/U4 |
-| C3 search UI | C2, U2 (merged), W3 | O5 |
+| O5 onboarding UI | O4, U1/U2 (merged), W3 (merged) | U3/U4 |
+| C3 search UI | C2, U2 (merged), W3 (merged) | O5 |
 | U1/U2 shell (W5A) | — (merged `4305210`) | C2/O3 |
-| U3/U4/U5 | U1/U2 (merged), C2, F6/W3 | O5 |
-| R1 receipt | F1, U5, W3 | R2 |
+| U3/U4/U5 | U1/U2 (merged), C2, F6/W3 (merged) | O5 |
+| R1 receipt | F1, U5, W3 (merged); R1A model merged `625801b` | R2 |
 | R2 download/open | F2, U4 | R1 |
 | R3 packaging | O1, distribution/rclone approvals | — |
 | R4 QA | G1–G4 | R5 |

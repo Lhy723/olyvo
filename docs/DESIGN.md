@@ -2,7 +2,7 @@
 
 Target: **calm, native, search-first**. Not an FTP client with a cloud icon, and not a second Finder. The window has one job: help the user find a file across accounts and act on it safely.
 
-Status: design contract for v1, reset 2026-11-15; shell status refreshed 2026-11-16. W5A/M11 merged a single-window shell skeleton at `4305210` (sidebar routes, 44 px toolbar, Browse on the Kit DataTable, optional inspector, dock placeholder, two-pane advanced toggle, window geometry/route restore). The copy task is still owned by the modal dialog, Home/Search/Recent are placeholders, and **no on-screen observation** was made in the 2026-11-16 docs pass; the layout below remains the target, not a description of the current build.
+Status: design contract for v1, reset 2026-11-15; shell status refreshed 2026-11-16 after W3/M21 and W4D/M27 merged (main `a0cb02c`). W5A/M11 merged the single-window shell (sidebar routes, 44 px toolbar, Browse on the Kit DataTable, optional inspector, two-pane advanced toggle, window geometry/route restore); W3 added an app-owned `TransferService` with per-item progress and a live dock, and the copy dialog is now approval-only; W4D added the adapter `mkdir` API for future empty-directory wiring, not yet called by the desktop. Home/Search/Recent and the receipt surface remain placeholders, and **no on-screen observation** was made; the layout below remains the target, not a description of the current build.
 
 ## Principles
 
