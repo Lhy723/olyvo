@@ -14,21 +14,21 @@ Direction: **B — multi-cloud workbench, search first** (ADR-0007). macOS first
 | Packaging | Not implemented. No `.app`, entitlements, notarization or updater. |
 | Quality gates | `cargo test --workspace` passes locally, but CI runs only domain/rclone/CLI and only `cargo check` for desktop; journal/desktop tests are not in CI. |
 
-## State after the merged waves (2026-11-16, main `0f6ce6b`)
+## State after the merged waves (2026-11-16, main `3d24134`)
 
-| Area | State on main `0f6ce6b` |
+| Area | State on main `3d24134` |
 | --- | --- |
-| Backend | `domain`, `journal`, `rclone-adapter` plus `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth`; **565 workspace tests** (catalog 65, catalog-rclone 36, cli 43, credentials 37, desktop 103, domain 59, journal 36, oauth 68, oauth-spike 13, rclone 81, transfer 24) + 1 ignored benchmark. |
+| Backend | `domain`, `journal`, `rclone-adapter` plus `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials` and `olyvo-oauth`; **573 workspace tests** (catalog 73, catalog-rclone 36, cli 43, credentials 37, desktop 103, domain 59, journal 36, oauth 68, oauth-spike 13, rclone 81, transfer 24) + 1 ignored benchmark. `olyvo-catalog` includes C5/M29's read-only `recent_files`. |
 | Adapter | Remote-name parsing independent of `CloudPath` (spaces/`+`/`@`/Unicode), bounded timeouts/cancel, streaming `lsjson -R`, typed errors (W1A/M8); managed env builder with allowlist/short-lived token (O4/M20); optional `StreamingOptions { files_only, no_mimetype }` (W4C/M23); non-destructive `create_directory`/`rclone mkdir` unmanaged+managed (W4D/M27), 81 adapter tests. Catalog scans use both flags. Empty-directory desktop wiring is a follow-up. |
 | Copy | The desktop uses W3/M21's `TransferService`: per-file manifest/execute/verify/retry, journal, per-item progress, cancel-after-reap and dialog-drop survival; `copy_plan.rs` is approval-only and the dock shows live tasks. P0-1/P0-3/P0-4 are code-addressed; their GUI close/cancel/retry/progress acceptance is unobserved, so they are not screen-closed. P0-2 fixed. |
 | Receipts | `crates/domain` receipt/error-template model merged (R1A/M22): fixed vocabulary, typed causes/next steps, partial artifacts; in-memory only, never journaled, no serde; 15 tests (domain 59 total). The receipt UI/dock surface is not built. |
-| Catalog/search | Backend + `catalog-rclone` bridge (W4/M12, W4B/M19) are wired to the desktop through `CatalogService` (C3/U3/M26 `0f6ce6b`): opt-in global/per-account indexing, scan/cancel/clear, 150 ms debounced search grouped by account (50/group), stale/partial/truncated states, and reveal/copy actions that re-list the parent folder first. Read-only `catalog status` is merged (C4/M24); scans use `--files-only --no-mimetype` (W4C/M23). **Open:** C5 catalog recent (Recent is journal-only), 1M/UI p95 and screenshot QA, and imported remote names with spaces/`+`/`@`/non-ASCII (rejected by `CloudPath`). |
+| Catalog/search | Backend + `catalog-rclone` bridge (W4/M12, W4B/M19) are wired to the desktop through `CatalogService` (C3/U3/M26 `0f6ce6b`): opt-in global/per-account indexing, scan/cancel/clear, 150 ms debounced search grouped by account (50/group), stale/partial/truncated states, and reveal/copy actions that re-list the parent folder first. Read-only `catalog status` is merged (C4/M24); scans use `--files-only --no-mimetype` (W4C/M23); C5/M29 (`3d24134`) adds a read-only `recent_files` query (`COALESCE(modified_at, indexed_at) DESC`, limit 200, truncated/partial/stale, redacted Debug). **Open:** Home/Recent still show journal records until U3 consumes `recent_files`; 1M/UI p95 and screenshot QA; imported remote names with spaces/`+`/`@`/non-ASCII (rejected by `CloudPath`). |
 | Journal | Format header, 1 MiB rotation + 2 segments, flock, `0700`/`0600`, parent fsync (W1B/M9); `item_finished` checkpoints, duplicate/ignored semantics and 20k linear-fold regression (W2B/M15). |
 | Credentials | Implemented (W6/M13 + O3/M18): Keychain store, `probe_write`, attributes-only `list`, closed schema 1, no plaintext fallback; 37 tests. Live Keychain **BLOCKED (`-34018`)** without a provisioning profile. |
 | OAuth | `crates/oauth` protocol implemented (68 tests) and `apps/oauth-spike` (13 tests) on main; no onboarding UI (O5), real accounts or provider registrations. |
 | Shell | W5A/M11 merged `4305210`: single-window shell, `SessionStore`/reducer/effects, Browse on the Kit `DataTable` with multi-select/keyboard/filter/sort, `EchoTracker`, optional inspector, two-pane toggle and `window.txt` geometry/route restore; W3 added a live service-backed transfer dock; C3/U3/M26 added Home/Search/Recent, the privacy CTA, index status/scan/cancel/disable/clear and grouped, debounced, revalidated search through `CatalogService`. **GUI unobserved; Cmd-K, Home/Search/index controls and search actions are not visually verified.** |
 | CI | `headless` (Ubuntu: domain/journal/rclone/cli) + `mac-workspace` (full workspace); transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike are not on the Ubuntu job yet. |
-| Partial | `settings.txt` and `window.txt` still follow the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs passes; the Keychain has no successful real roundtrip; managed copy/imported destinations are a gap; imported names with spaces/`+`/`@`/non-ASCII are not addressable by catalog/search; one `Catalog` handle makes search wait behind a scan; Recent is journal-only until C5; no on-screen shell, search/index or transfer QA. |
+| Partial | `settings.txt` and `window.txt` still follow the umask; catalog uses crate-local permission helpers; the 1M benchmark was not re-run by the 2026-11-16 docs passes; the Keychain has no successful real roundtrip; managed copy/imported destinations are a gap; imported names with spaces/`+`/`@`/non-ASCII are not addressable by catalog/search; one `Catalog` handle makes search wait behind a scan; Recent is journal-only until U3 consumes C5's `recent_files`; no on-screen shell, search/index or transfer QA. |
 
 ## Phase 0 — Reset (this change)
 
@@ -68,7 +68,7 @@ Exit gate **G2** (backend):
 - `olyvo-catalog` has no GPUI/rclone/network dependency; logs contain no query, filename or path; DB/WAL/SHM are `0600`.
 - Cancel scan ≤1 s; crash during scan becomes `partial` and does not delete rows; no automatic resume.
 
-Status 2026-11-16 (post-M26): **backend goals met per M12; C3 code merged; UI evidence still open.** 65 catalog tests plus 36 catalog-rclone bridge tests cover migration/permissions/scan lifecycle/golden recall/streaming/cancel and the read-only status path; M12 reported the 1M targets (scan 61,743 rows/s, DB 154.6 MiB, p95 24.0–93.5 ms, cancel 0.12 ms). The 1M benchmark is not in CI and was not re-run by the 2026-11-16 docs passes. The bridge and CLI `catalog status` (C4/M24) are merged; adapter `--no-mimetype`/`--files-only` (W4C/M23) is used by the scan; C3/U3/M26 (`0f6ce6b`) merged the desktop `CatalogService`, Home/Search/Recent and grouped, debounced, revalidated search. **Still open:** on-screen screenshot QA, the 1M/UI-path p95 reproduction, C5 catalog recent, and imported-name addressing (`CloudPath` rejects spaces/`+`/`@`/non-ASCII).
+Status 2026-11-16 (post-C5): **backend goals met per M12/M29; C3 code merged; UI evidence still open.** 73 catalog tests plus 36 catalog-rclone bridge tests cover migration/permissions/scan lifecycle/golden recall/streaming/cancel, the read-only status path and C5's recent-files query; M12 reported the 1M targets (scan 61,743 rows/s, DB 154.6 MiB, p95 24.0–93.5 ms, cancel 0.12 ms). The 1M benchmark is not in CI and was not re-run by the 2026-11-16 docs passes. The bridge and CLI `catalog status` (C4/M24) are merged; adapter `--no-mimetype`/`--files-only` (W4C/M23) is used by the scan; C3/U3/M26 (`0f6ce6b`) merged the desktop `CatalogService`, Home/Search/Recent and grouped, debounced, revalidated search; C5/M29 (`3d24134`) merged `recent_files`. **Still open:** on-screen screenshot QA, the 1M/UI-path p95 reproduction, Home/Recent consuming `recent_files`, and imported-name addressing (`CloudPath` rejects spaces/`+`/`@`/non-ASCII).
 
 User-facing search is not closed until **G4** (the shell and search UI exist). Do not claim a search feature from a backend benchmark.
 
@@ -93,7 +93,7 @@ Status 2026-11-16 (post-M11): **not met.** `crates/credentials` (37 tests), `cra
 
 Goal: replace the two-pane + modal-dialog shell with the search-first workbench, without regressing safety.
 
-Tasks: **U1** `SessionStore`/reducer/effects; **U2** window shell (sidebar, toolbar, routes, status bar, inspector/dock containers); **U3** Home + search UI + recent (merged as C3/U3/M26 `0f6ce6b`; Recent is journal-only until C5); **U4** Browse (single window, multi-select, keyboard, history, two-pane advanced); **U5** transfer dock + receipt surface (+ empty-directory wiring); **U6** DnD spike (enhancement, not release-blocking) and Chinese IME QA (mandatory for G4/release).
+Tasks: **U1** `SessionStore`/reducer/effects; **U2** window shell (sidebar, toolbar, routes, status bar, inspector/dock containers); **U3** Home + search UI + recent (merged as C3/U3/M26 `0f6ce6b`; C5's `recent_files` backend is merged and the Recent UI wiring is pending); **U4** Browse (single window, multi-select, keyboard, history, two-pane advanced); **U5** transfer dock + receipt surface (+ empty-directory wiring); **U6** DnD spike (enhancement, not release-blocking) and Chinese IME QA (mandatory for G4/release).
 
 Exit gate **G4**:
 
@@ -105,7 +105,7 @@ Exit gate **G4**:
 - DnD spike passes or is explicitly deferred; the keyboard path remains complete either way.
 - On-screen macOS QA with screenshots/observations; if screen recording is unavailable, the task stays open.
 
-Status 2026-11-16 (post-M26): **not met.** W5A/M11 merged the single-window shell, `SessionStore` and Browse at `4305210`; W3/M21 merged the service-owned copy path and live dock at `08fb224`; and C3/U3/M26 merged Home/Search/Recent on a background `CatalogService` at `0f6ce6b` (search field, privacy CTA, index status/scan/cancel/disable/clear, grouped results, live-list revalidation). G4 is still open: the receipt/partial-artifact surface is not built, the “continue where you left off” card is missing, C5 recent is not implemented, U6 DnD/IME was not run, and **no on-screen QA was performed** (Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, copy dialog, two-pane toggle, inspector, Cmd-K, Home/Search/index controls, and GUI close/cancel/retry/progress remain unverified). A running scan blocks search (one `Catalog` handle). U5/C5/O5/U6 are next.
+Status 2026-11-16 (post-M26/C5): **not met.** W5A/M11 merged the single-window shell, `SessionStore` and Browse at `4305210`; W3/M21 merged the service-owned copy path and live dock at `08fb224`; and C3/U3/M26 merged Home/Search/Recent on a background `CatalogService` at `0f6ce6b` (search field, privacy CTA, index status/scan/cancel/disable/clear, grouped results, live-list revalidation). G4 is still open: the receipt/partial-artifact surface is not built, the “continue where you left off” card is missing, C5's `recent_files` backend is merged but Home/Recent do not consume it yet, U6 DnD/IME was not run, and **no on-screen QA was performed** (Cmd/Shift-click, Shift+arrow, Cmd+A, sort-with-selection, double-click, filter, copy dialog, two-pane toggle, inspector, Cmd-K, Home/Search/index controls, and GUI close/cancel/retry/progress remain unverified). A running scan blocks search (one `Catalog` handle). U5, C5 UI wiring, O5 and U6 are next.
 
 ## Phase 5 — Receipts, download/open, packaging and release QA
 
@@ -144,8 +144,8 @@ Status 2026-11-16 (post-M11): **not met.** R1A/M22 (verification receipt model) 
 | O3 credentials crate | approvals recorded; O1 for real Keychain; fake tests | O2 |
 | O4 managed env | O2, O3, F2 absolute path | C2 |
 | O5 onboarding UI | O4, U1/U2 (merged), W3 (merged) | U3/U4 |
-| C3/U3 search + Home | C2, U2, W3 (all merged); C3/U3 merged `0f6ce6b` | C5, U5 |
-| C5 catalog recent | catalog read API; C3 merged | U5 |
+| C3/U3 search + Home | C2, U2, W3 (all merged); C3/U3 merged `0f6ce6b` | U5 |
+| C5 catalog recent | merged `3d24134`; UI wiring pending under U3 | U5 |
 | U1/U2 shell (W5A) | — (merged `4305210`) | C2/O3 |
 | U3/U4/U5 | U1/U2 (merged), C2, F6/W3 (merged) | O5 |
 | R1 receipt | F1, U5, W3 (merged); R1A model merged `625801b` | R2 |
