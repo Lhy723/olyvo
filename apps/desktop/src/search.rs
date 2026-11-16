@@ -35,6 +35,7 @@ pub(crate) struct HitActions {
     pub reveal: HitHandler,
     pub copy: HitHandler,
     pub copy_path: HitHandler,
+    pub download: HitHandler,
 }
 
 /// One window-level handler for an index button.
@@ -503,6 +504,8 @@ fn result_row(hit: &SearchHit, actions: &HitActions, cx: &App) -> Stateful<Div> 
     let copy_hit = hit.clone();
     let copy_path = actions.copy_path.clone();
     let copy_path_hit = hit.clone();
+    let download = actions.download.clone();
+    let download_hit = hit.clone();
 
     h_flex()
         .id(id)
@@ -594,6 +597,20 @@ fn result_row(hit: &SearchHit, actions: &HitActions, cx: &App) -> Stateful<Div> 
             .tooltip("只把云端路径写入剪贴板，不访问网络")
             .on_click(move |_, window, cx| copy_path(copy_path_hit.clone(), window, cx)),
         )
+        .when(!hit.is_dir, |this| {
+            this.child(
+                Button::new(SharedString::from(format!(
+                    "search-download-{}-{}",
+                    hit.account, hit.path
+                )))
+                .ghost()
+                .small()
+                .icon(IconName::Download)
+                .label("下载")
+                .tooltip("live 重新确认文件后下载到私密临时目录，并用默认应用打开")
+                .on_click(move |_, window, cx| download(download_hit.clone(), window, cx)),
+            )
+        })
 }
 
 pub(crate) fn render_notice(notice: Option<SearchNotice>, cx: &App) -> Option<AnyElement> {
@@ -720,9 +737,11 @@ fn recent_row(row: &RecentRow, actions: &HitActions, compact: bool, cx: &App) ->
     let id = SharedString::from(format!("recent-file-{}-{}", row.account, row.path));
     let hit = row.as_action_hit();
     let reveal_hit = hit.clone();
-    let copy_hit = hit;
+    let copy_hit = hit.clone();
+    let download_hit = hit;
     let reveal = actions.reveal.clone();
     let copy = actions.copy.clone();
+    let download = actions.download.clone();
 
     let mut meta = h_flex()
         .w_full()
@@ -818,7 +837,21 @@ fn recent_row(row: &RecentRow, actions: &HitActions, compact: bool, cx: &App) ->
                 .label("复制到目标栏")
                 .tooltip("先重新读取云端文件夹，再打开复制审批")
                 .on_click(move |_, window, cx| copy(copy_hit.clone(), window, cx)),
-            );
+            )
+            .when(!row.is_dir, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!(
+                        "recent-download-{}-{}",
+                        row.account, row.path
+                    )))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Download)
+                    .label("下载")
+                    .tooltip("live 重新确认文件后下载到私密临时目录")
+                    .on_click(move |_, window, cx| download(download_hit.clone(), window, cx)),
+                )
+            });
     }
     view
 }

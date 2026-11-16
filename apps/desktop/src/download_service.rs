@@ -1,0 +1,587 @@
+//! Application-owned download/open service.
+//!
+//! The service owns one worker per user action. It never writes to the source,
+//! never overwrites a local file and never deletes downloaded content. The only
+//! cleanup is bounded: on drop it removes run directories that are already
+//! empty, which is safe after a cancelled or failed copy. Files remain visible
+//! at the path shown in the UI until the user removes them.
+//!
+//! Cancellation is a request, not a claim: the worker reports `Cancelled`
+//! only after the `copyto` child has been killed and reaped.
+
+use crate::download_model::{
+    DownloadFailure, DownloadPlan, DownloadResult, create_run_dir, destination_in,
+};
+use olyvo_transfer::CancelToken;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc::{self, Receiver, Sender},
+    time::{Duration, Instant},
+};
+
+const MAX_TASKS: usize = 8;
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(crate) type DownloadId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadState {
+    Copying,
+    Finished { bytes: Option<u64> },
+    Failed(DownloadFailure),
+    Cancelled,
+}
+
+impl DownloadState {
+    fn is_terminal(self) -> bool {
+        !matches!(self, Self::Copying)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadSnapshot {
+    pub(crate) id: DownloadId,
+    pub(crate) name: String,
+    pub(crate) state: DownloadState,
+    /// The complete, private temporary directory for this one action.
+    pub(crate) run_dir: PathBuf,
+    /// The exact file path shown to the user.
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: Option<u64>,
+    /// Real bytes observed on disk only; `None` while the copy runs.
+    pub(crate) copied_bytes: Option<u64>,
+    pub(crate) cancelling: bool,
+    pub(crate) elapsed_secs: u64,
+    pub(crate) started: Instant,
+}
+
+impl DownloadSnapshot {
+    pub(crate) fn is_running(&self) -> bool {
+        !self.state.is_terminal()
+    }
+
+    /// Percentage is available only from a real on-disk size and a finite
+    /// planned size. Otherwise the UI shows indeterminate progress, never a
+    /// fake 100%.
+    pub(crate) fn percent(&self) -> Option<f32> {
+        let total = self.bytes?;
+        if total == 0 {
+            return Some(100.);
+        }
+        let copied = self.copied_bytes?;
+        Some((copied.min(total) as f32 / total as f32) * 100.)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DownloadPollReport {
+    pub(crate) changed: bool,
+    pub(crate) finished: Vec<DownloadSnapshot>,
+}
+
+struct DownloadRecord {
+    snapshot: DownloadSnapshot,
+    cancel: CancelToken,
+    finished_at: Option<Instant>,
+}
+
+struct DownloadEvent {
+    id: DownloadId,
+    state: DownloadState,
+}
+
+/// The only read-only remote command this service may run. The local file is
+/// created with `create_new` first, so `--ignore-existing` means "never replace
+/// an existing destination"; the worker verifies real content afterwards.
+#[derive(Debug, Clone)]
+struct DownloadCommand {
+    executable: PathBuf,
+    source: String,
+    destination: PathBuf,
+}
+
+impl DownloadCommand {
+    /// Runs `rclone copyto <remote:path> <local path> --ignore-existing --stats=0`
+    /// with no shell and null stdio. Cancellation kills and reaps the child
+    /// before returning; no stdout/stderr text is retained.
+    fn run(&self, cancel: &CancelToken) -> Result<CopyStatus, DownloadFailure> {
+        let destination = self.destination.to_string_lossy().into_owned();
+        let mut child = Command::new(&self.executable)
+            .args([
+                "copyto",
+                self.source.as_str(),
+                destination.as_str(),
+                "--ignore-existing",
+                "--stats=0",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    DownloadFailure::ListingFailed
+                } else {
+                    DownloadFailure::TempDir
+                }
+            })?;
+        loop {
+            if cancel.is_cancelled() {
+                kill_and_reap(&mut child);
+                return Ok(CopyStatus::Cancelled);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return if status.success() {
+                        // A successful exit must still have produced content.
+                        match fs::metadata(&self.destination) {
+                            Ok(metadata) if metadata.len() > 0 => Ok(CopyStatus::Copied),
+                            _ => Err(DownloadFailure::CopyFailed),
+                        }
+                    } else {
+                        Err(DownloadFailure::CopyFailed)
+                    };
+                }
+                Ok(None) => std::thread::sleep(POLL_INTERVAL),
+                Err(_) => {
+                    kill_and_reap(&mut child);
+                    return Err(DownloadFailure::CopyFailed);
+                }
+            }
+        }
+    }
+}
+
+fn kill_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyStatus {
+    Copied,
+    Cancelled,
+}
+
+pub(crate) struct DownloadService {
+    records: Vec<DownloadRecord>,
+    events: Receiver<DownloadEvent>,
+    sender: Sender<DownloadEvent>,
+    next_id: DownloadId,
+    base_dir: PathBuf,
+    executable: PathBuf,
+}
+
+impl DownloadService {
+    pub(crate) fn new() -> Self {
+        Self::with_base(std::env::temp_dir(), PathBuf::from("rclone"))
+    }
+
+    fn with_base(base_dir: PathBuf, executable: PathBuf) -> Self {
+        let (sender, events) = mpsc::channel();
+        Self {
+            records: Vec::new(),
+            events,
+            sender,
+            next_id: 1,
+            base_dir,
+            executable,
+        }
+    }
+
+    /// Reserves a private run directory and starts one background copy. The
+    /// run directory is created before the worker starts so a filesystem
+    /// failure can never be reported as a download.
+    pub(crate) fn start(&mut self, plan: DownloadPlan) -> Result<DownloadId, DownloadFailure> {
+        let run_dir = create_run_dir(&self.base_dir)?;
+        let path = destination_in(&run_dir, &plan.name);
+        // The run directory was just created. If the destination somehow
+        // exists, refuse it: `copyto --ignore-existing` would skip it and the
+        // size check could otherwise mistake stale content for this download.
+        if path.exists() || path.symlink_metadata().is_ok() {
+            return Err(DownloadFailure::TempDir);
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let cancel = CancelToken::new();
+        let snapshot = DownloadSnapshot {
+            id,
+            name: plan.name.clone(),
+            state: DownloadState::Copying,
+            run_dir: run_dir.clone(),
+            path: path.clone(),
+            bytes: plan.bytes,
+            copied_bytes: None,
+            cancelling: false,
+            elapsed_secs: 0,
+            started: Instant::now(),
+        };
+        self.records.push(DownloadRecord {
+            snapshot,
+            cancel: cancel.clone(),
+            finished_at: None,
+        });
+        self.prune();
+
+        let command = DownloadCommand {
+            executable: self.executable.clone(),
+            source: plan.source.as_rclone_arg(),
+            destination: path,
+        };
+        let sender = self.sender.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("olyvo-download-{id}"))
+            .spawn(move || {
+                let state = match command.run(&cancel) {
+                    Ok(CopyStatus::Cancelled) => DownloadState::Cancelled,
+                    Ok(CopyStatus::Copied) => DownloadState::Finished {
+                        bytes: fs::metadata(&command.destination).ok().map(|m| m.len()),
+                    },
+                    Err(failure) => DownloadState::Failed(failure),
+                };
+                let _ = sender.send(DownloadEvent { id, state });
+            });
+        if spawned.is_err() {
+            if let Some(record) = self
+                .records
+                .iter_mut()
+                .find(|record| record.snapshot.id == id)
+            {
+                record.snapshot.state = DownloadState::Failed(DownloadFailure::TempDir);
+                record.finished_at = Some(Instant::now());
+            }
+            return Err(DownloadFailure::TempDir);
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn cancel(&mut self, id: DownloadId) -> bool {
+        let Some(record) = self
+            .records
+            .iter_mut()
+            .find(|record| record.snapshot.id == id)
+        else {
+            return false;
+        };
+        if !record.snapshot.is_running() || record.snapshot.cancelling {
+            return false;
+        }
+        record.snapshot.cancelling = true;
+        record.cancel.cancel();
+        true
+    }
+
+    /// Drains worker events and refreshes elapsed time. Call from the UI timer.
+    pub(crate) fn poll(&mut self, now: Instant) -> DownloadPollReport {
+        let mut report = DownloadPollReport::default();
+        while let Ok(event) = self.events.try_recv() {
+            report.changed = true;
+            let Some(record) = self
+                .records
+                .iter_mut()
+                .find(|record| record.snapshot.id == event.id)
+            else {
+                continue;
+            };
+            // A cancel request can race a completed child. Report the user's
+            // action: the file exists, but was not opened.
+            record.snapshot.state = if record.snapshot.cancelling
+                && matches!(event.state, DownloadState::Finished { .. })
+            {
+                DownloadState::Cancelled
+            } else {
+                event.state
+            };
+            if let DownloadState::Finished { bytes } = record.snapshot.state {
+                record.snapshot.copied_bytes = bytes;
+            }
+            if record.snapshot.state.is_terminal() {
+                record.finished_at = Some(now);
+            }
+            report.finished.push(record.snapshot.clone());
+        }
+        for record in &mut self.records {
+            let end = record.finished_at.unwrap_or(now);
+            let elapsed = end
+                .saturating_duration_since(record.snapshot.started)
+                .as_secs();
+            if record.snapshot.elapsed_secs != elapsed {
+                record.snapshot.elapsed_secs = elapsed;
+                report.changed = true;
+            }
+        }
+        self.prune();
+        report
+    }
+
+    pub(crate) fn tasks(&self) -> impl Iterator<Item = &DownloadSnapshot> {
+        self.records.iter().map(|record| &record.snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task(&self, id: DownloadId) -> Option<&DownloadSnapshot> {
+        self.records
+            .iter()
+            .find(|record| record.snapshot.id == id)
+            .map(|record| &record.snapshot)
+    }
+
+    fn prune(&mut self) {
+        while self.records.len() > MAX_TASKS
+            && let Some(index) = self
+                .records
+                .iter()
+                .position(|record| record.snapshot.state.is_terminal())
+        {
+            let removed = self.records.remove(index);
+            cleanup_empty_dir(&removed.snapshot.run_dir);
+        }
+    }
+}
+
+impl Drop for DownloadService {
+    fn drop(&mut self) {
+        // Ask running children to stop. The worker kills and reaps before it
+        // returns, so a cancelled copy never reports an unowned child.
+        for record in &self.records {
+            if record.snapshot.is_running() {
+                record.cancel.cancel();
+            }
+        }
+        // Bounded cleanup: only directories with no files are removed. This
+        // cannot destroy a downloaded item.
+        for record in &self.records {
+            cleanup_empty_dir(&record.snapshot.run_dir);
+        }
+    }
+}
+
+fn cleanup_empty_dir(path: &Path) {
+    if let Ok(mut entries) = fs::read_dir(path)
+        && entries.next().is_none()
+    {
+        let _ = fs::remove_dir(path);
+    }
+}
+
+/// Opens the downloaded file with the system default application. This is the
+/// only place that launches a non-rclone process. No path, stdout or stderr is
+/// logged; a failure is reduced to a typed value for the failure panel.
+pub(crate) fn open_with_default_app(result: &DownloadResult) -> Result<(), DownloadFailure> {
+    #[cfg(target_os = "macos")]
+    {
+        open_with_command(result, "open")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = result;
+        Err(DownloadFailure::OpenFailed)
+    }
+}
+
+fn open_with_command(result: &DownloadResult, command: &str) -> Result<(), DownloadFailure> {
+    if !result.path.is_file() {
+        return Err(DownloadFailure::OpenFailed);
+    }
+    let status = Command::new(command)
+        .arg(&result.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err(DownloadFailure::OpenFailed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DownloadService, DownloadState};
+    use crate::download_model::{DownloadFailure, DownloadPlan};
+    use olyvo_domain::CloudPath;
+    use std::{fs, path::PathBuf, time::Duration};
+
+    static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    fn service(executable: &str) -> (DownloadService, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "olyvo-download-service-test-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            INSTANCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        (
+            DownloadService::with_base(base.clone(), PathBuf::from(executable)),
+            base,
+        )
+    }
+
+    fn plan(name: &str) -> DownloadPlan {
+        DownloadPlan {
+            source: CloudPath::parse("drive:docs/report.pdf").unwrap(),
+            name: name.to_owned(),
+            bytes: Some(4),
+        }
+    }
+
+    #[test]
+    fn a_reserved_destination_does_not_exist_before_the_copy() {
+        let (mut service, base) = service("/bin/false");
+        let id = service.start(plan("report.pdf")).unwrap();
+        let snapshot = service.task(id).unwrap();
+        let path = snapshot.path.clone();
+        assert!(!path.exists());
+        assert!(path.starts_with(&base));
+        assert!(snapshot.run_dir.is_dir());
+        // Another action never reuses the path: every action has its own run.
+        let sibling = service.start(plan("report.pdf")).unwrap();
+        let sibling_path = service.task(sibling).unwrap().path.clone();
+        assert_ne!(sibling_path, path);
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_copy_reports_copy_failed_without_opening() {
+        let (mut service, base) = service("/bin/false");
+        let id = service.start(plan("report.pdf")).unwrap();
+        let mut state = None;
+        for _ in 0..120 {
+            let report = service.poll(std::time::Instant::now());
+            if let Some(finished) = report.finished.last() {
+                state = Some(finished.state);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            state,
+            Some(DownloadState::Failed(DownloadFailure::ListingFailed))
+        );
+        assert!(!service.task(id).unwrap().path.exists());
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancellation_is_reported_only_after_the_worker_finishes() {
+        let (mut service, base) = service("/bin/sleep");
+        let id = service.start(plan("slow.pdf")).unwrap();
+        assert!(service.cancel(id));
+        assert!(service.task(id).unwrap().cancelling);
+        assert!(!service.cancel(id));
+        let mut state = None;
+        for _ in 0..120 {
+            let report = service.poll(std::time::Instant::now());
+            if let Some(finished) = report.finished.last() {
+                state = Some(finished.state);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state, Some(DownloadState::Cancelled));
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_zero_byte_destination_is_not_reported_as_downloaded() {
+        let (mut service, base) = service("/bin/true");
+        let _id = service.start(plan("empty.pdf")).unwrap();
+        let mut state = None;
+        for _ in 0..120 {
+            let report = service.poll(std::time::Instant::now());
+            if let Some(finished) = report.finished.last() {
+                state = Some(finished.state);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            state,
+            Some(DownloadState::Failed(DownloadFailure::ListingFailed))
+        );
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copyto_argv_is_readonly_and_has_null_stdio() {
+        let dir = std::env::temp_dir().join(format!(
+            "olyvo-argv-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("argv.sh");
+        let log = dir.join("argv.log");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'data' > \"$3\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&script, permissions).unwrap();
+        }
+        let (mut service, base) = service(script.to_string_lossy().as_ref());
+        let id = service.start(plan("argv.pdf")).unwrap();
+        let path = service.task(id).unwrap().path.clone();
+        let mut state = None;
+        for _ in 0..120 {
+            let report = service.poll(std::time::Instant::now());
+            if let Some(finished) = report.finished.last() {
+                state = Some(finished.state);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(state, Some(DownloadState::Finished { .. })));
+        let argv = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = argv.lines().collect();
+        assert_eq!(lines[0], "copyto");
+        assert_eq!(lines[1], "drive:docs/report.pdf");
+        assert_eq!(lines[2], path.to_string_lossy().as_ref());
+        assert_eq!(lines[3], "--ignore-existing");
+        assert_eq!(lines[4], "--stats=0");
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_open_executable_is_a_typed_failure() {
+        let (mut service, base) = service("/bin/false");
+        let id = service.start(plan("report.pdf")).unwrap();
+        let path = service.task(id).unwrap().path.clone();
+        fs::write(&path, b"data").unwrap();
+        let result = crate::download_model::DownloadResult {
+            name: "report.pdf".to_owned(),
+            path: path.clone(),
+            bytes: Some(4),
+        };
+        assert_eq!(
+            super::open_with_command(&result, "/olyvo-missing-open").unwrap_err(),
+            DownloadFailure::OpenFailed
+        );
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+    }
+}

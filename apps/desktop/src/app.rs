@@ -11,7 +11,11 @@ use crate::accounts_model::{
     OnboardingFailure, OnboardingPhase,
 };
 use crate::browse::BrowsePane;
+use crate::browse::DownloadHandler;
 use crate::copy_plan;
+use crate::download_dialog::{self, DownloadPanelHandle};
+use crate::download_model::{DownloadFailure, download_from_live_entry, download_from_selection};
+use crate::download_service::{DownloadId, DownloadService, DownloadSnapshot, DownloadState};
 use crate::feedback::{receipt_failure, summary_label};
 use crate::index_model::IndexFailure;
 use crate::rclone_backend::RcloneBackend;
@@ -72,6 +76,10 @@ pub(crate) struct OlyvoApp {
     search_value: String,
     /// Owns running copy tasks, their cancellation tokens and the journal.
     service: TransferService,
+    /// Owns running download tasks; dialogs only observe and cancel them.
+    downloads: DownloadService,
+    /// The dialog currently showing a download, if any.
+    download_panel: Option<(DownloadId, DownloadPanelHandle)>,
     history: TransferHistory,
     history_generation: u64,
     last_persisted_route: Route,
@@ -85,9 +93,37 @@ impl OlyvoApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, initial_route: Route) -> Self {
         let store = cx.new(|_| SessionStore::new(initial_route));
         store.update(cx, |store, cx| store.dispatch(Command::Probe, cx));
+        let primary_download: DownloadHandler = {
+            let this = cx.entity().downgrade();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_download(parent, entry, window, cx));
+            })
+        };
+        let secondary_download: DownloadHandler = {
+            let this = cx.entity().downgrade();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_download(parent, entry, window, cx));
+            })
+        };
         let browse = [
-            cx.new(|cx| BrowsePane::new(window, cx, PaneId::Primary, store.clone())),
-            cx.new(|cx| BrowsePane::new(window, cx, PaneId::Secondary, store.clone())),
+            cx.new(|cx| {
+                BrowsePane::new(
+                    window,
+                    cx,
+                    PaneId::Primary,
+                    store.clone(),
+                    primary_download.clone(),
+                )
+            }),
+            cx.new(|cx| {
+                BrowsePane::new(
+                    window,
+                    cx,
+                    PaneId::Secondary,
+                    store.clone(),
+                    secondary_download.clone(),
+                )
+            }),
         ];
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索所有云盘的文件名…"));
@@ -150,6 +186,7 @@ impl OlyvoApp {
                 cx.background_executor().timer(TRANSFER_POLL_INTERVAL).await;
                 let update = this.update(cx, |app, cx| {
                     app.poll_transfers(cx);
+                    app.poll_downloads(cx);
                 });
                 if update.is_err() {
                     break;
@@ -176,6 +213,8 @@ impl OlyvoApp {
             search_input,
             search_value: String::new(),
             service: TransferService::open_default(),
+            downloads: DownloadService::new(),
+            download_panel: None,
             history: TransferHistory::default(),
             history_generation: 0,
             last_persisted_route: initial_route,
@@ -456,6 +495,189 @@ impl OlyvoApp {
             .detach();
     }
 
+    /// Search/Recent download action. The parent folder is re-listed first;
+    /// only a live file entry with a matching kind and known size can become
+    /// a download plan. Cached index rows never authorize a copy.
+    fn download_hit(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(parent) = search_model::hit_parent_path(&hit) else {
+            self.show_download_failure(DownloadFailure::UnsupportedAccount, window, cx);
+            return;
+        };
+        if hit.is_dir {
+            self.show_download_failure(DownloadFailure::Directory, window, cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let work = cx.background_spawn(async move { RcloneClient::new().list_directory(&parent) });
+        window
+            .spawn(cx, async move |cx| {
+                let result = work.await;
+                let _ = cx.update(move |window, cx| {
+                    let Some(app) = this.upgrade() else {
+                        return;
+                    };
+                    app.update(cx, |app, cx| {
+                        let entries = match result {
+                            Ok(entries) => entries,
+                            Err(_) => {
+                                app.show_download_failure(
+                                    DownloadFailure::ListingFailed,
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                        };
+                        match download_from_live_entry(&hit, &entries) {
+                            Ok(plan) => app.start_download(plan, window, cx),
+                            Err(failure) => app.show_download_failure(failure, window, cx),
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Browse download action. The selection comes from the visible live
+    /// listing, but it is still checked for kind before a worker is started.
+    fn browse_download(
+        &mut self,
+        parent: CloudPath,
+        entry: olyvo_domain::CloudEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match download_from_selection(&parent, &entry) {
+            Ok(plan) => self.start_download(plan, window, cx),
+            Err(failure) => self.show_download_failure(failure, window, cx),
+        }
+    }
+
+    /// Starts the worker and opens the observed dialog. A failed start has no
+    /// running task and shows the actionable template instead.
+    fn start_download(
+        &mut self,
+        plan: crate::download_model::DownloadPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.downloads.start(plan) {
+            Ok(id) => {
+                let snapshot = self
+                    .downloads
+                    .tasks()
+                    .find(|task| task.id == id)
+                    .expect("started download has a snapshot")
+                    .clone();
+                self.open_download_panel(id, snapshot, window, cx);
+            }
+            Err(failure) => self.show_download_failure(failure, window, cx),
+        }
+    }
+
+    fn open_download_panel(
+        &mut self,
+        id: DownloadId,
+        snapshot: DownloadSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel_owner = cx.entity().downgrade();
+        let open_owner = cx.entity().downgrade();
+        let handle = download_dialog::open_download_dialog(
+            window,
+            cx,
+            snapshot,
+            move |download_id, cx: &mut App| {
+                let _ = cancel_owner.update(cx, |app, _| {
+                    app.downloads.cancel(download_id);
+                });
+            },
+            move |snapshot, window, cx| {
+                let result = crate::download_model::DownloadResult {
+                    name: snapshot.name.clone(),
+                    path: snapshot.path.clone(),
+                    bytes: snapshot.bytes,
+                };
+                let failure = crate::download_service::open_with_default_app(&result).err();
+                if let Some(failure) = failure {
+                    let id = snapshot.id;
+                    let _ = open_owner.update(cx, |app, cx| {
+                        app.record_download_failure(id, failure, snapshot, window, cx);
+                    });
+                }
+            },
+        );
+        self.download_panel = Some((id, handle));
+    }
+
+    /// An `open` failure is reported on the same still-open panel so the user
+    /// can copy the exact temporary path shown there.
+    fn record_download_failure(
+        &mut self,
+        id: DownloadId,
+        failure: DownloadFailure,
+        mut snapshot: DownloadSnapshot,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        snapshot.state = DownloadState::Failed(failure);
+        if let Some((panel_id, handle)) = &self.download_panel
+            && *panel_id == id
+        {
+            download_dialog::update_panel(handle, snapshot, cx);
+        }
+    }
+
+    /// Failures before a worker exists have no task to observe; a small
+    /// informational dialog is enough and still uses the action vocabulary.
+    fn show_download_failure(
+        &self,
+        failure: DownloadFailure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = cx;
+        let snapshot = DownloadSnapshot {
+            id: 0,
+            name: String::new(),
+            state: DownloadState::Failed(failure),
+            run_dir: std::path::PathBuf::new(),
+            path: std::path::PathBuf::new(),
+            bytes: None,
+            copied_bytes: None,
+            cancelling: false,
+            elapsed_secs: 0,
+            started: Instant::now(),
+        };
+        let handle = download_dialog::open_download_dialog(
+            window,
+            cx,
+            snapshot,
+            |_, _| {},
+            move |_, _, _| {},
+        );
+        let _ = handle;
+    }
+
+    /// Drains download events, updates the observed panel and repaints while
+    /// a copy runs. Called on the same timer as transfer polling.
+    fn poll_downloads(&mut self, cx: &mut Context<Self>) {
+        let report = self.downloads.poll(Instant::now());
+        if report.changed {
+            cx.notify();
+        }
+        if let Some((id, panel)) = &self.download_panel {
+            if let Some(snapshot) = self.downloads.tasks().find(|task| task.id == *id) {
+                download_dialog::update_panel(panel, snapshot.clone(), cx);
+            }
+            let finished = report.finished.iter().any(|task| task.id == *id);
+            if finished && !self.downloads.tasks().any(|task| task.id == *id) {
+                self.download_panel = None;
+            }
+        }
+    }
+
     /// Read-only "copy path": writes the cloud path to the clipboard without a
     /// network or filesystem access.
     fn search_copy_path(&mut self, hit: SearchHit, cx: &mut Context<Self>) {
@@ -492,10 +714,17 @@ impl OlyvoApp {
                 let _ = this.update(cx, |app, cx| app.search_copy_path(hit, cx));
             })
         };
+        let download = {
+            let this = cx.entity().downgrade();
+            Rc::new(move |hit: SearchHit, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| app.download_hit(hit, window, cx));
+            })
+        };
         search_view::HitActions {
             reveal,
             copy,
             copy_path,
+            download,
         }
     }
 
