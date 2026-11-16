@@ -21,9 +21,10 @@
 //! secrets are refused at construction time.
 
 use crate::{
-    CopyOutcome, CopyRequest, DEFAULT_TIMEOUT, MAX_CAPTURE_BYTES, MINIMUM_RCLONE_VERSION,
-    MkdirOutcome, RcloneClient, RcloneFailure, RcloneVersion, RecursiveEntry, StreamSummary,
-    StreamingOptions, parse, process, stream_recursive_listing_with_env,
+    BackendCapabilities, CapabilityProbeError, CopyOutcome, CopyRequest, DEFAULT_TIMEOUT,
+    MAX_CAPTURE_BYTES, MINIMUM_RCLONE_VERSION, MkdirOutcome, RcloneClient, RcloneFailure,
+    RcloneVersion, RecursiveEntry, StreamSummary, StreamingOptions, capability, parse, process,
+    stream_recursive_listing_with_env,
 };
 use olyvo_domain::{CloudEntry, CloudPath};
 use serde::Serialize;
@@ -761,6 +762,33 @@ impl ManagedRclone {
         .map_err(ManagedError::Rclone)
     }
 
+    /// Probe explicit capabilities for a managed remote using the same cleared
+    /// environment and `--config=` rule as every other managed call.
+    pub fn probe_capabilities(
+        &self,
+        remote: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<BackendCapabilities, ManagedError> {
+        let account = self.account_for(remote)?;
+        let env = self.environment_for(&[account])?;
+        let target = format!("{remote}:");
+        let mut args = capability::features_argv(&target).to_vec();
+        args.push("--config=");
+        let raw = process::run_capture_with_env(
+            &self.executable,
+            &args,
+            Some(env.vars()),
+            timeout,
+            cancel,
+            MAX_CAPTURE_BYTES,
+        )?;
+        let output = String::from_utf8(raw)
+            .map_err(|_| ManagedError::Rclone(RcloneFailure::InvalidResponse))?;
+        capability::parse_features_output(&output)
+            .map_err(|failure| ManagedError::Capability(CapabilityProbeError::Rclone(failure)))
+    }
+
     fn account_for(&self, remote: &str) -> Result<&ManagedAccount, ManagedError> {
         self.accounts
             .iter()
@@ -828,6 +856,7 @@ pub enum ManagedError {
         minimum: RcloneVersion,
     },
     TokenEncoding,
+    Capability(CapabilityProbeError),
     Rclone(RcloneFailure),
 }
 
@@ -887,6 +916,7 @@ impl fmt::Display for ManagedError {
                     "the managed access token could not be encoded for the child"
                 )
             }
+            Self::Capability(error) => error.fmt(f),
             Self::Rclone(failure) => failure.fmt(f),
         }
     }
@@ -896,6 +926,7 @@ impl Error for ManagedError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Rclone(failure) => Some(failure),
+            Self::Capability(error) => Some(error),
             _ => None,
         }
     }
@@ -1545,7 +1576,7 @@ exit 0
     fn assert_argv_safe(args: &[String], token: &str, secret: Option<&str>) {
         assert!(!args.is_empty());
         assert!(
-            ["version", "lsjson", "mkdir", "copy", "copyto"].contains(&args[0].as_str()),
+            ["version", "lsjson", "mkdir", "copy", "copyto", "backend"].contains(&args[0].as_str()),
             "unexpected subcommand {}",
             args[0]
         );
@@ -2198,5 +2229,116 @@ exit 0
             .unwrap();
         assert_eq!(shim.calls(), ["lsjson", "lsjson", "copyto"]);
         assert_no_config_or_token_files(&shim, GOOGLE_TOKEN);
+    }
+
+    #[cfg(unix)]
+    const CAPABILITY_FEATURES: &str = r#"{"Hashes":["md5","sha256"],"Precision":1,"Features":{"Copy":true,"CaseInsensitive":true,"Versioning":true}}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_capability_probe_uses_allowlisted_env_and_reports_only_observed_features() {
+        let shim = Shim::new(
+            "capability-supported",
+            &format!(
+                "if [ \"$1\" = version ]; then echo 'rclone v1.76.0'; exit 0; fi\n\
+                 echo \"$1\" >> \"$root/calls.txt\"\n\
+                 printf '%s\\n' \"$@\" > \"$root/args.txt\"\n\
+                 printenv > \"$root/env.txt\"\n\
+                 printf '%s' '{CAPABILITY_FEATURES}'\n\
+                 exit 0"
+            ),
+        );
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let capabilities = managed
+            .probe_capabilities(
+                "olyvo_google_acct_1",
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(capabilities.hash, crate::HashKind::Sha256);
+        assert_eq!(
+            capabilities.server_side_copy,
+            crate::Availability::Supported
+        );
+        assert_eq!(
+            capabilities.case_sensitivity,
+            Some(crate::CaseSensitivity::Insensitive)
+        );
+        assert_eq!(capabilities.mod_time, crate::Availability::Supported);
+        assert_eq!(capabilities.versioning, crate::Availability::Supported);
+        assert_eq!(
+            shim.args(),
+            vec![
+                "backend",
+                "features",
+                "olyvo_google_acct_1:",
+                "--json",
+                "--config="
+            ]
+        );
+        let map = shim.env();
+        assert_allowlisted(
+            &map,
+            &expected_names("olyvo_google_acct_1", &["TYPE", "TOKEN", "CLIENT_ID"]),
+        );
+        assert_token_payload(&map, "olyvo_google_acct_1", GOOGLE_TOKEN, SystemTime::now());
+        assert_argv_safe(&shim.args(), GOOGLE_TOKEN, None);
+        assert_no_config_or_token_files(&shim, GOOGLE_TOKEN);
+        assert_eq!(shim.calls(), ["backend"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_capability_probe_failure_does_not_claim_capabilities() {
+        let shim = Shim::new(
+            "capability-failed",
+            "if [ \"$1\" = version ]; then echo 'rclone v1.76.0'; exit 0; fi\n\
+             printf '%s\\n' \"$@\" > \"$root/args.txt\"\n\
+             echo 'SECRET-STDERR-CAPABILITY' >&2\n\
+             exit 1",
+        );
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let error = managed
+            .probe_capabilities(
+                "olyvo_google_acct_1",
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ManagedError::Rclone(RcloneFailure::CommandFailed(Some(1)))
+        ));
+        assert!(!error.to_string().contains("SECRET-STDERR-CAPABILITY"));
+        assert_eq!(
+            crate::BackendCapabilities::default().hash,
+            crate::HashKind::None
+        );
+        assert_eq!(
+            crate::BackendCapabilities::default().server_side_copy,
+            crate::Availability::Unknown
+        );
+        assert_argv_safe(&shim.args(), GOOGLE_TOKEN, None);
+        assert!(!shim.path("env.txt").exists());
+        assert_no_config_or_token_files(&shim, GOOGLE_TOKEN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_capability_probe_rejects_unknown_remote_before_spawn() {
+        let shim = Shim::default("capability-unknown-remote");
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let error = managed
+            .probe_capabilities("drive", Duration::from_secs(2), &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(matches!(error, ManagedError::UnknownRemote(remote) if remote == "drive"));
+        assert!(shim.calls().is_empty());
     }
 }

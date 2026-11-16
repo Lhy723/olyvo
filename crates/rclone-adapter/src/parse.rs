@@ -49,7 +49,7 @@ pub fn parse_remote_listing(raw: &str) -> RemoteListing {
     listing
 }
 
-fn is_valid_remote_name(name: &str) -> bool {
+pub(crate) fn is_valid_remote_name(name: &str) -> bool {
     !name.trim().is_empty() && !name.chars().any(|c| c == ':' || c.is_control())
 }
 
