@@ -25,11 +25,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_domain::CloudEntry;
+use olyvo_domain::{CloudEntry, CloudPath};
+use std::rc::Rc;
+
+/// One download request handed to the window, which owns the service.
+pub(crate) type DownloadHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
 
 pub(crate) struct BrowsePane {
     pane: PaneId,
     store: Entity<SessionStore>,
+    download: DownloadHandler,
     filter: Entity<InputState>,
     filter_value: String,
     table: Entity<TableState<BrowseTableDelegate>>,
@@ -390,6 +395,7 @@ impl BrowsePane {
         cx: &mut Context<Self>,
         pane: PaneId,
         store: Entity<SessionStore>,
+        download: DownloadHandler,
     ) -> Self {
         let table = cx.new(|cx| {
             TableState::new(BrowseTableDelegate::new(pane, store.clone()), window, cx)
@@ -466,6 +472,7 @@ impl BrowsePane {
         Self {
             pane,
             store,
+            download,
             filter,
             filter_value: String::new(),
             table,
@@ -700,6 +707,35 @@ impl BrowsePane {
         }
 
         breadcrumb = breadcrumb.child(div().flex_1());
+
+        if let Some((parent, selected)) = state.pane(self.pane).selection_entries_with_path() {
+            let selected_file = selected.len() == 1 && !selected[0].is_dir;
+            if let Some(entry) = selected.first().filter(|_| selected_file) {
+                let download_parent = parent.clone();
+                let download_entry = entry.clone();
+                breadcrumb = breadcrumb.child(
+                    Button::new(self.element_id("download-selected"))
+                        .ghost()
+                        .compact()
+                        .icon(IconName::Download)
+                        .label("下载")
+                        .tooltip(if selected_file {
+                            "live 确认选中文件后下载到私密临时目录"
+                        } else {
+                            "只能下载单个文件；文件夹请进入后选择文件"
+                        })
+                        .disabled(!selected_file)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            (this.download)(
+                                download_parent.clone(),
+                                download_entry.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+            }
+        }
 
         let show_filter = pane.location().is_none()
             || !pane.filter().is_empty()
