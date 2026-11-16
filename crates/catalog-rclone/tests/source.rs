@@ -235,8 +235,8 @@ fn scan_streams_files_filters_directories_and_parses_metadata() {
     assert_eq!(entries[1].size_bytes, Some(20));
     assert_eq!(
         shim.args(),
-        vec!["lsjson", "-R", "acct:"],
-        "the adapter's fixed streaming argv is used as-is"
+        vec!["lsjson", "-R", "acct:", "--files-only", "--no-mimetype"],
+        "the scan asks rclone to omit directory rows and MIME detection"
     );
 }
 
@@ -425,8 +425,10 @@ fn scan_prefixes_the_request_root_and_keeps_the_target_as_one_argument() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, format!("{root}/a.txt"));
     let args = shim.args();
-    assert_eq!(args.len(), 3);
+    assert_eq!(args.len(), 5);
     assert_eq!(args[2], format!("acct:{root}"));
+    assert_eq!(args[3], "--files-only");
+    assert_eq!(args[4], "--no-mimetype");
     assert!(
         !marker.exists(),
         "the target must be one argv entry, never shell input"

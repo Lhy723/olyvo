@@ -12,11 +12,11 @@
 //!   caller's environment. This crate never reads, stores or adds a token to
 //!   argv, and the adapter discards stderr, so provider output cannot leak
 //!   through an error.
-//! - A recursive scan consumes the adapter's streaming `lsjson -R` reader and
-//!   filters out directory rows, matching the catalog's files-only index
-//!   semantics. The adapter's argv does not yet include `--no-mimetype` or
-//!   `--files-only`; those are payload optimizations tracked as a follow-up,
-//!   not correctness requirements.
+//! - A recursive scan consumes the adapter's streaming `lsjson -R` reader with
+//!   `--files-only` and `--no-mimetype`, so rclone omits directory rows and
+//!   skips per-object MIME detection. The catalog's files-only index semantics
+//!   are still enforced by a defensive directory filter: the flags are payload
+//!   optimizations, not correctness requirements.
 //! - Account names are addressed through [`CloudPath`], whose remote grammar
 //!   still rejects spaces, `+`, `@` and non-ASCII. Olyvo-managed names
 //!   (`olyvo_<provider>_<id>`) work; an imported rclone remote with those
@@ -48,7 +48,7 @@ use olyvo_catalog::{
     ScanRequest,
 };
 use olyvo_domain::{CloudEntry, CloudPath};
-use olyvo_rclone::{RcloneClient, RcloneFailure, RecursiveEntry};
+use olyvo_rclone::{RcloneClient, RcloneFailure, RecursiveEntry, StreamingOptions};
 use time::parse_rfc3339_seconds;
 
 /// Default timeout for one probe/listing command and for the gap between
@@ -57,6 +57,18 @@ use time::parse_rfc3339_seconds;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = olyvo_rclone::DEFAULT_TIMEOUT;
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Recursive scans ask rclone for file rows only and skip MIME detection.
+///
+/// `--no-mimetype` avoids a per-object MIME lookup on backends that fetch it
+/// separately. The catalog indexes filename metadata only, so a MIME type would
+/// be discarded anyway; the defensive directory filter in `scan_recursive`
+/// stays in place because these flags are payload optimizations, not
+/// correctness requirements.
+const SCAN_STREAM_OPTIONS: StreamingOptions = StreamingOptions {
+    files_only: true,
+    no_mimetype: true,
+};
 
 /// A [`ListingSource`] backed by the rclone command adapter.
 ///
@@ -147,10 +159,11 @@ impl ListingSource for RcloneListingSource {
             .collect()
     }
 
-    /// Streams the adapter's recursive `lsjson -R` reader.
+    /// Streams the adapter's recursive `lsjson -R` reader with
+    /// [`SCAN_STREAM_OPTIONS`] (`--files-only --no-mimetype`).
     ///
-    /// Directory rows are filtered out; only file rows reach `visit`. The
-    /// catalog's visitor enforces entry/duration/depth limits and returns
+    /// Directory rows are filtered out defensively; only file rows reach
+    /// `visit`. The catalog's visitor enforces entry/duration/depth limits and returns
     /// [`EntryFlow::Stop`]; this implementation then cancels the adapter so the
     /// child is killed and reaped, and returns `Ok(())` so the catalog can
     /// record `partial` (or its own error/cancel verdict) rather than treating
@@ -189,8 +202,9 @@ impl ListingSource for RcloneListingSource {
         };
 
         let mut stopped_by_visitor = false;
-        let result = self.client.stream_recursive_listing(
+        let result = self.client.stream_recursive_listing_with_options(
             &path,
+            SCAN_STREAM_OPTIONS,
             self.request_timeout,
             &adapter_cancel,
             |entry| {
