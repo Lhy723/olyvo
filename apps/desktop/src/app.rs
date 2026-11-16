@@ -8,7 +8,9 @@
 
 use crate::browse::BrowsePane;
 use crate::copy_plan;
-use crate::session::{Command, Connection, PaneId, PaneLayout, Route, TransferSnapshot};
+use crate::session::{
+    Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
+};
 use crate::settings::{self, UiPrefs};
 use crate::store::SessionStore;
 use crate::transfers::{self, TransferHistory};
@@ -45,6 +47,9 @@ pub(crate) struct OlyvoApp {
     journal: Option<TransferJournal>,
     history: TransferHistory,
     last_persisted_route: Route,
+    /// Last observed window bounds. Kept because `on_app_quit` runs after the
+    /// window is gone, so geometry must be remembered before that.
+    last_bounds: Bounds<Pixels>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -71,12 +76,22 @@ impl OlyvoApp {
         window.on_window_should_close(cx, move |window, cx| {
             let bounds = window.bounds();
             let route = close_store.read(cx).state().route();
-            settings::save_ui_prefs(&UiPrefs {
-                width: f32::from(bounds.size.width),
-                height: f32::from(bounds.size.height),
+            settings::save_ui_prefs(&UiPrefs::with_geometry(
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
                 route,
-            });
+            ));
             true
+        });
+
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
+            this.last_bounds = window.bounds();
+        });
+        // Cmd-Q terminates the app without `windowShouldClose:` on macOS, so
+        // the quit path persists the last observed size and current route too.
+        let quit_subscription = cx.on_app_quit(|this, cx| {
+            this.persist_ui_prefs(cx);
+            async {}
         });
 
         let mut app = Self {
@@ -85,7 +100,8 @@ impl OlyvoApp {
             journal,
             history: TransferHistory::default(),
             last_persisted_route: initial_route,
-            _subscriptions: vec![route_subscription],
+            last_bounds: window.bounds(),
+            _subscriptions: vec![route_subscription, bounds_subscription, quit_subscription],
         };
         app.refresh_history(cx);
         app
@@ -94,6 +110,17 @@ impl OlyvoApp {
     fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
         self.store
             .update(cx, |store, cx| store.dispatch(command, cx));
+    }
+
+    /// Writes the last observed window size and the current route. Called from
+    /// both the close hook (fresh bounds) and app quit (remembered bounds).
+    fn persist_ui_prefs(&self, cx: &App) {
+        let route = self.store.read(cx).state().route();
+        settings::save_ui_prefs(&UiPrefs::with_geometry(
+            f32::from(self.last_bounds.size.width),
+            f32::from(self.last_bounds.size.height),
+            route,
+        ));
     }
 
     fn active_pane(&self, cx: &App) -> PaneId {
@@ -1134,7 +1161,7 @@ impl OlyvoApp {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("窗口大小与最后使用的页面会在关闭时保存，下次启动时恢复（最小 960×600）。"),
+                        .child("窗口大小与最后使用的页面会在关闭或退出应用时保存，下次启动时恢复（最小 960×600）。"),
                 ),
             )
             .child(card("关于", cx).child(settings::about_text(cx)))
@@ -1576,6 +1603,101 @@ impl OlyvoApp {
         let pane = self.active_pane(cx);
         self.browse[pane.index()].update(cx, |pane, cx| pane.focus_filter(window, cx));
     }
+
+    fn extend_selection(
+        &mut self,
+        movement: FocusMovement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).state().route() != Route::Browse {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        if !self.browse[pane.index()].read(cx).table_focused(window) {
+            return;
+        }
+        cx.stop_propagation();
+        self.dispatch(
+            Command::MoveFocus {
+                pane,
+                movement,
+                extend: true,
+            },
+            cx,
+        );
+    }
+
+    fn on_action_select_all_rows(
+        &mut self,
+        _: &crate::SelectAllRows,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).state().route() != Route::Browse {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        if !self.browse[pane.index()].read(cx).table_focused(window) {
+            return;
+        }
+        cx.stop_propagation();
+        self.dispatch(Command::SelectAll { pane }, cx);
+    }
+
+    fn on_action_extend_selection_up(
+        &mut self,
+        _: &crate::ExtendSelectionUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_selection(FocusMovement::Up, window, cx);
+    }
+
+    fn on_action_extend_selection_down(
+        &mut self,
+        _: &crate::ExtendSelectionDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_selection(FocusMovement::Down, window, cx);
+    }
+
+    fn on_action_extend_selection_first(
+        &mut self,
+        _: &crate::ExtendSelectionFirst,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_selection(FocusMovement::Home, window, cx);
+    }
+
+    fn on_action_extend_selection_last(
+        &mut self,
+        _: &crate::ExtendSelectionLast,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_selection(FocusMovement::End, window, cx);
+    }
+
+    fn on_action_extend_selection_page_up(
+        &mut self,
+        _: &crate::ExtendSelectionPageUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_selection(FocusMovement::PageUp, window, cx);
+    }
+
+    fn on_action_extend_selection_page_down(
+        &mut self,
+        _: &crate::ExtendSelectionPageDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_selection(FocusMovement::PageDown, window, cx);
+    }
 }
 
 impl Render for OlyvoApp {
@@ -1606,6 +1728,13 @@ impl Render for OlyvoApp {
                     .on_action(cx.listener(Self::on_action_navigate_back))
                     .on_action(cx.listener(Self::on_action_navigate_forward))
                     .on_action(cx.listener(Self::on_action_refresh))
+                    .on_action(cx.listener(Self::on_action_select_all_rows))
+                    .on_action(cx.listener(Self::on_action_extend_selection_up))
+                    .on_action(cx.listener(Self::on_action_extend_selection_down))
+                    .on_action(cx.listener(Self::on_action_extend_selection_first))
+                    .on_action(cx.listener(Self::on_action_extend_selection_last))
+                    .on_action(cx.listener(Self::on_action_extend_selection_page_up))
+                    .on_action(cx.listener(Self::on_action_extend_selection_page_down))
                     .child(self.render_toolbar(cx))
                     .when_some(self.render_banner(cx), |this, banner| this.child(banner))
                     .child(self.render_route(cx))

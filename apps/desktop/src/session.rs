@@ -567,7 +567,7 @@ impl PaneState {
         } else {
             self.selection.select_single(&entry_name);
         }
-        self.status = selection_status(&self.selection, &entry_name);
+        self.status = selection_status(&self.selection);
     }
 
     fn move_focus(&mut self, movement: FocusMovement, extend: bool) {
@@ -602,7 +602,7 @@ impl PaneState {
         } else {
             self.selection.select_single(&name);
         }
-        self.status = selection_status(&self.selection, &name);
+        self.status = selection_status(&self.selection);
     }
 
     fn select_all(&mut self) {
@@ -675,11 +675,13 @@ impl PaneState {
     }
 }
 
-fn selection_status(selection: &Selection, name: &str) -> String {
+fn selection_status(selection: &Selection) -> String {
     if selection.len() > 1 {
         format!("已选中 {} 项", selection.len())
-    } else {
+    } else if let Some(name) = selection.rows().iter().next() {
         format!("已选中：{name}")
+    } else {
+        "未选择项目".to_owned()
     }
 }
 
@@ -1444,6 +1446,72 @@ mod tests {
             },
         });
         assert_eq!(session.pane(PaneId::Primary).selection().len(), 4);
+    }
+
+    #[test]
+    fn deselecting_the_last_row_reports_an_empty_selection() {
+        let (mut session, _) = loaded_session(synthetic_entries(4));
+        session.apply(Command::ClickRow {
+            pane: PaneId::Primary,
+            row: 1,
+            modifiers: ClickModifiers {
+                command: false,
+                shift: false,
+            },
+        });
+        assert_eq!(session.pane(PaneId::Primary).selection().len(), 1);
+
+        session.apply(Command::ClickRow {
+            pane: PaneId::Primary,
+            row: 1,
+            modifiers: ClickModifiers {
+                command: true,
+                shift: false,
+            },
+        });
+        assert_eq!(session.pane(PaneId::Primary).selection().len(), 0);
+        assert_eq!(session.pane(PaneId::Primary).status(), "未选择项目");
+
+        // One remaining row is named explicitly, even when the toggled row is
+        // not the one left selected.
+        session.apply(Command::ClickRow {
+            pane: PaneId::Primary,
+            row: 0,
+            modifiers: ClickModifiers {
+                command: false,
+                shift: false,
+            },
+        });
+        session.apply(Command::ClickRow {
+            pane: PaneId::Primary,
+            row: 2,
+            modifiers: ClickModifiers {
+                command: true,
+                shift: false,
+            },
+        });
+        assert_eq!(session.pane(PaneId::Primary).selection().len(), 2);
+        // Removing the second row leaves the first one selected and named.
+        session.apply(Command::ClickRow {
+            pane: PaneId::Primary,
+            row: 2,
+            modifiers: ClickModifiers {
+                command: true,
+                shift: false,
+            },
+        });
+        let remaining = session
+            .pane(PaneId::Primary)
+            .selection()
+            .rows()
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            session.pane(PaneId::Primary).status(),
+            format!("已选中：{remaining}")
+        );
     }
 
     #[test]

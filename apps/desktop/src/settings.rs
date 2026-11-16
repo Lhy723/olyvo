@@ -36,6 +36,17 @@ impl Default for UiPrefs {
 }
 
 impl UiPrefs {
+    /// Geometry from a live window plus the route to restore, with the same
+    /// minimum-size guard as loading from disk.
+    pub(crate) fn with_geometry(width: f32, height: f32, route: Route) -> Self {
+        Self {
+            width,
+            height,
+            route,
+        }
+        .sanitized()
+    }
+
     fn sanitized(mut self) -> Self {
         if !self.width.is_finite() || self.width < MIN_WINDOW_WIDTH {
             self.width = DEFAULT_WINDOW_WIDTH;
@@ -239,6 +250,26 @@ mod tests {
         assert_eq!(prefs.width, DEFAULT_WINDOW_WIDTH);
         assert_eq!(prefs.height, DEFAULT_WINDOW_HEIGHT);
         assert_eq!(prefs.route, Route::Browse);
+    }
+
+    #[test]
+    fn geometry_prefs_carry_route_and_enforce_the_minimum() {
+        let prefs = UiPrefs::with_geometry(1280., 800., Route::Settings);
+        assert_eq!(
+            prefs,
+            UiPrefs {
+                width: 1280.,
+                height: 800.,
+                route: Route::Settings,
+            }
+        );
+        let raw = format_prefs(&prefs);
+        assert_eq!(parse_prefs(&raw), prefs);
+
+        let small = UiPrefs::with_geometry(700., 400., Route::Browse);
+        assert_eq!(small.width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(small.height, DEFAULT_WINDOW_HEIGHT);
+        assert_eq!(small.route, Route::Browse);
     }
 
     #[test]

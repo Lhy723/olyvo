@@ -1,13 +1,15 @@
 //! Single-window browse table: breadcrumbs, filter, sortable columns, multi-row
-//! selection, keyboard navigation, history and empty/error states.
+//! selection and empty/error states.
 //!
-//! Rows render through `uniform_list`, so a 10,000-entry folder only lays out
-//! the visible range. All selection state lives in the session store; this view
-//! is a projection that dispatches commands and scrolls the focused row into
-//! view.
+//! Rows render through the GPUI Kit [`DataTable`], which virtualizes the
+//! visible range. The table is a projection of [`SessionStore`]: rows, sort
+//! order and the selected names all come from the session, and this view only
+//! dispatches commands. Multi-row selection is delegate-owned via
+//! [`TableState::select_on_modifier_click`], while the table's own single
+//! selection tracks the keyboard focus row.
 
 use crate::session::{
-    ClickModifiers, Command, FocusMovement, PaneId, PaneLayout, SortColumn, SortDirection,
+    ClickModifiers, Command, PaneId, PaneLayout, Sort, SortColumn, SortDirection,
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::ui::{centered_panel, format_modified_short, human_bytes};
@@ -18,22 +20,311 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    spinner::Spinner,
+    table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-
-const ROW_HEIGHT: Pixels = px(30.);
+use olyvo_domain::CloudEntry;
 
 pub(crate) struct BrowsePane {
     pane: PaneId,
     store: Entity<SessionStore>,
     filter: Entity<InputState>,
     filter_value: String,
+    table: Entity<TableState<BrowseTableDelegate>>,
     focus_handle: FocusHandle,
-    scroll: UniformListScrollHandle,
+    /// Set while this view writes the table's own selection, so the resulting
+    /// table event is not dispatched back into the session.
+    syncing_selection: bool,
+    /// Last sort applied to the table header; a change refreshes the header
+    /// without touching user-resized column widths on every other event.
+    last_sort: Option<Sort>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Table adapter: every cell reads the session, so the table never owns a
+/// second copy of the listing, the filter or the selection.
+pub(crate) struct BrowseTableDelegate {
+    pane: PaneId,
+    store: Entity<SessionStore>,
+    columns: Vec<Column>,
+}
+
+impl BrowseTableDelegate {
+    fn new(pane: PaneId, store: Entity<SessionStore>) -> Self {
+        Self {
+            pane,
+            store,
+            columns: vec![
+                Column::new("name", "名称").width(px(360.)).sortable(),
+                Column::new("size", "大小")
+                    .width(px(90.))
+                    .text_right()
+                    .sortable(),
+                Column::new("modified", "修改时间")
+                    .width(px(150.))
+                    .sortable(),
+            ],
+        }
+    }
+
+    fn entry<'a>(&self, row_ix: usize, cx: &'a App) -> Option<&'a CloudEntry> {
+        self.store
+            .read(cx)
+            .state()
+            .pane(self.pane)
+            .visible_row(row_ix)
+    }
+
+    fn is_selected(&self, name: &str, cx: &App) -> bool {
+        self.store
+            .read(cx)
+            .state()
+            .pane(self.pane)
+            .selection()
+            .contains(name)
+    }
+}
+
+fn sort_column(col_ix: usize) -> Option<SortColumn> {
+    match col_ix {
+        0 => Some(SortColumn::Name),
+        1 => Some(SortColumn::Size),
+        2 => Some(SortColumn::Modified),
+        _ => None,
+    }
+}
+
+impl TableDelegate for BrowseTableDelegate {
+    fn columns_count(&self, _cx: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, cx: &App) -> usize {
+        self.store.read(cx).state().pane(self.pane).rows_count()
+    }
+
+    fn column(&self, col_ix: usize, cx: &App) -> Column {
+        let Some(mut column) = self.columns.get(col_ix).cloned() else {
+            return Column::default();
+        };
+        let sort = self.store.read(cx).state().pane(self.pane).sort();
+        if sort_column(col_ix) == Some(sort.column) {
+            column.sort = Some(match sort.direction {
+                SortDirection::Ascending => ColumnSort::Ascending,
+                SortDirection::Descending => ColumnSort::Descending,
+            });
+        } else if column.sort.is_some() {
+            // Sortable, but not the active column: neutral sort icon.
+            column.sort = Some(ColumnSort::Default);
+        }
+        column
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        _sort: ColumnSort,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let Some(column) = sort_column(col_ix) else {
+            return;
+        };
+        let store = self.store.clone();
+        let pane = self.pane;
+        // The table is mid-update here; update the session after the effect
+        // cycle so its observer never re-enters this table.
+        cx.defer_in(window, move |_table, _window, cx| {
+            store.update(cx, |store, cx| {
+                store.dispatch(Command::SortBy { pane, column }, cx)
+            });
+        });
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let name = self.entry(row_ix, cx).map(|entry| entry.name.clone());
+        let selected = name
+            .as_deref()
+            .is_some_and(|name| self.is_selected(name, cx));
+        let id = match name.as_deref() {
+            Some(name) => SharedString::from(format!("browse-row-{}-{name}", self.pane.key())),
+            // Filler rows past the listing get a per-index id so they never
+            // collide with a real entry.
+            None => SharedString::from(format!("browse-row-{}-filler-{row_ix}", self.pane.key())),
+        };
+        let store = self.store.clone();
+        let pane = self.pane;
+
+        div()
+            .id(id)
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, _window, cx| {
+                    let modifiers = ClickModifiers {
+                        command: event.modifiers.platform || event.modifiers.control,
+                        shift: event.modifiers.shift,
+                    };
+                    // A plain click and keyboard navigation reach the session
+                    // through `TableEvent::SelectRow`. Modified clicks are left
+                    // to this delegate because `select_on_modifier_click` is
+                    // off, so the table neither selects nor emits for them.
+                    if event.click_count == 1 && (modifiers.command || modifiers.shift) {
+                        store.update(cx, |store, cx| {
+                            store.dispatch(
+                                Command::ClickRow {
+                                    pane,
+                                    row: row_ix,
+                                    modifiers,
+                                },
+                                cx,
+                            )
+                        });
+                    }
+                },
+            )
+            .when(selected, |this| this.bg(cx.theme().accent))
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let Some((name, is_dir, bytes, modified_at)) = self.entry(row_ix, cx).map(|entry| {
+            (
+                entry.name.clone(),
+                entry.is_dir,
+                entry.bytes,
+                entry.modified_at.clone(),
+            )
+        }) else {
+            return div().into_any_element();
+        };
+        let selected = self.is_selected(&name, cx);
+        let theme = cx.theme();
+        let text_color = if selected {
+            theme.accent_foreground
+        } else {
+            theme.foreground
+        };
+        let muted_color = if selected {
+            theme.accent_foreground
+        } else {
+            theme.muted_foreground
+        };
+
+        match col_ix {
+            0 => {
+                let (icon, color) = if is_dir {
+                    (IconName::Folder, theme.primary)
+                } else {
+                    (IconName::File, theme.muted_foreground)
+                };
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(Icon::new(icon).small().text_color(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(text_color)
+                            .child(SharedString::from(name)),
+                    )
+                    .into_any_element()
+            }
+            1 => div()
+                .w_full()
+                .text_right()
+                .text_color(muted_color)
+                .child(if is_dir {
+                    SharedString::from("—")
+                } else {
+                    bytes
+                        .map(human_bytes)
+                        .unwrap_or_else(|| SharedString::from("—"))
+                })
+                .into_any_element(),
+            2 => div()
+                .w_full()
+                .truncate()
+                .text_color(muted_color)
+                .child(
+                    modified_at
+                        .as_deref()
+                        .map(format_modified_short)
+                        .unwrap_or_else(|| SharedString::from("—")),
+                )
+                .into_any_element(),
+            _ => div().into_any_element(),
+        }
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
+        let entry = self.entry(row_ix, cx)?;
+        Some(match col_ix {
+            0 => SharedString::from(entry.name.as_str()),
+            1 => {
+                if entry.is_dir {
+                    SharedString::from("—")
+                } else {
+                    entry
+                        .bytes
+                        .map(human_bytes)
+                        .unwrap_or_else(|| SharedString::from("—"))
+                }
+            }
+            2 => entry
+                .modified_at
+                .as_deref()
+                .map(format_modified_short)
+                .unwrap_or_else(|| SharedString::from("—")),
+            _ => return None,
+        })
+    }
+
+    fn loading(&self, cx: &App) -> bool {
+        self.store.read(cx).state().pane(self.pane).is_loading()
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let filter_empty = self
+            .store
+            .read(cx)
+            .state()
+            .pane(self.pane)
+            .filter()
+            .is_empty();
+        let message = if filter_empty {
+            "此文件夹为空"
+        } else {
+            "没有匹配的项目"
+        };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(IconName::FolderOpen).small())
+            .child(message)
+    }
 }
 
 impl BrowsePane {
@@ -43,8 +334,16 @@ impl BrowsePane {
         pane: PaneId,
         store: Entity<SessionStore>,
     ) -> Self {
+        let table = cx.new(|cx| {
+            TableState::new(BrowseTableDelegate::new(pane, store.clone()), window, cx)
+                .row_selectable(true)
+                .sortable(true)
+                .col_selectable(false)
+                .cell_selectable(false)
+                .select_on_modifier_click(false)
+        });
+        let focus_handle = table.read(cx).focus_handle(cx).clone();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("过滤当前文件夹"));
-        let focus_handle = cx.focus_handle();
         let subscriptions = vec![
             cx.subscribe_in(
                 &filter,
@@ -66,10 +365,43 @@ impl BrowsePane {
                 },
             ),
             cx.subscribe_in(
+                &table,
+                window,
+                |this, _table, event: &TableEvent, window, cx| {
+                    if this.syncing_selection {
+                        return;
+                    }
+                    let command = match event {
+                        TableEvent::SelectRow(row) => Command::ClickRow {
+                            pane: this.pane,
+                            row: *row,
+                            modifiers: ClickModifiers {
+                                command: false,
+                                shift: false,
+                            },
+                        },
+                        TableEvent::DoubleClickedRow(row) => Command::ActivateRow {
+                            pane: this.pane,
+                            row: *row,
+                        },
+                        TableEvent::ClearSelection => Command::ClearSelection { pane: this.pane },
+                        _ => return,
+                    };
+                    this.dispatch(command, cx);
+                    // The session update above runs while the table entity is
+                    // borrowed; repaint it once the effect cycle unwinds.
+                    cx.defer_in(window, |this, _window, cx| {
+                        this.sync_table_state(cx);
+                        cx.notify();
+                    });
+                },
+            ),
+            cx.subscribe_in(
                 &store,
                 window,
                 |this, _store, _event: &StoreEvent, window, cx| {
                     this.sync_filter(window, cx);
+                    cx.defer_in(window, |this, _window, cx| this.sync_table_state(cx));
                     cx.notify();
                 },
             ),
@@ -79,14 +411,22 @@ impl BrowsePane {
             store,
             filter,
             filter_value: String::new(),
+            table,
             focus_handle,
-            scroll: UniformListScrollHandle::default(),
+            syncing_selection: false,
+            last_sort: None,
             _subscriptions: subscriptions,
         }
     }
 
     pub(crate) fn focus_table(&self, window: &mut Window, cx: &mut App) {
         self.focus_handle.focus(window, cx);
+    }
+
+    /// Whether this pane's table owns keyboard focus, so row shortcuts do not
+    /// steal keys (such as Cmd-A) from the filter field.
+    pub(crate) fn table_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
     }
 
     /// Cmd-F: put the caret in this pane's filter field.
@@ -116,53 +456,34 @@ impl BrowsePane {
         }
     }
 
-    fn scroll_to_focus(&mut self, cx: &App) {
-        if let Some(row) = self.store.read(cx).state().pane(self.pane).focus_position() {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-        }
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus_handle.is_focused(window) {
-            return;
-        }
-        let modifiers = event.keystroke.modifiers;
-        let extend = modifiers.shift;
-        let movement = match event.keystroke.key.as_str() {
-            "up" => Some(FocusMovement::Up),
-            "down" => Some(FocusMovement::Down),
-            "home" => Some(FocusMovement::Home),
-            "end" => Some(FocusMovement::End),
-            "pageup" => Some(FocusMovement::PageUp),
-            "pagedown" => Some(FocusMovement::PageDown),
-            _ => None,
+    /// Mirrors the session's focus row into the table's own single selection,
+    /// so keyboard navigation continues from the row the user last touched.
+    /// The table repaints on every session change; its header is rebuilt only
+    /// when the sort changed, which keeps user-resized widths intact.
+    fn sync_table_state(&mut self, cx: &mut Context<Self>) {
+        let (desired, sort) = {
+            let pane = self.store.read(cx).state().pane(self.pane);
+            (pane.focus_position(), pane.sort())
         };
-        if let Some(movement) = movement {
-            cx.stop_propagation();
-            self.dispatch(
-                Command::MoveFocus {
-                    pane: self.pane,
-                    movement,
-                    extend,
-                },
-                cx,
-            );
-            self.scroll_to_focus(cx);
-            return;
+        let current = self.table.read(cx).selected_row();
+        if current != desired {
+            self.syncing_selection = true;
+            self.table.update(cx, |table, cx| match desired {
+                Some(row) => table.set_selection(TableSelection::Row(row), cx),
+                None => table.clear_selection(cx),
+            });
+            self.syncing_selection = false;
         }
-
-        let command = match event.keystroke.key.as_str() {
-            "enter" => Some(Command::ActivateSelected { pane: self.pane }),
-            "escape" => Some(Command::ClearSelection { pane: self.pane }),
-            "a" if modifiers.platform || modifiers.control => {
-                Some(Command::SelectAll { pane: self.pane })
-            }
-            _ => None,
-        };
-        if let Some(command) = command {
-            cx.stop_propagation();
-            self.dispatch(command, cx);
-            self.scroll_to_focus(cx);
+        // Repaint on every session change; rebuild the header only when the
+        // sort changed, so unrelated events keep user-resized column widths.
+        if self.last_sort != Some(sort) {
+            self.last_sort = Some(sort);
+            self.table.update(cx, |table, cx| {
+                table.refresh(cx);
+                cx.notify();
+            });
+        } else {
+            self.table.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -415,198 +736,26 @@ impl BrowsePane {
                 .into_any_element();
         }
 
-        if pane.is_loading() {
-            return centered_panel(
-                v_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Spinner::new().small())
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted_foreground)
-                            .child(pane.status().to_owned()),
-                    ),
-            )
-            .into_any_element();
-        }
+        let accessible_label = if pane.selection().len() > 0 {
+            SharedString::from(format!("文件列表，已选中 {} 项", pane.selection().len()))
+        } else {
+            SharedString::from("文件列表")
+        };
 
-        let rows = pane.rows_count();
-        if rows == 0 {
-            let message = if pane.filter().is_empty() {
-                "此文件夹为空"
-            } else {
-                "没有匹配的项目"
-            };
-            return v_flex()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.render_columns(cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .text_sm()
-                        .text_color(muted_foreground)
-                        .child(Icon::new(IconName::FolderOpen).small())
-                        .child(message),
-                )
-                .into_any_element();
-        }
-
-        let store = self.store.clone();
-        let pane_id = self.pane;
-        let focus_handle = self.focus_handle.clone();
-        let scroll = self.scroll.clone();
-        let list_id = SharedString::from(format!("browse-rows-{}", pane_id.key()));
-
-        v_flex()
+        div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .w_full()
-            .child(self.render_columns(cx))
             .child(
-                div().flex_1().min_h_0().w_full().child(
-                    uniform_list(list_id, rows, move |range, _window, cx| {
-                        let state = store.read(cx);
-                        let pane = state.state().pane(pane_id);
-                        let mut elements = Vec::with_capacity(range.len());
-                        for row_ix in range {
-                            let Some(entry) = pane.visible_row(row_ix) else {
-                                continue;
-                            };
-                            let name = entry.name.clone();
-                            let is_dir = entry.is_dir;
-                            let bytes = entry.bytes;
-                            let modified = entry.modified_at.clone();
-                            let selected = pane.selection().contains(&entry.name);
-                            let row_id = SharedString::from(format!(
-                                "browse-row-{}-{}",
-                                pane_id.key(),
-                                entry.name
-                            ));
-                            let store = store.clone();
-                            let focus_handle = focus_handle.clone();
-                            let row = render_row(
-                                SharedString::from(name),
-                                is_dir,
-                                bytes,
-                                modified.as_deref(),
-                                selected,
-                                cx,
-                            )
-                            .id(row_id)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |event: &MouseDownEvent, window, cx| {
-                                    focus_handle.focus(window, cx);
-                                    let command = if event.click_count >= 2 {
-                                        Command::ActivateRow {
-                                            pane: pane_id,
-                                            row: row_ix,
-                                        }
-                                    } else {
-                                        Command::ClickRow {
-                                            pane: pane_id,
-                                            row: row_ix,
-                                            modifiers: ClickModifiers {
-                                                command: event.modifiers.platform
-                                                    || event.modifiers.control,
-                                                shift: event.modifiers.shift,
-                                            },
-                                        }
-                                    };
-                                    store.update(cx, |store, cx| store.dispatch(command, cx));
-                                },
-                            );
-                            elements.push(row);
-                        }
-                        elements
-                    })
-                    .size_full()
-                    .track_scroll(&scroll),
-                ),
+                DataTable::new(&self.table)
+                    .accessibility_label(accessible_label)
+                    .stripe(false)
+                    .bordered(false)
+                    .scroll_bounce(true)
+                    .small(),
             )
             .into_any_element()
-    }
-
-    fn render_columns(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let sort = self.store.read(cx).state().pane(self.pane).sort();
-        h_flex()
-            .w_full()
-            .h(px(28.))
-            .flex_shrink_0()
-            .items_center()
-            .px_3()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.muted)
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(div().w(px(16.)).flex_shrink_0())
-            .child(self.sort_header("名称", SortColumn::Name, None, false, sort, cx))
-            .child(self.sort_header("大小", SortColumn::Size, Some(px(90.)), true, sort, cx))
-            .child(self.sort_header(
-                "修改时间",
-                SortColumn::Modified,
-                Some(px(150.)),
-                true,
-                sort,
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    fn sort_header(
-        &self,
-        label: &'static str,
-        column: SortColumn,
-        width: Option<Pixels>,
-        right_aligned: bool,
-        sort: crate::session::Sort,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = sort.column == column;
-        let ascending = sort.direction == SortDirection::Ascending;
-        let mut cell = h_flex()
-            .id(SharedString::from(format!(
-                "sort-{}-{}",
-                self.pane.key(),
-                label
-            )))
-            .h_full()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .when(right_aligned, |this| this.justify_end())
-            .when_some(width, |this, width| this.w(width).flex_shrink_0())
-            .when(width.is_none(), |this| this.flex_1().min_w_0())
-            .child(label);
-        if active {
-            cell = cell.child(
-                Icon::new(if ascending {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall(),
-            );
-        }
-        cell.on_click(cx.listener(move |this, _, _, cx| {
-            this.dispatch(
-                Command::SortBy {
-                    pane: this.pane,
-                    column,
-                },
-                cx,
-            );
-        }))
-        .into_any_element()
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -626,11 +775,18 @@ impl BrowsePane {
             .px_3()
             .py_1()
             .gap_3()
-            .justify_end()
+            .items_center()
             .border_t_1()
             .border_color(cx.theme().border)
             .text_xs()
             .text_color(cx.theme().muted_foreground)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(SharedString::from(pane.status().to_owned())),
+            )
             .when(selected > 0, |this| {
                 this.child(SharedString::from(format!("已选 {selected} 项")))
             })
@@ -657,74 +813,6 @@ impl BrowsePane {
     }
 }
 
-fn render_row(
-    name: SharedString,
-    is_dir: bool,
-    bytes: Option<u64>,
-    modified: Option<&str>,
-    selected: bool,
-    cx: &App,
-) -> Div {
-    let theme = cx.theme();
-    let (icon, icon_color) = if is_dir {
-        (IconName::Folder, theme.primary)
-    } else {
-        (IconName::File, theme.muted_foreground)
-    };
-    let size = if is_dir {
-        SharedString::from("—")
-    } else {
-        bytes
-            .map(human_bytes)
-            .unwrap_or_else(|| SharedString::from("—"))
-    };
-    let modified = modified
-        .map(format_modified_short)
-        .unwrap_or_else(|| SharedString::from("—"));
-    h_flex()
-        .w_full()
-        .h(ROW_HEIGHT)
-        .min_w_0()
-        .items_center()
-        .px_3()
-        .gap_2()
-        .when(selected, |this| {
-            this.bg(theme.accent).text_color(theme.accent_foreground)
-        })
-        .child(
-            div()
-                .w(px(16.))
-                .flex_shrink_0()
-                .child(Icon::new(icon).small().text_color(icon_color)),
-        )
-        .child(div().flex_1().min_w_0().truncate().child(name))
-        .child(
-            div()
-                .w(px(90.))
-                .flex_shrink_0()
-                .text_right()
-                .text_color(if selected {
-                    theme.accent_foreground
-                } else {
-                    theme.muted_foreground
-                })
-                .child(size),
-        )
-        .child(
-            div()
-                .w(px(150.))
-                .flex_shrink_0()
-                .text_right()
-                .truncate()
-                .text_color(if selected {
-                    theme.accent_foreground
-                } else {
-                    theme.muted_foreground
-                })
-                .child(modified),
-        )
-}
-
 impl Render for BrowsePane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -736,9 +824,7 @@ impl Render for BrowsePane {
             .size_full()
             .min_w_0()
             .bg(theme.background)
-            .track_focus(&self.focus_handle)
             .key_context(crate::EXPLORER_CONTEXT)
-            .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_header(cx))
             .child(self.render_body(cx))
             .child(self.render_footer(cx))

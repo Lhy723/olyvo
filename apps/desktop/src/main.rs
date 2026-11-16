@@ -38,7 +38,14 @@ actions!(
         OpenSettings,
         FocusFilter,
         FocusPrimaryPane,
-        FocusSecondaryPane
+        FocusSecondaryPane,
+        SelectAllRows,
+        ExtendSelectionUp,
+        ExtendSelectionDown,
+        ExtendSelectionFirst,
+        ExtendSelectionLast,
+        ExtendSelectionPageUp,
+        ExtendSelectionPageDown
     ]
 );
 
@@ -69,6 +76,25 @@ fn main() {
             KeyBinding::new(route_keys[2], GoSearch, None),
             KeyBinding::new(focus_primary, FocusPrimaryPane, None),
             KeyBinding::new(focus_secondary, FocusSecondaryPane, None),
+            KeyBinding::new(
+                select_all_keystroke(is_mac),
+                SelectAllRows,
+                Some(EXPLORER_CONTEXT),
+            ),
+            KeyBinding::new("shift-up", ExtendSelectionUp, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("shift-down", ExtendSelectionDown, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("shift-home", ExtendSelectionFirst, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("shift-end", ExtendSelectionLast, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(
+                "shift-pageup",
+                ExtendSelectionPageUp,
+                Some(EXPLORER_CONTEXT),
+            ),
+            KeyBinding::new(
+                "shift-pagedown",
+                ExtendSelectionPageDown,
+                Some(EXPLORER_CONTEXT),
+            ),
         ]);
         let prefs = settings::load_ui_prefs();
         let options = WindowOptions {
@@ -133,11 +159,15 @@ fn pane_focus_keystrokes(is_mac: bool) -> (&'static str, &'static str) {
     }
 }
 
+fn select_all_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-a" } else { "ctrl-a" }
+}
+
 #[cfg(test)]
 mod tests {
     // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
-    use super::{pane_focus_keystrokes, route_keystrokes, shell_keystrokes};
+    use super::{pane_focus_keystrokes, route_keystrokes, select_all_keystroke, shell_keystrokes};
     use gpui_kit::Keystroke;
 
     #[test]
@@ -155,8 +185,24 @@ mod tests {
             for raw in [primary, secondary] {
                 assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
             }
+            let select_all = select_all_keystroke(is_mac);
+            assert!(
+                Keystroke::parse(select_all).is_ok(),
+                "{select_all} must parse"
+            );
         }
-        for raw in ["enter", "backspace", "alt-left", "alt-right"] {
+        for raw in [
+            "enter",
+            "backspace",
+            "alt-left",
+            "alt-right",
+            "shift-up",
+            "shift-down",
+            "shift-home",
+            "shift-end",
+            "shift-pageup",
+            "shift-pagedown",
+        ] {
             assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
         }
     }
