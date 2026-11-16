@@ -106,7 +106,7 @@ Scope: separate remote-name parsing (P0-2); timeouts and cancellation for probe/
 
 Acceptance: tests for space/`+`/`@` remote names, malformed rows, timeout, cancel mid-stream, huge line, invalid JSON, exit codes; existing 14 adapter tests still pass; no shell, no RC, no config write; `check_scaffold.py` still passes.
 
-Status 2026-11-16: **merged (W1A/M8), extended by O4/M20, W4C/M23 and W4D/M27.** `olyvo-rclone` has 81 tests, including legal/Unicode remote names, malformed-row counting, bounded timeouts, mid-stream cancellation, 64 KiB line handling, truncated-stream rejection, argv assertions, the managed-account env builder (cleared env + allowlist, short-lived access token, no refresh token, `--config=`), `StreamingOptions { files_only, no_mimetype }` (default false keeps the plain argv) and the non-destructive `create_directory`/`rclone mkdir` API (unmanaged and managed). Copy remains `copy`/`copyto` with `--ignore-existing`; no shell, RC or config write.
+Status 2026-11-16: **merged (W1A/M8), extended by O4/M20, W4C/M23, W4D/M27 and W4E/M33.** `olyvo-rclone` has 91 tests (81 at W4D; 91 after W4E), including legal/Unicode remote names, malformed-row counting, bounded timeouts, mid-stream cancellation, 64 KiB line handling, truncated-stream rejection, argv assertions, the managed-account env builder (cleared env + allowlist, short-lived access token, no refresh token, `--config=`), `StreamingOptions { files_only, no_mimetype }` (default false keeps the plain argv) and the non-destructive `create_directory`/`rclone mkdir` API (unmanaged and managed). Copy remains `copy`/`copyto` with `--ignore-existing`; no shell, RC or config write.
 
 ### F3 — CI workspace tests
 
