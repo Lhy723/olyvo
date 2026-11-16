@@ -87,14 +87,21 @@ struct DownloadRecord {
     finished_at: Option<Instant>,
 }
 
-struct DownloadEvent {
-    id: DownloadId,
-    state: DownloadState,
+enum DownloadEvent {
+    State {
+        id: DownloadId,
+        state: DownloadState,
+    },
+    Progress {
+        id: DownloadId,
+        bytes: u64,
+    },
 }
 
-/// The only read-only remote command this service may run. The local file is
-/// created with `create_new` first, so `--ignore-existing` means "never replace
-/// an existing destination"; the worker verifies real content afterwards.
+/// The only read-only remote command this service may run. Each action gets a
+/// new private run directory and the destination is checked absent before
+/// spawn, so `--ignore-existing` means "never replace an existing destination";
+/// the worker verifies real content afterwards.
 #[derive(Debug, Clone)]
 struct DownloadCommand {
     executable: PathBuf,
@@ -106,7 +113,11 @@ impl DownloadCommand {
     /// Runs `rclone copyto <remote:path> <local path> --ignore-existing --stats=0`
     /// with no shell and null stdio. Cancellation kills and reaps the child
     /// before returning; no stdout/stderr text is retained.
-    fn run(&self, cancel: &CancelToken) -> Result<CopyStatus, DownloadFailure> {
+    fn run(
+        &self,
+        cancel: &CancelToken,
+        on_progress: impl Fn(u64),
+    ) -> Result<CopyStatus, DownloadFailure> {
         let destination = self.destination.to_string_lossy().into_owned();
         let mut child = Command::new(&self.executable)
             .args([
@@ -144,7 +155,15 @@ impl DownloadCommand {
                         Err(DownloadFailure::CopyFailed)
                     };
                 }
-                Ok(None) => std::thread::sleep(POLL_INTERVAL),
+                Ok(None) => {
+                    // Poll the real local file size. This is local byte
+                    // progress, not a provider byte feed; the UI labels it
+                    // accordingly and never invents a percentage.
+                    if let Ok(metadata) = fs::metadata(&self.destination) {
+                        on_progress(metadata.len());
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
                 Err(_) => {
                     kill_and_reap(&mut child);
                     return Err(DownloadFailure::CopyFailed);
@@ -235,14 +254,16 @@ impl DownloadService {
         let spawned = std::thread::Builder::new()
             .name(format!("olyvo-download-{id}"))
             .spawn(move || {
-                let state = match command.run(&cancel) {
+                let state = match command.run(&cancel, |bytes| {
+                    let _ = sender.send(DownloadEvent::Progress { id, bytes });
+                }) {
                     Ok(CopyStatus::Cancelled) => DownloadState::Cancelled,
                     Ok(CopyStatus::Copied) => DownloadState::Finished {
                         bytes: fs::metadata(&command.destination).ok().map(|m| m.len()),
                     },
                     Err(failure) => DownloadState::Failed(failure),
                 };
-                let _ = sender.send(DownloadEvent { id, state });
+                let _ = sender.send(DownloadEvent::State { id, state });
             });
         if spawned.is_err() {
             if let Some(record) = self
@@ -274,26 +295,61 @@ impl DownloadService {
         true
     }
 
+    /// Records a post-copy UI failure (currently only `open`) in the service
+    /// snapshot so later polls cannot overwrite it with the old `Finished`
+    /// state. Terminal states are never replaced by fresh events.
+    pub(crate) fn record_failure(&mut self, id: DownloadId, failure: DownloadFailure) -> bool {
+        let Some(record) = self
+            .records
+            .iter_mut()
+            .find(|record| record.snapshot.id == id)
+        else {
+            return false;
+        };
+        if !matches!(record.snapshot.state, DownloadState::Finished { .. }) {
+            return false;
+        }
+        record.snapshot.state = DownloadState::Failed(failure);
+        true
+    }
+
     /// Drains worker events and refreshes elapsed time. Call from the UI timer.
     pub(crate) fn poll(&mut self, now: Instant) -> DownloadPollReport {
         let mut report = DownloadPollReport::default();
         while let Ok(event) = self.events.try_recv() {
             report.changed = true;
+            let (event_id, state) = match event {
+                DownloadEvent::Progress { id, bytes } => {
+                    if let Some(record) = self
+                        .records
+                        .iter_mut()
+                        .find(|record| record.snapshot.id == id)
+                        && matches!(record.snapshot.state, DownloadState::Copying)
+                    {
+                        record.snapshot.copied_bytes = Some(bytes);
+                    }
+                    continue;
+                }
+                DownloadEvent::State { id, state } => (id, state),
+            };
             let Some(record) = self
                 .records
                 .iter_mut()
-                .find(|record| record.snapshot.id == event.id)
+                .find(|record| record.snapshot.id == event_id)
             else {
                 continue;
             };
             // A cancel request can race a completed child. Report the user's
             // action: the file exists, but was not opened.
-            record.snapshot.state = if record.snapshot.cancelling
-                && matches!(event.state, DownloadState::Finished { .. })
+            record.snapshot.state = if record.snapshot.state.is_terminal() {
+                // A terminal snapshot (e.g. a recorded open failure) wins over
+                // a late worker event.
+                record.snapshot.state
+            } else if record.snapshot.cancelling && matches!(state, DownloadState::Finished { .. })
             {
                 DownloadState::Cancelled
             } else {
-                event.state
+                state
             };
             if let DownloadState::Finished { bytes } = record.snapshot.state {
                 record.snapshot.copied_bytes = bytes;
@@ -424,6 +480,26 @@ mod tests {
         )
     }
 
+    fn shim(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "olyvo-shim-{}-{}-{}",
+            std::process::id(),
+            name,
+            INSTANCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("rclone.sh");
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&script, permissions).unwrap();
+        }
+        (script, dir)
+    }
+
     fn plan(name: &str) -> DownloadPlan {
         DownloadPlan {
             source: CloudPath::parse("drive:docs/report.pdf").unwrap(),
@@ -451,7 +527,8 @@ mod tests {
 
     #[test]
     fn a_failed_copy_reports_copy_failed_without_opening() {
-        let (mut service, base) = service("/bin/false");
+        let (script, shim_dir) = shim("nonzero", "exit 7");
+        let (mut service, base) = service(script.to_string_lossy().as_ref());
         let id = service.start(plan("report.pdf")).unwrap();
         let mut state = None;
         for _ in 0..120 {
@@ -464,11 +541,12 @@ mod tests {
         }
         assert_eq!(
             state,
-            Some(DownloadState::Failed(DownloadFailure::ListingFailed))
+            Some(DownloadState::Failed(DownloadFailure::CopyFailed))
         );
         assert!(!service.task(id).unwrap().path.exists());
         drop(service);
         let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shim_dir);
     }
 
     #[test]
@@ -494,7 +572,8 @@ mod tests {
 
     #[test]
     fn a_zero_byte_destination_is_not_reported_as_downloaded() {
-        let (mut service, base) = service("/bin/true");
+        let (script, shim_dir) = shim("success-no-write", "exit 0");
+        let (mut service, base) = service(script.to_string_lossy().as_ref());
         let _id = service.start(plan("empty.pdf")).unwrap();
         let mut state = None;
         for _ in 0..120 {
@@ -507,10 +586,11 @@ mod tests {
         }
         assert_eq!(
             state,
-            Some(DownloadState::Failed(DownloadFailure::ListingFailed))
+            Some(DownloadState::Failed(DownloadFailure::CopyFailed))
         );
         drop(service);
         let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shim_dir);
     }
 
     #[test]
@@ -583,5 +663,35 @@ mod tests {
         );
         drop(service);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_recorded_open_failure_survives_later_polls() {
+        let (script, shim_dir) = shim("finish", "printf 'data' > \"$3\"\nexit 0");
+        let (mut service, base) = service(script.to_string_lossy().as_ref());
+        let id = service.start(plan("report.pdf")).unwrap();
+        let mut state = None;
+        for _ in 0..120 {
+            let report = service.poll(std::time::Instant::now());
+            if let Some(finished) = report.finished.last() {
+                state = Some(finished.state);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(state, Some(DownloadState::Finished { .. })));
+        assert!(service.record_failure(id, DownloadFailure::OpenFailed));
+        for _ in 0..5 {
+            let report = service.poll(std::time::Instant::now());
+            assert!(report.finished.is_empty());
+            assert_eq!(
+                service.task(id).unwrap().state,
+                DownloadState::Failed(DownloadFailure::OpenFailed)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shim_dir);
     }
 }

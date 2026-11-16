@@ -226,9 +226,9 @@ pub fn safe_local_name(name: &str) -> String {
 }
 
 /// A unique directory for one user action, created privately (`0700` on Unix).
-/// The timestamp and a process-local atomic counter make collisions with other
-/// runs and other app instances practically impossible; `create_new` is the
-/// final authority and a collision is an error rather than an overwrite.
+/// The timestamp, process id and a process-local atomic counter make collisions
+/// with other runs and app instances practically impossible; `fs::create_dir`
+/// fails on a collision, so an existing path is an error rather than an overwrite.
 pub fn create_run_dir(base: &Path) -> Result<PathBuf, DownloadFailure> {
     create_run_dir_at(base, SystemTime::now(), next_sequence())
 }

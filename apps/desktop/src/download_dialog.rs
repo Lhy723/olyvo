@@ -82,10 +82,16 @@ impl Render for DownloadPanel {
                             Some(value) => {
                                 format!("正在下载… {value:.0}% · 已用 {}s", snapshot.elapsed_secs)
                             }
-                            None => format!(
-                                "正在下载…（云端未提供大小）· 已用 {}s",
-                                snapshot.elapsed_secs
-                            ),
+                            None => match snapshot.bytes {
+                                Some(_) => format!(
+                                    "正在下载…（大小已知，尚无本地字节反馈）· 已用 {}s",
+                                    snapshot.elapsed_secs
+                                ),
+                                None => format!(
+                                    "正在下载…（云端未提供大小）· 已用 {}s",
+                                    snapshot.elapsed_secs
+                                ),
+                            },
                         }),
                     ));
             }
@@ -185,6 +191,18 @@ fn path_row(path: &std::path::Path, cx: &App) -> Div {
 struct DownloadFooter {
     state: Entity<DownloadPanel>,
     cancel: CancelHandler,
+    _subscription: Subscription,
+}
+
+impl DownloadFooter {
+    fn new(state: Entity<DownloadPanel>, cancel: CancelHandler, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            cancel,
+            _subscription: subscription,
+        }
+    }
 }
 
 impl Render for DownloadFooter {
@@ -253,10 +271,7 @@ pub(crate) fn open_download_dialog(
     let cancel: CancelHandler = Rc::new(on_cancel);
     let panel = cx.new(|_| DownloadPanel::new(snapshot, on_open));
     let handle = panel.downgrade();
-    let footer = cx.new(|_| DownloadFooter {
-        state: panel.clone(),
-        cancel,
-    });
+    let footer = cx.new(|cx| DownloadFooter::new(panel.clone(), cancel, cx));
     window.open_dialog(cx, move |dialog, _window, _cx| {
         dialog
             .title("下载文件")

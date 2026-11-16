@@ -603,7 +603,7 @@ impl OlyvoApp {
                 if let Some(failure) = failure {
                     let id = snapshot.id;
                     let _ = open_owner.update(cx, |app, cx| {
-                        app.record_download_failure(id, failure, snapshot, window, cx);
+                        app.record_download_failure(id, failure, window, cx);
                     });
                 }
             },
@@ -617,16 +617,19 @@ impl OlyvoApp {
         &mut self,
         id: DownloadId,
         failure: DownloadFailure,
-        mut snapshot: DownloadSnapshot,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        snapshot.state = DownloadState::Failed(failure);
+        // The service snapshot is authoritative: later polls must not restore
+        // the stale Finished state over this actionable failure.
+        self.downloads.record_failure(id, failure);
         if let Some((panel_id, handle)) = &self.download_panel
             && *panel_id == id
+            && let Some(snapshot) = self.downloads.tasks().find(|task| task.id == id)
         {
-            download_dialog::update_panel(handle, snapshot, cx);
+            download_dialog::update_panel(handle, snapshot.clone(), cx);
         }
+        cx.notify();
     }
 
     /// Failures before a worker exists have no task to observe; a small
