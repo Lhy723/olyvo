@@ -138,6 +138,14 @@ impl ReceiptView {
                     .child(SharedString::from(capability_note(
                         receipt.hash_capability(),
                     ))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(
+                        crate::transfer_service::capability_note(&self.snapshot.capabilities),
+                    )),
             );
 
         if !receipt.is_complete() {
@@ -428,7 +436,9 @@ pub(crate) fn capability_note(capability: HashCapability) -> &'static str {
         HashCapability::Md5Only => {
             "该存储位置只提供 MD5；Olyvo 不把 MD5 当作回执校验级别，复制按大小校验。"
         }
-        HashCapability::Sha256 => "该存储位置提供 SHA-256；可用内容哈希校验。",
+        HashCapability::Sha256 => {
+            "该存储位置提供 SHA-256；只有实际哈希校验成功的项目才显示内容哈希。"
+        }
     }
 }
 
@@ -665,7 +675,9 @@ mod tests {
         assert!(capability_note(HashCapability::Unavailable).contains("不提供 SHA-256"));
         assert!(capability_note(HashCapability::Md5Only).contains("只提供 MD5"));
         assert!(!capability_note(HashCapability::Md5Only).contains("可用内容哈希校验"));
-        assert!(capability_note(HashCapability::Sha256).contains("可用内容哈希校验"));
+        assert!(capability_note(HashCapability::Sha256).contains("只有实际哈希校验成功"));
+        assert!(!capability_note(HashCapability::Unavailable).contains("已校验"));
+        assert!(!capability_note(HashCapability::Md5Only).contains("已校验"));
 
         // A Hash level without SHA-256 capability downgrades to size; the
         // item label can then never read "verified — SHA-256".

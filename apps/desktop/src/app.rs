@@ -512,7 +512,9 @@ impl OlyvoApp {
             cx,
             request,
             journal_available,
-            move |approved, _window, cx| Self::start_approved(&this, approved, cx),
+            move |approved, capabilities, _window, cx| {
+                Self::start_approved(&this, approved, capabilities, cx)
+            },
         );
     }
 
@@ -535,6 +537,7 @@ impl OlyvoApp {
     fn start_approved(
         owner: &WeakEntity<Self>,
         approved: olyvo_transfer::ApprovedTransfer,
+        capabilities: crate::transfer_service::TransferCapabilities,
         cx: &mut App,
     ) -> Result<(), SharedString> {
         let Some(app) = owner.upgrade() else {
@@ -543,7 +546,7 @@ impl OlyvoApp {
         app.update(cx, |app, cx| {
             let result = app
                 .service
-                .start(approved, RcloneBackend::new())
+                .start_with_capabilities(approved, RcloneBackend::new(), Some(capabilities))
                 .map(|_| ())
                 .map_err(|failure| SharedString::from(failure.message()));
             cx.notify();
@@ -568,7 +571,9 @@ impl OlyvoApp {
                 cx,
                 request,
                 journal_available,
-                move |approved, _window, cx| Self::start_approved(&this, approved, cx),
+                move |approved, capabilities, _window, cx| {
+                    Self::start_approved(&this, approved, capabilities, cx)
+                },
             );
         });
     }
@@ -2805,6 +2810,14 @@ impl OlyvoApp {
             .child(header)
             .child(details)
             .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(SharedString::from(task.capability_note())),
+            )
+            .child(
                 h_flex()
                     .w_full()
                     .gap_2()
@@ -3484,6 +3497,7 @@ mod tests {
             journal_error: None,
             checkpoint_failures: 0,
             verification: VerificationLevel::Size,
+            capabilities: crate::transfer_service::TransferCapabilities::default(),
             roots: vec![CopyPreviewItem {
                 name: "src".to_owned(),
                 is_dir: false,

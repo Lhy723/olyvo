@@ -804,6 +804,7 @@ fn hash_verification_is_capability_aware() {
     let backend = FakeBackend::new();
     backend.set_capabilities(BackendCapabilities {
         hash: HashKind::Sha256,
+        ..BackendCapabilities::default()
     });
     backend.add_file("drive:a.txt", 5, "good");
 
@@ -827,6 +828,7 @@ fn hash_verification_is_capability_aware() {
     let backend = FakeBackend::new();
     backend.set_capabilities(BackendCapabilities {
         hash: HashKind::Sha256,
+        ..BackendCapabilities::default()
     });
     backend.add_file("drive:b.txt", 5, "good");
     backend.corrupt_digest("backup:b.txt");

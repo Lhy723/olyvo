@@ -27,8 +27,9 @@ use olyvo_domain::{
 };
 use olyvo_journal::TransferJournal;
 use olyvo_transfer::{
-    ApprovedTransfer, CancelToken, HashKind, IssueReason, JournalFailure, PlanError, PlanOptions,
-    RemoteBackend, TransferObserver, TransferOutcome, TransferPhase, TransferPlan, plan,
+    ApprovedTransfer, CancelToken, CapabilityAvailability, CaseSensitivity, HashKind, IssueReason,
+    JournalFailure, PlanError, PlanOptions, RemoteBackend, TransferObserver, TransferOutcome,
+    TransferPhase, TransferPlan, plan,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -42,6 +43,18 @@ use std::{
 
 /// Task rows kept in the dock. Older terminal rows fall off first.
 const MAX_TASKS: usize = 16;
+
+/// UI-neutral capability snapshot consumed by preview, dock and receipt text.
+/// Every field is copied only from an explicit probe result; a failed probe
+/// keeps the conservative defaults and shows no capability as supported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TransferCapabilities {
+    pub(crate) hash: HashCapability,
+    pub(crate) server_side_copy: CapabilityAvailability,
+    pub(crate) case_sensitivity: Option<CaseSensitivity>,
+    pub(crate) mod_time: CapabilityAvailability,
+    pub(crate) versioning: CapabilityAvailability,
+}
 
 pub(crate) type TaskId = u64;
 
@@ -151,13 +164,29 @@ pub(crate) fn plan_with_backend<B: RemoteBackend>(
     .map_err(PlanFailure::from)
 }
 
+pub(crate) struct PlanOutcome {
+    pub(crate) plan: TransferPlan,
+    pub(crate) capabilities: TransferCapabilities,
+}
+
 /// Planning against the real rclone backend. The dialog only sees this
-/// function, never the adapter.
+/// function, never the adapter. Capabilities are captured from the same
+/// backend so the preview, the dock and the receipt use one observed snapshot.
 pub(crate) fn plan_remote(
     request: &TransferRequest,
     cancel: &CancelToken,
-) -> Result<TransferPlan, PlanFailure> {
-    plan_with_backend(&RcloneBackend::new(), request, cancel)
+) -> Result<PlanOutcome, PlanFailure> {
+    // O5 wiring point: once a managed account is available in this process,
+    // call ManagedRclone::probe_capabilities and hand the typed result to
+    // RcloneBackend::with_client_and_capabilities (None on probe failure).
+    // The unmanaged adapter probe inherits the process environment and cannot
+    // append `--config=`, so this mission deliberately does not invoke it.
+    let backend = RcloneBackend::new();
+    let plan = plan_with_backend(&backend, request, cancel)?;
+    Ok(PlanOutcome {
+        plan,
+        capabilities: capability_snapshot(backend.capabilities()),
+    })
 }
 
 /// Journal history shown by the transfer dialog and the dock counters.
@@ -290,6 +319,9 @@ pub(crate) struct TaskSnapshot {
     pub(crate) journal_error: Option<String>,
     pub(crate) checkpoint_failures: usize,
     pub(crate) verification: VerificationLevel,
+    /// Capabilities the destination backend actually reported before this run.
+    /// All fields are conservative defaults when the probe failed.
+    pub(crate) capabilities: TransferCapabilities,
     /// The roots the user approved; a retry re-lists and re-expands them, so a
     /// whole folder is never the retry unit.
     pub(crate) roots: Vec<CopyPreviewItem>,
@@ -365,6 +397,12 @@ impl TaskSnapshot {
             VerificationLevel::Size => "已校验大小",
             VerificationLevel::Hash => "已校验内容哈希",
         }
+    }
+
+    /// Informational probe summary. It never changes the copy path or a
+    /// verification claim; it only says what the destination reported.
+    pub(crate) fn capability_note(&self) -> String {
+        capability_note(&self.capabilities)
     }
 
     /// True when a local journal failure is the only terminal explanation: the
@@ -443,9 +481,9 @@ struct ItemState {
 struct TaskRecord {
     snapshot: TaskSnapshot,
     items: BTreeMap<String, ItemState>,
-    /// Hash capability the backend advertised when the task started. It is the
-    /// only source for `verified — SHA-256`; a successful copy never implies it.
-    capability: HashCapability,
+    /// Capabilities observed before the task started. Only `hash` can affect
+    /// verification labels; a successful copy never implies a capability.
+    capabilities: TransferCapabilities,
     /// Per-item aggregates maintained incrementally, so item events are O(1)
     /// and a large manifest is never rescanned on the UI thread. The full sum
     /// is rebuilt only at start and once at the terminal outcome.
@@ -461,7 +499,7 @@ struct TaskRecord {
 }
 
 impl TaskRecord {
-    fn begin(id: TaskId, approved: &ApprovedTransfer, capability: HashCapability) -> Self {
+    fn begin(id: TaskId, approved: &ApprovedTransfer, capabilities: TransferCapabilities) -> Self {
         let snapshot = TaskSnapshot {
             id,
             run_id: approved.run_id().to_owned(),
@@ -491,13 +529,14 @@ impl TaskRecord {
             journal_error: None,
             checkpoint_failures: 0,
             verification: approved.manifest().verification_level(),
+            capabilities,
             roots: approved.manifest().roots.clone(),
             receipt: None,
         };
         let mut record = Self {
             snapshot,
             items: BTreeMap::new(),
-            capability,
+            capabilities,
             known_total_bytes: 0,
             unknown_size_files: 0,
             copied_known_bytes: 0,
@@ -689,7 +728,7 @@ impl TaskRecord {
                     outcome.run_id.clone(),
                     ReceiptState::from_transfer_state(outcome.state),
                     &outcome.manifest,
-                    self.capability,
+                    self.capabilities.hash,
                     &causes,
                 )
                 .ok();
@@ -807,20 +846,33 @@ impl TransferService {
 
     /// Starts an approved transfer. The task is owned here from now on; the
     /// caller may drop every view that produced it.
+    #[cfg(test)]
     pub(crate) fn start<B: RemoteBackend + Send + 'static>(
         &mut self,
         approved: ApprovedTransfer,
         backend: B,
+    ) -> Result<TaskId, StartFailure> {
+        self.start_with_capabilities(approved, backend, None)
+    }
+
+    /// Starts with a capability snapshot captured by the approval preview. The
+    /// backend's own capabilities are a fallback for callers without a preview.
+    pub(crate) fn start_with_capabilities<B: RemoteBackend + Send + 'static>(
+        &mut self,
+        approved: ApprovedTransfer,
+        backend: B,
+        capabilities: Option<TransferCapabilities>,
     ) -> Result<TaskId, StartFailure> {
         let Some(journal) = self.journal.clone() else {
             return Err(StartFailure::NoJournal);
         };
         let id = self.next_task;
         self.next_task = self.next_task.wrapping_add(1);
-        // Read the capability before the backend moves to the worker thread.
-        // It is the sole basis for a SHA-256 receipt.
-        let capability = receipt_capability(backend.capabilities().hash);
-        let record = TaskRecord::begin(id, &approved, capability);
+        // Read the probed capability before the backend moves to the worker
+        // thread. Only an explicitly observed SHA-256 can support that receipt.
+        let capabilities =
+            capabilities.unwrap_or_else(|| capability_snapshot(backend.capabilities()));
+        let record = TaskRecord::begin(id, &approved, capabilities);
         let cancel = record.cancel.clone();
         self.tasks.push(record);
         let sender = self.sender.clone();
@@ -973,16 +1025,55 @@ fn journal_error_message(failure: &JournalFailure, any_remote_attempt: bool) -> 
     }
 }
 
-/// Maps the backend's advertised hash kind to the receipt capability.
+/// Maps a backend's explicitly observed capabilities into UI-safe evidence.
 ///
 /// MD5 is a capability flag, never a receipt level; only SHA-256 can upgrade an
-/// item beyond `verified — size`.
-fn receipt_capability(hash: HashKind) -> HashCapability {
-    match hash {
+/// item beyond `verified — size`. Unknown values stay unsupported/hidden.
+fn capability_snapshot(capabilities: olyvo_transfer::BackendCapabilities) -> TransferCapabilities {
+    let hash = match capabilities.hash {
         HashKind::None => HashCapability::Unavailable,
         HashKind::Md5 => HashCapability::Md5Only,
         HashKind::Sha256 => HashCapability::Sha256,
+    };
+    TransferCapabilities {
+        hash,
+        server_side_copy: capabilities.server_side_copy,
+        case_sensitivity: capabilities.case_sensitivity,
+        mod_time: capabilities.mod_time,
+        versioning: capabilities.versioning,
     }
+}
+
+/// One shared wording for preview, dock and receipt capability hints.
+/// SHA-256 is described as a capability only; an actual content-hash claim is
+/// made from manifest evidence in the receipt, never from this string.
+pub(crate) fn capability_note(capabilities: &TransferCapabilities) -> String {
+    let hash = match capabilities.hash {
+        HashCapability::Unavailable => "未探测到哈希能力：仅按大小或存在性校验",
+        HashCapability::Md5Only => "仅探测到 MD5：不是回执校验级别，仍按大小校验",
+        HashCapability::Sha256 => "探测到 SHA-256：仅实际哈希校验成功的项目显示内容哈希",
+    };
+    let server_copy = match capabilities.server_side_copy {
+        CapabilityAvailability::Supported => "支持服务端复制（仅提示，复制方式不变）",
+        CapabilityAvailability::Unsupported => "不支持服务端复制（复制方式不变）",
+        CapabilityAvailability::Unknown => "服务端复制能力未知（复制方式不变）",
+    };
+    let case = match capabilities.case_sensitivity {
+        Some(CaseSensitivity::Sensitive) => "区分大小写",
+        Some(CaseSensitivity::Insensitive) => "不区分大小写",
+        None => "大小写规则未知",
+    };
+    let mod_time = match capabilities.mod_time {
+        CapabilityAvailability::Supported => "支持修改时间",
+        CapabilityAvailability::Unsupported => "不支持修改时间",
+        CapabilityAvailability::Unknown => "修改时间能力未知",
+    };
+    let versioning = match capabilities.versioning {
+        CapabilityAvailability::Supported => "支持版本历史",
+        CapabilityAvailability::Unsupported => "不支持版本历史",
+        CapabilityAvailability::Unknown => "版本历史能力未知",
+    };
+    format!("已探测能力：{hash}；{server_copy}；{case}；{mod_time}；{versioning}。")
 }
 
 /// Typed causes for the items a receipt would show as failed.
@@ -1030,7 +1121,8 @@ mod tests {
     use super::*;
     use olyvo_domain::CloudEntry;
     use olyvo_transfer::{
-        BackendError, BackendErrorKind, CopyOutcome, DirectoryOutcome, RemoteObject,
+        BackendCapabilities, BackendError, BackendErrorKind, CopyOutcome, DirectoryOutcome,
+        RemoteObject,
     };
     use std::{
         fs,
@@ -1093,6 +1185,7 @@ mod tests {
         /// object, so verification reports the item missing.
         lost_copy: Vec<String>,
         hash: HashKind,
+        hash_unavailable: Vec<String>,
     }
 
     /// A remote whose only mutation is a non-overwriting file copy.
@@ -1141,6 +1234,14 @@ mod tests {
             self.state.lock().unwrap().hash = hash;
         }
 
+        fn set_hash_unavailable(&self, path: &str) {
+            self.state
+                .lock()
+                .unwrap()
+                .hash_unavailable
+                .push(cloud(path).as_rclone_arg());
+        }
+
         fn lose_copy(&self, path: &str) {
             self.state
                 .lock()
@@ -1166,6 +1267,7 @@ mod tests {
         fn capabilities(&self) -> olyvo_transfer::BackendCapabilities {
             olyvo_transfer::BackendCapabilities {
                 hash: self.state.lock().unwrap().hash,
+                ..BackendCapabilities::default()
             }
         }
 
@@ -1317,14 +1419,16 @@ mod tests {
 
         fn hash(
             &self,
-            _path: &CloudPath,
+            path: &CloudPath,
             cancel: &CancelToken,
         ) -> Result<Option<String>, BackendError> {
             if cancel.is_cancelled() {
                 return Err(BackendError::cancelled());
             }
-            let hash = self.state.lock().unwrap().hash;
-            Ok((hash != HashKind::None).then(|| "fake-content-hash".to_owned()))
+            let state = self.state.lock().unwrap();
+            let unavailable = state.hash_unavailable.contains(&path.as_rclone_arg());
+            Ok((state.hash != HashKind::None && !unavailable)
+                .then(|| "fake-content-hash".to_owned()))
         }
     }
 
@@ -1683,7 +1787,7 @@ mod tests {
         let approved = plan_with_backend(&backend, &request, &CancelToken::new())
             .unwrap()
             .approve();
-        let record = TaskRecord::begin(1, &approved, HashCapability::Unavailable);
+        let record = TaskRecord::begin(1, &approved, TransferCapabilities::default());
         assert_eq!(record.snapshot.bytes_total, None);
         assert_eq!(record.snapshot.bytes_copied, Some(0));
         assert_eq!(record.snapshot.bytes_label(), "大小未知");
@@ -1719,7 +1823,7 @@ mod tests {
         let approved = plan_with_backend(&backend, &request, &CancelToken::new())
             .unwrap()
             .approve();
-        let mut record = TaskRecord::begin(1, &approved, HashCapability::Unavailable);
+        let mut record = TaskRecord::begin(1, &approved, TransferCapabilities::default());
         assert_eq!(record.snapshot.pending, FILES);
         let recomputations = record.aggregate_recomputations;
 
@@ -1822,6 +1926,49 @@ mod tests {
     }
 
     #[test]
+    fn capability_snapshot_maps_explicit_values_and_conservative_defaults() {
+        let default = capability_snapshot(olyvo_transfer::BackendCapabilities::default());
+        assert_eq!(default.hash, HashCapability::Unavailable);
+        assert_eq!(default.server_side_copy, CapabilityAvailability::Unknown);
+        assert_eq!(default.case_sensitivity, None);
+        assert_eq!(default.mod_time, CapabilityAvailability::Unknown);
+        assert_eq!(default.versioning, CapabilityAvailability::Unknown);
+
+        let probed = capability_snapshot(olyvo_transfer::BackendCapabilities {
+            hash: HashKind::Md5,
+            server_side_copy: CapabilityAvailability::Supported,
+            case_sensitivity: Some(CaseSensitivity::Sensitive),
+            mod_time: CapabilityAvailability::Unsupported,
+            versioning: CapabilityAvailability::Supported,
+        });
+        assert_eq!(probed.hash, HashCapability::Md5Only);
+        assert_eq!(probed.server_side_copy, CapabilityAvailability::Supported);
+        assert_eq!(probed.case_sensitivity, Some(CaseSensitivity::Sensitive));
+        assert_eq!(probed.mod_time, CapabilityAvailability::Unsupported);
+        assert_eq!(probed.versioning, CapabilityAvailability::Supported);
+
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        let record = TaskRecord::begin(1, &approved, probed);
+        let note = record.snapshot.capability_note();
+        assert!(note.contains("MD5"), "{note}");
+        assert!(!note.contains("已校验内容哈希"), "{note}");
+        assert!(!note.contains("已探测 SHA-256"), "{note}");
+        assert!(note.contains("支持服务端复制（仅提示"), "{note}");
+        assert!(note.contains("区分大小写"), "{note}");
+        assert!(note.contains("不支持修改时间"), "{note}");
+        assert!(note.contains("支持版本历史"), "{note}");
+    }
+
+    #[test]
     fn status_labels_are_stable() {
         assert_eq!(TaskState::Running.label(), "进行中");
         assert_eq!(TaskState::Completed.label(), "已完成");
@@ -1859,6 +2006,44 @@ mod tests {
         );
         assert_eq!(receipt.items()[0].status().label(), "verified — SHA-256");
         assert!(receipt.is_complete());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sha256_capability_alone_never_produces_a_hash_receipt() {
+        let dir = temp_dir("receipt-sha-unavailable");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.set_hash(HashKind::Sha256);
+        backend.file("drive:a.txt", 5);
+        // The destination provider still advertises SHA-256, but this item's
+        // actual hash read failed, so only size evidence may appear.
+        backend.set_hash_unavailable("backup:a.txt");
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+
+        let receipt = finished.receipt().expect("terminal receipt");
+        assert_eq!(receipt.hash_capability(), HashCapability::Sha256);
+        assert_eq!(finished.verification, VerificationLevel::Size);
+        assert_eq!(finished.verification_label(), "已校验大小");
+        assert_eq!(
+            receipt.items()[0].status(),
+            olyvo_domain::ReceiptStatus::VerifiedSize
+        );
+        assert!(
+            receipt
+                .items()
+                .iter()
+                .all(|item| item.status() != olyvo_domain::ReceiptStatus::VerifiedSha256)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
