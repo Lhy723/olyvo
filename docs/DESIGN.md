@@ -2,7 +2,7 @@
 
 Target: **calm, native, search-first**. Not an FTP client with a cloud icon, and not a second Finder. The window has one job: help the user find a file across accounts and act on it safely.
 
-Status: design contract for v1, reset 2026-11-15. The current bootstrap implements a two-pane browser with a modal copy dialog; the layout below is the target, not a description of the current build.
+Status: design contract for v1, reset 2026-11-15; shell status refreshed 2026-11-16 after W3/M21 and W4D/M27 merged (main `a0cb02c`). W5A/M11 merged the single-window shell (sidebar routes, 44 px toolbar, Browse on the Kit DataTable, optional inspector, two-pane advanced toggle, window geometry/route restore); W3 added an app-owned `TransferService` with per-item progress and a live dock, and the copy dialog is now approval-only; W4D added the adapter `mkdir` API for future empty-directory wiring, not yet called by the desktop. Home/Search/Recent and the receipt surface remain placeholders, and **no on-screen observation** was made; the layout below remains the target, not a description of the current build.
 
 ## Principles
 
@@ -190,7 +190,7 @@ Forbidden: “Unknown error”, a bare exit code, a log-only message, or a disab
 ## Drag and drop
 
 - The baseline copy path is keyboard/pointer: select → Copy to… → confirm. Drag and drop is an **enhancement**, never the only path.
-- A 1–2 week spike must prove: dragging 3 selected rows to the other pane, hitting a folder row, hitting empty space, cancel/escape, and preserving multi-select. GPUI Kit 0.9.x DataTable has no row-level drag and drop; Shift-range selection also needs a custom delegate. If the spike fails, the product still ships with the three-action path; do not promise DnD in release notes before it passes.
+- A 1–2 week spike must prove: dragging 3 selected rows to the other pane, hitting a folder row, hitting empty space, cancel/escape, and preserving multi-select. GPUI Kit 0.9.x DataTable has no row-level drag and drop; the W5A/M11 Browse delegate now implements Shift-range selection (with an `EchoTracker` for programmatic selection writes), but DnD remains unimplemented and unspiked. If the spike fails, the product still ships with the three-action path; do not promise DnD in release notes before it passes.
 - While dragging, show a copy cursor (cross-cloud copy never moves), highlight valid targets and explain invalid ones (“Cannot copy a folder into itself”).
 
 ## Chinese input (IME) QA

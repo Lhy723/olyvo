@@ -32,8 +32,8 @@ Every run is journaled to `transfers.jsonl` in the per-user data directory:
 
 Known defects/gaps that must not be mistaken for compliance:
 
-- The journal directory, `transfers.jsonl`, rotated segments and `.lock` are `0700`/`0600` (W1B, implemented). `settings.txt` is still written with `fs::write` and follows the umask; F4 is partially open.
-- Folder copy completion/retry is not trustworthy **in the app** (P0-1): the `olyvo-transfer` engine implements per-file manifests, verification and folder retry, but the desktop still uses the dialog-owned path. Cancellation does not report partial artifacts in the app; progress is nominal (P0-4).
+- The journal directory, `transfers.jsonl`, rotated segments and `.lock` are `0700`/`0600` (W1B, implemented). `settings.txt` and `window.txt` are still written with `fs::write` and follow the umask; F4 is partially open.
+- W3/M21 merged the per-file service path into the desktop: `TransferService` owns the task, consumes the engine's per-item checkpoints/progress and reports cancel only after kill+reap; folder retry is per file at the service level. The GUI close/cancel/retry/progress acceptance is **unobserved**, and a dedicated partial-artifact/receipt surface is still missing, so P0-1/P0-3/P0-4 are code-addressed but not screen-closed.
 - CI now runs the journal, desktop, adapter, credentials and OAuth tests on the macOS `mac-workspace` job; the Ubuntu `headless` job still omits `olyvo-transfer`/`olyvo-catalog`/`olyvo-catalog-rclone`/`olyvo-credentials`/`olyvo-oauth`/`olyvo-oauth-spike`.
 - Hash verification is implemented in the engine when the backend advertises a hash, but the desktop receipt still means presence/kind/known size only; do not describe the app as hash-verified.
 - The Keychain path is unverified on real hardware (`-34018`); the protocol crate is on main but there is no onboarding UI (O5).
@@ -145,8 +145,8 @@ The consent screen must state: what is read, what is written (only files the use
 2. Explicit conflict resolution: skip / rename / overwrite with versioned backup where possible. Default skip. v1 has skip only; “keep both” needs naming/case rules and tests.
 3. Copy-first, verify size/hash where the backend supports it, report unverifiable cases; never promise bit-perfect integrity without hashes.
 4. Persist the job **before** execution; expose retry and cancellation with partial-file reporting.
-   - **Satisfied in the engine:** `started` is flushed before the first write; per-item `item_finished` checkpoints are implemented and merged (W2B/M15, `a4433d9`); `retry_plan` re-confirms and never overwrites; the backend contract requires cancellation to kill and reap the child; per-file verification and engine-level folder retry are tested (22 transfer tests).
-   - **Not satisfied in the app:** the desktop still uses the dialog-owned path; partial artifacts are not reported in the summary; the desktop does not consume the per-item checkpoints until W3; folder completion/retry is not trustworthy in the app (P0-1). Do not claim this item is fully met.
+   - **Satisfied in the engine:** `started` is flushed before the first write; per-item `item_finished` checkpoints are implemented and merged (W2B/M15, `a4433d9`); `retry_plan` re-confirms and never overwrites; the backend contract requires cancellation to kill and reap the child; per-file verification, folder retry and the desktop `TransferService` path are tested (24 transfer + 52 desktop tests).
+   - **Not fully satisfied in the app:** W3 merged the service path and the desktop now consumes per-item checkpoints/progress, but a dedicated partial-artifact/receipt summary surface is still missing and the GUI close/cancel/retry/progress flow is unobserved. Do not claim this item is fully met on screen evidence.
 5. Do not hide quota, bandwidth, API limits or egress costs. The catalog’s first scan must warn about extra listing calls; copy previews must state when a provider cannot report size/hash.
 6. Reject absolute/traversal paths and prevent destructive sync-root mistakes.
 7. End-to-end tests with a fake provider and fault injection: network drop, interrupted upload, same names, truncated output, quota exceeded, revoked access, kill during copy.
