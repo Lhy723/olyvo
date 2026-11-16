@@ -315,7 +315,7 @@ These are the first build missions after this documentation reset. Each has a di
 
 - **Scope:** `apps/desktop` service/reducer wiring, dialog close paths, progress subscription; no new routes.
 - **Deliverable:** closing the dialog does not detach the task; progress at ≥1 Hz; cancel/retry still safe.
-- **Acceptance:** unit tests for the service boundary; on-screen close/cancel/retry; no regression in the 52 desktop tests; P0-1/P0-3/P0-4 close only with on-screen evidence.
+- **Acceptance:** unit tests for the service boundary; on-screen close/cancel/retry; no regression in the 52 desktop tests at the W3 merge (103 after M26); P0-1/P0-3/P0-4 close only with on-screen evidence.
 - **Depends:** W2/W2B (merged) and W5A/M11 (merged `4305210`). **Status:** **merged `08fb224` (M21).** `TransferService` owns the task, the per-file engine and journal are wired, and the live dock/progress tests pass; P0-1/P0-3/P0-4 are code-addressed but their GUI acceptance is unobserved. **W3 unblocks C3/U3/U5/O5.**
 
 ### W4 — Catalog core and scan (C1 + C2)
