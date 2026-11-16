@@ -4,9 +4,9 @@
 
 ## Mission
 
-Build a local-first **multi-cloud workbench** for macOS: one search box across the user's cloud accounts, a calm single-window browser, and a safe cross-cloud copy path whose results are verifiable. Direction B was chosen by the project owner on 2026-11-15 (ADR-0007); the repo still contains a two-pane copy-only bootstrap, not the target product.
+Build a local-first **multi-cloud workbench** for macOS: one search box across the user's cloud accounts, a calm single-window browser, and a safe cross-cloud copy path whose results are verifiable. Direction B was chosen by the project owner on 2026-11-15 (ADR-0007); the repo contains a merged single-window shell skeleton (W5A/M11) whose copy task is still owned by the dialog, not the target product.
 
-The backend crates (`domain`, `journal`, `rclone-adapter`, `transfer`, `catalog`, `catalog-rclone`, `credentials`, `oauth`) are implemented on main and keep their boundaries; the desktop shell and orchestration are still being rewritten (M11/W5A is in progress and not merged).
+The backend crates (`domain`, `journal`, `rclone-adapter`, `transfer`, `catalog`, `catalog-rclone`, `credentials`, `oauth`) are implemented on main and keep their boundaries. W5A/M11 merged the single-window shell and `SessionStore` at `4305210` (459 workspace tests, desktop 42), but the copy task is still owned by the dialog and the target orchestration is not built. W3/M21 (transfer service), R1A/M22 (receipt model), W4C/M23 (adapter flags) and C4/M24 (CLI `catalog status`) are started on branches and not merged; W3 is the prerequisite for C3/U3/U5/O5. No GUI, real OAuth flow, Keychain roundtrip or 1M benchmark is verified.
 
 ## Non-negotiables
 
