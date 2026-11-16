@@ -1,14 +1,15 @@
-//! Olyvo's native explorer window. Rclone integration is intentionally read-only.
-//! The UI is built from GPUI Kit components and theme tokens only.
+//! Olyvo's single-window desktop shell. Rclone integration stays read-only
+//! except the confirmed, non-overwriting copy path.
 
 #![recursion_limit = "256"]
 
 mod app;
+mod browse;
 mod copy_plan;
-pub mod explorer;
 mod help;
-mod preview;
+mod session;
 mod settings;
+mod store;
 mod transfers;
 #[cfg(test)]
 mod transfers_tests;
@@ -28,7 +29,23 @@ actions!(
         NavigateUp,
         NavigateBack,
         NavigateForward,
-        RefreshRemotes
+        RefreshRemotes,
+        ToggleInspector,
+        ToggleDock,
+        GoHome,
+        GoBrowse,
+        GoSearch,
+        OpenSettings,
+        FocusFilter,
+        FocusPrimaryPane,
+        FocusSecondaryPane,
+        SelectAllRows,
+        ExtendSelectionUp,
+        ExtendSelectionDown,
+        ExtendSelectionFirst,
+        ExtendSelectionLast,
+        ExtendSelectionPageUp,
+        ExtendSelectionPageDown
     ]
 );
 
@@ -36,26 +53,157 @@ fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
         Theme::change(load_theme_mode(), None, cx);
-        let refresh_keystroke = if cx.platform_info().is_mac() {
-            "cmd-r"
-        } else {
-            "ctrl-r"
-        };
+        let is_mac = cx.platform_info().is_mac();
+        // DESIGN.md keyboard map: routes keep Cmd-1/2/3; pane focus uses
+        // Cmd-Option-1/2 so the two maps never collide.
+        let route_keys = route_keystrokes(is_mac);
+        let (refresh, inspector, back, forward, settings, dock, filter) = shell_keystrokes(is_mac);
+        let (focus_primary, focus_secondary) = pane_focus_keystrokes(is_mac);
         cx.bind_keys([
             KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("backspace", NavigateUp, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("alt-left", NavigateBack, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("alt-right", NavigateForward, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new(refresh_keystroke, RefreshRemotes, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(back, NavigateBack, None),
+            KeyBinding::new(forward, NavigateForward, None),
+            KeyBinding::new(refresh, RefreshRemotes, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(inspector, ToggleInspector, None),
+            KeyBinding::new(dock, ToggleDock, None),
+            KeyBinding::new(filter, FocusFilter, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(settings, OpenSettings, None),
+            KeyBinding::new(route_keys[0], GoHome, None),
+            KeyBinding::new(route_keys[1], GoBrowse, None),
+            KeyBinding::new(route_keys[2], GoSearch, None),
+            KeyBinding::new(focus_primary, FocusPrimaryPane, None),
+            KeyBinding::new(focus_secondary, FocusSecondaryPane, None),
+            KeyBinding::new(
+                select_all_keystroke(is_mac),
+                SelectAllRows,
+                Some(EXPLORER_CONTEXT),
+            ),
+            KeyBinding::new("shift-up", ExtendSelectionUp, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("shift-down", ExtendSelectionDown, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("shift-home", ExtendSelectionFirst, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("shift-end", ExtendSelectionLast, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new(
+                "shift-pageup",
+                ExtendSelectionPageUp,
+                Some(EXPLORER_CONTEXT),
+            ),
+            KeyBinding::new(
+                "shift-pagedown",
+                ExtendSelectionPageDown,
+                Some(EXPLORER_CONTEXT),
+            ),
         ]);
+        let prefs = settings::load_ui_prefs();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1440.), px(880.)), cx)),
+            window_bounds: Some(WindowBounds::centered(
+                size(px(prefs.width), px(prefs.height)),
+                cx,
+            )),
+            window_min_size: Some(size(
+                px(settings::MIN_WINDOW_WIDTH),
+                px(settings::MIN_WINDOW_HEIGHT),
+            )),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Olyvo".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
-        open_window(options, cx, |window, cx| {
-            cx.new(|cx| OlyvoApp::new(window, cx))
+        let initial_route = prefs.route;
+        open_window(options, cx, move |window, cx| {
+            cx.new(|cx| OlyvoApp::new(window, cx, initial_route))
         })
         .expect("Failed to create Olyvo window");
         cx.activate(true);
     });
+}
+
+type ShellKeystrokes = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+fn route_keystrokes(is_mac: bool) -> [&'static str; 3] {
+    if is_mac {
+        ["cmd-1", "cmd-2", "cmd-3"]
+    } else {
+        ["ctrl-1", "ctrl-2", "ctrl-3"]
+    }
+}
+
+fn shell_keystrokes(is_mac: bool) -> ShellKeystrokes {
+    if is_mac {
+        (
+            "cmd-r", "cmd-i", "cmd-[", "cmd-]", "cmd-,", "cmd-j", "cmd-f",
+        )
+    } else {
+        (
+            "ctrl-r", "ctrl-i", "ctrl-[", "ctrl-]", "ctrl-,", "ctrl-j", "ctrl-f",
+        )
+    }
+}
+
+fn pane_focus_keystrokes(is_mac: bool) -> (&'static str, &'static str) {
+    if is_mac {
+        ("cmd-alt-1", "cmd-alt-2")
+    } else {
+        ("ctrl-alt-1", "ctrl-alt-2")
+    }
+}
+
+fn select_all_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-a" } else { "ctrl-a" }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
+    // shadow the standard `#[test]` attribute with GPUI's test macro.
+    use super::{pane_focus_keystrokes, route_keystrokes, select_all_keystroke, shell_keystrokes};
+    use gpui_kit::Keystroke;
+
+    #[test]
+    fn every_registered_shortcut_parses() {
+        for is_mac in [true, false] {
+            for raw in route_keystrokes(is_mac) {
+                assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+            }
+            let (refresh, inspector, back, forward, settings, dock, filter) =
+                shell_keystrokes(is_mac);
+            for raw in [refresh, inspector, back, forward, settings, dock, filter] {
+                assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+            }
+            let (primary, secondary) = pane_focus_keystrokes(is_mac);
+            for raw in [primary, secondary] {
+                assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+            }
+            let select_all = select_all_keystroke(is_mac);
+            assert!(
+                Keystroke::parse(select_all).is_ok(),
+                "{select_all} must parse"
+            );
+        }
+        for raw in [
+            "enter",
+            "backspace",
+            "alt-left",
+            "alt-right",
+            "shift-up",
+            "shift-down",
+            "shift-home",
+            "shift-end",
+            "shift-pageup",
+            "shift-pagedown",
+        ] {
+            assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+        }
+    }
 }
