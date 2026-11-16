@@ -71,8 +71,10 @@ impl CopyPlanState {
     }
 
     /// Read-only planning runs off the UI thread. A new attempt supersedes the
-    /// previous one; its result is dropped by the generation guard.
+    /// previous one: its token is cancelled and the generation guard drops a
+    /// late result, so an old read cannot reopen the dialog.
     fn start_planning(&mut self, cx: &mut Context<Self>) {
+        self.cancel.cancel();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.cancel = CancelToken::new();
@@ -114,6 +116,9 @@ impl CopyPlanState {
     fn cancel_planning(&mut self, cx: &mut Context<Self>) {
         if matches!(self.state, PlanState::Loading) {
             self.cancel.cancel();
+            // A planning pass that completes after this click must not flip
+            // the dialog back to Ready.
+            self.generation = self.generation.wrapping_add(1);
             self.state = PlanState::Failed {
                 message: SharedString::from("已取消读取，没有写入任何文件。"),
                 retryable: true,

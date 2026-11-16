@@ -29,8 +29,10 @@ pub(crate) const EMPTY_DIRECTORY_UNSUPPORTED: &str =
 
 pub(crate) struct RcloneBackend {
     client: RcloneClient,
-    /// Parent-directory listings used by `stat`, invalidated on every write.
-    listings: Mutex<HashMap<String, Vec<CloudEntry>>>,
+    /// Name→entry indexes of parent directories used by `stat`, invalidated on
+    /// every write so verification never reads a pre-copy view. Indexing by
+    /// name keeps `stat` O(1) instead of cloning a whole directory per file.
+    listings: Mutex<HashMap<String, HashMap<String, CloudEntry>>>,
 }
 
 impl RcloneBackend {
@@ -45,32 +47,22 @@ impl RcloneBackend {
         }
     }
 
-    fn listings(&self) -> MutexGuard<'_, HashMap<String, Vec<CloudEntry>>> {
+    fn listings(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, CloudEntry>>> {
         // A poisoned cache only means slower stats; it never changes a result.
         self.listings
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn list_parent(
-        &self,
-        parent: &CloudPath,
-        cancel: &CancelToken,
-    ) -> Result<Vec<CloudEntry>, BackendError> {
-        if cancel.is_cancelled() {
-            return Err(BackendError::cancelled());
-        }
-        let key = parent.as_rclone_arg();
-        if let Some(entries) = self.listings().get(&key) {
-            return Ok(entries.clone());
-        }
-        let entries = self.client.list_directory(parent).map_err(backend_error)?;
-        self.listings().insert(key, entries.clone());
-        Ok(entries)
-    }
-
     fn invalidate_parent(&self, path: &CloudPath) {
         self.listings().remove(&path.parent().as_rclone_arg());
+    }
+}
+
+fn remote_object(entry: &CloudEntry) -> RemoteObject {
+    RemoteObject {
+        is_dir: entry.is_dir,
+        bytes: entry.bytes,
     }
 }
 
@@ -104,14 +96,18 @@ impl RemoteBackend for RcloneBackend {
         }
         let parent = path.parent();
         let name = path.relative_path().rsplit('/').next().unwrap_or_default();
-        let entries = self.list_parent(&parent, cancel)?;
-        Ok(entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .map(|entry| RemoteObject {
-                is_dir: entry.is_dir,
-                bytes: entry.bytes,
-            }))
+        let key = parent.as_rclone_arg();
+        if let Some(entries) = self.listings().get(&key) {
+            return Ok(entries.get(name).map(remote_object));
+        }
+        let entries = self.client.list_directory(&parent).map_err(backend_error)?;
+        let index: HashMap<String, CloudEntry> = entries
+            .into_iter()
+            .map(|entry| (entry.name.clone(), entry))
+            .collect();
+        let result = index.get(name).map(remote_object);
+        self.listings().insert(key, index);
+        Ok(result)
     }
 
     fn copy_file(

@@ -21,8 +21,8 @@
 
 use crate::rclone_backend::{EMPTY_DIRECTORY_UNSUPPORTED, RcloneBackend};
 use olyvo_domain::{
-    CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, TransferState,
-    VerificationLevel,
+    CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, TransferManifest,
+    TransferState, VerificationLevel,
 };
 use olyvo_journal::TransferJournal;
 use olyvo_transfer::{
@@ -381,8 +381,18 @@ struct ItemState {
 struct TaskRecord {
     snapshot: TaskSnapshot,
     items: BTreeMap<String, ItemState>,
+    /// Per-item aggregates maintained incrementally, so item events are O(1)
+    /// and a large manifest is never rescanned on the UI thread. The full sum
+    /// is rebuilt only at start and once at the terminal outcome.
+    known_total_bytes: u64,
+    unknown_size_files: usize,
+    copied_known_bytes: u64,
+    copied_unknown_size_files: usize,
     started: Instant,
+    finished_at: Option<Instant>,
     cancel: CancelToken,
+    #[cfg(test)]
+    aggregate_recomputations: usize,
 }
 
 impl TaskRecord {
@@ -400,8 +410,8 @@ impl TaskRecord {
             skipped: 0,
             failed: 0,
             pending: 0,
-            bytes_total: approved.manifest().total_bytes(),
-            bytes_copied: Some(0),
+            bytes_total: None,
+            bytes_copied: None,
             current_item: None,
             cancelling: false,
             elapsed_secs: 0,
@@ -420,16 +430,23 @@ impl TaskRecord {
         let mut record = Self {
             snapshot,
             items: BTreeMap::new(),
+            known_total_bytes: 0,
+            unknown_size_files: 0,
+            copied_known_bytes: 0,
+            copied_unknown_size_files: 0,
             started: Instant::now(),
+            finished_at: None,
             cancel: CancelToken::new(),
+            #[cfg(test)]
+            aggregate_recomputations: 0,
         };
-        record.rebuild_items(approved);
+        record.rebuild_items(approved.manifest());
         record
     }
 
-    fn rebuild_items(&mut self, approved: &ApprovedTransfer) {
+    fn rebuild_items(&mut self, manifest: &TransferManifest) {
         self.items.clear();
-        for file in &approved.manifest().files {
+        for file in &manifest.files {
             self.items.insert(
                 file.relative_path.clone(),
                 ItemState {
@@ -439,7 +456,7 @@ impl TaskRecord {
                 },
             );
         }
-        for directory in &approved.manifest().empty_directories {
+        for directory in &manifest.empty_directories {
             self.items.insert(
                 directory.relative_path.clone(),
                 ItemState {
@@ -449,16 +466,23 @@ impl TaskRecord {
                 },
             );
         }
-        self.refresh_counts();
+        self.recompute_aggregates();
     }
 
-    fn refresh_counts(&mut self) {
+    /// Full scan, used only when the item set is (re)built.
+    fn recompute_aggregates(&mut self) {
+        #[cfg(test)]
+        {
+            self.aggregate_recomputations += 1;
+        }
         let mut copied = 0;
         let mut skipped = 0;
         let mut failed = 0;
         let mut pending = 0;
-        let mut bytes_total = Some(0_u64);
-        let mut bytes_copied = Some(0_u64);
+        let mut known_total_bytes = 0_u64;
+        let mut unknown_size_files = 0;
+        let mut copied_known_bytes = 0_u64;
+        let mut copied_unknown_size_files = 0;
         for item in self.items.values() {
             match item.status {
                 CopyItemStatus::Copied => copied += 1,
@@ -471,29 +495,76 @@ impl TaskRecord {
             }
             match item.bytes {
                 Some(bytes) => {
-                    bytes_total = bytes_total.and_then(|total| total.checked_add(bytes));
+                    known_total_bytes = known_total_bytes.saturating_add(bytes);
                     if item.status == CopyItemStatus::Copied {
-                        bytes_copied = bytes_copied.and_then(|total| total.checked_add(bytes));
+                        copied_known_bytes = copied_known_bytes.saturating_add(bytes);
                     }
                 }
                 None => {
-                    bytes_total = None;
+                    unknown_size_files += 1;
                     if item.status == CopyItemStatus::Copied {
-                        bytes_copied = None;
+                        copied_unknown_size_files += 1;
                     }
                 }
             }
         }
+        self.known_total_bytes = known_total_bytes;
+        self.unknown_size_files = unknown_size_files;
+        self.copied_known_bytes = copied_known_bytes;
+        self.copied_unknown_size_files = copied_unknown_size_files;
         self.snapshot.copied = copied;
         self.snapshot.skipped = skipped;
         self.snapshot.failed = failed;
         self.snapshot.pending = pending;
-        self.snapshot.bytes_total = bytes_total;
-        self.snapshot.bytes_copied = bytes_copied;
+        self.snapshot.bytes_total = (unknown_size_files == 0).then_some(known_total_bytes);
+        self.snapshot.bytes_copied = (copied_unknown_size_files == 0).then_some(copied_known_bytes);
+    }
+
+    /// O(1) status update: counts and byte sums move with the one item, so a
+    /// copy→verify pair on a 200k-file manifest does not rescan the manifest.
+    fn update_item_status(&mut self, path: &str, status: CopyItemStatus) {
+        let Some(item) = self.items.get(path) else {
+            return;
+        };
+        let old = item.status;
+        if old == status {
+            return;
+        }
+        let (is_dir, bytes) = (item.is_dir, item.bytes);
+        bump_status(&mut self.snapshot, old, false);
+        bump_status(&mut self.snapshot, status, true);
+        if !is_dir {
+            match bytes {
+                Some(bytes) => {
+                    if old == CopyItemStatus::Copied {
+                        self.copied_known_bytes = self.copied_known_bytes.saturating_sub(bytes);
+                    }
+                    if status == CopyItemStatus::Copied {
+                        self.copied_known_bytes = self.copied_known_bytes.saturating_add(bytes);
+                    }
+                }
+                None => {
+                    if old == CopyItemStatus::Copied {
+                        self.copied_unknown_size_files =
+                            self.copied_unknown_size_files.saturating_sub(1);
+                    }
+                    if status == CopyItemStatus::Copied {
+                        self.copied_unknown_size_files += 1;
+                    }
+                }
+            }
+        }
+        if let Some(item) = self.items.get_mut(path) {
+            item.status = status;
+        }
+        self.snapshot.bytes_total =
+            (self.unknown_size_files == 0).then_some(self.known_total_bytes);
+        self.snapshot.bytes_copied =
+            (self.copied_unknown_size_files == 0).then_some(self.copied_known_bytes);
     }
 
     /// Applies one event; returns the final snapshot once the run is terminal.
-    fn apply(&mut self, event: TaskEvent) -> Option<TaskSnapshot> {
+    fn apply(&mut self, event: TaskEvent, now: Instant) -> Option<TaskSnapshot> {
         match event {
             TaskEvent::Phase(phase) => {
                 self.snapshot.phase = Some(phase);
@@ -503,16 +574,15 @@ impl TaskRecord {
                 self.snapshot.current_item = Some(path);
             }
             TaskEvent::ItemFinished { path, status } => {
-                if let Some(item) = self.items.get_mut(&path) {
-                    item.status = status;
-                }
+                self.update_item_status(&path, status);
                 if self.snapshot.current_item.as_deref() == Some(path.as_str()) {
                     self.snapshot.current_item = None;
                 }
-                self.refresh_counts();
             }
             TaskEvent::Finished(outcome) => {
                 let outcome = *outcome;
+                self.finished_at = Some(now);
+                self.snapshot.elapsed_secs = now.saturating_duration_since(self.started).as_secs();
                 self.snapshot.state = TaskState::from(outcome.state);
                 self.snapshot.phase = None;
                 self.snapshot.current_item = None;
@@ -529,32 +599,25 @@ impl TaskRecord {
                         message: issue_message(&issue.reason).to_owned(),
                     })
                     .collect();
-                self.items.clear();
-                for file in &outcome.manifest.files {
-                    self.items.insert(
-                        file.relative_path.clone(),
-                        ItemState {
-                            is_dir: false,
-                            bytes: file.bytes,
-                            status: file.status,
-                        },
-                    );
-                }
-                for directory in &outcome.manifest.empty_directories {
-                    self.items.insert(
-                        directory.relative_path.clone(),
-                        ItemState {
-                            is_dir: true,
-                            bytes: None,
-                            status: directory.status,
-                        },
-                    );
-                }
-                self.refresh_counts();
+                self.rebuild_items(&outcome.manifest);
                 return Some(self.snapshot.clone());
             }
         }
         None
+    }
+}
+
+fn bump_status(snapshot: &mut TaskSnapshot, status: CopyItemStatus, add: bool) {
+    let counter = match status {
+        CopyItemStatus::Copied => &mut snapshot.copied,
+        CopyItemStatus::Skipped => &mut snapshot.skipped,
+        CopyItemStatus::Failed => &mut snapshot.failed,
+        CopyItemStatus::Pending => &mut snapshot.pending,
+    };
+    if add {
+        *counter += 1;
+    } else {
+        *counter = counter.saturating_sub(1);
     }
 }
 
@@ -724,18 +787,19 @@ impl TransferService {
                 .tasks
                 .iter_mut()
                 .find(|record| record.snapshot.id == event.task)
-                && let Some(snapshot) = record.apply(event.event)
+                && let Some(snapshot) = record.apply(event.event, now)
             {
                 report.finished.push(snapshot);
             }
         }
         for record in &mut self.tasks {
-            if record.snapshot.is_running() {
-                let elapsed = now.saturating_duration_since(record.started).as_secs();
-                if record.snapshot.elapsed_secs != elapsed {
-                    record.snapshot.elapsed_secs = elapsed;
-                    report.changed = true;
-                }
+            // A terminal task froze its elapsed time at the terminal event; a
+            // running task advances once per second on every poll.
+            let end = record.finished_at.unwrap_or(now);
+            let elapsed = end.saturating_duration_since(record.started).as_secs();
+            if record.snapshot.elapsed_secs != elapsed {
+                record.snapshot.elapsed_secs = elapsed;
+                report.changed = true;
             }
         }
         self.prune();
@@ -782,9 +846,12 @@ impl TransferService {
 
 impl Drop for TransferService {
     fn drop(&mut self) {
-        // A quitting app asks every child to stop. The journal already has
-        // `started`, so an unfinished run is recoverable as interrupted; this
-        // cannot turn a non-terminal task into a completion claim.
+        // Best effort only: ask every running child to stop, but do not join.
+        // The adapter polls cancellation every 100 ms and kills+reaps the
+        // child; a process that exits first can leave rclone running. The
+        // journal already has `started`, so such a run is reported as
+        // interrupted on the next launch and is never presented as completed.
+        // The UI cancel path is unaffected: it waits for the engine outcome.
         for record in &self.tasks {
             if record.snapshot.is_running() {
                 record.cancel.cancel();
@@ -900,6 +967,17 @@ mod tests {
                 FakeObject {
                     is_dir: false,
                     bytes: Some(bytes),
+                },
+            );
+        }
+
+        /// A file whose size the backend cannot report.
+        fn file_unknown_size(&self, path: &str) {
+            self.state.lock().unwrap().objects.insert(
+                cloud(path).as_rclone_arg(),
+                FakeObject {
+                    is_dir: false,
+                    bytes: None,
                 },
             );
         }
@@ -1110,8 +1188,27 @@ mod tests {
             .approve()
     }
 
+    /// Stand-in for the approval dialog: it owns only the unapproved plan and
+    /// has no handle to a running task.
+    struct ApprovalSurface {
+        plan: Option<TransferPlan>,
+    }
+
+    impl ApprovalSurface {
+        fn new(plan: TransferPlan) -> Self {
+            Self { plan: Some(plan) }
+        }
+
+        fn approve(&mut self) -> ApprovedTransfer {
+            self.plan
+                .take()
+                .expect("approval is offered once")
+                .approve()
+        }
+    }
+
     #[test]
-    fn a_running_task_survives_the_closed_dialog_and_journals_completion() {
+    fn a_running_task_finishes_after_its_approval_surface_is_dropped() {
         let dir = temp_dir("ownership");
         let mut service = service_with_journal(&dir);
         let backend = FakeBackend::default();
@@ -1125,10 +1222,11 @@ mod tests {
         let plan = plan_with_backend(&backend, &request, &CancelToken::new()).unwrap();
         let run_id = plan.run_id().to_owned();
 
-        // The dialog-equivalent surface ends here: the approved plan is the
-        // only thing the service receives.
-        let approved = plan.approve();
+        // The dialog approves and is destroyed; the service keeps the task.
+        let mut surface = ApprovalSurface::new(plan);
+        let approved = surface.approve();
         let id = service.start(approved, backend.clone()).unwrap();
+        drop(surface);
         assert_eq!(service.active_count(), 1);
         assert_eq!(service.task(id).unwrap().state, TaskState::Running);
 
@@ -1358,23 +1456,137 @@ mod tests {
     }
 
     #[test]
-    fn unknown_sizes_are_reported_as_unknown() {
+    fn unknown_sizes_stay_unknown_before_and_after_the_copy() {
+        let dir = temp_dir("unknown-size");
+        let mut service = service_with_journal(&dir);
         let backend = FakeBackend::default();
-        backend.file("drive:a.txt", 5);
+        // The backend genuinely cannot report this file's size.
+        backend.file_unknown_size("drive:a.txt");
         let request = TransferRequest {
             source: cloud("drive:"),
             destination: cloud("backup:"),
-            // The pane did not know the size; planning re-lists and knows it,
-            // so this checks the snapshot derives bytes from the manifest.
             items: vec![file_root("a.txt", None)],
         };
         let approved = plan_with_backend(&backend, &request, &CancelToken::new())
             .unwrap()
             .approve();
         let record = TaskRecord::begin(1, &approved);
-        assert_eq!(record.snapshot.bytes_total, Some(5));
+        assert_eq!(record.snapshot.bytes_total, None);
         assert_eq!(record.snapshot.bytes_copied, Some(0));
-        assert_eq!(record.snapshot.bytes_label(), "0 B / 5 B");
+        assert_eq!(record.snapshot.bytes_label(), "大小未知");
+
+        service.start(approved, backend.clone()).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+        assert_eq!(finished.state, TaskState::Completed);
+        assert_eq!(finished.copied, 1);
+        assert_eq!(finished.bytes_total, None);
+        assert_eq!(finished.bytes_copied, None);
+        assert_eq!(finished.bytes_label(), "大小未知");
+        assert_eq!(finished.verification, VerificationLevel::Presence);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_manifest_item_events_do_not_rescan_the_manifest() {
+        let backend = FakeBackend::default();
+        backend.dir("drive:folder");
+        const FILES: usize = 2_000;
+        let mut total = 0_u64;
+        for index in 0..FILES {
+            let bytes = (index as u64) + 1;
+            total += bytes;
+            backend.file(&format!("drive:folder/f{index:05}.txt"), bytes);
+        }
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![folder_root("folder")],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        let mut record = TaskRecord::begin(1, &approved);
+        assert_eq!(record.snapshot.pending, FILES);
+        let recomputations = record.aggregate_recomputations;
+
+        for index in 0..FILES {
+            let path = format!("folder/f{index:05}.txt");
+            record.apply(
+                TaskEvent::ItemFinished {
+                    path,
+                    status: CopyItemStatus::Copied,
+                },
+                Instant::now(),
+            );
+        }
+        // The verify pass reports the same items again: counts must not move
+        // and the manifest must not be scanned again.
+        for index in 0..FILES {
+            let path = format!("folder/f{index:05}.txt");
+            record.apply(
+                TaskEvent::ItemFinished {
+                    path,
+                    status: CopyItemStatus::Copied,
+                },
+                Instant::now(),
+            );
+        }
+        assert_eq!(
+            record.aggregate_recomputations, recomputations,
+            "item events must update aggregates in O(1), never rescan the manifest"
+        );
+        assert_eq!(record.snapshot.copied, FILES);
+        assert_eq!(record.snapshot.pending, 0);
+        assert_eq!(record.snapshot.bytes_total, Some(total));
+        assert_eq!(record.snapshot.bytes_copied, Some(total));
+    }
+
+    #[test]
+    fn dropping_the_service_requests_cancellation_and_reaps_best_effort() {
+        let dir = temp_dir("drop");
+        let journal_path = dir.join("transfers.jsonl");
+        let mut service = service_with_journal(&dir);
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 5);
+        backend.set_delay(Duration::from_millis(1_500));
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        service.start(approved, backend.clone()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.started() == 0 {
+            assert!(Instant::now() < deadline, "copy never started");
+            service.poll(Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Drop is best effort: it sets the token; the worker still observes it,
+        // kills/reaps and journals the cancelled outcome on its own thread.
+        drop(service);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while backend.reaped() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the worker did not observe the drop-time cancellation"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(100));
+        let records = TransferJournal::new(&journal_path)
+            .load()
+            .unwrap()
+            .records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, olyvo_domain::CopyRecordState::Cancelled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

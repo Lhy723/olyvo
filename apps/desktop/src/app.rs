@@ -183,25 +183,27 @@ impl OlyvoApp {
         self.dispatch(Command::SetTransferSnapshot(snapshot), cx);
     }
 
-    /// Drains service events. A terminal task refreshes the pane that still
-    /// shows its destination (never a different folder the user navigated to)
-    /// and reloads the journal in the background.
+    /// Drains service events. Intermediate progress must repaint (item, phase
+    /// and elapsed changes); a terminal task additionally refreshes the pane
+    /// that still shows its destination (never a different folder the user
+    /// navigated to) and reloads the journal in the background.
     fn poll_transfers(&mut self, cx: &mut Context<Self>) {
-        let report = self.service.poll(Instant::now());
-        if report.finished.is_empty() {
-            return;
-        }
-        self.refresh_history(cx);
-        for finished in &report.finished {
-            for pane in PaneId::ALL {
-                let shows_destination = self.store.read(cx).state().pane(pane).location()
-                    == Some(&finished.destination);
-                if shows_destination {
-                    self.dispatch(Command::Refresh { pane }, cx);
+        let actions = poll_actions(self.service.poll(Instant::now()));
+        if actions.refresh_history {
+            self.refresh_history(cx);
+            for destination in &actions.refresh_destinations {
+                for pane in PaneId::ALL {
+                    let shows_destination =
+                        self.store.read(cx).state().pane(pane).location() == Some(destination);
+                    if shows_destination {
+                        self.dispatch(Command::Refresh { pane }, cx);
+                    }
                 }
             }
         }
-        cx.notify();
+        if actions.notify {
+            cx.notify();
+        }
     }
 
     fn open_remote(&mut self, remote: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2019,6 +2021,29 @@ fn task_state_style(state: TaskState, cx: &App) -> (IconName, Hsla) {
     }
 }
 
+/// Effects of one poll tick, separated from GPUI so the "changed but not
+/// finished" path has a regression test: intermediate progress (an item, a
+/// phase or the elapsed second) must request a repaint, not only a terminal
+/// task.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PollActions {
+    notify: bool,
+    refresh_history: bool,
+    refresh_destinations: Vec<CloudPath>,
+}
+
+fn poll_actions(report: transfer_service::PollReport) -> PollActions {
+    PollActions {
+        notify: report.changed,
+        refresh_history: !report.finished.is_empty(),
+        refresh_destinations: report
+            .finished
+            .into_iter()
+            .map(|task| task.destination)
+            .collect(),
+    }
+}
+
 fn page(id: &'static str, title: &'static str, subtitle: &'static str, cx: &App) -> Stateful<Div> {
     v_flex()
         .id(id)
@@ -2090,4 +2115,79 @@ fn detail_row(label: &'static str, value: SharedString, cx: &App) -> Div {
                 .text_color(cx.theme().foreground)
                 .child(value),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit import only: the parent's `gpui_kit::*` glob would shadow the
+    // standard `#[test]` attribute with GPUI's test macro.
+    use super::{PollActions, poll_actions};
+    use crate::transfer_service::{PollReport, TaskSnapshot, TaskState};
+    use olyvo_domain::{CloudPath, VerificationLevel};
+
+    fn terminal_task(destination: &str) -> TaskSnapshot {
+        TaskSnapshot {
+            id: 7,
+            run_id: "run-7".to_owned(),
+            source: CloudPath::parse("drive:src").unwrap(),
+            destination: CloudPath::parse(destination).unwrap(),
+            state: TaskState::Completed,
+            phase: None,
+            files_total: 1,
+            dirs_total: 0,
+            copied: 1,
+            skipped: 0,
+            failed: 0,
+            pending: 0,
+            bytes_total: Some(5),
+            bytes_copied: Some(5),
+            current_item: None,
+            cancelling: false,
+            elapsed_secs: 1,
+            issues: Vec::new(),
+            journal_error: None,
+            checkpoint_failures: 0,
+            verification: VerificationLevel::Size,
+        }
+    }
+
+    #[test]
+    fn intermediate_progress_requests_a_repaint() {
+        // Regression for the P1 review finding: a running task with no terminal
+        // event must still repaint, otherwise the dock freezes at approval time.
+        let actions = poll_actions(PollReport {
+            changed: true,
+            finished: Vec::new(),
+        });
+        assert_eq!(
+            actions,
+            PollActions {
+                notify: true,
+                refresh_history: false,
+                refresh_destinations: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn an_idle_poll_does_not_repaint() {
+        let actions = poll_actions(PollReport::default());
+        assert!(!actions.notify);
+        assert!(!actions.refresh_history);
+        assert!(actions.refresh_destinations.is_empty());
+    }
+
+    #[test]
+    fn a_terminal_task_repaints_and_refreshes_its_destination() {
+        let actions = poll_actions(PollReport {
+            changed: true,
+            finished: vec![terminal_task("backup:docs")],
+        });
+        assert!(actions.notify);
+        assert!(actions.refresh_history);
+        assert_eq!(
+            actions.refresh_destinations,
+            vec![CloudPath::parse("backup:docs").unwrap()]
+        );
+    }
 }
