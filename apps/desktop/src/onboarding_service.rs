@@ -29,7 +29,7 @@ pub fn credential_gate_command(result: Result<(), GatewayFailure>) -> AccountsCo
 /// Translates a completed authorization into reducer commands. A successful
 /// authorization is still unverified: the reducer seeds a shell and requests a
 /// live probe before any connected badge can appear.
-pub fn authorize_commands(outcome: AuthorizeOutcome) -> Vec<AccountsCommand> {
+pub fn authorize_commands(outcome: AuthorizeOutcome, reauth: bool) -> Vec<AccountsCommand> {
     match outcome {
         AuthorizeOutcome::Succeeded {
             account_id,
@@ -38,10 +38,18 @@ pub fn authorize_commands(outcome: AuthorizeOutcome) -> Vec<AccountsCommand> {
             ..
         } => vec![
             AccountsCommand::BrowserOpened,
-            AccountsCommand::Succeeded {
-                account_id,
-                email,
-                remote,
+            if reauth {
+                AccountsCommand::Reauthorized {
+                    account_id,
+                    email,
+                    remote,
+                }
+            } else {
+                AccountsCommand::Succeeded {
+                    account_id,
+                    email,
+                    remote,
+                }
             },
         ],
         AuthorizeOutcome::Failed { failure, .. } => {
@@ -79,10 +87,13 @@ mod tests {
 
     #[test]
     fn missing_client_id_maps_to_a_configuration_error_without_a_browser() {
-        let commands = authorize_commands(AuthorizeOutcome::Failed {
-            step: crate::account_gateway::GatewayStep::Browser,
-            failure: GatewayFailure::Configuration(ConfigurationFailure::MissingClientId),
-        });
+        let commands = authorize_commands(
+            AuthorizeOutcome::Failed {
+                step: crate::account_gateway::GatewayStep::Browser,
+                failure: GatewayFailure::Configuration(ConfigurationFailure::MissingClientId),
+            },
+            false,
+        );
         assert_eq!(
             commands,
             vec![AccountsCommand::Failed(OnboardingFailure::MissingClientId)]
@@ -91,12 +102,15 @@ mod tests {
 
     #[test]
     fn successful_authorization_does_not_claim_a_connection() {
-        let commands = authorize_commands(AuthorizeOutcome::Succeeded {
-            account_id: "acct".to_owned(),
-            email: "user@example.com".to_owned(),
-            remote: "olyvo_google_acct".to_owned(),
-            expires_at_unix: None,
-        });
+        let commands = authorize_commands(
+            AuthorizeOutcome::Succeeded {
+                account_id: "acct".to_owned(),
+                email: "user@example.com".to_owned(),
+                remote: "olyvo_google_acct".to_owned(),
+                expires_at_unix: None,
+            },
+            false,
+        );
         assert!(matches!(commands[1], AccountsCommand::Succeeded { .. }));
     }
 }

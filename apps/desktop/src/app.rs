@@ -2363,6 +2363,7 @@ impl OlyvoApp {
             let remote = account.remote.clone();
             let browse_remote = remote.clone();
             let reauth_remote = remote.clone();
+            let reauth_account_id = account.account_id.clone();
             let disconnect_remote = remote.clone();
             let indexing_remote = remote.clone();
             let enabled = account.indexing_enabled;
@@ -2441,6 +2442,7 @@ impl OlyvoApp {
                                     this.dispatch_accounts(
                                         AccountsCommand::Reauth {
                                             remote: reauth_remote.clone(),
+                                            account_id: reauth_account_id.clone(),
                                         },
                                         cx,
                                     );

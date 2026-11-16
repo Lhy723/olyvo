@@ -258,13 +258,17 @@ impl SessionStore {
                     self.changed(cx);
                     return;
                 }
+                let existing = self.state.accounts().reauth_identity.clone();
+                let is_reauth = existing.is_some();
                 let accounts = self.accounts.clone();
-                let work =
-                    cx.background_spawn(async move { accounts.authorize(provider, &email_hint) });
+                let work = cx.background_spawn(async move {
+                    accounts.authorize(provider, &email_hint, existing)
+                });
                 cx.spawn(async move |this, cx| {
                     let outcome = work.await;
                     let _ = this.update(cx, |store, cx| {
-                        let commands = crate::onboarding_service::authorize_commands(outcome);
+                        let commands =
+                            crate::onboarding_service::authorize_commands(outcome, is_reauth);
                         for command in commands {
                             let effects = store.state.apply(Command::Accounts(command));
                             store.run_effects(effects, cx);
@@ -274,31 +278,15 @@ impl SessionStore {
                 })
                 .detach();
             }
-            AccountsEffect::Reauth { remote } => {
-                let account_id = self
-                    .state
-                    .accounts()
-                    .accounts
-                    .iter()
-                    .find(|account| account.remote == remote)
-                    .map(|account| account.account_id.clone())
-                    .unwrap_or_default();
-                let accounts = self.accounts.clone();
-                let probe_remote = remote.clone();
-                let work =
-                    cx.background_spawn(
-                        async move { accounts.probe_live(&probe_remote, &account_id) },
-                    );
-                cx.spawn(async move |this, cx| {
-                    let outcome = work.await;
-                    let _ = this.update(cx, |store, cx| {
-                        let command = crate::onboarding_service::probe_command(outcome);
-                        let effects = store.state.apply(Command::Accounts(command));
-                        store.run_effects(effects, cx);
-                        store.changed(cx);
-                    });
-                })
-                .detach();
+            AccountsEffect::Reauth { remote, account_id } => {
+                // Remember which identity the fresh authorization must reuse.
+                // No old-credential probe runs here: the new authorization's
+                // own live probe is the only state-changing evidence.
+                self.state
+                    .set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+                        account_id, remote,
+                    ));
+                self.changed(cx);
             }
             AccountsEffect::ProbeLive { remote } => {
                 self.probe_live_account(remote, cx);

@@ -295,11 +295,34 @@ impl BrowserOpener for SystemBrowser {
     }
 }
 
+/// Stable identity for one authorization. New sign-ins pass `None`; a
+/// re-authorization passes the existing opaque id and generated remote so the
+/// refresh token is updated in place without creating a duplicate account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountIdentity {
+    pub account_id: String,
+    pub remote: String,
+}
+
+impl AccountIdentity {
+    pub fn new(account_id: impl Into<String>, remote: impl Into<String>) -> Self {
+        Self {
+            account_id: account_id.into(),
+            remote: remote.into(),
+        }
+    }
+}
+
 /// The only seam the desktop app needs. Every method blocks and is called on
 /// a background executor by [`crate::store::SessionStore`].
 pub trait AccountGateway: Send + Sync {
     fn probe_credentials(&self) -> Result<(), GatewayFailure>;
-    fn authorize(&self, provider: AccountProvider, email_hint: &str) -> AuthorizeOutcome;
+    fn authorize(
+        &self,
+        provider: AccountProvider,
+        email_hint: &str,
+        existing: Option<AccountIdentity>,
+    ) -> AuthorizeOutcome;
     fn probe_live(&self, remote: &str, account_id: &str) -> ProbeOutcome;
     fn disconnect(&self, remote: &str, account_id: &str) -> DisconnectOutcome;
 }
@@ -474,11 +497,10 @@ fn classify_oauth(error: &OAuthError) -> GatewayFailure {
         | OAuthError::TokenEndpointUnavailable { .. }
         | OAuthError::AuthorizationTimeout
         | OAuthError::ListenerUnavailable => OnboardingFailure::NetworkRetryable,
-        OAuthError::StateMismatch | OAuthError::MalformedCallback(_) => {
-            OnboardingFailure::InvalidCallback {
-                reason: "state mismatch",
-            }
-        }
+        OAuthError::StateMismatch => OnboardingFailure::InvalidCallback {
+            reason: "state mismatch",
+        },
+        OAuthError::MalformedCallback(_) => OnboardingFailure::MalformedCallback,
         OAuthError::BrowserUnavailable => OnboardingFailure::BrowserUnavailable,
         OAuthError::Config(_) | OAuthError::InvalidClient | OAuthError::ScopeRejected => {
             OnboardingFailure::Configuration
@@ -495,9 +517,7 @@ fn classify_oauth(error: &OAuthError) -> GatewayFailure {
             }
         }
         OAuthError::Entropy | OAuthError::Internal(_) | OAuthError::RevokeRejected { .. } => {
-            OnboardingFailure::ProviderRejected {
-                code: "internal_oauth_error".to_owned(),
-            }
+            OnboardingFailure::InternalError
         }
     };
     GatewayFailure::OAuth(failure)
@@ -572,7 +592,12 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
             .map_err(|error| classify_credential(&error))
     }
 
-    fn authorize(&self, provider: AccountProvider, email_hint: &str) -> AuthorizeOutcome {
+    fn authorize(
+        &self,
+        provider: AccountProvider,
+        email_hint: &str,
+        existing: Option<AccountIdentity>,
+    ) -> AuthorizeOutcome {
         let settings = match self.settings.get(&provider) {
             Some(settings) => settings,
             None => {
@@ -627,13 +652,17 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
             }
         };
 
-        let account_id = match generate_account_id() {
-            Ok(id) => id,
-            Err(error) => {
-                return AuthorizeOutcome::Failed {
-                    step: GatewayStep::Persistence,
-                    failure: classify_oauth(&error),
-                };
+        let account_id = if let Some(identity) = &existing {
+            identity.account_id.clone()
+        } else {
+            match generate_account_id() {
+                Ok(id) => id,
+                Err(error) => {
+                    return AuthorizeOutcome::Failed {
+                        step: GatewayStep::Persistence,
+                        failure: classify_oauth(&error),
+                    };
+                }
             }
         };
         if !grant.has_refresh_token() {
@@ -691,7 +720,11 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
                 failure: GatewayFailure::Credential(OnboardingFailure::CredentialUnavailable),
             };
         }
-        let remote = format!("{}{}", provider.remote_prefix(), account_id);
+        let remote = if let Some(identity) = &existing {
+            identity.remote.clone()
+        } else {
+            format!("{}{}", provider.remote_prefix(), account_id)
+        };
         let access_token = SecretString::from_static(session.access_token().token().expose());
         cache_lock(&self.access_cache).insert(
             remote.clone(),
@@ -787,6 +820,7 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
             fresh.expires_at,
             &settings.client_id,
         ) {
+            cache_lock(&self.access_cache).remove(remote);
             return ProbeOutcome::Failed {
                 remote: remote.to_owned(),
                 failure: classify_managed(&error).onboarding(),
@@ -856,10 +890,16 @@ impl<T: HttpTransport> RealAccountGateway<T> {
         record: &CredentialRecord,
         settings: &ProviderSettings,
     ) -> Result<CachedAccess, GatewayFailure> {
-        if let Some(cached) = cache_lock(&self.access_cache).remove(remote)
-            && cached.expires_at > SystemTime::now() + REFRESH_SKEW
         {
-            return Ok(cached);
+            let cache = cache_lock(&self.access_cache);
+            if let Some(cached) = cache.get(remote)
+                && cached.expires_at > SystemTime::now() + REFRESH_SKEW
+            {
+                return Ok(CachedAccess {
+                    token: SecretString::from_static(cached.token.expose()),
+                    expires_at: cached.expires_at,
+                });
+            }
         }
         let _guard = lock(&self.refresh_lock);
         let config = provider_config(provider, settings)?;
@@ -885,12 +925,20 @@ impl<T: HttpTransport> RealAccountGateway<T> {
                 Ok::<(), CredentialError>(())
             })
             .map_err(|_| GatewayFailure::Credential(OnboardingFailure::CredentialUnavailable))?;
-        Ok(CachedAccess {
+        let cached = CachedAccess {
             token: SecretString::from_static(refreshed.token().expose()),
             expires_at: refreshed
                 .expires_at()
                 .unwrap_or_else(|| SystemTime::now() + Duration::from_secs(3600)),
-        })
+        };
+        cache_lock(&self.access_cache).insert(
+            remote.to_owned(),
+            CachedAccess {
+                token: SecretString::from_static(cached.token.expose()),
+                expires_at: cached.expires_at,
+            },
+        );
+        Ok(cached)
     }
 
     fn revoke_best_effort(&self, provider: AccountProvider, record: &CredentialRecord) -> String {
@@ -1240,7 +1288,7 @@ mod tests {
             Box::new(probe.clone()),
             BrowserHandle::new(browser),
         );
-        let outcome = gw.authorize(AccountProvider::Google, "user@example.com");
+        let outcome = gw.authorize(AccountProvider::Google, "user@example.com", None);
         let AuthorizeOutcome::Succeeded {
             ref remote,
             ref email,
@@ -1291,7 +1339,7 @@ mod tests {
             Box::new(RecordingProbe::default()),
             BrowserHandle::new(browser),
         );
-        let outcome = gw.authorize(AccountProvider::Google, "user@example.com");
+        let outcome = gw.authorize(AccountProvider::Google, "user@example.com", None);
         assert!(matches!(
             outcome,
             AuthorizeOutcome::Failed {
@@ -1315,7 +1363,7 @@ mod tests {
                 seen: Arc::new(StdMutex::new(Vec::new())),
             }),
         );
-        let outcome = gw.authorize(AccountProvider::Dropbox, "");
+        let outcome = gw.authorize(AccountProvider::Dropbox, "", None);
         assert!(
             matches!(
                 outcome,
@@ -1348,7 +1396,7 @@ mod tests {
                     seen: Arc::new(StdMutex::new(Vec::new())),
                 }),
             );
-            let outcome = gw.authorize(AccountProvider::OneDrive, "");
+            let outcome = gw.authorize(AccountProvider::OneDrive, "", None);
             match expected {
                 "reauth" => assert!(matches!(
                     outcome,
@@ -1381,7 +1429,7 @@ mod tests {
                 seen: Arc::new(StdMutex::new(Vec::new())),
             },
         );
-        let outcome = gw.authorize(AccountProvider::Google, "");
+        let outcome = gw.authorize(AccountProvider::Google, "", None);
         assert!(matches!(
             outcome,
             AuthorizeOutcome::Failed {
@@ -1430,7 +1478,7 @@ mod tests {
                 seen: Arc::new(StdMutex::new(Vec::new())),
             }),
         );
-        let outcome = gw.authorize(AccountProvider::Google, "");
+        let outcome = gw.authorize(AccountProvider::Google, "", None);
         assert!(
             matches!(
                 outcome,
@@ -1468,7 +1516,7 @@ mod tests {
                 seen: Arc::new(StdMutex::new(Vec::new())),
             }),
         );
-        let outcome = gw.authorize(AccountProvider::Google, "");
+        let outcome = gw.authorize(AccountProvider::Google, "", None);
         assert!(
             matches!(
                 outcome,
@@ -1654,6 +1702,132 @@ mod tests {
         let rendered = format!("{outcome:?}");
         assert!(!rendered.contains(ACCESS_SENTINEL));
         assert!(!rendered.contains(REFRESH_SENTINEL));
+    }
+
+    #[test]
+    fn reauth_reuses_account_id_remote_and_updates_the_same_credential() {
+        let http = MockHttp::default();
+        http.reply(200, &success_body());
+        let store_view = Arc::new(MemoryStore::new());
+        let old_key =
+            CredentialKey::new(olyvo_credentials::Provider::Google, "existing_id").unwrap();
+        store_view
+            .save(
+                CredentialRecord::new(
+                    old_key,
+                    "old@example.com",
+                    olyvo_credentials::SecretString::from_static("old-refresh-token"),
+                    vec!["scope.one".to_owned()],
+                    "registered-client-google",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let probe = RecordingProbe::default();
+        let gw = RealAccountGateway::with_transport(
+            http,
+            Box::new(SharedStore(store_view.clone())),
+            settings_on_port(49166),
+            Box::new(probe.clone()),
+            BrowserHandle::new(CallbackBrowser {
+                mode: CallbackMode::Valid,
+                seen: Arc::new(StdMutex::new(Vec::new())),
+            }),
+        );
+        let identity = AccountIdentity::new("existing_id", "olyvo_google_existing_id");
+        let outcome = gw.authorize(AccountProvider::Google, "new@example.com", Some(identity));
+        let AuthorizeOutcome::Succeeded {
+            account_id, remote, ..
+        } = outcome
+        else {
+            panic!("expected success: {outcome:?}");
+        };
+        assert_eq!(account_id, "existing_id");
+        assert_eq!(remote, "olyvo_google_existing_id");
+        assert_eq!(
+            store_view
+                .refresh_for(olyvo_credentials::Provider::Google, "existing_id")
+                .as_deref(),
+            Some(REFRESH_SENTINEL)
+        );
+        assert_eq!(
+            store_view.list().unwrap().len(),
+            1,
+            "reauth must not copy credentials"
+        );
+        assert!(probe.calls.lock().unwrap()[0].0 == remote);
+    }
+
+    #[test]
+    fn cached_access_token_is_reused_by_later_probes() {
+        let http = MockHttp::default();
+        http.reply(
+            200,
+            &format!(
+                r#"{{"access_token":"{ACCESS_SENTINEL}","token_type":"Bearer","expires_in":3600,"refresh_token":"{ROTATED_SENTINEL}"}}"#
+            ),
+        );
+        let store_view = Arc::new(MemoryStore::new());
+        let key = CredentialKey::new(olyvo_credentials::Provider::Google, "cache_acct").unwrap();
+        store_view
+            .save(
+                CredentialRecord::new(
+                    key,
+                    "user@example.com",
+                    olyvo_credentials::SecretString::from_static(REFRESH_SENTINEL),
+                    vec!["scope.one".to_owned()],
+                    "registered-client-google",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let probe = RecordingProbe::default();
+        let gw = RealAccountGateway::with_transport(
+            http.clone(),
+            Box::new(SharedStore(store_view.clone())),
+            settings(),
+            Box::new(probe.clone()),
+            BrowserHandle::new(CallbackBrowser {
+                mode: CallbackMode::Noop,
+                seen: Arc::new(StdMutex::new(Vec::new())),
+            }),
+        );
+        for _ in 0..3 {
+            let outcome = gw.probe_live("olyvo_google_cache_acct", "cache_acct");
+            assert!(
+                matches!(outcome, ProbeOutcome::Connected { .. }),
+                "unexpected outcome: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            http.fields().len(),
+            1,
+            "cached token must avoid repeat refreshes"
+        );
+        assert_eq!(store_view.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn internal_and_malformed_callback_errors_do_not_blame_the_provider() {
+        for (error, expected) in [
+            (OAuthError::Entropy, "Olyvo 本机授权流程发生内部错误"),
+            (
+                OAuthError::Internal("loopback"),
+                "Olyvo 本机授权流程发生内部错误",
+            ),
+            (
+                OAuthError::RevokeRejected { status: 503 },
+                "Olyvo 本机授权流程发生内部错误",
+            ),
+            (
+                OAuthError::MalformedCallback("missing code"),
+                "回调内容不完整或无法识别",
+            ),
+        ] {
+            let failure = classify_oauth(&error).onboarding();
+            assert!(failure.happened().contains(expected), "{error:?}");
+            assert!(!failure.happened().contains("提供方拒绝了令牌请求"));
+        }
     }
 
     impl std::fmt::Debug for MockHttp {
