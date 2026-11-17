@@ -2648,11 +2648,18 @@ impl OlyvoApp {
                 );
         }
         if let Some(failure) = sink.failure() {
+            config_remotes = config_remotes.child(
+                Alert::error("config-remote-failure", failure.message()).title("配置操作未成功"),
+            );
+            if let Some(reason) = sink.rollback_reason() {
+                config_remotes = config_remotes.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(format!("当前无法从备份恢复：{reason}。")),
+                );
+            }
             config_remotes = config_remotes
-                .child(
-                    Alert::error("config-remote-failure", failure.message())
-                        .title("配置操作未成功"),
-                )
                 .child(
                     h_flex()
                         .gap_2()

@@ -1092,9 +1092,19 @@ impl SessionState {
     pub fn verify_app_owned_remote(&mut self, remote: String) {
         self.app_owned_remotes.insert(remote.clone());
         self.verified_app_owned.insert(remote);
-        if self.connection == Connection::Probing {
+        // A successful live probe is evidence of connectivity even if a prior
+        // failure left the shell at NoRemotes.
+        if matches!(self.connection, Connection::Probing | Connection::NoRemotes) {
             self.connection = Connection::Ready;
         }
+        self.apply_probe_state();
+    }
+
+    /// Drop connected evidence for one remote while keeping its listing scope,
+    /// so a failed probe cannot leave a stale "connected" label and the remote
+    /// remains browsable/retryable with the app-owned config.
+    pub fn unverify_app_owned_remote_keep_scope(&mut self, remote: &str) {
+        self.verified_app_owned.remove(remote);
         self.apply_probe_state();
     }
 
@@ -1355,6 +1365,10 @@ impl SessionState {
             }
             Command::AppOwnedRemoved(remote) => {
                 self.unverify_app_owned_remote(&remote);
+                Vec::new()
+            }
+            Command::AppOwnedProbeFailed(remote) => {
+                self.unverify_app_owned_remote_keep_scope(&remote);
                 Vec::new()
             }
             Command::OpenAppOwned { pane, path } => {
@@ -1910,6 +1924,10 @@ pub enum Command {
     /// Only dispatch after a successful live probe through app-owned config.
     AppOwnedVerified(String),
     AppOwnedRemoved(String),
+    /// Live probe failed after a write (or a write failed after backup). The
+    /// config may have been restored; connected evidence must be dropped while
+    /// listing scope is kept so the remote can still be retried.
+    AppOwnedProbeFailed(String),
     /// Register a remote as app-owned and immediately browse it. Used by the
     /// Accounts card so listing uses the explicit app-owned config path.
     OpenAppOwned {
@@ -3358,5 +3376,30 @@ mod tests {
         // Removal drops the verified remote.
         session.apply(Command::AppOwnedRemoved("my_drive".to_owned()));
         assert!(!session.visible_remotes().contains(&"my_drive".to_owned()));
+    }
+    #[test]
+    fn reprobe_failure_drops_connected_evidence_but_keeps_app_owned_scope() {
+        let mut session = SessionState::new(Route::Browse);
+        session.apply(Command::AppOwnedRemotesLoaded(vec!["my_drive".to_owned()]));
+        session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
+        assert_eq!(session.connection(), &Connection::Ready);
+        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+
+        // A write whose live probe failed rolls the config back; the shell must
+        // no longer show the remote as connected, but its listing must stay
+        // app-owned-config scoped so a retry still works.
+        let effects = session.apply(Command::AppOwnedProbeFailed("my_drive".to_owned()));
+        assert!(effects.is_empty());
+        assert!(!session.visible_remotes().contains(&"my_drive".to_owned()));
+        assert_ne!(session.connection(), &Connection::Ready);
+        assert_eq!(
+            session.config_scope(&CloudPath::parse("my_drive:").unwrap()),
+            ConfigScope::AppOwned
+        );
+
+        // A fresh successful probe can restore connected state.
+        session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
+        assert_eq!(session.connection(), &Connection::Ready);
+        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
     }
 }

@@ -444,17 +444,18 @@ impl SessionStore {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
                         let remotes = result.unwrap_or_default();
-                        let rollback_available = crate::app_owned_config::ConfigSink::new(
+                        let rollback = crate::app_owned_config::ConfigSink::new(
                             olyvo_journal::default_data_dir()
                                 .expect("data dir required for app-owned config"),
                             olyvo_rclone::RcloneClient::new(),
                         )
-                        .rollback_state()
-                            != crate::app_owned_config::RollbackState::NoBackup;
+                        .rollback_state();
+                        let (rollback_available, rollback_reason) = rollback_availability(rollback);
                         let command = crate::session::Command::Config(
                             crate::backend_config_model::ConfigCommand::SinkRemotesLoaded {
                                 remotes: remotes.clone(),
                                 rollback_available,
+                                rollback_reason,
                             },
                         );
                         let effects = store.state.apply(command);
@@ -497,33 +498,42 @@ impl SessionStore {
                 });
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
-                    let _ = this.update(cx, |store, cx| {
-                        let succeeded = result.is_ok();
-                        let verified_remote = remote.clone();
-                        let command = crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::SinkFinished {
-                                remote,
-                                result,
-                            },
-                        );
-                        let effects = store.state.apply(command);
-                        store.run_effects(effects, cx);
-                        let refresh = store.state.apply(crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
-                        ));
-                        store.run_effects(refresh, cx);
-                        // Do NOT run the default-config probe: it never sees
-                        // app-only remotes and would reset their connection.
-                        // write_and_probe already did a live lsjson through the
-                        // app-owned config; only that evidence verifies state.
-                        if succeeded {
-                            let effects = store
-                                .state
-                                .apply(crate::session::Command::AppOwnedVerified(verified_remote));
+                    let _ =
+                        this.update(cx, |store, cx| {
+                            let succeeded = result.is_ok();
+                            let verified_remote = remote.clone();
+                            let command = crate::session::Command::Config(
+                                crate::backend_config_model::ConfigCommand::SinkFinished {
+                                    remote,
+                                    result,
+                                },
+                            );
+                            let effects = store.state.apply(command);
                             store.run_effects(effects, cx);
-                        }
-                        store.changed(cx);
-                    });
+                            let refresh = store.state.apply(crate::session::Command::Config(
+                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                            ));
+                            store.run_effects(refresh, cx);
+                            // Do NOT run the default-config probe: it never sees
+                            // app-only remotes and would reset their connection.
+                            // write_and_probe already did a live lsjson through the
+                            // app-owned config; only that evidence verifies state.
+                            if succeeded {
+                                let effects = store.state.apply(
+                                    crate::session::Command::AppOwnedVerified(verified_remote),
+                                );
+                                store.run_effects(effects, cx);
+                            } else {
+                                // Any failed write (including a failed live probe
+                                // whose config was rolled back) must drop stale
+                                // connected evidence for this remote.
+                                let effects = store.state.apply(
+                                    crate::session::Command::AppOwnedProbeFailed(verified_remote),
+                                );
+                                store.run_effects(effects, cx);
+                            }
+                            store.changed(cx);
+                        });
                 })
                 .detach();
             }
@@ -738,6 +748,20 @@ impl SessionStore {
     }
 }
 
+/// Map rollback state to UI availability. Only an actually restorable
+/// snapshot enables rollback; an `Unavailable` state yields a fixed,
+/// secret-free reason token that the UI can show.
+fn rollback_availability(
+    state: crate::app_owned_config::RollbackState,
+) -> (bool, Option<&'static str>) {
+    use crate::app_owned_config::RollbackState;
+    match state {
+        RollbackState::Available { .. } => (true, None),
+        RollbackState::NoBackup => (false, None),
+        RollbackState::Unavailable { reason } => (false, Some(reason)),
+    }
+}
+
 fn list_error_from_rclone(error: RcloneError) -> ListError {
     match error {
         RcloneError::NotFound => ListError::NotFound,
@@ -842,5 +866,25 @@ mod tests {
         assert!(tokens.is_empty());
         assert!(first.is_cancelled());
         assert!(second.is_cancelled());
+    }
+    #[test]
+    fn rollback_availability_maps_all_three_states() {
+        use super::rollback_availability;
+        use crate::app_owned_config::RollbackState;
+
+        let available = RollbackState::Available {
+            path: std::path::PathBuf::from("/tmp/Olyvo/rclone.conf.olyvo-backup.1"),
+        };
+        assert_eq!(rollback_availability(available), (true, None));
+        assert_eq!(
+            rollback_availability(RollbackState::NoBackup),
+            (false, None)
+        );
+        assert_eq!(
+            rollback_availability(RollbackState::Unavailable {
+                reason: "backup directory unreadable"
+            }),
+            (false, Some("backup directory unreadable"))
+        );
     }
 }

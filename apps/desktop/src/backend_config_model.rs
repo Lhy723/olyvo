@@ -783,6 +783,7 @@ pub enum ConfigCommand {
     SinkRemotesLoaded {
         remotes: Vec<String>,
         rollback_available: bool,
+        rollback_reason: Option<&'static str>,
     },
     Reset,
 }
@@ -984,9 +985,11 @@ impl ConfigPageState {
             ConfigCommand::SinkRemotesLoaded {
                 remotes,
                 rollback_available,
+                rollback_reason,
             } => {
                 self.sink.set_remotes(remotes);
-                self.sink.set_rollback_available(rollback_available);
+                self.sink
+                    .set_rollback_availability(rollback_available, rollback_reason);
                 Vec::new()
             }
             ConfigCommand::Reset => {
@@ -1448,6 +1451,7 @@ mod tests {
         state.apply(ConfigCommand::SinkRemotesLoaded {
             remotes: vec!["my_drive".to_owned()],
             rollback_available: true,
+            rollback_reason: None,
         });
         assert_eq!(state.sink.remotes(), ["my_drive"]);
         state.apply(ConfigCommand::AskDeleteRemote("my_drive".to_owned()));
@@ -1540,6 +1544,8 @@ pub struct ConfigSinkState {
     /// Whether an immutable backup exists. Never shown as available without
     /// adapter-confirmed evidence.
     rollback_available: bool,
+    /// Fixed, secret-free reason token when rollback is unavailable.
+    rollback_reason: Option<&'static str>,
 }
 
 impl ConfigSinkState {
@@ -1571,8 +1577,13 @@ impl ConfigSinkState {
         self.rollback_available
     }
 
-    pub fn set_rollback_available(&mut self, available: bool) {
+    pub fn set_rollback_availability(&mut self, available: bool, reason: Option<&'static str>) {
         self.rollback_available = available;
+        self.rollback_reason = if available { None } else { reason };
+    }
+
+    pub fn rollback_reason(&self) -> Option<&'static str> {
+        self.rollback_reason
     }
 
     pub fn begin_write(&mut self) {
@@ -1664,5 +1675,53 @@ impl fmt::Debug for ConfigSinkEffect {
             Self::Delete { remote } => f.debug_tuple("Delete").field(remote).finish(),
             Self::RefreshRemotes => f.write_str("RefreshRemotes"),
         }
+    }
+}
+
+#[cfg(test)]
+mod rollback_availability_tests {
+    use super::{ConfigCommand, ConfigPageState};
+
+    #[test]
+    fn rollback_is_offered_only_for_available_state_with_a_reason_token() {
+        let mut state = ConfigPageState::default();
+
+        // NoBackup: rollback must not be offered, and there is no reason token.
+        state.apply(ConfigCommand::SinkRemotesLoaded {
+            remotes: Vec::new(),
+            rollback_available: false,
+            rollback_reason: None,
+        });
+        assert!(!state.sink.rollback_available());
+        assert_eq!(state.sink.rollback_reason(), None);
+        state.apply(ConfigCommand::AskRollback);
+        assert!(!state.sink.pending_rollback());
+
+        // Available: rollback may be offered; no error reason is shown.
+        state.apply(ConfigCommand::SinkRemotesLoaded {
+            remotes: Vec::new(),
+            rollback_available: true,
+            rollback_reason: None,
+        });
+        assert!(state.sink.rollback_available());
+        assert_eq!(state.sink.rollback_reason(), None);
+        state.apply(ConfigCommand::AskRollback);
+        assert!(state.sink.pending_rollback());
+
+        // Unavailable: even though a backup path may exist, rollback must be
+        // disabled and the fixed reason token surfaced to the UI.
+        state.apply(ConfigCommand::CancelRollback);
+        state.apply(ConfigCommand::SinkRemotesLoaded {
+            remotes: Vec::new(),
+            rollback_available: false,
+            rollback_reason: Some("backup directory unreadable"),
+        });
+        assert!(!state.sink.rollback_available());
+        assert_eq!(
+            state.sink.rollback_reason(),
+            Some("backup directory unreadable")
+        );
+        state.apply(ConfigCommand::AskRollback);
+        assert!(!state.sink.pending_rollback());
     }
 }
