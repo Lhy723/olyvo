@@ -11,7 +11,6 @@
 pub const MINIMUM_VERSION: (u32, u32, u32) = (1, 76, 0);
 pub const INSTALL_COMMAND: &str = "brew install rclone";
 pub const VERIFY_COMMAND: &str = "rclone version";
-pub const CONFIG_COMMAND: &str = "rclone config";
 pub const INSTALL_URL: &str = "https://rclone.org/install/";
 pub const CONFIG_URL: &str = "https://rclone.org/docs/";
 
@@ -182,7 +181,9 @@ impl ProbeFailure {
     pub fn next_step(self) -> &'static str {
         match self {
             Self::RcloneUnavailable => "下一步：重新安装或升级 rclone 后重试检测。",
-            Self::Authentication => "下一步：在终端运行 rclone config 检查授权，然后回来重试。",
+            Self::Authentication => {
+                "下一步：点击“添加云端（全部 rclone 后端）”检查或重新配置凭据，然后回来重试。"
+            }
             Self::Network => "下一步：检查网络后重试；重复点击不会修改任何配置。",
             Self::Unknown => "下一步：重试 live listing；仍失败时换一个云盘或重新配置 rclone。",
         }
@@ -226,15 +227,15 @@ impl Default for SetupState {
 }
 
 /// Commands are plain values; the app dispatches a `Probe` effect for
-/// `Refresh`, copies the command string for `CopyCommand` and runs a live
-/// listing for `SelectRemote`. No command contains a path or a secret.
+/// `Refresh`, copies install/verify command strings and runs a live listing
+/// for `SelectRemote`. No command contains a path or a secret. Adding a cloud
+/// is a route change owned by the app, not a setup state transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupCommand {
     Open,
     Refresh,
     CopyInstallCommand,
     CopyVerifyCommand,
-    CopyConfigCommand,
     SelectRemote {
         remote: String,
     },
@@ -277,10 +278,6 @@ impl SetupState {
             SetupCommand::CopyVerifyCommand => {
                 self.copied = Some(VERIFY_COMMAND);
                 vec![SetupEffect::CopyCommand(VERIFY_COMMAND)]
-            }
-            SetupCommand::CopyConfigCommand => {
-                self.copied = Some(CONFIG_COMMAND);
-                vec![SetupEffect::CopyCommand(CONFIG_COMMAND)]
             }
             SetupCommand::SelectRemote { remote } => {
                 if !self.rclone.remotes().contains(&remote) {
@@ -378,7 +375,11 @@ impl SetupState {
     }
 }
 
-pub const PROVIDER_HINT: &str = "支持 Google Drive、OneDrive、Dropbox、S3、WebDAV 等 rclone 后端；具体可用范围由你在终端的 rclone 配置决定。";
+pub const SETUP_ADD_CLOUD_NOTICE: &str =
+    "rclone 已就绪，但还没有云盘。在应用内即可配置 rclone 支持的全部后端；写入只发生在你确认之后。";
+pub const SETUP_MANUAL_IMPORT_NOTICE: &str =
+    "已有终端配置的进阶用户可选：从本机 rclone 导入。这不是默认下一步。";
+pub const PROVIDER_HINT: &str = "支持 Google Drive、OneDrive、Dropbox、S3、WebDAV 等 rclone 后端；具体可用范围由本机已安装的 rclone 后端决定。";
 pub const PRIVACY_NOTICE: &str =
     "索引默认关闭，只在本机记录文件名；不会读取文件内容、哈希或缩略图。开启后仍只用于本机搜索。";
 pub const BROKEN_NOTICE: &str = "本机 rclone 暂时无法正常运行，或无法读取版本信息；这里不会把执行失败当作版本过低。请用“重新检测”重试，或查看官方安装说明。";
@@ -460,10 +461,7 @@ mod tests {
             state.apply(SetupCommand::CopyVerifyCommand),
             vec![SetupEffect::CopyCommand(VERIFY_COMMAND)]
         );
-        assert_eq!(
-            state.apply(SetupCommand::CopyConfigCommand),
-            vec![SetupEffect::CopyCommand(CONFIG_COMMAND)]
-        );
+        assert_eq!(state.copied, Some(VERIFY_COMMAND));
     }
 
     #[test]
@@ -607,7 +605,8 @@ mod tests {
         for notice in [
             INSTALL_COMMAND,
             VERIFY_COMMAND,
-            CONFIG_COMMAND,
+            SETUP_ADD_CLOUD_NOTICE,
+            SETUP_MANUAL_IMPORT_NOTICE,
             PROVIDER_HINT,
             PRIVACY_NOTICE,
             BROKEN_NOTICE,
@@ -617,5 +616,9 @@ mod tests {
             assert!(!notice.to_lowercase().contains("stderr"));
             assert!(!notice.contains("rclone.conf"));
         }
+        assert!(SETUP_ADD_CLOUD_NOTICE.contains("应用内"));
+        assert!(SETUP_MANUAL_IMPORT_NOTICE.contains("进阶用户可选"));
+        assert!(!PROVIDER_HINT.contains("终端"));
+        assert!(!ProbeFailure::Authentication.next_step().contains("终端"));
     }
 }

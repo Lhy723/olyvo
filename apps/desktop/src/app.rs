@@ -11,6 +11,7 @@ use crate::accounts_model::{
     AccountProvider, AccountsCommand, CONSENT_NOTICE, NO_DELETE_NOTICE, OnboardingFailure,
     OnboardingPhase,
 };
+use crate::backend_config_model::{CONFIG_PATH_NOTICE, CONFIG_SAFETY_NOTICE};
 use crate::browse::BrowsePane;
 use crate::browse::DownloadHandler;
 use crate::copy_plan;
@@ -29,8 +30,9 @@ use crate::session::{
 };
 use crate::settings::{self, UiPrefs};
 use crate::setup_model::{
-    BROKEN_NOTICE, CONFIG_COMMAND, CONFIG_URL, INSTALL_COMMAND, INSTALL_URL, PRIVACY_NOTICE,
-    PROVIDER_HINT, SAFETY_NOTICE, SetupCommand, SetupStep, VERIFY_COMMAND,
+    BROKEN_NOTICE, CONFIG_URL, INSTALL_COMMAND, INSTALL_URL, PRIVACY_NOTICE, PROVIDER_HINT,
+    SAFETY_NOTICE, SETUP_ADD_CLOUD_NOTICE, SETUP_MANUAL_IMPORT_NOTICE, SetupCommand, SetupStep,
+    VERIFY_COMMAND,
 };
 use crate::store::SessionStore;
 use crate::transfer_service::{
@@ -3159,41 +3161,58 @@ impl OlyvoApp {
         _setup: &crate::setup_model::SetupState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        card("第二步：添加云盘", cx)
+        let mut panel = card("第二步：添加云盘", cx)
             .child(
                 div()
                     .text_sm()
                     .text_color(cx.theme().foreground)
-                    .child("rclone 已就绪，但还没有云盘。请在终端完成一次配置；Olyvo 不读取配置内容，也不保存令牌。"),
+                    .child(SETUP_ADD_CLOUD_NOTICE),
             )
-            .child(command_chip(CONFIG_COMMAND, cx))
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("setup-copy-config")
-                            .small()
-                            .icon(IconName::Copy)
-                            .label("复制 rclone config")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch_setup(SetupCommand::CopyConfigCommand, cx)
-                            })),
-                    )
-                    .child(
-                        gpui_kit::component::link::Link::new("setup-config-link")
-                            .href(CONFIG_URL)
-                            .child("查看 rclone 配置说明"),
-                    ),
+                Button::new("setup-add-cloud-primary")
+                    .primary()
+                    .icon(IconName::Cloud)
+                    .label("添加云端（全部 rclone 后端）")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_add_cloud(window, cx))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(CONFIG_PATH_NOTICE),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(CONFIG_SAFETY_NOTICE),
             )
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(PROVIDER_HINT))
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("完成后点击“重新检测”刷新云盘列表；只有接下来 live listing 成功的云盘才会显示已连接。"),
-            )
-            .child(readonly_note(cx))
-            .into_any_element()
+                    .child("添加完成后点击“重新检测”刷新云盘列表；只有接下来 live listing 成功的云盘才会显示已连接。"),
+            );
+        panel = panel.child(
+            div()
+                .mt_3()
+                .pt_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SETUP_MANUAL_IMPORT_NOTICE),
+                )
+                .child(
+                    gpui_kit::component::link::Link::new("setup-config-link")
+                        .href(CONFIG_URL)
+                        .child("查看 rclone 配置说明"),
+                ),
+        );
+        panel.child(readonly_note(cx)).into_any_element()
     }
 
     fn render_setup_with_remotes(
