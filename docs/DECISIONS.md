@@ -17,6 +17,7 @@ Status vocabulary: **accepted** = decided; **provisional** = temporary; **supers
 | 0009 | 2026-11-15 | accepted (design) | In-app OAuth + Keychain + short-lived access token |
 | 0010 | 2026-11-15 | accepted (design) | Catalog: SQLite FTS5 + app-layer CJK bigram, opt-in |
 | 0011 | 2026-11-15 | accepted | macOS first, cross-platform retained |
+| 0012 | 2026-11-17 | accepted (design) | App-owned rclone config: approved A-route exception |
 
 ## ADR-0001: Native Rust + GPUI Kit
 
@@ -34,7 +35,9 @@ Date: 2026-11-08. Status: accepted.
 
 Why: rclone is mature and multi-provider; no need to reimplement protocols. Start with process invocation without shell and without exposing the privileged RC endpoint. Limit scope to `listremotes`/`lsjson`/`version` until an audited worker exists.
 
-Update 2026-11-15: copy-only writes (`copy`/`copyto` with `--ignore-existing`) are now implemented in the same argv-safe style. OAuth-managed accounts add a memory-only config and a short-lived access token (ADR-0009). RC remains excluded. The adapter must never write `rclone.conf` or invoke `rclone config` on the user's behalf.
+Update 2026-11-15: copy-only writes (`copy`/`copyto` with `--ignore-existing`) are now implemented in the same argv-safe style. OAuth-managed accounts add a memory-only config and a short-lived access token (ADR-0009). RC remains excluded. The adapter must not write a config file or invoke `rclone config` on the user's behalf.
+
+Update 2026-11-17: ADR-0012 records a **narrow, owner-approved exception** for an app-owned `~/Library/Application Support/Olyvo/rclone.conf` used by the approved generic rclone-config capability. It does **not** authorize touching the user’s `~/.config/rclone/rclone.conf` or any user-selected config, and the managed OAuth path still uses memory-only `--config=`. RC and `rclone authorize` remain excluded.
 
 ## ADR-0003: Explicit, staged writes
 
@@ -160,7 +163,7 @@ Decision:
 Rejected alternatives:
 
 - **`rclone authorize`:** tokens on stdout, fixed port 53682, backend defaults without PKCE/minimal scopes for Dropbox/OneDrive, shared client, parsing an unstable human-readable output. Usable only as a manual rescue path, not production.
-- **`rclone.conf` / `config create` / temporary config:** tokens persist (plus an `.old` backup); config encryption puts the password in an environment variable; it modifies the user’s config and creates account-boundary confusion.
+- **`rclone.conf` / `config create` / temporary config:** tokens persist (plus an `.old` backup); config encryption puts the password in an environment variable; it modifies the user’s config and creates account-boundary confusion. **This rejection still governs OAuth-managed accounts**; ADR-0012 (2026-11-17) adds a separate, explicitly approved app-owned config path for the generic remote-config capability.
 - **rclone RC:** officially equivalent to shell access, `config/dump` exposes credentials, no per-endpoint scopes, and it needs a long-lived daemon with its own credentials.
 - **Refresh token in the child environment:** same-user processes can read it via `ps -E`; it would also be lost on rotation because env-only remotes are not written back.
 
@@ -224,6 +227,32 @@ Decision: v1 ships and is QA’d on macOS only. Crates and protocols remain plat
 
 Consequences: signing/notarization is a macOS problem; the data-protection Keychain and OAuth loopback listener are macOS-first; Windows/Linux OAuth is disabled by approved default (2026-11-15) with “not supported on this platform yet” and no plaintext fallback. Enabling it or adding a plaintext fallback requires a new decision and a platform credential store. Do not advertise Windows/Linux support. If cross-platform becomes a hard requirement, run a stack spike before committing to GPUI Kit packaging (ADR-0008).
 
+## ADR-0012: App-owned rclone config — approved A-route exception
+
+Date: 2026-11-17. Status: accepted (design, narrow exception). **Approved by the project owner on 2026-11-17** after the M41 read-only S7 survey. **No implementation is authorized by this ADR alone:** the schema-driven config UI and its build missions still need their own implementation/review, permission tests and, where the UI changes, on-screen evidence. This ADR narrows the wording of ADR-0002, ADR-0009 and the “never write `rclone.conf`” rule only for the exact app-owned path and controls below.
+
+Context: M41 confirmed that `rclone config providers` exposes a machine-readable schema (71 backends on the surveyed machine, with `Required`/`IsPassword`/`Sensitive`/`Advanced` metadata), while `rclone config create/update` has no stdin secret channel — secret values and results appear in argv and can therefore be visible to same-user processes. The survey did **not** observe a `.old` backup during its temporary-config test, so `.old` files are a documented rclone behavior/risk, not a measured result of that test. It recommended a memory-only template path (its option B) and explicitly required human approval before any config-file write. The owner instead chose route A with three explicit safety exceptions.
+
+### Approval recorded 2026-11-17
+
+1. **A-route risk accepted:** the owner explicitly accepts secrets entering rclone argv / same-user `ps`, a persisted plaintext `rclone.conf`, and possible `.old` backups as residual risks of this route. This is a knowing exception to ADR-0009’s rejected-alternatives list, not a statement that those risks disappeared.
+2. **Application-owned config:** Olyvo may use `~/Library/Application Support/Olyvo/rclone.conf` (and its `0600` backup/rollback files) for the approved generic-config capability. It must never read, create, modify or rename the user’s `~/.config/rclone/rclone.conf` (or another user-managed config selected by `RCLONE_CONFIG`). The app-owned file must be created with `0600` in the already-`0700` Olyvo data directory and have existing modes narrowed on open.
+3. **Full command display/copy allowed:** the owner explicitly chooses to allow showing and copying the complete command, including secret-bearing values, so that the user can inspect or reproduce it. The UI must say plainly that revealing or copying the command exposes secrets to anything that can read the clipboard or screen, and must not auto-log or auto-copy it. This does not permit logging argv/env, stderr, a diagnostic export, the journal, the catalog or a test snapshot.
+
+### Decision
+
+- **Path and coexistence.** The app-owned config is an additional, explicitly approved path only for the approved generic remote-config capability. ADR-0009’s managed account path remains the default and unchanged: cleared child environment + `RCLONE_CONFIG_OLYVO_*` allowlist, short-lived access tokens, browser/PKCE onboarding and `--config=` memory-only config. A config-file-based remote must never be mixed into a managed child’s environment or journaled as an Olyvo-managed account. Imported/user remotes still require an honest live probe before any “connected” label; a written config entry is not proof of connectivity.
+- **Write flow.** Before any app-owned config write, show a confirmation page listing the remote name, backend type and non-sensitive fields, and showing sensitive fields only as “已设置 / set” (never their value or a partial value). The confirmation must name the target file, the fact that secrets will be stored in plaintext and passed via argv, and the `.old` backup risk. Only an explicit confirmation may write. Use argv vectors, never a shell.
+- **Schema handling.** Parse `rclone config providers` metadata as typed schema data; mark `Sensitive=true` and `IsPassword=true` fields as secret-bearing and mask them in every form, confirmation, `Debug`, log and export. `Required` is not a synonym for authentication-required (M41 found provider tokens marked optional). Do not let schema content execute, spawn processes or become an unescaped command string.
+- **Backup and rollback.** Before overwriting an existing app-owned config, create a same-directory backup with `0600` (for example `rclone.conf.old`) and provide an explicit rollback that restores that file. Never create or touch a backup of the user’s config. Rollback is a user-confirmed action, not an automatic retry. A failed backup aborts the write; Olyvo must not claim the change was applied or rolled back unless the file operation succeeded.
+- **Auth/secret limits.** The UI may show “set/unset” state for `token`, `client_secret`, passwords and access keys, but must not receive, echo, save, export or derive a token from a schema form. `rclone authorize` stays forbidden: Olyvo does not reuse its fixed port, backend-default scopes or stdout token flow. Generic backend OAuth setup is **not** approved by this ADR: no provider registration, new client ID/secret, new scope, or `rclone authorize` call may be added without a separate approval (ADR-0009 approvals remain the only ones). A config-based remote is not an Olyvo-managed account and must not be displayed as one.
+- **Still forbidden from the app-owned path:** rclone RC (equivalent to shell access, `config/dump` exposes credentials); `sync`, `delete`, `purge`, `move` and overwrite; automatic rclone install or upgrade; reading/writing the user’s config; provider registration/signing and new OAuth scopes; telemetry; and collecting provider secrets into the journal, catalog, settings or diagnostic export. Copy remains `copy`/`copyto` with `--ignore-existing`; the transfer journal and approval rules are unchanged.
+- **Residual risk / user responsibility.** A same-user process can read argv via `ps` and the plaintext file while it exists; clipboard managers, screen sharing and backups can retain revealed/copied commands; an `.old` backup or a filesystem snapshot can preserve an older secret after rotation. The UI must explain these limits before the write and in the config surface. FileVault guidance applies, but this ADR adds no encryption claim. Any future encrypted store, keychain-backed secret or non-macOS store needs a separate ADR/approval.
+
+### Implementation boundary / next waves
+
+This is a docs-only decision. The next build missions are **S7a** (adapter-only typed schema reader for `rclone config providers`, no writes), **S7b** (desktop generic “add cloud” form, search/grouping/details, common templates, advanced fields and the pre-write confirmation; requires on-screen evidence), and **S7c** (approved generic config sink with the path/mode/backup/rollback rules, plus sentinel and permission tests proving no secret in logs/Debug/journal/export and no user-config access). **S7d** (generic OAuth/provider registration, signing/provisioning and scopes) stays unapproved and is not part of this wave. No code or dependency is added by ADR-0012 itself; adding a direct dependency still requires the ADR-0009 approval table process.
+
 ## Dependency record after the merged waves (2026-11-16)
 
 This note records what is actually pinned and used, not what was planned. A transitive entry in `Cargo.lock` is not approval, and a branch pin is not a merge.
@@ -271,6 +300,11 @@ On 2026-11-15 the project owner recorded the approvals below. **Approved** items
 | 10 | **Telemetry / conflict “keep both” / local-disk location** (secondary) | **Pending / not approved.** | Each needs its own product and safety review; local disk remains a v1.1 candidate |
 
 **Still unapproved, explicitly:** Google write scopes, the MAS/App Sandbox distribution choice, SQLCipher, changing the biometrics or cross-platform OAuth defaults, GPUI Kit 0.9.1, rclone bundling/signing, brand/privacy/domain, telemetry, “keep both”, and a browsable local-disk location. None of these may be implemented by implication.
+
+### Addendum 2026-11-17: ADR-0012 app-owned config approval
+
+- The owner chose the **A route** on 2026-11-17 and explicitly accepted its risks: secrets in rclone argv / same-user `ps`, a persisted plaintext config and `.old` backups. The owner also chose an **app-owned config** (`~/Library/Application Support/Olyvo/rclone.conf`, `0600`, never the user’s `~/.config/rclone/rclone.conf`) and explicitly allowed **displaying/copying the full command** including secrets. ADR-0012 records the hardening: a pre-write confirmation showing non-sensitive fields and “set” state for sensitive fields, `0600` backup/rollback, no user-config access, and continued bans on RC, `sync`/`delete`/`move`, automatic rclone install and provider registration/signing.
+- **Approved now:** the design and the S7a/S7b/S7c build missions. **Still not approved:** S7d generic OAuth/provider registration, new scopes/client IDs, automatic install/upgrade, encrypted secret storage and any destructive operation. A config write is not implemented by this ADR; implementation needs its own tests and, for the desktop form, on-screen evidence.
 
 ### Addendum 2026-11-16 (D6): O5 mock seam, W4E probe and M32 recent wiring merged
 

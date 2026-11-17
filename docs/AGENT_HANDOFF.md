@@ -58,7 +58,7 @@ Each mission must be independently reviewable, with the acceptance listed there.
 
 - No delete/move/overwrite/sync; v1 is copy-only. No upload.
 - No token in UI state, logs, journal, settings, argv or test snapshots. Refresh tokens only in the Keychain; access tokens only in memory and the cleared child env.
-- No `rclone.conf` writes, no `rclone config`, no `rclone authorize`, no RC.
+- No user `rclone.conf` writes, no `rclone config` on the user’s config, no `rclone authorize`, no RC. ADR-0012 (2026-11-17) narrowly approves a future app-owned `~/Library/Application Support/Olyvo/rclone.conf` (`0600`, pre-write confirmation, sensitive fields shown only as “set”, `0600` backup/rollback) for generic remotes; no writer is implemented, and RC/auto-install/provider registration/new scopes remain unapproved.
 - No shell; argv arrays only. Cancellation kills **and reaps**.
 - Never fake state: live probe for “connected”, per-file verification for “copied”, stale/partial for the index, no 100% before verification.
 - Keep `docs/DECISIONS.md`, `docs/TASKS.md` and `CHANGELOG.md` current when behavior or a decision changes.
