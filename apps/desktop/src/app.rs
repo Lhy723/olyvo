@@ -41,7 +41,7 @@ use crate::ui::{centered_panel, command_chip, format_modified, human_bytes, read
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    TitleBar, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex, h_resizable,
@@ -910,6 +910,19 @@ impl OlyvoApp {
             Route::Settings => Some(SharedString::from("外观与 rclone 环境")),
         };
         (SharedString::from(route.label()), subtitle)
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, _) = self.route_title(cx);
+        TitleBar::new().child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child("Olyvo")
+                .child(div().ml_2().child("·"))
+                .child(title),
+        )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4053,46 +4066,52 @@ impl OlyvoApp {
 impl Render for OlyvoApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div()
+        v_flex()
             .size_full()
-            .flex()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .on_action(cx.listener(Self::on_action_focus_primary))
-            .on_action(cx.listener(Self::on_action_focus_secondary))
-            .on_action(cx.listener(Self::on_action_toggle_inspector))
-            .on_action(cx.listener(Self::on_action_toggle_dock))
-            .on_action(cx.listener(Self::on_action_cancel_active_transfer))
-            .on_action(cx.listener(Self::on_action_retry_transfer))
-            .on_action(cx.listener(Self::on_action_go_home))
-            .on_action(cx.listener(Self::on_action_go_browse))
-            .on_action(cx.listener(Self::on_action_go_search))
-            .on_action(cx.listener(Self::on_action_focus_search))
-            .on_action(cx.listener(Self::on_action_open_settings))
-            .on_action(cx.listener(Self::on_action_focus_filter))
-            .child(self.render_sidebar(cx))
+            .child(self.render_title_bar(cx))
             .child(
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .on_action(cx.listener(Self::on_action_open_selected))
-                    .on_action(cx.listener(Self::on_action_navigate_up))
-                    .on_action(cx.listener(Self::on_action_navigate_back))
-                    .on_action(cx.listener(Self::on_action_navigate_forward))
-                    .on_action(cx.listener(Self::on_action_refresh))
-                    .on_action(cx.listener(Self::on_action_select_all_rows))
-                    .on_action(cx.listener(Self::on_action_extend_selection_up))
-                    .on_action(cx.listener(Self::on_action_extend_selection_down))
-                    .on_action(cx.listener(Self::on_action_extend_selection_first))
-                    .on_action(cx.listener(Self::on_action_extend_selection_last))
-                    .on_action(cx.listener(Self::on_action_extend_selection_page_up))
-                    .on_action(cx.listener(Self::on_action_extend_selection_page_down))
-                    .child(self.render_toolbar(cx))
-                    .when_some(self.render_banner(cx), |this, banner| this.child(banner))
-                    .child(self.render_route(cx))
-                    .child(self.render_dock(cx))
-                    .child(self.render_status_bar(cx)),
+                div()
+                    .size_full()
+                    .flex()
+                    .min_h_0()
+                    .on_action(cx.listener(Self::on_action_focus_primary))
+                    .on_action(cx.listener(Self::on_action_focus_secondary))
+                    .on_action(cx.listener(Self::on_action_toggle_inspector))
+                    .on_action(cx.listener(Self::on_action_toggle_dock))
+                    .on_action(cx.listener(Self::on_action_cancel_active_transfer))
+                    .on_action(cx.listener(Self::on_action_retry_transfer))
+                    .on_action(cx.listener(Self::on_action_go_home))
+                    .on_action(cx.listener(Self::on_action_go_browse))
+                    .on_action(cx.listener(Self::on_action_go_search))
+                    .on_action(cx.listener(Self::on_action_focus_search))
+                    .on_action(cx.listener(Self::on_action_open_settings))
+                    .on_action(cx.listener(Self::on_action_focus_filter))
+                    .child(self.render_sidebar(cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .on_action(cx.listener(Self::on_action_open_selected))
+                            .on_action(cx.listener(Self::on_action_navigate_up))
+                            .on_action(cx.listener(Self::on_action_navigate_back))
+                            .on_action(cx.listener(Self::on_action_navigate_forward))
+                            .on_action(cx.listener(Self::on_action_refresh))
+                            .on_action(cx.listener(Self::on_action_select_all_rows))
+                            .on_action(cx.listener(Self::on_action_extend_selection_up))
+                            .on_action(cx.listener(Self::on_action_extend_selection_down))
+                            .on_action(cx.listener(Self::on_action_extend_selection_first))
+                            .on_action(cx.listener(Self::on_action_extend_selection_last))
+                            .on_action(cx.listener(Self::on_action_extend_selection_page_up))
+                            .on_action(cx.listener(Self::on_action_extend_selection_page_down))
+                            .child(self.render_toolbar(cx))
+                            .when_some(self.render_banner(cx), |this, banner| this.child(banner))
+                            .child(self.render_route(cx))
+                            .child(self.render_dock(cx))
+                            .child(self.render_status_bar(cx)),
+                    ),
             )
     }
 }
