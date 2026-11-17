@@ -2,7 +2,7 @@
 
 This is a file-management product. The biggest failure is not a crash: it is silently corrupting, exposing or deleting user data.
 
-Status: contract for the 2026-11-15 reset (ADRs 0007–0011), with the narrow ADR-0012 app-owned-config exception approved 2026-11-17. “Planned” means designed but **not implemented**. Do not describe a planned control as present.
+Status: contract for the 2026-11-15 reset (ADRs 0007–0011), updated 2026-11-17 with the implemented ADR-0012 app-owned-config exception (S7a/M44, S7b/M45, S7c/M46 merged on `82482d6`). “Planned” means designed but **not implemented**. Do not describe a planned control as present; likewise, do not describe the merged config writer as planned.
 
 ## Threat model and boundary
 
@@ -16,20 +16,20 @@ Olyvo protects:
 
 Olyvo does **not** protect against a compromised same-user session. A malicious process running as the user can read Olyvo's memory, attach to it, or read a child’s environment (`ps -E` works for same-user processes). Keychain protects data at rest and isolates other apps/users; it does not make a live process invulnerable. Crash dumps and swap are a residual risk that cannot be fully controlled from the app. Do not overpromise “the token cannot leak”.
 
-## ADR-0012 exception — app-owned rclone config (approved 2026-11-17)
+## ADR-0012 exception — implemented app-owned rclone config (merged 2026-11-17)
 
-The owner explicitly chose route A after the M41 survey and approved three exceptions: (1) accept that rclone config secrets can enter argv and be visible to same-user `ps`, that an app-owned `rclone.conf` persists secrets in plaintext, and that an `.old` backup may retain an older secret; (2) use only `~/Library/Application Support/Olyvo/rclone.conf`, `0600` in the `0700` Olyvo data directory, and never read, write, rename or back up the user’s `~/.config/rclone/rclone.conf` (or a config selected by `RCLONE_CONFIG`); (3) allow the user to display and copy the complete command including secrets. Exception (3) is an explicit user choice with a warning about clipboard/screen exposure — it does **not** authorize logging argv/env, stderr or a diagnostic export, or placing secrets in the UI state, journal, settings, catalog or tests.
+The owner explicitly chose route A after the M41 survey and approved three exceptions: (1) accept that rclone config secrets can enter argv and be visible to same-user `ps`, that an app-owned `rclone.conf` persists secrets in plaintext, and that a backup may retain an older secret; (2) use only `~/Library/Application Support/Olyvo/rclone.conf`, `0600` in the `0700` Olyvo data directory, and never read, write, rename or back up the user’s `~/.config/rclone/rclone.conf` (or a config selected by `RCLONE_CONFIG`); (3) allow the user to display and copy the complete command including secrets. Exception (3) is an explicit user choice with a warning about clipboard/screen exposure — it does **not** authorize logging argv/env, stderr or a diagnostic export, or placing secrets in the UI state, journal, settings, catalog or tests.
 
-Hardening required before any config write (design only in this docs pass):
+Implemented controls (S7a/M44 `d036278`, S7b/M45 `28ce8cc`, S7c/M46 `82482d6`):
 
-- A confirmation page names the target file and remote and lists backend type and non-sensitive fields; `Sensitive=true`/`IsPassword=true` fields (tokens, client secrets, passwords, access keys) appear only as **已设置 / set**, never as values or partial values.
-- The confirmation explains plaintext storage, argv/`ps` exposure and `.old` backup retention; writing requires an explicit action. Existing app-owned config files get a same-directory `0600` backup and a user-confirmed rollback; a failed backup aborts the write. The user’s config is never touched.
+- The confirmation page names the target file/remote/backend and lists non-sensitive fields; `Sensitive=true`/`IsPassword=true` fields (tokens, client secrets, passwords, access keys) appear only as **已设置 / set**, never as values or partial values. The exposure warning is shown before the full command can be revealed or copied, and neither happens automatically.
+- The confirmation explains plaintext storage, argv/`ps` exposure and retained backups; writing requires an explicit action. Before a change the sink creates a new immutable `0600` generation snapshot (`rclone.conf.olyvo-backup.<n>`, never truncated) in the same app-owned directory. A failed backup aborts the write; a failed write or probe restores that exact snapshot and reports failure honestly. A user-confirmed rollback restores the newest snapshot; an absent/unreadable backup is reported as such. The user’s config is never touched.
 - Schema metadata comes from `rclone config providers` as typed, masked data; `Required` is not treated as an authentication requirement. No secret is accepted through a schema form for OAuth: no token receipt, no `rclone authorize`, no provider registration, new client ID/secret or new scope under this approval.
 - The managed OAuth path is unchanged and remains the default: cleared child environment, `RCLONE_CONFIG_OLYVO_*`, short-lived access token and `--config=` memory-only config. A config-file remote is never presented as an Olyvo-managed account, and “connected” still requires a live probe.
 
 **Still forbidden under this exception:** rclone RC (equivalent to shell access; `config/dump` exposes credentials); `sync`, `delete`, `purge`, `move` and overwrite; automatic rclone install/upgrade; any read/write of the user’s config; provider registration/signing and new OAuth scopes; and telemetry. Copy stays `copy`/`copyto` with `--ignore-existing` and the existing approval/journal rules.
 
-**Residual risk and user responsibility:** a same-user process can inspect argv via `ps` and read the plaintext file while it exists; clipboard managers, screen sharing and backups can retain a revealed/copied command; rotation does not erase a secret from an `.old` file or a filesystem snapshot. The UI must state this before the write. FileVault guidance applies, but no encryption claim is made. Any encrypted/keychain-backed secret store or non-macOS store needs a separate ADR/approval.
+**Residual risk and user responsibility:** a same-user process can inspect argv via `ps` and read the plaintext file while it exists; clipboard managers, screen sharing and backups can retain a revealed/copied command; a `0600` backup or a filesystem snapshot can preserve an older secret after rotation. The UI states this before the write. FileVault guidance applies, but no encryption claim is made. Any encrypted/keychain-backed secret store or non-macOS store needs a separate ADR/approval.
 
 ## Current state (2026-11-15)
 
@@ -91,7 +91,7 @@ Rules:
 - No refresh token, no Microsoft/Dropbox client secret, and no bearer token in argv. Google’s public desktop `client_secret` may be present because rclone’s Drive backend requires it; it is not a bearer credential and is not treated as a security boundary.
 - Absolute rclone path in release builds, bundled and signed, with a `>=1.76.0` version check. Development `PATH` use is allowed only with a warning; a hijacked rclone inherits the access token.
 - Never parse stderr. Copy stdout/stderr are null; probe commands read stdout only. Error classification uses exit code + local token state, not stderr text.
-- Never invoke `rclone config create/update`, `rclone authorize`, or the RC server on the user's behalf. The RC API is equivalent to shell access; `config/dump` exposes credentials; it is excluded. **ADR-0012 (2026-11-17)** permits writes only to the app-owned Olyvo config under the confirmation/masking/backup rules above; it does not permit `rclone authorize`, the user’s config, provider registration or automatic install. No config writer is present in this docs pass.
+- Never invoke `rclone config create/update`, `rclone authorize`, or the RC server on the user's behalf. The RC API is equivalent to shell access; `config/dump` exposes credentials; it is excluded. **ADR-0012 (2026-11-17)** permits writes only to the app-owned Olyvo config under the confirmation/masking/backup rules above; it is implemented by S7a/M44, S7b/M45 and S7c/M46. The generic config form itself writes nothing until the explicit confirm action, and the sink uses a pinned app-owned `--config=` path only. `rclone authorize`, provider registration and automatic install remain forbidden.
 
 ### Refresh, rotation, revocation
 
@@ -128,9 +128,9 @@ Rules:
 | Data directory (`~/Library/Application Support/Olyvo/` etc.) | `0700` | `0700` once the journal or catalog opens (implemented) |
 | `transfers.jsonl` | `0600` | `0600`; existing modes corrected on open (implemented) |
 | `transfers.jsonl.1`/`.2` and `.lock` | `0600` | `0600` (implemented) |
+| `rclone.conf` | implemented (ADR-0012, M44/M45/M46) | App-owned generic remote config, written only after confirmation; directory `0700`, file `0600`. Immutable generation snapshots `rclone.conf.olyvo-backup.<n>` are `0600` and append-only. |
 | `settings.txt` | `0600` | follows the umask (open item) |
 | `catalog.sqlite3`/`-wal`/`-shm` | `0600` | `0600` (implemented; wired via `CatalogService`) |
-| Temp download files | user-private temp dir, cleaned explicitly | planned |
 
 Implemented: `olyvo_journal::ensure_data_dir()` creates the directory with `0700` from the start and narrows an existing one; `ensure_private_file_mode()` sets `0600` and is applied to the journal, its rotated segments and the lock file. The catalog has crate-local equivalents (same invariant). Fix `settings.txt` with the shared helper next. Permission tests exist for the journal and for the catalog (`crates/catalog/tests/permissions.rs`, Unix-only) and inspect `stat` modes.
 
@@ -173,7 +173,7 @@ The consent screen must state: what is read, what is written (only files the use
 
 - Argument vectors only; never a shell.
 - Absolute executable in release; version check; no user-supplied path in managed mode.
-- Clear environment + allowlist; memory-only config for managed accounts; no RC; no config dump. Any `rclone config` invocation for generic remotes is limited to the approved app-owned file and the ADR-0012 confirmation/backup rules; it is not implemented in this docs pass.
+- Clear environment + allowlist; memory-only config for managed accounts; no RC or config dump. `rclone config create/update` is used only by the ADR-0012 app-owned sink and only against the injected `~/Library/Application Support/Olyvo/rclone.conf` after confirmation, with immutable `0600` generation backups and rollback. S7a/M44's `config providers` read is read-only; S7b/M45's form writes nothing by itself. Any logging of argv/env containing secrets, the user's config, `rclone authorize` and RC remain forbidden.
 - Null stdio for copy; stdout-only for probes; typed errors; no stderr in the UI or logs.
 - Cancellation kills **and reaps** the child; no orphan process may continue after the UI says “cancelled”.
 - Bundled rclone is signed and version-pinned; upgrades run the env-injection regression tests.
@@ -199,6 +199,6 @@ The consent screen must state: what is read, what is written (only files the use
 - [ ] Catalog has no network/rclone/GPUI dependencies; logs contain no query/path/filename.
 - [ ] Fault injection: kill during copy, rclone exit codes, invalid JSON, DB lock/corruption/disk full, permission denied, revoked token, quota error → no silent overwrite/delete, actionable message.
 - [ ] `ps -E` check: a running managed child has an access token and no refresh token.
-- [ ] ADR-0012 (when implemented): app-owned config and its `.old` backup are `0600` inside a `0700` data directory; the user’s `~/.config/rclone/rclone.conf` is untouched; a sentinel secret appears in no log, `Debug`, journal, settings, catalog row or diagnostic export.
-- [ ] ADR-0012 (when implemented): a pre-write confirmation masks sensitive fields as “set”, an explicit rollback restores the `0600` backup, and a failed backup blocks the write.
+- [x] ADR-0012 (implemented in M44/M45/M46): app-owned config and its immutable generation backups are `0600` inside a `0700` data directory; the user’s `~/.config/rclone/rclone.conf` is untouched; sentinel secrets appear in no log, `Debug`, journal, settings, catalog row or diagnostic export.
+- [x] ADR-0012: a pre-write confirmation masks sensitive fields as “set”, full-command display/copy is opt-in after a warning, an exact automatic restore runs on failed write/probe, and user-confirmed rollback restores the newest immutable backup; a failed backup blocks the write. The full real-credential write→Browse flow still needs human GUI verification.
 - [ ] Crash smoke: `kill -9` the child; best-effort check that no sentinel appears in `~/Library/Logs/DiagnosticReports` (manual, system-policy dependent).
