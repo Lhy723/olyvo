@@ -747,6 +747,10 @@ pub enum ConfigCommand {
     },
     SetQuery(String),
     SelectBackend(String),
+    /// Back to the backend list page: drops the in-memory draft (and with it
+    /// the confirm/expose state) while keeping the loaded catalog and query.
+    /// A no-op when no draft exists.
+    DeselectBackend,
     ApplyTemplate {
         backend: String,
         values: BTreeMap<OptionId, String>,
@@ -840,6 +844,13 @@ impl ConfigPageState {
                     self.command_exposed = false;
                     self.confirmed = None;
                 }
+                Vec::new()
+            }
+            ConfigCommand::DeselectBackend => {
+                self.draft = None;
+                self.confirm = false;
+                self.command_exposed = false;
+                self.confirmed = None;
                 Vec::new()
             }
             ConfigCommand::ApplyTemplate { backend, values } => {
@@ -1334,6 +1345,76 @@ mod tests {
                 .values()
                 .any(|value| value == "https://changed.invalid")
         );
+    }
+
+    #[test]
+    fn deselect_backend_clears_draft_and_keeps_ready_catalog() {
+        let catalog = catalog(vec![backend(
+            "webdav",
+            vec![option("url", None, true, false, false)],
+        )]);
+        let mut state = ConfigPageState::default();
+        let generation = state.catalog.begin_load();
+        state.apply(ConfigCommand::LoadSucceeded {
+            generation,
+            catalog,
+        });
+        state.apply(ConfigCommand::SetQuery("dav".to_owned()));
+        state.apply(ConfigCommand::SelectBackend("webdav".to_owned()));
+        assert!(state.draft.is_some());
+
+        state.apply(ConfigCommand::DeselectBackend);
+        assert!(state.draft.is_none());
+        assert!(!state.confirm);
+        assert!(!state.command_exposed);
+        assert!(state.confirmed.is_none());
+        assert_eq!(state.catalog.status(), ConfigStatus::Ready);
+        assert!(state.catalog.catalog().is_some());
+        assert_eq!(state.catalog.rows().len(), 1);
+
+        // A second DeselectBackend without a draft is a no-op.
+        state.apply(ConfigCommand::DeselectBackend);
+        assert!(state.draft.is_none());
+        assert_eq!(state.catalog.status(), ConfigStatus::Ready);
+        assert_eq!(state.catalog.rows().len(), 1);
+    }
+
+    #[test]
+    fn deselect_backend_from_confirmation_clears_review_state() {
+        let catalog = catalog(vec![backend(
+            "webdav",
+            vec![option("url", None, true, false, false)],
+        )]);
+        let mut state = ConfigPageState::default();
+        let generation = state.catalog.begin_load();
+        state.apply(ConfigCommand::LoadSucceeded {
+            generation,
+            catalog,
+        });
+        state.apply(ConfigCommand::SelectBackend("webdav".to_owned()));
+        state.apply(ConfigCommand::SetRemote("my_drive".to_owned()));
+        state.apply(ConfigCommand::SetValue {
+            id: OptionId::bare("url"),
+            value: "https://example.invalid".to_owned(),
+        });
+        state.apply(ConfigCommand::BeginReview);
+        state.apply(ConfigCommand::Confirm);
+        assert!(state.confirm);
+        assert!(state.confirmed.is_some());
+
+        state.apply(ConfigCommand::DeselectBackend);
+        assert!(!state.confirm);
+        assert!(!state.command_exposed);
+        assert!(state.confirmed.is_none());
+        assert!(state.draft.is_none());
+        assert_eq!(state.catalog.status(), ConfigStatus::Ready);
+
+        // The M45→M46 handoff constraint still holds: confirmed can only be
+        // produced by Confirm after BeginReview on a fresh draft.
+        state.apply(ConfigCommand::SelectBackend("webdav".to_owned()));
+        assert!(state.confirmed.is_none());
+        state.apply(ConfigCommand::Confirm);
+        assert!(state.confirmed.is_none());
     }
 
     #[test]
