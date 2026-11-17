@@ -21,39 +21,61 @@
 use olyvo_rclone::{BackendCatalog, BackendOption, BackendSpec};
 use std::collections::BTreeMap;
 
-/// Friendly titles and required-field guidance for the common backends.
-pub const COMMON_TEMPLATES: [(&str, &str, &str); 7] = [
-    ("local", "本机文件夹", "填写本机路径（path）后添加。"),
-    (
-        "alias",
-        "别名 / 快捷方式",
-        "填写要指向的远端（remote）后添加。",
-    ),
-    (
-        "webdav",
-        "WebDAV",
-        "填写地址（url）、用户名（user）和密码（pass）。",
-    ),
-    (
-        "ftp",
-        "FTP",
-        "填写主机（host）、用户名（user）和密码（pass）。",
-    ),
-    (
-        "sftp",
-        "SFTP / SSH",
-        "填写主机（host）、用户名（user）；密钥或密码按需设置。",
-    ),
-    (
-        "s3",
-        "S3 兼容对象存储",
-        "填写 provider、access_key_id 和 secret_access_key。",
-    ),
-    (
-        "crypt",
-        "加密层（crypt）",
-        "填写要包装的 remote，以及 password / password2。",
-    ),
+/// Friendly title, required-field guidance and non-secret prefill values for a
+/// common backend. Template keys are intersected with the real schema before a
+/// value is ever written into a draft.
+pub struct CommonTemplate {
+    pub backend: &'static str,
+    pub title: &'static str,
+    pub guidance: &'static str,
+    pub values: &'static [(&'static str, &'static str)],
+}
+
+/// Friendly titles, guidance and template values for the common backends.
+/// Template values are intentionally only non-secret option keys.
+pub const COMMON_TEMPLATES: [CommonTemplate; 7] = [
+    CommonTemplate {
+        backend: "local",
+        title: "本机文件夹",
+        guidance: "填写本机路径（path）后添加。",
+        values: &[],
+    },
+    CommonTemplate {
+        backend: "alias",
+        title: "别名 / 快捷方式",
+        guidance: "填写要指向的远端（remote）后添加。",
+        values: &[],
+    },
+    CommonTemplate {
+        backend: "webdav",
+        title: "WebDAV",
+        guidance: "填写地址（url）、用户名（user）和密码（pass）。",
+        values: &[],
+    },
+    CommonTemplate {
+        backend: "ftp",
+        title: "FTP",
+        guidance: "填写主机（host）、用户名（user）和密码（pass）。",
+        values: &[],
+    },
+    CommonTemplate {
+        backend: "sftp",
+        title: "SFTP / SSH",
+        guidance: "填写主机（host）、用户名（user）；密钥或密码按需设置。",
+        values: &[],
+    },
+    CommonTemplate {
+        backend: "s3",
+        title: "S3 兼容对象存储",
+        guidance: "填写 provider、access_key_id 和 secret_access_key。",
+        values: &[("provider", "AWS S3")],
+    },
+    CommonTemplate {
+        backend: "crypt",
+        title: "加密层（crypt）",
+        guidance: "填写要包装的 remote，以及 password / password2。",
+        values: &[],
+    },
 ];
 
 pub const EXPOSURE_WARNING: &str = "完整命令包含明文密钥，可能留在屏幕、剪贴板历史或其他进程的 ps 输出中。只有在确认周围无人观看、且之后会清空剪贴板时再显示或复制。";
@@ -108,7 +130,6 @@ impl OptionId {
         }
     }
 
-    #[cfg(test)]
     pub fn bare(key: &str) -> Self {
         Self {
             provider: None,
@@ -255,7 +276,7 @@ pub struct BackendRow {
 fn is_common(name: &str) -> bool {
     COMMON_TEMPLATES
         .iter()
-        .any(|(backend, _, _)| *backend == name)
+        .any(|template| template.backend == name)
 }
 
 fn backend_matches(backend: &BackendSpec, query: &str) -> bool {
@@ -284,8 +305,12 @@ pub fn group_backends(catalog: &CatalogView, query: &str) -> Vec<BackendRow> {
     let mut rows = Vec::new();
     // Common entries follow the whitelist order rather than rclone's catalog
     // order, so "local"/"alias" etc. stay in the familiar guided sequence.
-    for (name, _, _) in COMMON_TEMPLATES {
-        if let Some(backend) = filtered.iter().copied().find(|b| b.name == name) {
+    for template in COMMON_TEMPLATES {
+        if let Some(backend) = filtered
+            .iter()
+            .copied()
+            .find(|b| b.name == template.backend)
+        {
             rows.push(row(backend, BackendGroup::Common, true));
         }
     }
@@ -344,6 +369,13 @@ pub fn valid_remote_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// POSIX shell single-quote escaping for the opt-in displayed command. A single
+/// quote is written as `'\''`, so the copied command is one argv token even for
+/// spaces, `$`, `;` and quotes. Nothing is executed by this module.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// In-memory draft for one remote. Secret values are absent by design;
@@ -467,9 +499,13 @@ impl ConfigDraft {
             pairs.push((id.config_key(), value.clone()));
         }
         pairs.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut command = format!("rclone config create {} {}", self.remote, self.backend);
+        let mut command = format!(
+            "rclone config create {} {}",
+            shell_quote(&self.remote),
+            shell_quote(&self.backend)
+        );
         for (key, value) in pairs {
-            command.push_str(&format!(" {key}={value}"));
+            command.push_str(&format!(" {}={}", shell_quote(&key), shell_quote(&value)));
         }
         Ok(command)
     }
@@ -498,9 +534,9 @@ pub struct ConfigConfirmResult {
     pub values: Vec<ConfirmationValue>,
 }
 
-/// Template compatibility is checked against real option keys, not a hardcoded
-/// list. The option identity includes its provider.
-#[cfg(test)]
+/// Intersect a declared template's non-secret option keys with one real backend
+/// schema. Unknown keys and keys marked secret are reported as skipped and are
+/// never written into the draft. The option identity includes its provider.
 pub fn template_prefill(
     catalog: &CatalogView,
     backend: &str,
@@ -526,10 +562,50 @@ pub fn template_prefill(
     Ok((values, skipped))
 }
 
-#[cfg(test)]
+/// Prefill the declared common template for a backend. Keys are checked against
+/// the loaded schema; secrets and unknown keys are never inserted.
+pub fn common_template_prefill(
+    catalog: &CatalogView,
+    backend: &str,
+) -> Result<(BTreeMap<OptionId, String>, Vec<OptionId>), TemplateError> {
+    let template = COMMON_TEMPLATES
+        .iter()
+        .find(|template| template.backend == backend)
+        .ok_or(TemplateError::UnknownBackend)?;
+    template_prefill(catalog, backend, template.values)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateError {
     UnknownBackend,
+}
+
+/// Keep only raw secret values whose draft flag is still set and whose current
+/// schema identity is still secret. This prevents stale raw text surviving an
+/// unset action or a provider/schema reclassification.
+pub fn retained_secret_values(
+    catalog: Option<&CatalogView>,
+    draft: &ConfigDraft,
+    raw: &BTreeMap<OptionId, String>,
+) -> BTreeMap<OptionId, String> {
+    let mut retained = BTreeMap::new();
+    for (id, value) in raw {
+        if !draft.secret_is_set(id) {
+            continue;
+        }
+        let still_secret = catalog
+            .and_then(|catalog| catalog.get(&draft.backend))
+            .and_then(|spec| {
+                spec.options
+                    .iter()
+                    .find(|option| OptionId::new(option) == *id)
+            })
+            .is_some_and(|option| option.is_secret());
+        if still_secret {
+            retained.insert(id.clone(), value.clone());
+        }
+    }
+    retained
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +778,7 @@ impl ConfigPageState {
             ConfigCommand::Open | ConfigCommand::Reload => {
                 self.confirm = false;
                 self.command_exposed = false;
+                self.confirmed = None;
                 vec![ConfigEffect::LoadCatalog {
                     generation: self.catalog.begin_load(),
                 }]
@@ -744,12 +821,14 @@ impl ConfigPageState {
                     for (id, value) in values {
                         draft.set_value(id, value);
                     }
+                    self.confirmed = None;
                 }
                 Vec::new()
             }
             ConfigCommand::SetRemote(remote) => {
                 if let Some(draft) = &mut self.draft {
                     draft.remote = remote;
+                    self.confirmed = None;
                 }
                 Vec::new()
             }
@@ -759,6 +838,7 @@ impl ConfigPageState {
                     && !secret
                 {
                     draft.set_value(id, value);
+                    self.confirmed = None;
                 }
                 Vec::new()
             }
@@ -772,12 +852,14 @@ impl ConfigPageState {
                     } else {
                         draft.clear_secret(id);
                     }
+                    self.confirmed = None;
                 }
                 Vec::new()
             }
             ConfigCommand::ToggleAdvanced => {
                 if let Some(draft) = &mut self.draft {
                     draft.advanced = !draft.advanced;
+                    self.confirmed = None;
                 }
                 Vec::new()
             }
@@ -787,12 +869,14 @@ impl ConfigPageState {
                 {
                     self.confirm = true;
                     self.command_exposed = false;
+                    self.confirmed = None;
                 }
                 Vec::new()
             }
             ConfigCommand::BackToForm => {
                 self.confirm = false;
                 self.command_exposed = false;
+                self.confirmed = None;
                 Vec::new()
             }
             ConfigCommand::ExposeCommand => {
@@ -1091,6 +1175,117 @@ mod tests {
         assert!(state.command_exposed);
         state.apply(ConfigCommand::BackToForm);
         assert!(!state.confirm && !state.command_exposed);
+    }
+
+    #[test]
+    fn common_template_prefill_uses_declared_non_secret_keys() {
+        let catalog = catalog(vec![backend(
+            "s3",
+            vec![
+                option("provider", None, false, false, false),
+                option("access_key_id", None, false, false, false),
+                option("secret_access_key", None, false, true, false),
+            ],
+        )]);
+        let (values, skipped) = common_template_prefill(&catalog, "s3").unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values.values().next().map(String::as_str), Some("AWS S3"));
+        assert_eq!(skipped.len(), 0);
+        // Unknown templates are rejected from the production path too.
+        assert_eq!(
+            common_template_prefill(&catalog, "missing"),
+            Err(TemplateError::UnknownBackend)
+        );
+    }
+
+    #[test]
+    fn confirmed_handoff_is_invalidated_by_edits_and_review() {
+        let catalog = catalog(vec![backend(
+            "webdav",
+            vec![option("url", None, true, false, false)],
+        )]);
+        let mut state = ConfigPageState::default();
+        let generation = state.catalog.begin_load();
+        state.apply(ConfigCommand::LoadSucceeded {
+            generation,
+            catalog,
+        });
+        let url = OptionId::bare("url");
+        state.apply(ConfigCommand::SelectBackend("webdav".to_owned()));
+        state.apply(ConfigCommand::SetRemote("my_drive".to_owned()));
+        state.apply(ConfigCommand::SetValue {
+            id: url.clone(),
+            value: "https://example.invalid".to_owned(),
+        });
+        state.apply(ConfigCommand::BeginReview);
+        state.apply(ConfigCommand::Confirm);
+        assert!(state.confirmed.is_some());
+
+        state.apply(ConfigCommand::BackToForm);
+        assert!(state.confirmed.is_none());
+        state.apply(ConfigCommand::BeginReview);
+        state.apply(ConfigCommand::Confirm);
+        assert!(state.confirmed.is_some());
+        state.apply(ConfigCommand::SetValue {
+            id: url,
+            value: "https://changed.invalid".to_owned(),
+        });
+        assert!(state.confirmed.is_none());
+        assert!(
+            state
+                .draft
+                .as_ref()
+                .unwrap()
+                .values
+                .values()
+                .any(|value| value == "https://changed.invalid")
+        );
+    }
+
+    #[test]
+    fn full_command_is_shell_quoted_for_ordinary_values() {
+        let draft = ConfigDraft {
+            backend: "webdav".to_owned(),
+            remote: "my_drive".to_owned(),
+            values: BTreeMap::from([(
+                OptionId::bare("url"),
+                "https://example.invalid/dav?a=1&b=2".to_owned(),
+            )]),
+            secrets_set: vec![OptionId::bare("pass")],
+            advanced: false,
+        };
+        let secrets = BTreeMap::from([(OptionId::bare("pass"), "p a's$s;quote\"".to_owned())]);
+        let command = draft.full_command(&secrets).unwrap();
+        assert!(command.contains("'https://example.invalid/dav?a=1&b=2'"));
+        assert!(command.contains(&shell_quote("p a's$s;quote\"")));
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn retained_secrets_drop_unset_and_reclassified_values() {
+        let secret_catalog = catalog(vec![backend(
+            "webdav",
+            vec![option("pass", None, false, true, false)],
+        )]);
+        let mut draft = ConfigDraft::new("webdav");
+        let id = OptionId::bare("pass");
+        draft.mark_secret_set(id.clone());
+        let raw = BTreeMap::from([(id.clone(), "SENTINEL".to_owned())]);
+        assert_eq!(
+            retained_secret_values(Some(&secret_catalog), &draft, &raw).len(),
+            1
+        );
+
+        draft.clear_secret(id.clone());
+        assert!(retained_secret_values(Some(&secret_catalog), &draft, &raw).is_empty());
+
+        draft.mark_secret_set(id.clone());
+        // Rebuild the schema so the same key is no longer a secret field.
+        let reclassified = catalog(vec![backend(
+            "webdav",
+            vec![option("pass", None, false, false, false)],
+        )]);
+        assert!(retained_secret_values(Some(&reclassified), &draft, &raw).is_empty());
     }
 
     #[test]

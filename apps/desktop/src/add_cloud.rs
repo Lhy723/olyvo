@@ -4,7 +4,8 @@
 
 use crate::backend_config_model::{
     COMMON_TEMPLATES, CONFIG_SAFETY_NOTICE, ConfigCommand, EXPOSURE_WARNING, FieldSection,
-    NEXT_STEP_NOTICE, OptionId, form_fields, valid_remote_name,
+    NEXT_STEP_NOTICE, OptionId, common_template_prefill, form_fields, retained_secret_values,
+    valid_remote_name,
 };
 use crate::session::{Command, SessionState};
 use crate::store::SessionStore;
@@ -163,6 +164,7 @@ impl AddCloudView {
             self.dispatch_config(ConfigCommand::SetSecret { id, set }, cx);
         } else {
             let value = self.field_value.clone();
+            self.secret_values.remove(&id);
             self.dispatch_config(ConfigCommand::SetValue { id, value }, cx);
         }
         self.sync_input_mask(window, cx);
@@ -191,6 +193,8 @@ impl AddCloudView {
             self.field_value = value.clone();
             self.value_input
                 .update(cx, |input, cx| input.set_value(value, window, cx));
+        } else if self.field_secret(&id, cx) == Some(false) {
+            self.secret_values.remove(&id);
         }
         self.sync_input_mask(window, cx);
     }
@@ -211,24 +215,10 @@ impl AddCloudView {
             let Some(catalog) = state.config().catalog.catalog() else {
                 return;
             };
-            if !COMMON_TEMPLATES.iter().any(|(name, _, _)| *name == backend) {
-                return;
+            match common_template_prefill(catalog, backend) {
+                Ok((values, _skipped)) => values,
+                Err(_) => return,
             }
-            // Guided templates prefill only non-secret option keys that really
-            // exist in this backend's schema; no invented value is inserted.
-            let spec = catalog.get(backend);
-            spec.map(|spec| {
-                spec.options
-                    .iter()
-                    .filter(|option| !option.is_secret() && option.default.is_some())
-                    .filter_map(|option| {
-                        let value = option.default.clone()?;
-                        let id = OptionId::new(option);
-                        Some((id, value))
-                    })
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default()
         };
         self.dispatch_config(
             ConfigCommand::ApplyTemplate {
@@ -240,10 +230,13 @@ impl AddCloudView {
     }
 
     fn expose_command(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.store.read(cx).state().config().draft.clone() else {
+        let state = self.store.read(cx).state();
+        let Some(draft) = state.config().draft.clone() else {
             return;
         };
-        let secrets = self.secret_values.clone();
+        let catalog = state.config().catalog.catalog();
+        let secrets = retained_secret_values(catalog, &draft, &self.secret_values);
+        self.secret_values = secrets.clone();
         let Ok(command) = draft.full_command(&secrets) else {
             return;
         };
@@ -475,18 +468,18 @@ impl AddCloudView {
                     .and_then(|catalog| catalog.get(&draft.backend));
                 let title = COMMON_TEMPLATES
                     .iter()
-                    .find(|(name, _, _)| *name == draft.backend)
-                    .map(|(_, title, _)| (*title).to_owned())
+                    .find(|template| template.backend == draft.backend)
+                    .map(|template| template.title.to_owned())
                     .unwrap_or_else(|| draft.backend.clone());
                 right = right
                     .child(div().text_sm().font_semibold().child(title))
                     .child(
                         div().text_xs().text_color(theme.muted_foreground).child(
-                            if let Some((_, _, guidance)) = COMMON_TEMPLATES
+                            if let Some(guidance) = COMMON_TEMPLATES
                                 .iter()
-                                .find(|(name, _, _)| *name == draft.backend)
+                                .find(|template| template.backend == draft.backend)
                             {
-                                *guidance
+                                guidance.guidance
                             } else {
                                 "按 schema 填写；高级字段可在下方开启。"
                             },
@@ -534,15 +527,14 @@ impl AddCloudView {
                                 ),
                             ));
                 }
-                for (backend, title, guidance) in COMMON_TEMPLATES {
-                    if *backend == draft.backend {
+                for template in COMMON_TEMPLATES {
+                    if template.backend == draft.backend {
                         right = right.child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("{title}：{guidance}")),
+                                .child(format!("{}：{}", template.title, template.guidance)),
                         );
-                        let _ = backend;
                     }
                 }
                 let apply_template = draft.backend.clone();
