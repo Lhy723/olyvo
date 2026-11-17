@@ -71,6 +71,10 @@ pub struct BackendOverview {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendOption {
     pub key: String,
+    /// rclone's `Provider` discriminator. The option identity is
+    /// `(provider, key)`: real rclone repeats `password` for koofr's different
+    /// provider variants, so a bare key is not unique.
+    pub provider: Option<String>,
     pub kind: BackendOptionType,
     pub required: bool,
     pub is_password: bool,
@@ -170,6 +174,23 @@ pub struct BackendOptionExample {
     pub help: Option<String>,
 }
 
+const MAX_BACKEND_NAME_BYTES: usize = 256;
+const MAX_BACKEND_DESCRIPTION_BYTES: usize = 8 * 1024;
+const MAX_PREFIX_BYTES: usize = 256;
+const MAX_ALIAS_BYTES: usize = 256;
+const MAX_ALIASES: usize = 64;
+const MAX_OPTIONS: usize = 512;
+const MAX_OPTION_KEY_BYTES: usize = 256;
+const MAX_PROVIDER_LIST_BYTES: usize = 4096;
+const MAX_OPTION_HELP_BYTES: usize = 8 * 1024;
+const MAX_OPTION_DEFAULT_BYTES: usize = 4 * 1024;
+const MAX_EXAMPLES: usize = 512;
+const MAX_EXAMPLE_VALUE_BYTES: usize = 2 * 1024;
+const MAX_EXAMPLE_HELP_BYTES: usize = 2 * 1024;
+const MAX_OVERVIEW_TEXT_BYTES: usize = 4 * 1024;
+const MAX_OVERVIEW_LIST_ITEMS: usize = 64;
+const MAX_OVERVIEW_LIST_ITEM_BYTES: usize = 256;
+
 pub(crate) fn catalog_argv() -> [&'static str; 3] {
     ["--config=", "config", "providers"]
 }
@@ -180,22 +201,23 @@ pub(crate) fn parse_backend_catalog(raw: &str) -> Result<BackendCatalog, RcloneF
     if rows.is_empty() {
         return Err(RcloneFailure::InvalidResponse);
     }
-    let mut names = HashSet::new();
+    let mut names = HashSet::with_capacity(rows.len());
     let mut backends = Vec::with_capacity(rows.len());
     for row in rows {
-        if !is_safe_metadata(&row.name)
-            || !is_safe_metadata(&row.prefix)
+        if !is_safe_metadata(&row.name, MAX_BACKEND_NAME_BYTES)
+            || !is_safe_metadata(&row.prefix, MAX_PREFIX_BYTES)
             || !row.aliases.as_ref().is_none_or(|aliases| {
-                aliases.len() <= 64 && aliases.iter().all(|alias| is_safe_metadata(alias))
+                aliases.len() <= MAX_ALIASES
+                    && aliases
+                        .iter()
+                        .all(|alias| is_safe_metadata(alias, MAX_ALIAS_BYTES))
             })
-            || !row
-                .description
-                .chars()
-                .all(|c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
+            || !is_safe_multiline(&row.description, MAX_BACKEND_DESCRIPTION_BYTES)
+            || row.options.len() > MAX_OPTIONS
             || !row
                 .options
                 .iter()
-                .all(|option| is_safe_metadata(&option.name))
+                .all(|option| is_safe_metadata(&option.name, MAX_OPTION_KEY_BYTES))
             || !row.overview.as_ref().is_none_or(is_safe_overview)
             || !names.insert(row.name.clone())
         {
@@ -215,25 +237,64 @@ pub(crate) fn parse_backend_catalog(raw: &str) -> Result<BackendCatalog, RcloneF
 }
 
 fn convert_options(rows: Vec<RawBackendOption>) -> Result<Vec<BackendOption>, RcloneFailure> {
+    let mut keys = HashSet::with_capacity(rows.len());
     let mut options = Vec::with_capacity(rows.len());
     for row in rows {
+        let identity = (row.provider.clone(), row.name.clone());
+        if !keys.insert(identity) {
+            return Err(RcloneFailure::InvalidResponse);
+        }
+        if !row
+            .provider
+            .as_deref()
+            .is_none_or(|provider| is_safe_metadata(provider, MAX_PROVIDER_LIST_BYTES))
+        {
+            return Err(RcloneFailure::InvalidResponse);
+        }
         let secret = row.sensitive || row.is_password;
         let examples = if secret {
             Vec::new()
         } else {
-            row.examples
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|example| {
-                    example.value.map(|value| BackendOptionExample {
-                        value,
-                        help: safe_optional_text(example.help),
-                    })
-                })
-                .collect()
+            let examples = row.examples.unwrap_or_default();
+            if examples.len() > MAX_EXAMPLES {
+                return Err(RcloneFailure::InvalidResponse);
+            }
+            let mut converted = Vec::with_capacity(examples.len());
+            for example in examples {
+                let Some(value) = example.value else {
+                    continue;
+                };
+                if !is_safe_multiline(&value, MAX_EXAMPLE_VALUE_BYTES)
+                    || !example
+                        .help
+                        .as_deref()
+                        .is_none_or(|help| is_safe_multiline(help, MAX_EXAMPLE_HELP_BYTES))
+                    || value.len() > MAX_EXAMPLE_VALUE_BYTES
+                {
+                    return Err(RcloneFailure::InvalidResponse);
+                }
+                converted.push(BackendOptionExample {
+                    value,
+                    help: safe_optional_text(example.help, MAX_EXAMPLE_HELP_BYTES),
+                });
+            }
+            converted
         };
+        if !row
+            .help
+            .as_deref()
+            .is_none_or(|help| is_safe_multiline(help, MAX_OPTION_HELP_BYTES))
+            || !row
+                .default_str
+                .as_deref()
+                .is_none_or(|default| is_safe_multiline(default, MAX_OPTION_DEFAULT_BYTES))
+            || !is_safe_metadata(&row.type_name, MAX_OPTION_KEY_BYTES)
+        {
+            return Err(RcloneFailure::InvalidResponse);
+        }
         options.push(BackendOption {
             key: row.name,
+            provider: row.provider,
             kind: BackendOptionType::from(row.type_name),
             required: row.required,
             is_password: row.is_password,
@@ -242,9 +303,13 @@ fn convert_options(rows: Vec<RawBackendOption>) -> Result<Vec<BackendOption>, Rc
             hide: row.hide,
             // Sensitive/password defaults and examples are values, not schema
             // metadata; keep only the flags that force masking.
-            default: if secret { None } else { row.default_str },
+            default: if secret {
+                None
+            } else {
+                safe_optional_text(row.default_str, MAX_OPTION_DEFAULT_BYTES)
+            },
             examples,
-            help: safe_optional_text(row.help),
+            help: safe_optional_text(row.help, MAX_OPTION_HELP_BYTES),
         });
     }
     Ok(options)
@@ -252,19 +317,19 @@ fn convert_options(rows: Vec<RawBackendOption>) -> Result<Vec<BackendOption>, Rc
 
 fn convert_overview(row: RawOverview) -> BackendOverview {
     BackendOverview {
-        backend: safe_optional_text(row.backend),
-        name: safe_optional_text(row.name),
-        tier: safe_optional_text(row.tier),
-        maintainers: safe_optional_text(row.maintainers),
+        backend: safe_optional_text(row.backend, MAX_OVERVIEW_TEXT_BYTES),
+        name: safe_optional_text(row.name, MAX_OVERVIEW_TEXT_BYTES),
+        tier: safe_optional_text(row.tier, MAX_OVERVIEW_TEXT_BYTES),
+        maintainers: safe_optional_text(row.maintainers, MAX_OVERVIEW_TEXT_BYTES),
         features_score: row.features_score,
-        integration_tests: safe_optional_text(row.integration_tests),
-        data_integrity: safe_optional_text(row.data_integrity),
-        performance: safe_optional_text(row.performance),
-        adoption: safe_optional_text(row.adoption),
-        docs: safe_optional_text(row.docs),
-        security: safe_optional_text(row.security),
+        integration_tests: safe_optional_text(row.integration_tests, MAX_OVERVIEW_TEXT_BYTES),
+        data_integrity: safe_optional_text(row.data_integrity, MAX_OVERVIEW_TEXT_BYTES),
+        performance: safe_optional_text(row.performance, MAX_OVERVIEW_TEXT_BYTES),
+        adoption: safe_optional_text(row.adoption, MAX_OVERVIEW_TEXT_BYTES),
+        docs: safe_optional_text(row.docs, MAX_OVERVIEW_TEXT_BYTES),
+        security: safe_optional_text(row.security, MAX_OVERVIEW_TEXT_BYTES),
         virtual_backend: row.virtual_backend,
-        remote: safe_optional_text(row.remote),
+        remote: safe_optional_text(row.remote, MAX_OVERVIEW_TEXT_BYTES),
         features: safe_text_list(row.features),
         hashes: safe_text_list(row.hashes),
         precision: row
@@ -273,26 +338,29 @@ fn convert_overview(row: RawOverview) -> BackendOverview {
     }
 }
 
-fn is_safe_metadata(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c == ' ' || c == '\n' || c == '\r' || c == '\t' || !c.is_control())
+fn has_safe_controls(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
 }
 
-fn safe_optional_text(value: Option<String>) -> Option<String> {
-    value.filter(|value| {
-        value
-            .chars()
-            .all(|c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
-    })
+fn is_safe_metadata(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && has_safe_controls(value)
+}
+
+fn is_safe_multiline(value: &str, max_bytes: usize) -> bool {
+    value.len() <= max_bytes && has_safe_controls(value)
+}
+
+fn safe_optional_text(value: Option<String>, max_bytes: usize) -> Option<String> {
+    value.filter(|value| is_safe_multiline(value, max_bytes))
 }
 
 fn safe_text_list(values: Option<Vec<String>>) -> Vec<String> {
     values
         .unwrap_or_default()
         .into_iter()
-        .filter(|value| is_safe_metadata(value))
+        .filter(|value| is_safe_metadata(value, MAX_OVERVIEW_LIST_ITEM_BYTES))
         .collect()
 }
 
@@ -312,12 +380,18 @@ fn is_safe_overview(overview: &RawOverview) -> bool {
     ]
     .into_iter()
     .flatten()
-    .all(is_safe_metadata)
+    .all(|value| is_safe_multiline(value, MAX_OVERVIEW_TEXT_BYTES))
         && overview.features.as_ref().is_none_or(|values| {
-            values.len() <= 64 && values.iter().all(|value| is_safe_metadata(value))
+            values.len() <= MAX_OVERVIEW_LIST_ITEMS
+                && values
+                    .iter()
+                    .all(|value| is_safe_metadata(value, MAX_OVERVIEW_LIST_ITEM_BYTES))
         })
         && overview.hashes.as_ref().is_none_or(|values| {
-            values.len() <= 64 && values.iter().all(|value| is_safe_metadata(value))
+            values.len() <= MAX_OVERVIEW_LIST_ITEMS
+                && values
+                    .iter()
+                    .all(|value| is_safe_metadata(value, MAX_OVERVIEW_LIST_ITEM_BYTES))
         })
         && overview
             .precision
@@ -383,7 +457,7 @@ struct RawBackendOption {
     #[serde(rename = "Type")]
     type_name: String,
     #[serde(rename = "Provider", default)]
-    _provider: Option<String>,
+    provider: Option<String>,
     #[serde(rename = "ShortOpt", default)]
     _short_opt: Option<String>,
 }
@@ -603,6 +677,8 @@ mod tests {
             r#"[{"Name":"x\u0007","Description":"","Prefix":"x","Options":[],"Hide":false}]"#,
             r#"[{"Name":"x","Description":"","Prefix":"x","Options":[{"Name":"o\u0007","Hide":0,"Required":false,"IsPassword":false,"Advanced":false,"Sensitive":false,"Type":"string"}],"Hide":false}]"#,
             r#"[{"Name":"x","Description":"","Prefix":"x","Options":[],"Hide":false,"Overview":{"Remote":"x\u0007"}}]"#,
+            r#"[{"Name":"x","Description":"","Prefix":"x","Options":[{"Name":"dup","Hide":0,"Required":false,"IsPassword":false,"Advanced":false,"Sensitive":false,"Type":"string"},{"Name":"dup","Hide":0,"Required":false,"IsPassword":false,"Advanced":false,"Sensitive":false,"Type":"string"}],"Hide":false}]"#,
+            r#"[{"Name":"x","Description":"","Prefix":"x","Options":[{"Name":"dup","Provider":"same","Hide":0,"Required":false,"IsPassword":false,"Advanced":false,"Sensitive":false,"Type":"string"},{"Name":"dup","Provider":"same","Hide":0,"Required":false,"IsPassword":false,"Advanced":false,"Sensitive":false,"Type":"string"}],"Hide":false}]"#,
         ] {
             assert!(
                 matches!(
@@ -610,6 +686,47 @@ mod tests {
                     Err(RcloneFailure::InvalidResponse)
                 ),
                 "expected InvalidResponse for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_parser_enforces_per_field_length_caps() {
+        let too_long_name = "x".repeat(MAX_BACKEND_NAME_BYTES + 1);
+        let too_long_description = "d".repeat(MAX_BACKEND_DESCRIPTION_BYTES + 1);
+        let too_long_option_help = "h".repeat(MAX_OPTION_HELP_BYTES + 1);
+        let too_long_default = "v".repeat(MAX_OPTION_DEFAULT_BYTES + 1);
+        let too_long_example_value = "e".repeat(MAX_EXAMPLE_VALUE_BYTES + 1);
+        let too_long_overview = "o".repeat(MAX_OVERVIEW_TEXT_BYTES + 1);
+        for raw in [
+            format!(
+                r#"[{{"Name":"{too_long_name}","Description":"","Prefix":"x","Options":[],"Hide":false}}]"#
+            ),
+            format!(
+                r#"[{{"Name":"x","Description":"{too_long_description}","Prefix":"x","Options":[],"Hide":false}}]"#
+            ),
+            format!(
+                r#"[{{"Name":"x","Description":"","Prefix":"{too_long_name}","Options":[],"Hide":false}}]"#
+            ),
+            format!(
+                r#"[{{"Name":"x","Description":"","Prefix":"x","Options":[{{"Name":"o","Hide":0,"Required":false,"IsPassword":false,"Advanced":false,"Sensitive":false,"Help":"{too_long_option_help}","Type":"string"}}],"Hide":false}}]"#
+            ),
+            format!(
+                r#"[{{"Name":"x","Description":"","Prefix":"x","Options":[{{"Name":"o","Hide":0,"Required":false,"IsPassword":false,"Advanced":false,"Sensitive":false,"DefaultStr":"{too_long_default}","Type":"string"}}],"Hide":false}}]"#
+            ),
+            format!(
+                r#"[{{"Name":"x","Description":"","Prefix":"x","Options":[{{"Name":"o","Hide":0,"Required":false,"IsPassword":false,"Advanced":false,"Sensitive":false,"Examples":[{{"Value":"{too_long_example_value}"}}],"Type":"string"}}],"Hide":false}}]"#
+            ),
+            format!(
+                r#"[{{"Name":"x","Description":"","Prefix":"x","Options":[],"Hide":false,"Overview":{{"Remote":"{too_long_overview}"}}}}]"#
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_backend_catalog(&raw),
+                    Err(RcloneFailure::InvalidResponse)
+                ),
+                "expected InvalidResponse for over-limit field: {raw}"
             );
         }
     }
