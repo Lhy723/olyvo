@@ -73,6 +73,8 @@ const CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(60);
 pub(crate) struct OlyvoApp {
     store: Entity<SessionStore>,
     browse: [Entity<BrowsePane>; 2],
+    /// Universal backend-config page; owns only its input entities.
+    add_cloud: Entity<crate::add_cloud::AddCloudView>,
     /// Shared by Home and Search; only one route renders it at a time.
     search_input: Entity<InputState>,
     search_value: String,
@@ -127,6 +129,8 @@ impl OlyvoApp {
                 )
             }),
         ];
+        let add_cloud = cx.new(|cx| crate::add_cloud::AddCloudView::new(store.clone(), window, cx));
+
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索所有云盘的文件名…"));
 
@@ -212,6 +216,7 @@ impl OlyvoApp {
         let mut app = Self {
             store,
             browse,
+            add_cloud,
             search_input,
             search_value: String::new(),
             service: TransferService::open_default(),
@@ -881,6 +886,9 @@ impl OlyvoApp {
         let route = state.route();
         let subtitle = match route {
             Route::Setup => Some(SharedString::from("首次配置与添加云盘")),
+            Route::AddCloud => Some(SharedString::from(
+                "全部 rclone 后端 · 本地草稿，不会自动写入",
+            )),
             Route::Browse => state
                 .active()
                 .location()
@@ -1139,10 +1147,11 @@ impl OlyvoApp {
         )
     }
 
-    fn render_route(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_route(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.store.read(cx).state().route() {
             Route::Browse => self.render_browse(cx),
             Route::Setup => self.render_setup(cx),
+            Route::AddCloud => self.render_add_cloud(cx),
             Route::Home => self.render_home(cx),
             Route::Search => self.render_search(cx),
             Route::Accounts => self.render_accounts(cx),
@@ -1166,6 +1175,15 @@ impl OlyvoApp {
     fn open_setup(&mut self, cx: &mut Context<Self>) {
         self.dispatch(Command::Setup(SetupCommand::Open), cx);
         self.dispatch(Command::SetRoute(Route::Setup), cx);
+    }
+
+    fn open_add_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_cloud.update(cx, |view, cx| view.open(window, cx));
+        self.dispatch(Command::SetRoute(Route::AddCloud), cx);
+    }
+
+    fn render_add_cloud(&self, _cx: &mut Context<Self>) -> AnyElement {
+        self.add_cloud.clone().into_any_element()
     }
 
     fn dispatch_setup(&mut self, command: SetupCommand, cx: &mut Context<Self>) {
@@ -2126,6 +2144,14 @@ impl OlyvoApp {
         )
         .child(Alert::info("accounts-config-notice", PLACEHOLDER_NOTICE).title("OAuth 配置占位"))
         .child(
+            Button::new("accounts-universal-add-cloud")
+                .primary()
+                .small()
+                .icon(IconName::Cloud)
+                .label("添加云端（通用 rclone 后端配置）")
+                .on_click(cx.listener(|this, _, window, cx| this.open_add_cloud(window, cx))),
+        )
+        .child(
             Button::new("accounts-open-setup")
                 .primary()
                 .small()
@@ -2759,7 +2785,15 @@ impl OlyvoApp {
         }
         body = body.child(progress);
         body = body
-            .child(Alert::info("setup-oauth-notice", PLACEHOLDER_NOTICE).title("OAuth 配置占位"));
+            .child(Alert::info("setup-oauth-notice", PLACEHOLDER_NOTICE).title("OAuth 配置占位"))
+            .child(
+                Button::new("setup-universal-add-cloud")
+                    .primary()
+                    .small()
+                    .icon(IconName::Cloud)
+                    .label("添加云端（全部 rclone 后端）")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_add_cloud(window, cx))),
+            );
 
         let version = setup
             .rclone
@@ -3877,6 +3911,7 @@ fn route_icon(route: Route) -> IconName {
         Route::Settings => IconName::Settings,
         Route::Browse => IconName::FolderOpen,
         Route::Setup => IconName::Settings,
+        Route::AddCloud => IconName::Cloud,
     }
 }
 

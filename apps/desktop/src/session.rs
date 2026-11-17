@@ -5,6 +5,7 @@
 //! [`crate::store::SessionStore`] owns one of these and executes the effects.
 
 use crate::accounts_model::{AccountsCommand, AccountsEffect, AccountsState, ManagedAccount};
+use crate::backend_config_model::{ConfigCommand, ConfigEffect, ConfigPageState};
 use crate::index_model::{
     IndexAction, IndexFailure, IndexPhase, IndexScan, IndexSnapshot, ScanOutcome, index_phase,
 };
@@ -56,6 +57,7 @@ impl PaneId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Setup,
+    AddCloud,
     Home,
     Search,
     Accounts,
@@ -70,6 +72,7 @@ impl Route {
     pub fn key(self) -> &'static str {
         match self {
             Self::Setup => "setup",
+            Self::AddCloud => "add-cloud",
             Self::Home => "home",
             Self::Search => "search",
             Self::Accounts => "accounts",
@@ -83,6 +86,7 @@ impl Route {
     pub fn from_key(key: &str) -> Option<Self> {
         Some(match key {
             "setup" => Self::Setup,
+            "add-cloud" => Self::AddCloud,
             "home" => Self::Home,
             "search" => Self::Search,
             "accounts" => Self::Accounts,
@@ -97,6 +101,7 @@ impl Route {
     pub fn label(self) -> &'static str {
         match self {
             Self::Setup => "配置向导",
+            Self::AddCloud => "添加云端",
             Self::Home => "首页",
             Self::Search => "搜索",
             Self::Accounts => "账号",
@@ -958,6 +963,7 @@ pub struct SessionState {
     pending_reveal: Option<PendingReveal>,
     accounts: AccountsState,
     setup: SetupState,
+    config: ConfigPageState,
 }
 
 impl SessionState {
@@ -990,6 +996,7 @@ impl SessionState {
             pending_reveal: None,
             accounts: AccountsState::default(),
             setup: SetupState::default(),
+            config: ConfigPageState::default(),
         }
     }
 
@@ -1033,6 +1040,10 @@ impl SessionState {
 
     pub fn setup(&self) -> &SetupState {
         &self.setup
+    }
+
+    pub fn config(&self) -> &ConfigPageState {
+        &self.config
     }
 
     /// Whether a query may be sent to the catalog. The index must exist and
@@ -1262,6 +1273,12 @@ impl SessionState {
             }
             Command::Accounts(command) => self.apply_accounts_command(command),
             Command::Setup(command) => self.apply_setup_command(command),
+            Command::Config(command) => self
+                .config
+                .apply(command)
+                .into_iter()
+                .map(Effect::from)
+                .collect(),
         }
     }
 
@@ -1791,6 +1808,7 @@ pub enum Command {
     DismissInterruptedBanner,
     Accounts(AccountsCommand),
     Setup(SetupCommand),
+    Config(ConfigCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1814,11 +1832,18 @@ pub enum Effect {
     },
     Accounts(AccountsEffect),
     Setup(SetupEffect),
+    Config(ConfigEffect),
 }
 
 impl From<SetupEffect> for Effect {
     fn from(effect: SetupEffect) -> Self {
         Self::Setup(effect)
+    }
+}
+
+impl From<ConfigEffect> for Effect {
+    fn from(effect: ConfigEffect) -> Self {
+        Self::Config(effect)
     }
 }
 

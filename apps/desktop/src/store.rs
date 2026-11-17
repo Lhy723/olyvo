@@ -9,6 +9,7 @@
 //! cancels the in-flight [`CancelToken`] before it starts another one.
 
 use crate::accounts_model::AccountsCommand;
+use crate::backend_config_model::{CatalogFailure, CatalogView, ConfigCommand};
 use crate::catalog_service::{CatalogEvent, CatalogService};
 use crate::recent_model::RECENT_UI_LIMIT;
 use crate::search_model::{SEARCH_DEBOUNCE, SearchRequestId, group_search_hits};
@@ -215,6 +216,7 @@ impl SessionStore {
                 }
                 Effect::Accounts(effect) => self.run_accounts_effect(effect, cx),
                 Effect::Setup(effect) => self.run_setup_effect(effect, cx),
+                Effect::Config(effect) => self.run_config_effect(effect, cx),
             }
         }
     }
@@ -311,6 +313,41 @@ impl SessionStore {
                 .detach();
             }
         }
+    }
+
+    /// Loads the typed backend catalog off the UI thread. `--config=` inside
+    /// M44's read-only command ensures the user's config is never touched.
+    fn run_config_effect(
+        &mut self,
+        effect: crate::backend_config_model::ConfigEffect,
+        cx: &mut Context<Self>,
+    ) {
+        let crate::backend_config_model::ConfigEffect::LoadCatalog { generation } = effect;
+        let work = cx.background_spawn(async move {
+            olyvo_rclone::RcloneClient::new().backend_catalog(
+                olyvo_rclone::DEFAULT_TIMEOUT,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |store, cx| {
+                let command = match result {
+                    Ok(catalog) => ConfigCommand::LoadSucceeded {
+                        generation,
+                        catalog: CatalogView::from_catalog(catalog),
+                    },
+                    Err(failure) => ConfigCommand::LoadFailed {
+                        generation,
+                        failure: map_catalog_failure(failure),
+                    },
+                };
+                let effects = store.state.apply(Command::Config(command));
+                store.run_effects(effects, cx);
+                store.changed(cx);
+            });
+        })
+        .detach();
     }
 
     fn probe_live_account(&mut self, remote: String, cx: &mut Context<Self>) {
@@ -488,6 +525,19 @@ impl SessionStore {
             .apply_event(Event::ListingFinished { request, result });
         self.run_effects(effects, cx);
         self.changed(cx);
+    }
+}
+
+fn map_catalog_failure(failure: olyvo_rclone::RcloneFailure) -> CatalogFailure {
+    use olyvo_rclone::RcloneFailure as F;
+    match failure {
+        F::NotFound => CatalogFailure::RcloneUnavailable,
+        F::CommandFailed(_) | F::UnsupportedVersion { .. } => CatalogFailure::CommandFailed,
+        F::Io(_) => CatalogFailure::RcloneUnavailable,
+        F::InvalidResponse => CatalogFailure::InvalidResponse,
+        F::TimedOut { .. } => CatalogFailure::TimedOut,
+        F::Cancelled => CatalogFailure::Cancelled,
+        F::OutputTooLarge { .. } => CatalogFailure::OutputTooLarge,
     }
 }
 
