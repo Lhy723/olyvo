@@ -14,7 +14,7 @@ use crate::catalog_service::{CatalogEvent, CatalogService};
 use crate::recent_model::RECENT_UI_LIMIT;
 use crate::search_model::{SEARCH_DEBOUNCE, SearchRequestId, group_search_hits};
 use crate::session::{
-    Command, Connection, Effect, Event, ListError, RecentRequestId, Route, SessionState,
+    Command, Connection, Effect, Event, ListError, RecentRequestId, Route, SessionState, TabsState,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
@@ -31,7 +31,9 @@ pub(crate) enum StoreEvent {
 }
 
 pub(crate) struct SessionStore {
-    state: SessionState,
+    /// All open tabs; page commands apply to the active one and request-
+    /// scoped results are routed back to the tab that issued the request.
+    tabs: TabsState,
     catalog: CatalogService,
     /// Cancellation tokens for searches that may still be running.
     search_tokens: BTreeMap<u64, CancelToken>,
@@ -49,7 +51,7 @@ impl EventEmitter<StoreEvent> for SessionStore {}
 impl SessionStore {
     pub(crate) fn new(initial_route: Route) -> Self {
         Self {
-            state: SessionState::new(initial_route),
+            tabs: TabsState::new(initial_route),
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
             search_tokens: BTreeMap::new(),
             recent_tokens: BTreeMap::new(),
@@ -59,11 +61,11 @@ impl SessionStore {
     }
 
     pub(crate) fn state(&self) -> &SessionState {
-        &self.state
+        self.tabs.active_state()
     }
 
     pub(crate) fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
-        let effects = self.state.apply(command);
+        let effects = self.tabs.apply(command);
         self.run_effects(effects, cx);
         self.schedule_search(cx);
         self.changed(cx);
@@ -91,7 +93,7 @@ impl SessionStore {
             }
             self.release_finished_search(&event);
             self.release_finished_recent(&event);
-            let effects = self.state.apply_event(event);
+            let effects = self.tabs.apply_event(event);
             self.run_effects(effects, cx);
         }
         // Rare edge: two failing index actions in one batch. Their snapshots
@@ -100,7 +102,7 @@ impl SessionStore {
         // `begin_index_action`, and the banner can always be dismissed.
         for (action, failure) in failures {
             let effects = self
-                .state
+                .tabs
                 .apply_event(Event::IndexFailure { action, failure });
             self.run_effects(effects, cx);
         }
@@ -172,7 +174,7 @@ impl SessionStore {
     /// visible until the user retries or dismisses it, never disappears merely
     /// because a snapshot arrived.
     fn begin_index_action(&mut self) {
-        let _ = self.state.apply(Command::DismissIndexFailure);
+        let _ = self.tabs.apply(Command::DismissIndexFailure);
     }
 
     fn run_effects(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
@@ -262,7 +264,7 @@ impl SessionStore {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
                         let command = crate::onboarding_service::credential_gate_command(result);
-                        let effects = store.state.apply(Command::Accounts(command));
+                        let effects = store.tabs.apply(Command::Accounts(command));
                         store.run_effects(effects, cx);
                         store.changed(cx);
                     });
@@ -273,9 +275,9 @@ impl SessionStore {
                 provider,
                 email_hint,
             } => {
-                if !self.state.accounts().browser_permitted() {
+                if !self.state().accounts().browser_permitted() {
                     let effects =
-                        self.state
+                        self.tabs
                             .apply(Command::Accounts(AccountsCommand::CredentialGateFailed(
                                 crate::accounts_model::OnboardingFailure::CredentialUnavailable,
                             )));
@@ -283,7 +285,7 @@ impl SessionStore {
                     self.changed(cx);
                     return;
                 }
-                let existing = self.state.accounts().reauth_identity.clone();
+                let existing = self.state().accounts().reauth_identity.clone();
                 let is_reauth = existing.is_some();
                 let accounts = self.accounts.clone();
                 let work = cx.background_spawn(async move {
@@ -295,7 +297,7 @@ impl SessionStore {
                         let commands =
                             crate::onboarding_service::authorize_commands(outcome, is_reauth);
                         for command in commands {
-                            let effects = store.state.apply(Command::Accounts(command));
+                            let effects = store.tabs.apply(Command::Accounts(command));
                             store.run_effects(effects, cx);
                         }
                         store.changed(cx);
@@ -307,7 +309,7 @@ impl SessionStore {
                 // Remember which identity the fresh authorization must reuse.
                 // No old-credential probe runs here: the new authorization's
                 // own live probe is the only state-changing evidence.
-                self.state
+                self.tabs
                     .set_reauth_identity(crate::account_gateway::AccountIdentity::new(
                         account_id, remote,
                     ));
@@ -327,7 +329,7 @@ impl SessionStore {
                     let _ = this.update(cx, |store, cx| {
                         let commands = crate::onboarding_service::disconnect_commands(outcome);
                         for command in commands {
-                            let effects = store.state.apply(Command::Accounts(command));
+                            let effects = store.tabs.apply(Command::Accounts(command));
                             store.run_effects(effects, cx);
                         }
                         store.changed(cx);
@@ -372,7 +374,7 @@ impl SessionStore {
                         failure: map_catalog_failure(failure),
                     },
                 };
-                let effects = store.state.apply(Command::Config(command));
+                let effects = store.tabs.apply(Command::Config(command));
                 store.run_effects(effects, cx);
                 store.changed(cx);
             });
@@ -392,7 +394,7 @@ impl SessionStore {
 
         let dir = olyvo_journal::default_data_dir();
         let Some(directory) = dir else {
-            let effects = self.state.apply(crate::session::Command::Config(
+            let effects = self.tabs.apply(crate::session::Command::Config(
                 crate::backend_config_model::ConfigCommand::SinkFinished {
                     remote: String::new(),
                     result: Err(ConfigSinkFailure::PermissionDenied),
@@ -421,9 +423,9 @@ impl SessionStore {
                                 result,
                             },
                         );
-                        let effects = store.state.apply(command);
+                        let effects = store.tabs.apply(command);
                         store.run_effects(effects, cx);
-                        let refresh = store.state.apply(crate::session::Command::Config(
+                        let refresh = store.tabs.apply(crate::session::Command::Config(
                             crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                         ));
                         store.run_effects(refresh, cx);
@@ -458,10 +460,10 @@ impl SessionStore {
                                 rollback_reason,
                             },
                         );
-                        let effects = store.state.apply(command);
+                        let effects = store.tabs.apply(command);
                         store.run_effects(effects, cx);
                         let effects = store
-                            .state
+                            .tabs
                             .apply(crate::session::Command::AppOwnedRemotesLoaded(remotes));
                         store.run_effects(effects, cx);
                         store.changed(cx);
@@ -498,42 +500,44 @@ impl SessionStore {
                 });
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
-                    let _ =
-                        this.update(cx, |store, cx| {
-                            let succeeded = result.is_ok();
-                            let verified_remote = remote.clone();
-                            let command = crate::session::Command::Config(
-                                crate::backend_config_model::ConfigCommand::SinkFinished {
-                                    remote,
-                                    result,
-                                },
-                            );
-                            let effects = store.state.apply(command);
+                    let _ = this.update(cx, |store, cx| {
+                        let succeeded = result.is_ok();
+                        let verified_remote = remote.clone();
+                        let command = crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                                remote,
+                                result,
+                            },
+                        );
+                        let effects = store.tabs.apply(command);
+                        store.run_effects(effects, cx);
+                        let refresh = store.tabs.apply(crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                        ));
+                        store.run_effects(refresh, cx);
+                        // Do NOT run the default-config probe: it never sees
+                        // app-only remotes and would reset their connection.
+                        // write_and_probe already did a live lsjson through the
+                        // app-owned config; only that evidence verifies state.
+                        if succeeded {
+                            let effects = store
+                                .tabs
+                                .apply(crate::session::Command::AppOwnedVerified(verified_remote));
                             store.run_effects(effects, cx);
-                            let refresh = store.state.apply(crate::session::Command::Config(
-                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
-                            ));
-                            store.run_effects(refresh, cx);
-                            // Do NOT run the default-config probe: it never sees
-                            // app-only remotes and would reset their connection.
-                            // write_and_probe already did a live lsjson through the
-                            // app-owned config; only that evidence verifies state.
-                            if succeeded {
-                                let effects = store.state.apply(
-                                    crate::session::Command::AppOwnedVerified(verified_remote),
-                                );
-                                store.run_effects(effects, cx);
-                            } else {
-                                // Any failed write (including a failed live probe
-                                // whose config was rolled back) must drop stale
-                                // connected evidence for this remote.
-                                let effects = store.state.apply(
-                                    crate::session::Command::AppOwnedProbeFailed(verified_remote),
-                                );
-                                store.run_effects(effects, cx);
-                            }
-                            store.changed(cx);
-                        });
+                        } else {
+                            // Any failed write (including a failed live probe
+                            // whose config was rolled back) must drop stale
+                            // connected evidence for this remote.
+                            let effects =
+                                store
+                                    .tabs
+                                    .apply(crate::session::Command::AppOwnedProbeFailed(
+                                        verified_remote,
+                                    ));
+                            store.run_effects(effects, cx);
+                        }
+                        store.changed(cx);
+                    });
                 })
                 .detach();
             }
@@ -558,14 +562,14 @@ impl SessionStore {
                                 result,
                             },
                         );
-                        let effects = store.state.apply(command);
+                        let effects = store.tabs.apply(command);
                         store.run_effects(effects, cx);
-                        let refresh = store.state.apply(crate::session::Command::Config(
+                        let refresh = store.tabs.apply(crate::session::Command::Config(
                             crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                         ));
                         store.run_effects(refresh, cx);
                         let effects = store
-                            .state
+                            .tabs
                             .apply(crate::session::Command::AppOwnedRemoved(removed_remote));
                         store.run_effects(effects, cx);
                         store.changed(cx);
@@ -578,7 +582,7 @@ impl SessionStore {
 
     fn probe_live_account(&mut self, remote: String, cx: &mut Context<Self>) {
         let account_id = self
-            .state
+            .state()
             .accounts()
             .accounts
             .iter()
@@ -586,7 +590,7 @@ impl SessionStore {
             .map(|account| account.account_id.clone())
             .unwrap_or_default();
         let started = self
-            .state
+            .tabs
             .apply(Command::Accounts(AccountsCommand::ProbeStarted {
                 remote: remote.clone(),
             }));
@@ -597,7 +601,7 @@ impl SessionStore {
             let outcome = work.await;
             let _ = this.update(cx, |store, cx| {
                 let command = crate::onboarding_service::probe_command(outcome);
-                let effects = store.state.apply(Command::Accounts(command));
+                let effects = store.tabs.apply(Command::Accounts(command));
                 store.run_effects(effects, cx);
                 store.changed(cx);
             });
@@ -626,7 +630,7 @@ impl SessionStore {
                 let path = match olyvo_domain::CloudPath::root(&remote) {
                     Ok(path) => path,
                     Err(_) => {
-                        let effects = self.state.apply(Command::Setup(SetupCommand::ProbeFailed {
+                        let effects = self.tabs.apply(Command::Setup(SetupCommand::ProbeFailed {
                             failure: ProbeFailure::Unknown,
                             generation,
                         }));
@@ -658,7 +662,7 @@ impl SessionStore {
                                 generation,
                             },
                         };
-                        let effects = store.state.apply(Command::Setup(command));
+                        let effects = store.tabs.apply(Command::Setup(command));
                         store.run_effects(effects, cx);
                         store.changed(cx);
                     });
@@ -671,7 +675,7 @@ impl SessionStore {
     /// Starts the one debounce timer for the current query generation. The
     /// reducer drops the request if the query changes before it fires.
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
-        let Some(request) = self.state.pending_search() else {
+        let Some(request) = self.tabs.pending_search() else {
             return;
         };
         if self.scheduled_search == Some(request) {
@@ -689,7 +693,7 @@ impl SessionStore {
         if self.scheduled_search == Some(request) {
             self.scheduled_search = None;
         }
-        let effects = self.state.apply(Command::BeginSearch { request });
+        let effects = self.tabs.apply(Command::BeginSearch { request });
         self.run_effects(effects, cx);
         self.changed(cx);
     }
@@ -717,9 +721,9 @@ impl SessionStore {
         // connected account; only the ProbeLive listing success does that.
         let account_effects: Vec<_> = remotes
             .iter()
-            .flat_map(|remote| self.state.seed_account_shell(remote))
+            .flat_map(|remote| self.tabs.seed_account_shell(remote))
             .collect();
-        let effects = self.state.apply_event(Event::ProbeFinished {
+        let effects = self.tabs.apply_event(Event::ProbeFinished {
             request,
             connection,
             version: probe.version,
@@ -741,7 +745,7 @@ impl SessionStore {
         cx: &mut Context<Self>,
     ) {
         let effects = self
-            .state
+            .tabs
             .apply_event(Event::ListingFinished { request, result });
         self.run_effects(effects, cx);
         self.changed(cx);
