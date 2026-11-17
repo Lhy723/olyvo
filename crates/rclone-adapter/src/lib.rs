@@ -2,11 +2,16 @@
 //! Copy and mkdir only; non-overwriting mutations; no shell; no raw secrets in
 //! errors.
 
+mod backend_catalog;
 mod capability;
 mod managed;
 mod parse;
 mod process;
 
+pub use backend_catalog::{
+    BackendCatalog, BackendOption, BackendOptionExample, BackendOptionType, BackendOverview,
+    BackendSpec,
+};
 pub use capability::{
     Availability, BackendCapabilities, CapabilityProbeError, CaseSensitivity, HashKind,
 };
@@ -169,6 +174,19 @@ impl RcloneClient {
         let target = format!("{remote}:");
         let raw = self.execute_bounded(&capability::features_argv(&target), timeout, cancel)?;
         Ok(capability::parse_features_output(&raw)?)
+    }
+
+    /// Read the complete backend schema with `--config=` so no user config is
+    /// read or written. Output is captured with a bounded timeout and can be
+    /// cancelled; stderr is discarded at the pipe level and never reaches the
+    /// typed error.
+    pub fn backend_catalog(
+        &self,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<BackendCatalog, RcloneFailure> {
+        let raw = self.execute_bounded(&backend_catalog::catalog_argv(), timeout, cancel)?;
+        backend_catalog::parse_backend_catalog(&raw)
     }
 
     fn execute(&self, args: &[&str]) -> Result<String, RcloneError> {
