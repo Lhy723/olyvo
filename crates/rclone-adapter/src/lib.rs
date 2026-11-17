@@ -2,12 +2,16 @@
 //! Copy and mkdir only; non-overwriting mutations; no shell; no raw secrets in
 //! errors.
 
+mod app_owned;
 mod backend_catalog;
 mod capability;
 mod managed;
 mod parse;
 mod process;
 
+pub use app_owned::{
+    APP_OWNED_CONFIG_FILE, AppOwnedConfigError, AppOwnedConfigRequest, AppOwnedRclone,
+};
 pub use backend_catalog::{
     BackendCatalog, BackendOption, BackendOptionExample, BackendOptionType, BackendOverview,
     BackendSpec,

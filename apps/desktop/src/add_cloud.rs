@@ -3,9 +3,9 @@
 //! state; the session never receives a secret value.
 
 use crate::backend_config_model::{
-    COMMON_TEMPLATES, CONFIG_SAFETY_NOTICE, ConfigCommand, EXPOSURE_WARNING, FieldSection,
-    NEXT_STEP_NOTICE, OptionId, common_template_prefill, form_fields, retained_secret_values,
-    valid_remote_name,
+    COMMON_TEMPLATES, CONFIG_PATH_NOTICE, CONFIG_SAFETY_NOTICE, ConfigCommand,
+    EXPOSURE_STORAGE_NOTICE, EXPOSURE_WARNING, FieldSection, OptionId, WRITE_ACTION_NOTICE,
+    common_template_prefill, form_fields, retained_secret_values, valid_remote_name,
 };
 use crate::session::{Command, SessionState};
 use crate::store::SessionStore;
@@ -315,7 +315,7 @@ impl Render for AddCloudView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(NEXT_STEP_NOTICE),
+                    .child(CONFIG_PATH_NOTICE),
             );
 
         match config.catalog.status() {
@@ -728,7 +728,7 @@ impl AddCloudView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(NEXT_STEP_NOTICE),
+                    .child(CONFIG_PATH_NOTICE),
             );
         for value in draft.confirmation_values() {
             card_panel = card_panel.child(
@@ -806,25 +806,89 @@ impl AddCloudView {
                     ),
             );
         }
-        card_panel = card_panel.child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("add-cloud-confirm")
-                        .primary()
-                        .small()
-                        .label("确认草稿（不写入配置）")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dispatch_config(ConfigCommand::Confirm, cx)
-                        })),
+        card_panel = card_panel
+            .child(
+                Alert::warning("add-cloud-storage-warning", EXPOSURE_STORAGE_NOTICE)
+                    .title("明文存储与 ps 暴露"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(WRITE_ACTION_NOTICE),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("add-cloud-confirm")
+                            .primary()
+                            .small()
+                            .label("确认草稿")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch_config(ConfigCommand::Confirm, cx)
+                            })),
+                    )
+                    .when_some(config.confirmed.clone(), |this, confirmed| {
+                        this.child(
+                            Button::new("add-cloud-write-connect")
+                                .primary()
+                                .small()
+                                .label(if config.sink.is_writing() {
+                                    "写入并验证中…"
+                                } else {
+                                    "写入并连接"
+                                })
+                                .disabled(config.sink.is_writing())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(draft) =
+                                        this.store.read(cx).state().config().draft.clone()
+                                    else {
+                                        return;
+                                    };
+                                    let catalog = this
+                                        .store
+                                        .read(cx)
+                                        .state()
+                                        .config()
+                                        .catalog
+                                        .catalog()
+                                        .cloned();
+                                    let secrets = retained_secret_values(
+                                        catalog.as_ref(),
+                                        &draft,
+                                        &this.secret_values,
+                                    );
+                                    this.secret_values = secrets.clone();
+                                    let pairs: Vec<_> = secrets.into_iter().collect();
+                                    this.dispatch_config(
+                                        ConfigCommand::WriteAndConnect { secrets: pairs },
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("待写入 remote：{}", confirmed.remote)),
+                        )
+                    }),
+            );
+        if let Some(failure) = config.sink.failure() {
+            card_panel = card_panel.child(
+                Alert::error("add-cloud-sink-failure", failure.message()).title("写入未成功"),
+            );
+        }
+        if let Some(success) = config.sink.success() {
+            card_panel = card_panel.child(
+                Alert::success(
+                    "add-cloud-sink-success",
+                    format!("{success} 已写入应用独占配置并通过 live probe。现在可以进入浏览。"),
                 )
-                .when_some(config.confirmed.clone(), |this, confirmed| {
-                    this.child(div().text_xs().text_color(theme.success).child(format!(
-                        "草稿已确认：{}:；下一步由 M46 写入应用独占配置。",
-                        confirmed.remote
-                    )))
-                }),
-        );
+                .title("连接已验证"),
+            );
+        }
         card_panel.into_any_element()
     }
 }

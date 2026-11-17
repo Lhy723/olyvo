@@ -322,7 +322,14 @@ impl SessionStore {
         effect: crate::backend_config_model::ConfigEffect,
         cx: &mut Context<Self>,
     ) {
-        let crate::backend_config_model::ConfigEffect::LoadCatalog { generation } = effect;
+        use crate::backend_config_model::ConfigEffect;
+        let ConfigEffect::LoadCatalog { generation } = effect else {
+            let ConfigEffect::Sink(effect) = effect else {
+                unreachable!();
+            };
+            self.run_config_sink_effect(effect, cx);
+            return;
+        };
         let work = cx.background_spawn(async move {
             olyvo_rclone::RcloneClient::new().backend_catalog(
                 olyvo_rclone::DEFAULT_TIMEOUT,
@@ -348,6 +355,171 @@ impl SessionStore {
             });
         })
         .detach();
+    }
+
+    /// Runs one app-owned config write/delete off the UI thread. Only public
+    /// values come back to the reducer; no secret, config value or stderr is
+    /// retained in session state.
+    fn run_config_sink_effect(
+        &mut self,
+        effect: crate::backend_config_model::ConfigSinkEffect,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::backend_config_model::{ConfigSinkEffect, ConfigSinkFailure};
+
+        let dir = olyvo_journal::default_data_dir();
+        let Some(directory) = dir else {
+            let effects = self.state.apply(crate::session::Command::Config(
+                crate::backend_config_model::ConfigCommand::SinkFinished {
+                    remote: String::new(),
+                    result: Err(ConfigSinkFailure::PermissionDenied),
+                },
+            ));
+            self.run_effects(effects, cx);
+            return;
+        };
+
+        match effect {
+            ConfigSinkEffect::Rollback => {
+                let work = cx.background_spawn(async move {
+                    crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    )
+                    .rollback()
+                    .map_err(ConfigSinkFailure::from)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let command = crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                                remote: String::new(),
+                                result,
+                            },
+                        );
+                        let effects = store.state.apply(command);
+                        store.run_effects(effects, cx);
+                        let refresh = store.state.apply(crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                        ));
+                        store.run_effects(refresh, cx);
+                        // The shell's global probe still has to observe this
+                        // remote before any "connected" label may change.
+                        store.dispatch(crate::session::Command::Probe, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+            ConfigSinkEffect::RefreshRemotes => {
+                let work = cx.background_spawn(async move {
+                    crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    )
+                    .list_remotes()
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let command = crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::SinkRemotesLoaded {
+                                remotes: result.unwrap_or_default(),
+                            },
+                        );
+                        let effects = store.state.apply(command);
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+            ConfigSinkEffect::Write {
+                remote,
+                backend,
+                values,
+                secrets,
+            } => {
+                let work_remote = remote.clone();
+                let work = cx.background_spawn(async move {
+                    let sink = crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    );
+                    let mut secret_map = std::collections::BTreeMap::new();
+                    for (id, value) in secrets {
+                        secret_map.insert(id, value);
+                    }
+                    sink.write_and_probe(&crate::app_owned_config::WriteRequest {
+                        confirmation: crate::backend_config_model::ConfigConfirmResult {
+                            backend,
+                            remote: work_remote,
+                            values,
+                        },
+                        secrets: secret_map,
+                    })
+                    .map(|_| ())
+                    .map_err(ConfigSinkFailure::from)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let command = crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                                remote,
+                                result,
+                            },
+                        );
+                        let effects = store.state.apply(command);
+                        store.run_effects(effects, cx);
+                        let refresh = store.state.apply(crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                        ));
+                        store.run_effects(refresh, cx);
+                        // The shell's global probe still has to observe this
+                        // remote before any "connected" label may change.
+                        store.dispatch(crate::session::Command::Probe, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+            ConfigSinkEffect::Delete { remote } => {
+                let work_remote = remote.clone();
+                let work = cx.background_spawn(async move {
+                    crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    )
+                    .delete_remote(&work_remote)
+                    .map(|_| ())
+                    .map_err(ConfigSinkFailure::from)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let command = crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                                remote,
+                                result,
+                            },
+                        );
+                        let effects = store.state.apply(command);
+                        store.run_effects(effects, cx);
+                        let refresh = store.state.apply(crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                        ));
+                        store.run_effects(refresh, cx);
+                        // The shell's global probe still has to observe this
+                        // remote before any "connected" label may change.
+                        store.dispatch(crate::session::Command::Probe, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     fn probe_live_account(&mut self, remote: String, cx: &mut Context<Self>) {
