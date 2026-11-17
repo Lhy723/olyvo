@@ -405,6 +405,11 @@ impl PaneState {
         self.listing == Listing::Loading
     }
 
+    #[cfg(test)]
+    pub fn pending_request(&self) -> Option<RequestId> {
+        self.request
+    }
+
     pub fn error(&self) -> Option<&PaneError> {
         self.error.as_ref()
     }
@@ -1235,6 +1240,11 @@ impl SessionState {
 
     pub fn apply(&mut self, command: Command) -> Vec<Effect> {
         let mut effects = match command {
+            Command::NewTab | Command::CloseTab { .. } | Command::SelectTab { .. } => {
+                // Handled by TabsState, which intercepts them before any page
+                // state is reached; a page never opens or closes tabs.
+                Vec::new()
+            }
             Command::SetRoute(route) => {
                 self.route = route;
                 Vec::new()
@@ -1843,11 +1853,436 @@ impl SessionState {
             }
         }
     }
+
+    /// Whether any pane still waits for this listing. Routing helper for
+    /// [`TabsState`]: request ids are globally unique across tabs, so at most
+    /// one tab can own a request.
+    fn has_pending_listing(&self, request: RequestId) -> bool {
+        self.panes.iter().any(|pane| pane.request == Some(request))
+    }
+
+    fn has_pending_probe(&self, request: ProbeId) -> bool {
+        self.probe_request == Some(request)
+    }
+
+    fn has_pending_search(&self, request: SearchRequestId) -> bool {
+        self.search.request == Some(request)
+    }
+
+    fn has_pending_recent(&self, request: RecentRequestId) -> bool {
+        self.recent.request == Some(request)
+    }
+
+    /// Applies a probe result as environment truth without touching this
+    /// session's own (possibly in-flight) probe request or its wizard page.
+    /// Used to keep background tabs in sync when another tab's probe finished.
+    fn sync_probe_result(
+        &mut self,
+        connection: &Connection,
+        version: Option<&str>,
+        remotes: &[String],
+    ) {
+        self.connection = connection.clone();
+        self.rclone_version = version.map(str::to_owned);
+        self.remotes = remotes.to_vec();
+        if *connection == Connection::NoRemotes && !self.verified_app_owned.is_empty() {
+            self.connection = Connection::Ready;
+        }
+        self.apply_probe_state();
+    }
+
+    /// A fresh Home page that starts informed: environment facts are copied
+    /// from the source session, so a new tab never shows a stale "probing"
+    /// shell. Page state (panes, search, wizard, dock) starts empty, and
+    /// `request_base` reserves a globally unique request-id range for it.
+    fn spawned_from(source: &SessionState, request_base: u64) -> SessionState {
+        let mut state = Self::new(Route::Home);
+        state.next_request = request_base;
+        state.next_search = request_base;
+        state.next_recent = request_base;
+        state.connection = source.connection.clone();
+        state.remotes = source.remotes.clone();
+        state.rclone_version = source.rclone_version.clone();
+        state.accounts = source.accounts.clone();
+        state.index = source.index.clone();
+        state.index_failure = source.index_failure;
+        state.scanning = source.scanning.clone();
+        state.last_scan = source.last_scan.clone();
+        state.transfer_snapshot = source.transfer_snapshot.clone();
+        state.interrupted_dismissed = source.interrupted_dismissed;
+        state.app_owned_remotes = source.app_owned_remotes.clone();
+        state.verified_app_owned = source.verified_app_owned.clone();
+        state
+    }
+}
+
+/// Upper bound on simultaneously open tabs. A small, hard cap keeps a stray
+/// "new tab" loop from multiplying background listings; the M53 tab bar reads
+/// the same constant to disable its "+" action.
+pub const MAX_TABS: usize = 8;
+
+/// Stable identity of one page tab. Ids are never reused, so a view can hold
+/// one across closing other tabs, and a stale id is a safe no-op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TabId(pub u64);
+
+/// User-visible tab title, derived from page state: the Browse location's
+/// tail for a browsing tab (the remote name at the root), the route label
+/// otherwise. Derived, never stored, so it can never go stale.
+pub fn tab_title(state: &SessionState) -> String {
+    if state.route == Route::Browse {
+        match state.active().location() {
+            Some(path) if path.is_root() => path.remote().to_owned(),
+            Some(path) => path
+                .relative_path()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            None => Route::Browse.label().to_owned(),
+        }
+    } else {
+        state.route.label().to_owned()
+    }
+}
+
+/// One tab: a stable id plus the full page state it remembers.
+#[derive(Debug)]
+pub struct TabState {
+    id: TabId,
+    state: SessionState,
+}
+
+impl TabState {
+    pub fn id(&self) -> TabId {
+        self.id
+    }
+
+    /// The full page state this tab remembers: route, panes, selection,
+    /// history, banners — everything the single-window session owned before.
+    pub fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    /// Derived title for the M53 tab bar.
+    #[allow(dead_code)]
+    pub fn title(&self) -> String {
+        tab_title(&self.state)
+    }
+}
+
+/// The tabbed shell around per-page session state. Exactly one tab is active:
+/// page commands apply to it, while environment facts (probe results, the
+/// app-owned config registry, the dock snapshot, accounts) reach every tab so
+/// a switch never shows stale shell state. Request-scoped results are routed
+/// back to the tab that issued the request: every tab allocates ids from its
+/// own disjoint range, so ownership is unambiguous even across switches and
+/// closes. With a single tab the behaviour is identical to a bare
+/// [`SessionState`].
+#[derive(Debug)]
+pub struct TabsState {
+    tabs: Vec<TabState>,
+    active: usize,
+    next_tab_id: u64,
+}
+
+impl TabsState {
+    pub fn new(initial_route: Route) -> Self {
+        Self {
+            tabs: vec![TabState {
+                id: TabId(0),
+                state: SessionState::new(initial_route),
+            }],
+            active: 0,
+            next_tab_id: 1,
+        }
+    }
+
+    /// Every open tab in tab-bar order.
+    pub fn tabs(&self) -> &[TabState] {
+        &self.tabs
+    }
+
+    /// The active tab's id (M53 tab bar wiring).
+    #[allow(dead_code)]
+    pub fn active_id(&self) -> TabId {
+        self.tabs[self.active].id()
+    }
+
+    /// The page state the shell should render right now.
+    pub fn active_state(&self) -> &SessionState {
+        self.tabs()[self.active].state()
+    }
+
+    pub fn apply(&mut self, command: Command) -> Vec<Effect> {
+        match command {
+            Command::NewTab => self.new_tab(),
+            Command::CloseTab { id } => self.close_tab(id),
+            Command::SelectTab { id } => self.select_tab(id),
+            // A debounce timer may fire after a switch; the search belongs to
+            // the tab that armed it, not to whichever tab is active now.
+            Command::BeginSearch { request } => self.apply_begin_search(request),
+            command if is_environment_command(&command) => self.apply_command_everywhere(command),
+            command => self.tabs[self.active].state.apply(command),
+        }
+    }
+
+    pub fn apply_event(&mut self, event: Event) -> Vec<Effect> {
+        match event {
+            Event::ProbeFinished {
+                request,
+                connection,
+                version,
+                remotes,
+            } => self.apply_probe_finished(request, connection, version, remotes),
+            Event::ListingFinished { request, result } => {
+                self.apply_listing_finished(request, result)
+            }
+            Event::SearchFinished { request, result } => {
+                self.apply_search_finished(request, result)
+            }
+            Event::RecentFinished { request, result } => {
+                self.apply_recent_finished(request, result)
+            }
+            // Index, scan and seed events describe shell-wide truth; every tab
+            // keeps its own consistent view of the global index.
+            event => self.apply_event_everywhere(event),
+        }
+    }
+
+    /// The active tab's pending debounced search, if any.
+    pub fn pending_search(&self) -> Option<SearchRequestId> {
+        self.tabs[self.active].state.pending_search()
+    }
+
+    /// Seeds an unverified account shell into every tab; only the active tab's
+    /// effect is returned, so one remote is live-probed exactly once.
+    pub fn seed_account_shell(&mut self, remote: &str) -> Vec<Effect> {
+        self.apply_to_every_tab(|state| state.seed_account_shell(remote))
+    }
+
+    pub fn set_reauth_identity(&mut self, identity: crate::account_gateway::AccountIdentity) {
+        for tab in &mut self.tabs {
+            tab.state.set_reauth_identity(identity.clone());
+        }
+    }
+
+    /// Applies to every tab, keeping only the active tab's effects so a
+    /// broadcast never multiplies background work.
+    fn apply_to_every_tab(
+        &mut self,
+        apply: impl FnMut(&mut SessionState) -> Vec<Effect>,
+    ) -> Vec<Effect> {
+        let mut apply = apply;
+        let mut effects = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let tab_effects = apply(&mut tab.state);
+            if index == self.active {
+                effects = tab_effects;
+            }
+        }
+        effects
+    }
+
+    fn apply_command_everywhere(&mut self, command: Command) -> Vec<Effect> {
+        self.apply_to_every_tab(move |state| state.apply(command.clone()))
+    }
+
+    fn apply_event_everywhere(&mut self, event: Event) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for tab in &mut self.tabs {
+            effects.extend(tab.state.apply_event(event.clone()));
+        }
+        effects
+    }
+
+    fn new_tab(&mut self) -> Vec<Effect> {
+        if self.tabs.len() >= MAX_TABS {
+            return Vec::new();
+        }
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        // Request ids are globally unique per tab: each tab owns a disjoint
+        // 2^32-wide range of the u64 id space, so a finished result can always
+        // be routed home even after switches or closes.
+        let base = id.0.wrapping_mul(1 << 32);
+        let state = SessionState::spawned_from(&self.tabs[self.active].state, base);
+        self.tabs.push(TabState { id, state });
+        self.active = self.tabs.len() - 1;
+        Vec::new()
+    }
+
+    fn close_tab(&mut self, id: TabId) -> Vec<Effect> {
+        // At least one tab always stays open.
+        if self.tabs.len() <= 1 {
+            return Vec::new();
+        }
+        let Some(index) = self.tabs.iter().position(|tab| tab.id() == id) else {
+            return Vec::new();
+        };
+        self.tabs.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        } else if self.active == self.tabs.len() {
+            // The active last tab was closed: move to its left neighbor.
+            self.active -= 1;
+        }
+        Vec::new()
+    }
+
+    fn select_tab(&mut self, id: TabId) -> Vec<Effect> {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id() == id) {
+            self.active = index;
+        }
+        Vec::new()
+    }
+
+    fn apply_begin_search(&mut self, request: SearchRequestId) -> Vec<Effect> {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.state.has_pending_search(request))
+        else {
+            return Vec::new();
+        };
+        self.tabs[index]
+            .state
+            .apply(Command::BeginSearch { request })
+    }
+
+    fn apply_probe_finished(
+        &mut self,
+        request: ProbeId,
+        connection: Connection,
+        version: Option<String>,
+        remotes: Vec<String>,
+    ) -> Vec<Effect> {
+        // A result for a request no tab owns is stale (its tab closed, or a
+        // newer probe superseded it) and is dropped, exactly as before tabs.
+        let Some(owner) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.state.has_pending_probe(request))
+        else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index == owner {
+                let event = Event::ProbeFinished {
+                    request,
+                    connection: connection.clone(),
+                    version: version.clone(),
+                    remotes: remotes.clone(),
+                };
+                effects = tab.state.apply_event(event);
+            } else {
+                // Every other tab learns the same environment truth without
+                // clearing its own in-flight probe request, if any.
+                tab.state
+                    .sync_probe_result(&connection, version.as_deref(), &remotes);
+            }
+        }
+        effects
+    }
+
+    fn apply_listing_finished(
+        &mut self,
+        request: RequestId,
+        result: Result<Vec<CloudEntry>, ListError>,
+    ) -> Vec<Effect> {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.state.has_pending_listing(request))
+        else {
+            return Vec::new();
+        };
+        self.tabs[index]
+            .state
+            .apply_event(Event::ListingFinished { request, result })
+    }
+
+    fn apply_search_finished(
+        &mut self,
+        request: SearchRequestId,
+        result: Result<SearchResults, IndexFailure>,
+    ) -> Vec<Effect> {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.state.has_pending_search(request))
+        else {
+            return Vec::new();
+        };
+        self.tabs[index]
+            .state
+            .apply_event(Event::SearchFinished { request, result })
+    }
+
+    fn apply_recent_finished(
+        &mut self,
+        request: RecentRequestId,
+        result: Result<olyvo_catalog::RecentFilesResponse, IndexFailure>,
+    ) -> Vec<Effect> {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.state.has_pending_recent(request))
+        else {
+            return Vec::new();
+        };
+        self.tabs[index]
+            .state
+            .apply_event(Event::RecentFinished { request, result })
+    }
+}
+
+/// Commands carrying environment truth — probe-derived connection, the
+/// app-owned config registry, the transfer dock snapshot, the account list —
+/// describe the whole shell, not one page: every tab applies them so a switch
+/// never shows stale shell state.
+fn is_environment_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::SetTransferSnapshot(_)
+            | Command::DismissInterruptedBanner
+            | Command::DismissIndexFailure
+            | Command::AppOwnedRemotesLoaded(_)
+            | Command::AppOwnedVerified(_)
+            | Command::AppOwnedRemoved(_)
+            | Command::AppOwnedProbeFailed(_)
+            | Command::Accounts(_)
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SetRoute(Route),
+    /// Opens a new tab seeded with the current shell facts, focused on Home.
+    /// Constructed by the M53 tab bar; the state layer handles it today.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "dispatch site lands with the M53 tab bar UI")
+    )]
+    NewTab,
+    /// Closes the tab with this id; at least one tab always remains, and
+    /// closing the active tab selects an adjacent one. Unknown ids are no-ops.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "dispatch site lands with the M53 tab bar UI")
+    )]
+    CloseTab {
+        id: TabId,
+    },
+    /// Focuses the tab with this id. Unknown ids are no-ops.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "dispatch site lands with the M53 tab bar UI")
+    )]
+    SelectTab {
+        id: TabId,
+    },
     SetPaneLayout(PaneLayout),
     SetActivePane(PaneId),
     Navigate {
@@ -3401,5 +3836,316 @@ mod tests {
         session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
         assert_eq!(session.connection(), &Connection::Ready);
         assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+    }
+
+    fn tab_ids(tabs: &TabsState) -> Vec<TabId> {
+        tabs.tabs().iter().map(|tab| tab.id()).collect()
+    }
+
+    fn navigate_active(tabs: &mut TabsState, path: &str) {
+        // The shell routes to Browse before navigating, matching app.rs.
+        tabs.apply(Command::SetRoute(Route::Browse));
+        tabs.apply(Command::Navigate {
+            pane: PaneId::Primary,
+            path: CloudPath::parse(path).unwrap(),
+        });
+    }
+
+    #[test]
+    fn a_new_tab_opens_home_and_keeps_the_original_page() {
+        let mut tabs = TabsState::new(Route::Browse);
+        navigate_active(&mut tabs, "drive:Docs");
+        let first_id = tabs.active_id();
+
+        tabs.apply(Command::NewTab);
+
+        // The new tab becomes active and starts at Home with an empty browser.
+        assert_eq!(tab_ids(&tabs), vec![first_id, TabId(1)]);
+        assert_eq!(tabs.active_state().route(), Route::Home);
+        assert!(
+            tabs.active_state()
+                .pane(PaneId::Primary)
+                .location()
+                .is_none()
+        );
+        // The first tab still remembers its browsing session.
+        let first = tabs
+            .tabs()
+            .iter()
+            .find(|tab| tab.id() == first_id)
+            .unwrap()
+            .state();
+        assert_eq!(first.route(), Route::Browse);
+        assert_eq!(
+            first.pane(PaneId::Primary).location().unwrap().to_string(),
+            "drive:Docs"
+        );
+    }
+
+    #[test]
+    fn a_spawned_tab_starts_with_the_current_environment_facts() {
+        let mut tabs = TabsState::new(Route::Browse);
+        tabs.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 7)],
+        )));
+        tabs.apply_event(Event::ScanStarted {
+            remote: "drive".to_owned(),
+        });
+        tabs.apply_event(Event::ScanProgress { entries: 42 });
+
+        tabs.apply(Command::NewTab);
+
+        // A new tab never shows a stale "probing" shell or an empty index: the
+        // shell facts are copied, while page state starts fresh.
+        assert!(tabs.active_state().can_search());
+        assert_eq!(tabs.active_state().index_snapshot().entries, 7);
+        assert_eq!(tabs.active_state().scanning().unwrap().entries, 42);
+    }
+
+    #[test]
+    fn closing_the_active_tab_selects_the_adjacent_tab() {
+        let mut tabs = TabsState::new(Route::Home);
+        tabs.apply(Command::NewTab);
+        let middle = tabs.active_id();
+        tabs.apply(Command::NewTab);
+        let last = tabs.active_id();
+
+        tabs.apply(Command::CloseTab { id: last });
+        assert_eq!(tabs.active_id(), middle);
+        tabs.apply(Command::CloseTab { id: middle });
+        assert_eq!(tab_ids(&tabs), vec![TabId(0)]);
+        assert_eq!(tabs.active_id(), TabId(0));
+    }
+
+    #[test]
+    fn closing_a_leading_tab_keeps_the_active_index_pointing_at_the_same_tab() {
+        let mut tabs = TabsState::new(Route::Home);
+        let first = tabs.active_id();
+        tabs.apply(Command::NewTab);
+        let second = tabs.active_id();
+
+        tabs.apply(Command::SelectTab { id: second });
+        tabs.apply(Command::CloseTab { id: first });
+        assert_eq!(tab_ids(&tabs), vec![second]);
+        assert_eq!(tabs.active_id(), second);
+    }
+
+    #[test]
+    fn the_last_tab_cannot_be_closed_and_unknown_ids_are_noops() {
+        let mut tabs = TabsState::new(Route::Home);
+        tabs.apply(Command::CloseTab { id: TabId(0) });
+        assert_eq!(tab_ids(&tabs), vec![TabId(0)]);
+        assert_eq!(tabs.active_id(), TabId(0));
+
+        tabs.apply(Command::CloseTab { id: TabId(999) });
+        tabs.apply(Command::SelectTab { id: TabId(999) });
+        assert_eq!(tab_ids(&tabs), vec![TabId(0)]);
+        assert_eq!(tabs.active_id(), TabId(0));
+    }
+
+    #[test]
+    fn route_and_pane_state_stay_independent_per_tab() {
+        let mut tabs = TabsState::new(Route::Home);
+        navigate_active(&mut tabs, "drive:A");
+        tabs.apply(Command::SetPaneLayout(PaneLayout::TwoPane));
+        tabs.apply(Command::SetActivePane(PaneId::Secondary));
+        let first = tabs.active_id();
+
+        tabs.apply(Command::NewTab);
+        let second = tabs.active_id();
+        assert_eq!(tabs.active_state().pane_layout(), PaneLayout::Single);
+        assert_eq!(tabs.active_state().active_pane(), PaneId::Primary);
+
+        // Tab two navigates somewhere else; tab one must not move.
+        navigate_active(&mut tabs, "backup:B");
+        tabs.apply(Command::SelectTab { id: first });
+        assert_eq!(tabs.active_state().route(), Route::Browse);
+        assert_eq!(
+            tabs.active_state()
+                .pane(PaneId::Primary)
+                .location()
+                .unwrap()
+                .to_string(),
+            "drive:A"
+        );
+        assert_eq!(tabs.active_state().active_pane(), PaneId::Secondary);
+        assert_eq!(tabs.active_state().pane_layout(), PaneLayout::TwoPane);
+
+        tabs.apply(Command::SelectTab { id: second });
+        assert_eq!(
+            tabs.active_state()
+                .pane(PaneId::Primary)
+                .location()
+                .unwrap()
+                .to_string(),
+            "backup:B"
+        );
+    }
+
+    #[test]
+    fn at_most_eight_tabs_can_be_open() {
+        let mut tabs = TabsState::new(Route::Home);
+        for _ in 1..MAX_TABS {
+            tabs.apply(Command::NewTab);
+        }
+        assert_eq!(tabs.tabs().len(), MAX_TABS);
+        let before = tab_ids(&tabs);
+
+        // Over the cap the command is a no-op, not an error.
+        tabs.apply(Command::NewTab);
+        assert_eq!(tabs.tabs().len(), MAX_TABS);
+        assert_eq!(tab_ids(&tabs), before);
+    }
+
+    #[test]
+    fn tab_titles_derive_from_route_and_browse_location() {
+        assert_eq!(tab_title(&SessionState::new(Route::Home)), "首页");
+        assert_eq!(tab_title(&SessionState::new(Route::Transfers)), "传输");
+
+        let plain = SessionState::new(Route::Browse);
+        assert_eq!(tab_title(&plain), "浏览");
+        let mut tabs = TabsState::new(Route::Browse);
+        navigate_active(&mut tabs, "drive:Docs/Reports");
+        assert_eq!(tab_title(tabs.active_state()), "Reports");
+
+        // At a remote root the remote name is the meaningful tail.
+        let mut root = TabsState::new(Route::Browse);
+        navigate_active(&mut root, "drive:");
+        assert_eq!(tab_title(root.active_state()), "drive");
+    }
+
+    #[test]
+    fn listing_results_reach_the_tab_that_issued_the_request() {
+        let mut tabs = TabsState::new(Route::Home);
+        navigate_active(&mut tabs, "drive:A");
+        let first_request = match &tabs.tabs()[0].state.panes[PaneId::Primary.index()].request {
+            Some(request) => *request,
+            None => panic!("navigate must record a pending listing"),
+        };
+
+        tabs.apply(Command::NewTab);
+        navigate_active(&mut tabs, "backup:B");
+        let second_request = match tabs.active_state().pane(PaneId::Primary).pending_request() {
+            Some(request) => request,
+            None => panic!("second navigate must record a pending listing"),
+        };
+        assert_ne!(first_request, second_request);
+
+        // The active tab's result is applied; then a late result for the
+        // first tab still finds its owner even though tab one is inactive.
+        tabs.apply_event(Event::ListingFinished {
+            request: second_request,
+            result: Ok(vec![entry("b.txt", false, Some(1))]),
+        });
+        assert_eq!(tabs.active_state().pane(PaneId::Primary).total_count(), 1);
+        tabs.apply_event(Event::ListingFinished {
+            request: first_request,
+            result: Ok(vec![entry("a.txt", false, Some(1))]),
+        });
+        assert_eq!(tabs.tabs()[0].state.pane(PaneId::Primary).total_count(), 1);
+        assert_eq!(tabs.active_state().pane(PaneId::Primary).total_count(), 1);
+    }
+
+    #[test]
+    fn results_for_closed_tabs_are_dropped_without_panicking() {
+        let mut tabs = TabsState::new(Route::Home);
+        navigate_active(&mut tabs, "drive:A");
+        let closed_tab_request = match tabs.active_state().pane(PaneId::Primary).pending_request() {
+            Some(request) => request,
+            None => panic!("navigate must record a pending listing"),
+        };
+        let closed_tab = tabs.active_id();
+        tabs.apply(Command::NewTab);
+        assert_ne!(tabs.active_id(), closed_tab);
+
+        // Close the tab that issued the listing request while another one is
+        // open, so the shell keeps running.
+        tabs.apply(Command::CloseTab { id: closed_tab });
+        assert_eq!(tab_ids(&tabs).len(), 1);
+
+        // The closed tab's request ids are never reused; a late result finds
+        // no owner and is silently dropped without touching the active tab.
+        tabs.apply_event(Event::ListingFinished {
+            request: closed_tab_request,
+            result: Ok(vec![entry("late.txt", false, Some(1))]),
+        });
+        assert!(tabs.active_state().pane(PaneId::Primary).error().is_none());
+        assert_eq!(tabs.active_state().pane(PaneId::Primary).total_count(), 0);
+        assert_eq!(tabs.active_state().route(), Route::Home);
+        assert!(
+            tabs.active_state()
+                .pane(PaneId::Primary)
+                .location()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn environment_commands_and_events_reach_every_tab() {
+        let mut tabs = TabsState::new(Route::Home);
+        tabs.apply(Command::NewTab);
+        tabs.apply(Command::NewTab);
+
+        tabs.apply(Command::SetTransferSnapshot(TransferSnapshot {
+            total: 3,
+            interrupted: 1,
+            resumable: 1,
+            ..TransferSnapshot::default()
+        }));
+        for tab in tabs.tabs() {
+            assert_eq!(tab.state.transfer_snapshot().interrupted, 1);
+        }
+
+        tabs.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 4)],
+        )));
+        for tab in tabs.tabs() {
+            assert!(tab.state.can_search());
+        }
+    }
+
+    #[test]
+    fn switching_tabs_does_not_reset_global_services_or_in_flight_state() {
+        let mut tabs = TabsState::new(Route::Search);
+        tabs.apply_event(Event::IndexSnapshot(index_snapshot(
+            true,
+            vec![index_account("drive", true, AccountStatus::Complete, 10)],
+        )));
+        tabs.apply(Command::SetSearchQuery("report".to_owned()));
+        let request = tabs.pending_search().expect("a query is pending");
+        let first = tabs.active_id();
+
+        tabs.apply(Command::NewTab);
+        // The store only schedules the active tab's debounce, but the first
+        // tab's query stays armed and its timer result still lands there.
+        tabs.apply(Command::BeginSearch { request });
+        tabs.apply_event(Event::SearchFinished {
+            request,
+            result: Ok(search_results(vec![search_hit("drive", "docs/a.txt")])),
+        });
+        tabs.apply(Command::SelectTab { id: first });
+        assert_eq!(tabs.active_state().search().status(), SearchStatus::Ready);
+        assert!(tabs.active_state().search().results().is_some());
+    }
+
+    #[test]
+    fn app_owned_scope_survives_a_tab_spawn() {
+        let mut tabs = TabsState::new(Route::Browse);
+        tabs.apply(Command::AppOwnedRemotesLoaded(vec!["my_drive".to_owned()]));
+        tabs.apply(Command::AppOwnedVerified("my_drive".to_owned()));
+
+        tabs.apply(Command::NewTab);
+        assert_eq!(
+            tabs.active_state()
+                .config_scope(&CloudPath::parse("my_drive:").unwrap()),
+            ConfigScope::AppOwned
+        );
+        assert!(
+            tabs.active_state()
+                .visible_remotes()
+                .contains(&"my_drive".to_owned())
+        );
     }
 }
