@@ -35,7 +35,7 @@ mod transfers_tests;
 mod ui;
 
 use app::OlyvoApp;
-use gpui_kit::component::Theme;
+use gpui_kit::component::{Theme, TitleBar};
 use gpui_kit::*;
 use settings::load_theme_mode;
 
@@ -126,7 +126,7 @@ fn main() {
             ),
         ]);
         let prefs = settings::load_ui_prefs();
-        let options = WindowOptions {
+        let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(
                 size(px(prefs.width), px(prefs.height)),
                 cx,
@@ -135,12 +135,11 @@ fn main() {
                 px(settings::MIN_WINDOW_WIDTH),
                 px(settings::MIN_WINDOW_HEIGHT),
             )),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Olyvo".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
+        if let Some(titlebar) = options.titlebar.as_mut() {
+            titlebar.title = Some("Olyvo".into());
+        }
         let initial_route = prefs.route;
         open_window(options, cx, move |window, cx| {
             cx.new(|cx| OlyvoApp::new(window, cx, initial_route))
