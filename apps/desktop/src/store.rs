@@ -188,9 +188,32 @@ impl SessionStore {
                     })
                     .detach();
                 }
-                Effect::List { request, path } => {
-                    let work = cx
-                        .background_spawn(async move { RcloneClient::new().list_directory(&path) });
+                Effect::List {
+                    request,
+                    path,
+                    scope,
+                } => {
+                    let work = cx.background_spawn(async move {
+                        match scope {
+                            crate::session::ConfigScope::Default => RcloneClient::new()
+                                .list_directory(&path)
+                                .map_err(list_error_from_rclone),
+                            crate::session::ConfigScope::AppOwned => {
+                                let Some(dir) = olyvo_journal::default_data_dir() else {
+                                    return Err(crate::session::ListError::AppOwnedConfig(
+                                        "无法确定应用数据目录",
+                                    ));
+                                };
+                                let sink = crate::app_owned_config::ConfigSink::new(
+                                    dir,
+                                    RcloneClient::new(),
+                                );
+                                sink.list_directory(&path).map_err(|error| {
+                                    crate::session::ListError::AppOwnedConfig(error.message())
+                                })
+                            }
+                        }
+                    });
                     cx.spawn(async move |this, cx| {
                         let result = work.await;
                         let _ = this.update(cx, |store, cx| {
@@ -404,9 +427,6 @@ impl SessionStore {
                             crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                         ));
                         store.run_effects(refresh, cx);
-                        // The shell's global probe still has to observe this
-                        // remote before any "connected" label may change.
-                        store.dispatch(crate::session::Command::Probe, cx);
                         store.changed(cx);
                     });
                 })
@@ -423,12 +443,25 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
+                        let remotes = result.unwrap_or_default();
+                        let rollback_available = crate::app_owned_config::ConfigSink::new(
+                            olyvo_journal::default_data_dir()
+                                .expect("data dir required for app-owned config"),
+                            olyvo_rclone::RcloneClient::new(),
+                        )
+                        .rollback_state()
+                            != crate::app_owned_config::RollbackState::NoBackup;
                         let command = crate::session::Command::Config(
                             crate::backend_config_model::ConfigCommand::SinkRemotesLoaded {
-                                remotes: result.unwrap_or_default(),
+                                remotes: remotes.clone(),
+                                rollback_available,
                             },
                         );
                         let effects = store.state.apply(command);
+                        store.run_effects(effects, cx);
+                        let effects = store
+                            .state
+                            .apply(crate::session::Command::AppOwnedRemotesLoaded(remotes));
                         store.run_effects(effects, cx);
                         store.changed(cx);
                     });
@@ -465,6 +498,8 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
+                        let succeeded = result.is_ok();
+                        let verified_remote = remote.clone();
                         let command = crate::session::Command::Config(
                             crate::backend_config_model::ConfigCommand::SinkFinished {
                                 remote,
@@ -477,9 +512,16 @@ impl SessionStore {
                             crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                         ));
                         store.run_effects(refresh, cx);
-                        // The shell's global probe still has to observe this
-                        // remote before any "connected" label may change.
-                        store.dispatch(crate::session::Command::Probe, cx);
+                        // Do NOT run the default-config probe: it never sees
+                        // app-only remotes and would reset their connection.
+                        // write_and_probe already did a live lsjson through the
+                        // app-owned config; only that evidence verifies state.
+                        if succeeded {
+                            let effects = store
+                                .state
+                                .apply(crate::session::Command::AppOwnedVerified(verified_remote));
+                            store.run_effects(effects, cx);
+                        }
                         store.changed(cx);
                     });
                 })
@@ -499,6 +541,7 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
+                        let removed_remote = remote.clone();
                         let command = crate::session::Command::Config(
                             crate::backend_config_model::ConfigCommand::SinkFinished {
                                 remote,
@@ -511,9 +554,10 @@ impl SessionStore {
                             crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                         ));
                         store.run_effects(refresh, cx);
-                        // The shell's global probe still has to observe this
-                        // remote before any "connected" label may change.
-                        store.dispatch(crate::session::Command::Probe, cx);
+                        let effects = store
+                            .state
+                            .apply(crate::session::Command::AppOwnedRemoved(removed_remote));
+                        store.run_effects(effects, cx);
                         store.changed(cx);
                     });
                 })
@@ -683,20 +727,23 @@ impl SessionStore {
     fn finish_listing(
         &mut self,
         request: crate::session::RequestId,
-        result: Result<Vec<CloudEntry>, RcloneError>,
+        result: Result<Vec<CloudEntry>, ListError>,
         cx: &mut Context<Self>,
     ) {
-        let result = result.map_err(|error| match error {
-            RcloneError::NotFound => ListError::NotFound,
-            RcloneError::CommandFailed(code) => ListError::CommandFailed(code),
-            RcloneError::Io(error) => ListError::Io(error.kind().to_string()),
-            RcloneError::InvalidResponse => ListError::InvalidResponse,
-        });
         let effects = self
             .state
             .apply_event(Event::ListingFinished { request, result });
         self.run_effects(effects, cx);
         self.changed(cx);
+    }
+}
+
+fn list_error_from_rclone(error: RcloneError) -> ListError {
+    match error {
+        RcloneError::NotFound => ListError::NotFound,
+        RcloneError::CommandFailed(code) => ListError::CommandFailed(code),
+        RcloneError::Io(error) => ListError::Io(error.kind().to_string()),
+        RcloneError::InvalidResponse => ListError::InvalidResponse,
     }
 }
 

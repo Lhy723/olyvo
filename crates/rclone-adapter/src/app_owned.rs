@@ -150,11 +150,62 @@ fn validate_request(request: &AppOwnedConfigRequest) -> Result<(), AppOwnedConfi
     Ok(())
 }
 
+/// Dedicated path for the one ADR-0012 app-owned config.
+///
+/// A caller supplies **only** the injected Olyvo data directory. The adapter
+/// derives `<data_dir>/rclone.conf` itself, so no caller can point this path at
+/// another config while claiming app-owned isolation. The directory must be
+/// absolute, must not contain any `..` component, and its final component must
+/// be `Olyvo` (matching the app-owned data dir). This is a caller contract
+/// pinned at the adapter boundary; no environment variable is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppOwnedConfigPath {
+    config_path: PathBuf,
+}
+
+impl AppOwnedConfigPath {
+    pub fn new(data_dir: PathBuf) -> Result<Self, AppOwnedConfigError> {
+        if !data_dir.is_absolute() {
+            return Err(AppOwnedConfigError::InvalidPath(
+                "the app-owned data directory must be absolute",
+            ));
+        }
+        if data_dir
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(AppOwnedConfigError::InvalidPath(
+                "the app-owned data directory must not contain '..'",
+            ));
+        }
+        if data_dir.file_name().and_then(|name| name.to_str()) != Some("Olyvo") {
+            return Err(AppOwnedConfigError::InvalidPath(
+                "the app-owned data directory must end in Olyvo",
+            ));
+        }
+        Ok(Self {
+            config_path: data_dir.join(APP_OWNED_CONFIG_FILE),
+        })
+    }
+
+    /// Absolute path to the single permitted config file. No config content.
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    /// Owner-supplied data directory (the parent of `config_path`).
+    pub fn data_dir(&self) -> &Path {
+        self.config_path
+            .parent()
+            .expect("derived config path always has a parent")
+    }
+}
+
 /// Client scored to exactly one app-owned config file.
 ///
-/// Construct through [`Self::new`] with a path supplied by the app's data-dir
-/// owner. All calls pass `--config=<absolute app-owned path>`; no managed
-/// environment or memory-only `--config=` is used by this type.
+/// Construct through [`Self::new`] with an [`AppOwnedConfigPath`] supplied by
+/// the app's data-dir owner. All calls pass `--config=<absolute app-owned
+/// path>`; no managed environment or memory-only `--config=` is used by this type.
 #[derive(Debug, Clone)]
 pub struct AppOwnedRclone {
     client: RcloneClient,
@@ -162,21 +213,11 @@ pub struct AppOwnedRclone {
 }
 
 impl AppOwnedRclone {
-    pub fn new(client: RcloneClient, config_path: PathBuf) -> Result<Self, AppOwnedConfigError> {
-        if !config_path.is_absolute() {
-            return Err(AppOwnedConfigError::InvalidPath(
-                "an absolute path is required",
-            ));
-        }
-        if config_path.file_name().and_then(|name| name.to_str()) != Some(APP_OWNED_CONFIG_FILE) {
-            return Err(AppOwnedConfigError::InvalidPath(
-                "only rclone.conf is allowed",
-            ));
-        }
-        Ok(Self {
+    pub fn new(client: RcloneClient, path: AppOwnedConfigPath) -> Self {
+        Self {
             client,
-            config_path,
-        })
+            config_path: path.config_path().to_path_buf(),
+        }
     }
 
     /// Opaque absolute config path for the confirmation UI. No config content.
@@ -354,23 +395,28 @@ mod tests {
     use super::*;
 
     fn client(path: &Path) -> AppOwnedRclone {
+        let data_dir = PathBuf::from("/tmp/Olyvo");
         AppOwnedRclone::new(
             RcloneClient::with_executable(path.to_path_buf()),
-            PathBuf::from("/tmp/Olyvo/rclone.conf"),
+            AppOwnedConfigPath::new(data_dir).unwrap(),
         )
-        .unwrap()
     }
 
     #[test]
-    fn only_the_explicit_absolute_app_owned_path_is_accepted() {
-        assert!(AppOwnedRclone::new(RcloneClient::new(), PathBuf::from("rclone.conf")).is_err());
-        assert!(
-            AppOwnedRclone::new(RcloneClient::new(), PathBuf::from("/tmp/other.conf")).is_err()
-        );
-        assert!(
-            AppOwnedRclone::new(RcloneClient::new(), PathBuf::from("/tmp/Olyvo/rclone.conf"))
-                .is_ok()
-        );
+    fn only_the_injected_app_owned_data_dir_is_accepted() {
+        // A caller can only name a directory; the adapter derives rclone.conf.
+        assert!(AppOwnedConfigPath::new(PathBuf::from("Olyvo")).is_err());
+        assert!(AppOwnedConfigPath::new(PathBuf::from("/tmp/other")).is_err());
+        assert!(AppOwnedConfigPath::new(PathBuf::from("/tmp/Other")).is_err());
+        assert!(AppOwnedConfigPath::new(PathBuf::from("/tmp/foo/../Olyvo")).is_err());
+        // A full config path supplied as the "data dir" is not a directory
+        // contract and cannot be constructed.
+        assert!(AppOwnedConfigPath::new(PathBuf::from("/tmp/Olyvo/rclone.conf")).is_err());
+        let pinned = AppOwnedConfigPath::new(PathBuf::from("/tmp/Olyvo")).unwrap();
+        assert_eq!(pinned.config_path(), Path::new("/tmp/Olyvo/rclone.conf"));
+        assert_eq!(pinned.data_dir(), Path::new("/tmp/Olyvo"));
+        let owned = AppOwnedRclone::new(RcloneClient::new(), pinned);
+        assert_eq!(owned.config_path(), Path::new("/tmp/Olyvo/rclone.conf"));
     }
 
     #[test]
@@ -500,6 +546,50 @@ mod tests {
             owned.delete_remote("olyvo_google_acct_1", &AtomicBool::new(false)),
             Err(AppOwnedConfigError::InvalidRemoteName)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn list_directory_uses_the_app_owned_config_argument() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("olyvo-app-owned-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("rclone");
+        let args_file = root.join("args.txt");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '[{{\"Name\":\"a.txt\",\"IsDir\":false,\"Size\":1}}]\\n'\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let owned = client(&script);
+        let entries = owned
+            .list_directory(
+                &CloudPath::parse("my_drive:docs").unwrap(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "lsjson",
+                "--max-depth",
+                "1",
+                "my_drive:docs",
+                "--config=/tmp/Olyvo/rclone.conf"
+            ]
+        );
+        // Managed env path must never be mixed in: no memory-only --config=.
+        assert!(!lines.contains(&"--config="));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

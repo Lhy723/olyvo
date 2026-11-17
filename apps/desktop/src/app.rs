@@ -97,6 +97,14 @@ impl OlyvoApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, initial_route: Route) -> Self {
         let store = cx.new(|_| SessionStore::new(initial_route));
         store.update(cx, |store, cx| store.dispatch(Command::Probe, cx));
+        // Load the app-owned remote registry so remotes written in a previous
+        // session are recognized for config-aware listing from startup.
+        store.update(cx, |store, cx| {
+            store.dispatch(
+                Command::Config(crate::backend_config_model::ConfigCommand::RefreshManagedRemotes),
+                cx,
+            )
+        });
         let primary_download: DownloadHandler = {
             let this = cx.entity().downgrade();
             Rc::new(move |parent, entry, window, cx| {
@@ -2569,7 +2577,16 @@ impl OlyvoApp {
                         .label("浏览")
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.open_remote(remote.clone(), window, cx);
+                                let Ok(path) = CloudPath::root(&remote) else {
+                                    return;
+                                };
+                                let pane = this.active_pane(cx);
+                                this.dispatch(crate::session::Command::SetRoute(Route::Browse), cx);
+                                this.dispatch(
+                                    crate::session::Command::OpenAppOwned { pane, path },
+                                    cx,
+                                );
+                                this.focus_pane(pane, window, cx);
                             },
                         )),
                     )
@@ -2644,6 +2661,7 @@ impl OlyvoApp {
                                 .ghost()
                                 .small()
                                 .label("从 0600 备份恢复")
+                                .disabled(!sink.rollback_available())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dispatch(crate::session::Command::Config(
                                         crate::backend_config_model::ConfigCommand::AskRollback,

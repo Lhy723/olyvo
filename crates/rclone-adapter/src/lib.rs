@@ -10,7 +10,8 @@ mod parse;
 mod process;
 
 pub use app_owned::{
-    APP_OWNED_CONFIG_FILE, AppOwnedConfigError, AppOwnedConfigRequest, AppOwnedRclone,
+    APP_OWNED_CONFIG_FILE, AppOwnedConfigError, AppOwnedConfigPath, AppOwnedConfigRequest,
+    AppOwnedRclone,
 };
 pub use backend_catalog::{
     BackendCatalog, BackendOption, BackendOptionExample, BackendOptionType, BackendOverview,

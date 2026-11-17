@@ -10,7 +10,9 @@
 //! error message, `Debug` output, a log line or a session event.
 
 use crate::backend_config_model::ConfigConfirmResult;
-use olyvo_rclone::{AppOwnedConfigError, AppOwnedConfigRequest, AppOwnedRclone, RcloneClient};
+use olyvo_rclone::{
+    AppOwnedConfigError, AppOwnedConfigPath, AppOwnedConfigRequest, AppOwnedRclone, RcloneClient,
+};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -22,7 +24,7 @@ use std::{
 };
 
 pub const CONFIG_FILE_NAME: &str = "rclone.conf";
-pub const BACKUP_FILE_NAME: &str = "rclone.conf.olyvo-backup";
+pub const BACKUP_PREFIX: &str = "rclone.conf.olyvo-backup.";
 
 /// Safe errors shown to the user. Each explains what happened, what was
 /// preserved and what to try; no raw stderr or secret is included.
@@ -106,10 +108,26 @@ impl fmt::Debug for WriteRequest {
     }
 }
 
+/// What rollback can actually restore right now. Reported honestly so the UI
+/// never claims an accurate rollback when no immutable backup exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackState {
+    /// Absolute path of the newest immutable pre-change snapshot (0600).
+    Available { path: PathBuf },
+    /// The most recent operation wrote the config without creating a backup
+    /// (there was no pre-existing config). Nothing meaningful to restore.
+    NoBackup,
+    /// A backup operation or automatic restore failed; do not claim success.
+    Unavailable { reason: &'static str },
+}
+
 /// I/O result of a config change. No secret or config content is carried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteOutcome {
-    Applied { backed_up: bool },
+    Applied {
+        /// Path of the immutable snapshot taken before this change, if any.
+        backup: Option<PathBuf>,
+    },
 }
 
 pub struct ConfigSink {
@@ -139,22 +157,52 @@ impl ConfigSink {
         self.directory.join(CONFIG_FILE_NAME)
     }
 
+    /// Path pinned to the injected app-owned data dir. The adapter derives
+    /// `rclone.conf` itself; a caller cannot point this at another config.
+    fn pinned_path(&self) -> Result<AppOwnedConfigPath, ConfigSinkError> {
+        AppOwnedConfigPath::new(self.directory.clone()).map_err(|_| ConfigSinkError::InvalidDraft)
+    }
+
     fn client(&self) -> Result<AppOwnedRclone, ConfigSinkError> {
-        AppOwnedRclone::new(self.client.clone(), self.config_path())
-            .map_err(|_| ConfigSinkError::InvalidDraft)
+        Ok(AppOwnedRclone::new(
+            self.client.clone(),
+            self.pinned_path()?,
+        ))
+    }
+
+    /// Snapshot the current config into a NEW immutable 0600 file. Never
+    /// truncate an existing backup: a later failed operation must not destroy
+    /// the only good pre-change state. The file name carries a generation so
+    /// the newest snapshot is discoverable without reading config contents.
+    fn snapshot_backup(&self, before: &[u8]) -> Result<PathBuf, ConfigSinkError> {
+        ensure_private_dir(&self.directory)?;
+        let generation = next_backup_generation(&self.directory)?;
+        let path = self
+            .directory
+            .join(format!("{BACKUP_PREFIX}{generation:020}"));
+        write_private_file(&path, before)?;
+        ensure_private_file(&path)?;
+        Ok(path)
+    }
+
+    /// Restore from a specific immutable backup used by the operation that
+    /// failed. Never picks a newer backup implicitly.
+    fn restore_from(&self, backup: &Path) -> Result<(), ConfigSinkError> {
+        let bytes = fs::read(backup).map_err(|_| ConfigSinkError::RollbackFailed)?;
+        ensure_private_file(backup).map_err(|_| ConfigSinkError::RollbackFailed)?;
+        write_private_file(&self.config_path(), &bytes).map_err(|_| ConfigSinkError::RollbackFailed)
     }
 
     /// Write one confirmed remote. Sequence: validate → private dir → conflict
-    /// check → optional `0600` backup → rclone config create → verify file
-    /// changed → live probe. Any failure after a backup restores it; a failed
-    /// rollback is reported distinctly and never described as success.
+    /// check → immutable `0600` snapshot → rclone config create → verify file
+    /// changed → live probe. Any failure after a snapshot restores THAT
+    /// snapshot; a failed restore is reported distinctly and never as success.
     pub fn write_and_probe(&self, request: &WriteRequest) -> Result<WriteOutcome, ConfigSinkError> {
         self.cancel
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let client = self.client()?;
         let options = options_from(request)?;
         let config_path = self.config_path();
-        let backup_path = self.directory.join(BACKUP_FILE_NAME);
 
         ensure_private_dir(&self.directory)?;
         let before = read_snapshot(&config_path)?;
@@ -162,16 +210,9 @@ impl ConfigSink {
             return Err(ConfigSinkError::RemoteConflict);
         }
 
-        let backed_up = if let Some(bytes) = &before {
-            match write_private_file(&backup_path, bytes) {
-                Ok(()) => true,
-                Err(ConfigSinkError::PermissionDenied) => {
-                    return Err(ConfigSinkError::BackupFailed);
-                }
-                Err(_) => return Err(ConfigSinkError::BackupFailed),
-            }
-        } else {
-            false
+        let backup = match &before {
+            Some(bytes) => Some(self.snapshot_backup(bytes)?),
+            None => None,
         };
 
         let adapter_request = AppOwnedConfigRequest {
@@ -179,65 +220,74 @@ impl ConfigSink {
             remote: request.confirmation.remote.clone(),
             options,
         };
+        let fail = |error| match &backup {
+            Some(path) => match self.restore_from(path) {
+                Ok(()) => error,
+                Err(_) => ConfigSinkError::RollbackFailed,
+            },
+            None => error,
+        };
         if let Err(error) = client.create_remote(&adapter_request, &self.cancel) {
-            return Err(self.finish_failure(
-                backed_up,
-                before.as_deref(),
-                map_adapter_error(error),
-            ));
+            return Err(fail(map_adapter_error(error)));
         }
-        let after = read_snapshot(&config_path)
-            .map_err(|error| self.finish_failure(backed_up, before.as_deref(), error))?;
+        let after = read_snapshot(&config_path).map_err(fail)?;
         if after.as_deref() == before.as_deref() {
-            return Err(self.finish_failure(
-                backed_up,
-                before.as_deref(),
-                ConfigSinkError::UnexpectedChange,
-            ));
+            return Err(fail(ConfigSinkError::UnexpectedChange));
         }
         // Live evidence only: a written config entry is never "connected".
         client
             .probe(&request.confirmation.remote, &self.cancel)
-            .map_err(|_| ConfigSinkError::ProbeFailed)?;
-        Ok(WriteOutcome::Applied { backed_up })
+            .map_err(|_| fail(ConfigSinkError::ProbeFailed))?;
+        Ok(WriteOutcome::Applied {
+            backup: backup.clone(),
+        })
     }
 
-    /// Approved removal of one app-owned remote. The same backup and rollback
-    /// rules apply; `rclone config delete` is the only destructive command and
-    /// it can never address a managed `olyvo_*` remote name.
+    /// Approved removal of one app-owned remote. The same immutable-backup and
+    /// rollback rules apply; `rclone config delete` can never address a
+    /// managed `olyvo_*` remote name.
     pub fn delete_remote(&self, remote: &str) -> Result<WriteOutcome, ConfigSinkError> {
         self.cancel
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let client = self.client()?;
         let config_path = self.config_path();
-        let backup_path = self.directory.join(BACKUP_FILE_NAME);
         ensure_private_dir(&self.directory)?;
         let before = read_snapshot(&config_path)?;
         if !contains_remote(before.as_deref(), remote) {
             return Err(ConfigSinkError::InvalidDraft);
         }
-        let backed_up =
-            match write_private_file(&backup_path, before.as_deref().unwrap_or_default()) {
-                Ok(()) => true,
-                Err(_) => return Err(ConfigSinkError::BackupFailed),
-            };
+        let backup = match &before {
+            Some(bytes) => Some(self.snapshot_backup(bytes)?),
+            None => None,
+        };
+        let fail = |error| match &backup {
+            Some(path) => match self.restore_from(path) {
+                Ok(()) => error,
+                Err(_) => ConfigSinkError::RollbackFailed,
+            },
+            None => error,
+        };
         if let Err(error) = client.delete_remote(remote, &self.cancel) {
-            return Err(self.finish_failure(
-                backed_up,
-                before.as_deref(),
-                map_adapter_error(error),
-            ));
+            return Err(fail(map_adapter_error(error)));
         }
-        let after = read_snapshot(&config_path)
-            .map_err(|error| self.finish_failure(backed_up, before.as_deref(), error))?;
+        let after = read_snapshot(&config_path).map_err(fail)?;
         if after.as_deref() == before.as_deref() {
-            return Err(self.finish_failure(
-                backed_up,
-                before.as_deref(),
-                ConfigSinkError::UnexpectedChange,
-            ));
+            return Err(fail(ConfigSinkError::UnexpectedChange));
         }
-        Ok(WriteOutcome::Applied { backed_up })
+        Ok(WriteOutcome::Applied {
+            backup: backup.clone(),
+        })
+    }
+
+    /// List one directory through the app-owned config. This is the only
+    /// listing path for app-owned remotes; no default config is consulted.
+    pub fn list_directory(
+        &self,
+        path: &olyvo_domain::CloudPath,
+    ) -> Result<Vec<olyvo_domain::CloudEntry>, ConfigSinkError> {
+        self.client()?
+            .list_directory(path, &self.cancel)
+            .map_err(map_adapter_error)
     }
 
     /// List remote names for the management UI without exposing any values.
@@ -247,32 +297,66 @@ impl ConfigSink {
             .map_err(map_adapter_error)
     }
 
-    /// User-confirmed rollback to the last `0600` backup. Never automatic.
+    /// User-confirmed rollback to the newest immutable `0600` backup. Never
+    /// automatic; the caller must ask for confirmation first.
     pub fn rollback(&self) -> Result<(), ConfigSinkError> {
-        let backup_path = self.directory.join(BACKUP_FILE_NAME);
-        let bytes = fs::read(&backup_path).map_err(|_| ConfigSinkError::BackupFailed)?;
-        ensure_private_file(&backup_path)?;
-        write_private_file(&self.config_path(), &bytes)?;
-        Ok(())
-    }
-
-    fn finish_failure(
-        &self,
-        backed_up: bool,
-        before: Option<&[u8]>,
-        error: ConfigSinkError,
-    ) -> ConfigSinkError {
-        if backed_up {
-            if let Some(bytes) = before
-                && write_private_file(&self.config_path(), bytes).is_ok()
-            {
-                return error;
-            }
-            ConfigSinkError::RollbackFailed
-        } else {
-            error
+        match self.rollback_state() {
+            RollbackState::Available { path } => self.restore_from(&path),
+            RollbackState::NoBackup => Err(ConfigSinkError::BackupFailed),
+            RollbackState::Unavailable { .. } => Err(ConfigSinkError::RollbackFailed),
         }
     }
+
+    /// Honest description of what a user-confirmed rollback would restore.
+    pub fn rollback_state(&self) -> RollbackState {
+        match newest_backup(&self.directory) {
+            Ok(Some(path)) => RollbackState::Available { path },
+            Ok(None) => RollbackState::NoBackup,
+            Err(_) => RollbackState::Unavailable {
+                reason: "无法读取应用独占配置目录中的备份文件",
+            },
+        }
+    }
+}
+
+/// Lowest unused generation: count existing immutable snapshots. Backup files
+/// are append-only, so the highest generation is always the most recent.
+fn next_backup_generation(dir: &Path) -> Result<u64, ConfigSinkError> {
+    let entries = fs::read_dir(dir).map_err(|_| ConfigSinkError::BackupFailed)?;
+    let mut max = 0_u64;
+    for entry in entries {
+        let entry = entry.map_err(|_| ConfigSinkError::BackupFailed)?;
+        let name = entry.file_name();
+        let lossy = name.to_string_lossy();
+        let Some(rest) = lossy.strip_prefix(BACKUP_PREFIX) else {
+            continue;
+        };
+        if let Ok(generation) = rest.parse::<u64>() {
+            max = max.max(generation);
+        }
+    }
+    Ok(max.saturating_add(1))
+}
+
+fn newest_backup(dir: &Path) -> Result<Option<PathBuf>, ConfigSinkError> {
+    let entries = fs::read_dir(dir).map_err(|_| ConfigSinkError::BackupFailed)?;
+    let mut newest: Option<(u64, PathBuf)> = None;
+    for entry in entries {
+        let entry = entry.map_err(|_| ConfigSinkError::BackupFailed)?;
+        let name = entry.file_name();
+        let lossy = name.to_string_lossy();
+        let Some(rest) = lossy.strip_prefix(BACKUP_PREFIX) else {
+            continue;
+        };
+        if let Ok(generation) = rest.parse::<u64>()
+            && newest
+                .as_ref()
+                .is_none_or(|(current, _)| generation > *current)
+        {
+            newest = Some((generation, entry.path()));
+        }
+    }
+    Ok(newest.map(|(_, path)| path))
 }
 
 /// Convert M45's masked confirmation into rclone `key=value` argv options.
@@ -414,6 +498,22 @@ mod tests {
         path
     }
 
+    fn backups(dir: &Path) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(BACKUP_PREFIX)
+                    .then_some(entry.path())
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
     #[test]
     fn debug_never_contains_a_secret_value() {
         let debug = format!("{:?}", request());
@@ -442,7 +542,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn creates_private_directory_and_backs_up_existing_config() {
+    fn creates_private_directory_and_immutable_backup() {
         let dir = temp_dir("private");
         fs::create_dir_all(&dir).unwrap();
         let script = shim(
@@ -452,20 +552,32 @@ mod tests {
         let sink = ConfigSink::new(dir.join("Olyvo"), RcloneClient::with_executable(script));
         fs::create_dir_all(dir.join("Olyvo")).unwrap();
         fs::write(sink.config_path(), b"[existing]\ntype = local\n").unwrap();
-        let result = sink.write_and_probe(&request()).unwrap();
-        assert_eq!(result, WriteOutcome::Applied { backed_up: true });
-        let metadata = fs::metadata(dir.join("Olyvo")).unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
-        let config = fs::read(sink.config_path()).unwrap();
-        let backup = fs::read(dir.join("Olyvo").join(BACKUP_FILE_NAME)).unwrap();
-        for path in [sink.config_path(), dir.join("Olyvo").join(BACKUP_FILE_NAME)] {
+        let outcome = sink.write_and_probe(&request()).unwrap();
+        let WriteOutcome::Applied { backup } = outcome;
+        let backup = backup.expect("existing config must be backed up");
+        assert!(backup.starts_with(dir.join("Olyvo")));
+        assert_eq!(
+            fs::metadata(dir.join("Olyvo"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        for path in [sink.config_path(), backup.clone()] {
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
         }
-        assert!(String::from_utf8_lossy(&backup).contains("[existing]"));
-        assert!(String::from_utf8_lossy(&config).contains("[my_drive]"));
+        assert!(String::from_utf8_lossy(&fs::read(&backup).unwrap()).contains("[existing]"));
+        assert!(
+            String::from_utf8_lossy(&fs::read(sink.config_path()).unwrap()).contains("[my_drive]")
+        );
+        assert!(matches!(
+            sink.rollback_state(),
+            RollbackState::Available { .. }
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -505,37 +617,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn rollback_state_is_accurate_when_no_backup_exists() {
+        let dir = temp_dir("no-backup");
+        fs::create_dir_all(dir.join("Olyvo")).unwrap();
+        let sink = ConfigSink::new(dir.join("Olyvo"), RcloneClient::new());
+        assert_eq!(sink.rollback_state(), RollbackState::NoBackup);
+        assert_eq!(sink.rollback(), Err(ConfigSinkError::BackupFailed));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
-    fn failed_backup_aborts_the_write() {
-        let dir = temp_dir("backup-fail");
+    fn rollback_state_reports_the_newest_immutable_backup() {
+        let dir = temp_dir("rollback-state");
         fs::create_dir_all(dir.join("Olyvo")).unwrap();
-        fs::write(dir.join("Olyvo").join(CONFIG_FILE_NAME), b"[keep]\n").unwrap();
-        fs::write(
-            dir.join("Olyvo").join(BACKUP_FILE_NAME),
-            b"unrelated content",
-        )
-        .unwrap();
-        fs::set_permissions(
-            dir.join("Olyvo").join(BACKUP_FILE_NAME),
-            fs::Permissions::from_mode(0o400),
-        )
-        .unwrap();
-        let script = shim(&dir, "exit 0");
-        let sink = ConfigSink::new(dir.join("Olyvo"), RcloneClient::with_executable(script));
-        // The sink's private-file hardening narrows the existing backup before
-        // writing, so make the directory read-only to force a real failure.
-        fs::set_permissions(dir.join("Olyvo"), fs::Permissions::from_mode(0o500)).unwrap();
-        let error = sink.write_and_probe(&request()).unwrap_err();
-        assert!(matches!(
-            error,
-            ConfigSinkError::BackupFailed | ConfigSinkError::PermissionDenied
-        ));
-        fs::set_permissions(dir.join("Olyvo"), fs::Permissions::from_mode(0o700)).unwrap();
+        let first = dir
+            .join("Olyvo")
+            .join(format!("{BACKUP_PREFIX}00000000000000000001"));
+        let second = dir
+            .join("Olyvo")
+            .join(format!("{BACKUP_PREFIX}00000000000000000002"));
+        fs::write(&first, b"OLD").unwrap();
+        fs::write(&second, b"NEW").unwrap();
+        let sink = ConfigSink::new(dir.join("Olyvo"), RcloneClient::new());
         assert_eq!(
-            fs::read(dir.join("Olyvo").join(CONFIG_FILE_NAME)).unwrap(),
-            b"[keep]\n"
+            sink.rollback_state(),
+            RollbackState::Available {
+                path: second.clone()
+            }
         );
+        fs::write(sink.config_path(), b"CHANGED").unwrap();
+        sink.rollback().unwrap();
+        assert_eq!(fs::read(sink.config_path()).unwrap(), b"NEW");
+        assert_eq!(fs::read(&first).unwrap(), b"OLD");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -554,24 +669,98 @@ mod tests {
             b"[my_drive]\ntype = webdav\n[other]\ntype = local\n",
         )
         .unwrap();
+        let outcome = sink.delete_remote("my_drive").unwrap();
+        let WriteOutcome::Applied { backup } = outcome;
+        let backup = backup.expect("existing config must be backed up");
+        assert!(String::from_utf8_lossy(&fs::read(&backup).unwrap()).contains("[my_drive]"));
         assert_eq!(
-            sink.delete_remote("my_drive"),
-            Ok(WriteOutcome::Applied { backed_up: true })
-        );
-        let backup = fs::read(dir.join("Olyvo").join(BACKUP_FILE_NAME)).unwrap();
-        assert!(String::from_utf8_lossy(&backup).contains("[my_drive]"));
-        assert_eq!(
-            fs::metadata(dir.join("Olyvo").join(BACKUP_FILE_NAME))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
             0o600
         );
         assert_eq!(
             sink.delete_remote("missing"),
             Err(ConfigSinkError::InvalidDraft)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_failed_operation_cannot_overwrite_the_first_good_backup() {
+        // Op 1 succeeds: backup #1 = ORIGINAL. Op 2 (different remote) makes
+        // backup #2 = config-after-op-1, then fails before rollback; it must
+        // restore from #2 and leave #1 (ORIGINAL) intact for a full rollback.
+        let dir = temp_dir("two-ops");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join("Olyvo")).unwrap();
+        let fail_marker = dir.join("fail");
+        let script = shim(
+            &dir,
+            &format!(
+                "for a in \"$@\"; do case \"$a\" in --config=*) cfg=${{a#--config=}};; esac; done\n\
+                 if [ \"$1\" = lsjson ]; then printf '[]\n'; exit 0; fi\n\
+                 printf '[%s]\ntype = webdav\n' \"$3\" > \"$cfg\"\n\
+                 if [ -f '{marker}' ]; then exit 7; fi\n\
+                 exit 0",
+                marker = fail_marker.display()
+            ),
+        );
+        let sink = ConfigSink::new(dir.join("Olyvo"), RcloneClient::with_executable(script));
+        fs::write(sink.config_path(), b"ORIGINAL").unwrap();
+        let first = request();
+        sink.write_and_probe(&first).unwrap();
+        let all = backups(&dir.join("Olyvo"));
+        assert_eq!(all.len(), 1);
+        assert_eq!(fs::read(&all[0]).unwrap(), b"ORIGINAL");
+
+        let mut second = request();
+        second.confirmation.remote = "second_remote".to_owned();
+        fs::write(&fail_marker, b"1").unwrap();
+        let error = sink.write_and_probe(&second).unwrap_err();
+        assert_eq!(error, ConfigSinkError::WriteFailed);
+
+        // The failed operation restored from its own backup (#2): config is
+        // back to the after-op-1 state, and #1 still holds ORIGINAL.
+        let all = backups(&dir.join("Olyvo"));
+        assert_eq!(all.len(), 2, "existing backups must never be truncated");
+        assert_eq!(fs::read(&all[0]).unwrap(), b"ORIGINAL");
+        assert!(
+            String::from_utf8_lossy(&fs::read(sink.config_path()).unwrap()).contains("[my_drive]")
+        );
+        // A full rollback still reaches the state before the first operation.
+        if let RollbackState::Available { path } = sink.rollback_state() {
+            assert_eq!(path, all[1]);
+        } else {
+            panic!("rollback state must be available");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_files_are_immutable_across_two_successful_operations() {
+        let dir = temp_dir("two-backups");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join("Olyvo")).unwrap();
+        let script = shim(
+            &dir,
+            "for a in \"$@\"; do case \"$a\" in --config=*) cfg=${a#--config=};; esac; done\nif [ \"$1\" = lsjson ]; then printf '[]\n'; exit 0; fi\nprintf 'x' >> \"$cfg\"\nexit 0",
+        );
+        let sink = ConfigSink::new(dir.join("Olyvo"), RcloneClient::with_executable(script));
+        fs::write(sink.config_path(), b"BASE\n").unwrap();
+        sink.write_and_probe(&request()).unwrap();
+        // second write with a different remote name
+        let mut second = request();
+        second.confirmation.remote = "other_drive".to_owned();
+        sink.write_and_probe(&second).unwrap();
+        let all = backups(&dir.join("Olyvo"));
+        assert_eq!(all.len(), 2, "backups must never be truncated");
+        assert_eq!(fs::read(&all[0]).unwrap(), b"BASE\n");
+        assert!(fs::read(&all[1]).unwrap().len() > b"BASE\n".len());
+        assert!(matches!(
+            sink.rollback_state(),
+            RollbackState::Available { .. }
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

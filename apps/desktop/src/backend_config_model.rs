@@ -782,6 +782,7 @@ pub enum ConfigCommand {
     },
     SinkRemotesLoaded {
         remotes: Vec<String>,
+        rollback_available: bool,
     },
     Reset,
 }
@@ -962,7 +963,10 @@ impl ConfigPageState {
                 Vec::new()
             }
             ConfigCommand::AskRollback => {
-                self.sink.ask_rollback();
+                // Never offer a rollback that cannot actually be performed.
+                if self.sink.rollback_available() {
+                    self.sink.ask_rollback();
+                }
                 Vec::new()
             }
             ConfigCommand::CancelRollback => {
@@ -977,8 +981,12 @@ impl ConfigPageState {
                 self.sink.finish_write(remote, result);
                 Vec::new()
             }
-            ConfigCommand::SinkRemotesLoaded { remotes } => {
+            ConfigCommand::SinkRemotesLoaded {
+                remotes,
+                rollback_available,
+            } => {
                 self.sink.set_remotes(remotes);
+                self.sink.set_rollback_available(rollback_available);
                 Vec::new()
             }
             ConfigCommand::Reset => {
@@ -1439,6 +1447,7 @@ mod tests {
         );
         state.apply(ConfigCommand::SinkRemotesLoaded {
             remotes: vec!["my_drive".to_owned()],
+            rollback_available: true,
         });
         assert_eq!(state.sink.remotes(), ["my_drive"]);
         state.apply(ConfigCommand::AskDeleteRemote("my_drive".to_owned()));
@@ -1528,6 +1537,9 @@ pub struct ConfigSinkState {
     remotes: Vec<String>,
     pending_delete: Option<String>,
     pending_rollback: bool,
+    /// Whether an immutable backup exists. Never shown as available without
+    /// adapter-confirmed evidence.
+    rollback_available: bool,
 }
 
 impl ConfigSinkState {
@@ -1553,6 +1565,14 @@ impl ConfigSinkState {
 
     pub fn pending_rollback(&self) -> bool {
         self.pending_rollback
+    }
+
+    pub fn rollback_available(&self) -> bool {
+        self.rollback_available
+    }
+
+    pub fn set_rollback_available(&mut self, available: bool) {
+        self.rollback_available = available;
     }
 
     pub fn begin_write(&mut self) {
