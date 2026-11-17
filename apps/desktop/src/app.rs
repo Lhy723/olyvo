@@ -26,9 +26,9 @@ use crate::recent_model::RECENT_HOME_LIMIT;
 use crate::search as search_view;
 use crate::search_model::{self, SearchNotice, SearchStatus};
 use crate::session::{
-    Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
+    Command, Connection, FocusMovement, MAX_TABS, PaneId, PaneLayout, Route, TransferSnapshot,
 };
-use crate::settings::{self, UiPrefs};
+use crate::settings::{self, TabSnapshot, UiPrefs};
 use crate::setup_model::{
     BROKEN_NOTICE, CONFIG_URL, INSTALL_COMMAND, INSTALL_URL, PRIVACY_NOTICE, PROVIDER_HINT,
     SAFETY_NOTICE, SETUP_ADD_CLOUD_NOTICE, SETUP_MANUAL_IMPORT_NOTICE, SetupCommand, SetupStep,
@@ -52,6 +52,7 @@ use gpui_kit::component::{
     sidebar::{Sidebar, SidebarGroup, SidebarMenuItem},
     spinner::Spinner,
     status_bar::StatusBar,
+    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -96,8 +97,12 @@ pub(crate) struct OlyvoApp {
 }
 
 impl OlyvoApp {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, initial_route: Route) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, prefs: UiPrefs) -> Self {
+        let initial_route = prefs.route;
         let store = cx.new(|_| SessionStore::new(initial_route));
+        store.update(cx, |store, cx| {
+            Self::restore_tabs(store, &prefs, cx);
+        });
         store.update(cx, |store, cx| store.dispatch(Command::Probe, cx));
         // Load the app-owned remote registry so remotes written in a previous
         // session are recognized for config-aware listing from startup.
@@ -175,12 +180,12 @@ impl OlyvoApp {
         let close_store = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
             let bounds = window.bounds();
-            let route = close_store.read(cx).state().route();
-            settings::save_ui_prefs(&UiPrefs::with_geometry(
+            let prefs = OlyvoApp::prefs_from_bounds_and_store(
                 f32::from(bounds.size.width),
                 f32::from(bounds.size.height),
-                route,
-            ));
+                close_store.read(cx),
+            );
+            settings::save_ui_prefs(&prefs);
             true
         });
 
@@ -254,15 +259,82 @@ impl OlyvoApp {
             .update(cx, |store, cx| store.dispatch(command, cx));
     }
 
-    /// Writes the last observed window size and the current route. Called from
-    /// both the close hook (fresh bounds) and app quit (remembered bounds).
+    /// Builds the persisted shape from a width, a height and the store's tab
+    /// session, so the close hook (which only has the store read) and the
+    /// quit path share one snapshooting rule.
+    fn prefs_from_bounds_and_store(width: f32, height: f32, store: &SessionStore) -> UiPrefs {
+        let tabs: Vec<TabSnapshot> = store
+            .tabs()
+            .iter()
+            .map(|tab| {
+                let state = tab.state();
+                match state.route() {
+                    Route::Browse => state
+                        .pane(PaneId::Primary)
+                        .location()
+                        .map(TabSnapshot::from_browse)
+                        .unwrap_or_else(|| TabSnapshot::from_route(Route::Browse)),
+                    route => TabSnapshot::from_route(route),
+                }
+            })
+            .collect();
+        let active = store
+            .tabs()
+            .iter()
+            .position(|tab| tab.id() == store.active_tab_id())
+            .unwrap_or(0);
+        UiPrefs::with_tabs(width, height, &tabs, active)
+    }
+
+    /// Writes the last observed window size plus every open tab (route and,
+    /// for a tab left on Browse, its folder) and which tab was active. Called
+    /// from both the close hook (fresh bounds) and app quit (remembered
+    /// bounds); only routes and cloud paths enter the file, never secrets.
     fn persist_ui_prefs(&self, cx: &App) {
-        let route = self.store.read(cx).state().route();
-        settings::save_ui_prefs(&UiPrefs::with_geometry(
+        let store = self.store.read(cx);
+        let prefs = OlyvoApp::prefs_from_bounds_and_store(
             f32::from(self.last_bounds.size.width),
             f32::from(self.last_bounds.size.height),
-            route,
-        ));
+            store,
+        );
+        settings::save_ui_prefs(&prefs);
+    }
+
+    /// Restores the persisted tab session: one `SessionState` per snapshot,
+    /// with fresh runtime ids (TabId is never persisted), the Browse tabs back
+    /// on their saved folder, and the saved active tab focused again. A
+    /// snapshot that no longer parses still yields its tab at Browse root, so
+    /// the count the user left is what they get back.
+    fn restore_tabs(store: &mut SessionStore, prefs: &UiPrefs, cx: &mut Context<SessionStore>) {
+        // Extra tabs reopen through the reducer so ids, ranges and the active
+        // pointer stay in reducer-owned state (TabId is never persisted).
+        for _ in prefs.tabs.iter().skip(1) {
+            store.dispatch(Command::NewTab, cx);
+        }
+        let active_index = prefs.active_tab.min(prefs.tabs.len().saturating_sub(1));
+        for (index, snapshot) in prefs.tabs.iter().enumerate() {
+            let target = store.tabs().get(index).map(|tab| tab.id());
+            let Some(id) = target else { continue };
+            let route_command = match snapshot.route {
+                Route::Browse => snapshot.browse_path.as_deref().and_then(|raw| {
+                    let path = CloudPath::parse(raw).ok()?;
+                    Some(Command::OpenAppOwned {
+                        pane: PaneId::Primary,
+                        path,
+                    })
+                }),
+                route => Some(Command::SetRoute(route)),
+            };
+            if index != active_index {
+                store.dispatch(Command::SelectTab { id }, cx);
+            }
+            if let Some(command) = route_command {
+                store.dispatch(command, cx);
+            }
+        }
+        if let Some(id) = store.tabs().get(active_index).map(|tab| tab.id()) {
+            store.dispatch(Command::SelectTab { id }, cx);
+        }
     }
 
     fn active_pane(&self, cx: &App) -> PaneId {
@@ -914,17 +986,121 @@ impl OlyvoApp {
         (SharedString::from(route.label()), subtitle)
     }
 
+    /// The custom-drawn title bar: the app's tab strip fills the 34 px bar
+    /// behind the traffic lights, clearly its own layer — the tab_bar tokens
+    /// and the folder-tab shape differ from the 44 px toolbar below, and the
+    /// empty strip area stays a drag handle.
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, _) = self.route_title(cx);
-        TitleBar::new().child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .text_color(cx.theme().foreground)
-                .child("Olyvo")
-                .child(div().ml_2().child("·"))
-                .child(title),
-        )
+        let theme = cx.theme();
+        let (tabs, active_id, at_cap) = {
+            let store = self.store.read(cx);
+            let tabs = store
+                .tabs()
+                .iter()
+                .map(|tab| (tab.id(), tab.title()))
+                .collect::<Vec<_>>();
+            let active_id = store.active_tab_id();
+            let at_cap = tabs.len() >= MAX_TABS;
+            (tabs, active_id, at_cap)
+        };
+        let this = cx.entity().downgrade();
+
+        let tab_strip = TabBar::new("olyvo-titlebar-tabs")
+            .folder()
+            .xsmall()
+            .selected_index(
+                tabs.iter()
+                    .position(|(id, _)| *id == active_id)
+                    .unwrap_or(0),
+            )
+            .max_width(px(180.))
+            .on_click({
+                let this = this.clone();
+                move |ix, _, cx| {
+                    let _ = this.upgrade().map(|app| {
+                        app.update(cx, |app, cx| {
+                            let id = app.store.read(cx).tabs().get(*ix).map(|tab| tab.id());
+                            if let Some(id) = id {
+                                app.dispatch(Command::SelectTab { id }, cx);
+                            }
+                        })
+                    });
+                }
+            })
+            .when_some(
+                Some(
+                    tabs.iter()
+                        .map(|(id, title)| {
+                            let this = this.clone();
+                            let id = *id;
+                            let is_active = id == active_id;
+                            Tab::new().label(title.clone()).selected(is_active).when(
+                                is_active || tabs.len() > 1,
+                                |tab| {
+                                    tab.suffix(
+                                        Button::new(SharedString::from(format!(
+                                            "tab-close-{id:?}"
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .tooltip("关闭标签页")
+                                        .on_click({
+                                            let this = this.clone();
+                                            move |_, _, cx| {
+                                                let _ = this.upgrade().map(|app| {
+                                                    app.update(cx, |app, cx| {
+                                                        app.dispatch(Command::CloseTab { id }, cx);
+                                                    })
+                                                });
+                                            }
+                                        }),
+                                    )
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                |bar, children| {
+                    let mut bar = bar;
+                    for child in children {
+                        bar = bar.child(child);
+                    }
+                    bar
+                },
+            )
+            .suffix(
+                Button::new("tab-new")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .disabled(at_cap)
+                    .tooltip(if at_cap {
+                        SharedString::from(format!("最多 {MAX_TABS} 个标签页"))
+                    } else {
+                        SharedString::from("新建标签页（⌘T）")
+                    })
+                    .on_click({
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            let _ = this.upgrade().map(|app| {
+                                app.update(cx, |app, cx| {
+                                    app.dispatch(Command::NewTab, cx);
+                                })
+                            });
+                        }
+                    }),
+            );
+
+        TitleBar::new()
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(theme.foreground)
+                    .child("Olyvo"),
+            )
+            .child(tab_strip)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3966,6 +4142,29 @@ impl OlyvoApp {
         self.retry_latest_transfer(window, cx);
     }
 
+    /// Cmd-T from any route: a new tab that starts on Home (the reducer
+    /// copies the shell facts, never the page state).
+    fn on_action_new_tab(
+        &mut self,
+        _: &crate::NewTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::NewTab, cx);
+    }
+
+    /// Cmd-W from any route: close the active tab without confirmation (the
+    /// tab is memory-only session state); the last tab never closes.
+    fn on_action_close_tab(
+        &mut self,
+        _: &crate::CloseTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.store.read(cx).active_tab_id();
+        self.dispatch(Command::CloseTab { id }, cx);
+    }
+
     fn on_action_focus_filter(
         &mut self,
         _: &crate::FocusFilter,
@@ -4076,8 +4275,23 @@ impl OlyvoApp {
 }
 
 impl Render for OlyvoApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        // The window title follows the active tab (its derived page title), so
+        // the AX tree and the platform window both describe what is on screen.
+        let window_title = {
+            let store = self.store.read(cx);
+            let title = store
+                .tabs()
+                .iter()
+                .find(|tab| tab.id() == store.active_tab_id())
+                .map(|tab| tab.title())
+                .unwrap_or_else(|| "Olyvo".to_owned());
+            format!("{title} — Olyvo")
+        };
+        if window.window_title() != window_title {
+            window.set_window_title(&window_title);
+        }
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -4088,6 +4302,8 @@ impl Render for OlyvoApp {
                     .size_full()
                     .flex()
                     .min_h_0()
+                    .on_action(cx.listener(Self::on_action_new_tab))
+                    .on_action(cx.listener(Self::on_action_close_tab))
                     .on_action(cx.listener(Self::on_action_focus_primary))
                     .on_action(cx.listener(Self::on_action_focus_secondary))
                     .on_action(cx.listener(Self::on_action_toggle_inspector))
