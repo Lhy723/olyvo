@@ -7,19 +7,16 @@
 //! A full command is assembled on demand by [`ConfigDraft::full_command`] from
 //! values held by the view's masked inputs, after an explicit exposure warning.
 //!
-//! M46 consumption interface: read [`ConfigPageState::confirmed`]
-//! (`ConfigConfirmResult { backend, remote, values }`). Field identity is
-//! [`OptionId`] `(provider, key)` with `config_key()` for rclone; `values` holds
-//! only non-secret strings and `ConfirmationValue { secret: true, set: true }`
-//! markers for secrets. The confirmed value is produced only through
-//! `ConfigCommand::Confirm` after `BeginReview`, and it carries no secret value
-//! or filesystem path. M46 must still require its own write confirmation,
-//! create/verify the app-owned `0600` config with a `0600` rollback, and never
-//! touch the user's config. Approval for provider registration/OAuth scopes,
-//! automatic rclone install/upgrade and S7d generic OAuth is still pending.
+//! M46 consumption interface: [`ConfigPageState::confirmed`] is produced only
+//! after `BeginReview` + `Confirm`. The view passes the confirmed value and its
+//! masked-input secret values directly to the background sink on an explicit
+//! "写入并连接" action; neither raw secrets nor config values enter this pure
+//! state machine. [`ConfigSinkState`] carries only safe result categories.
+//! Approval for provider registration/OAuth scopes, automatic rclone
+//! install/upgrade and S7d generic OAuth is still pending.
 
 use olyvo_rclone::{BackendCatalog, BackendOption, BackendSpec};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 /// Friendly title, required-field guidance and non-secret prefill values for a
 /// common backend. Template keys are intersected with the real schema before a
@@ -79,7 +76,10 @@ pub const COMMON_TEMPLATES: [CommonTemplate; 7] = [
 ];
 
 pub const EXPOSURE_WARNING: &str = "完整命令包含明文密钥，可能留在屏幕、剪贴板历史或其他进程的 ps 输出中。只有在确认周围无人观看、且之后会清空剪贴板时再显示或复制。";
-pub const NEXT_STEP_NOTICE: &str = "下一步（M46）才会把草稿写入应用独占的 ~/Library/Application Support/Olyvo/rclone.conf（0600）。当前页面不会写入任何文件，也不会把云盘标记为已连接。";
+pub const CONFIG_PATH_NOTICE: &str = "写入目标：应用独占的 ~/Library/Application Support/Olyvo/rclone.conf（目录 0700、文件 0600，写前备份 0600）。不会读取或修改你自己的 rclone 配置。";
+pub const EXPOSURE_STORAGE_NOTICE: &str = "此操作会把密钥以明文存入应用独占配置，rclone 参数也可能被同用户进程通过 ps 看到；旧密钥可能留在备份中。确认周围无人观看后继续。";
+pub const WRITE_ACTION_NOTICE: &str =
+    "写入后只有 live probe 成功才会显示已连接并进入浏览；失败会分类说明已保留的状态和下一步。";
 pub const CONFIG_SAFETY_NOTICE: &str =
     "不会读取或修改你自己的 rclone 配置；不会启用 RC、authorize、sync、delete、move 或覆盖。";
 
@@ -730,6 +730,7 @@ pub struct ConfigPageState {
     pub confirm: bool,
     pub command_exposed: bool,
     pub confirmed: Option<ConfigConfirmResult>,
+    pub sink: ConfigSinkState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,12 +765,39 @@ pub enum ConfigCommand {
     BackToForm,
     ExposeCommand,
     Confirm,
+    WriteAndConnect {
+        secrets: Vec<(OptionId, String)>,
+    },
+    RefreshManagedRemotes,
+    AskDeleteRemote(String),
+    CancelDeleteRemote,
+    DeleteRemote,
+    DismissSinkNotice,
+    AskRollback,
+    ConfirmRollback,
+    CancelRollback,
+    SinkFinished {
+        remote: String,
+        result: Result<(), ConfigSinkFailure>,
+    },
+    SinkRemotesLoaded {
+        remotes: Vec<String>,
+        rollback_available: bool,
+        rollback_reason: Option<&'static str>,
+    },
     Reset,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigEffect {
     LoadCatalog { generation: u64 },
+    Sink(ConfigSinkEffect),
+}
+
+impl From<ConfigSinkEffect> for ConfigEffect {
+    fn from(effect: ConfigSinkEffect) -> Self {
+        Self::Sink(effect)
+    }
 }
 
 impl ConfigPageState {
@@ -896,6 +924,72 @@ impl ConfigPageState {
                         values: draft.confirmation_values(),
                     });
                 }
+                Vec::new()
+            }
+            ConfigCommand::WriteAndConnect { secrets } => {
+                if let Some(confirmed) = self.confirmed.clone() {
+                    self.sink.begin_write();
+                    vec![ConfigEffect::Sink(ConfigSinkEffect::Write {
+                        remote: confirmed.remote,
+                        backend: confirmed.backend,
+                        values: confirmed.values,
+                        secrets,
+                    })]
+                } else {
+                    Vec::new()
+                }
+            }
+            ConfigCommand::RefreshManagedRemotes => {
+                vec![ConfigEffect::Sink(ConfigSinkEffect::RefreshRemotes)]
+            }
+            ConfigCommand::AskDeleteRemote(remote) => {
+                self.sink.ask_delete(remote);
+                Vec::new()
+            }
+            ConfigCommand::CancelDeleteRemote => {
+                self.sink.cancel_delete();
+                Vec::new()
+            }
+            ConfigCommand::DeleteRemote => {
+                if let Some(remote) = self.sink.pending_delete().map(str::to_owned) {
+                    self.sink.begin_write();
+                    self.sink.cancel_delete();
+                    vec![ConfigEffect::Sink(ConfigSinkEffect::Delete { remote })]
+                } else {
+                    Vec::new()
+                }
+            }
+            ConfigCommand::DismissSinkNotice => {
+                self.sink.clear_notice();
+                Vec::new()
+            }
+            ConfigCommand::AskRollback => {
+                // Never offer a rollback that cannot actually be performed.
+                if self.sink.rollback_available() {
+                    self.sink.ask_rollback();
+                }
+                Vec::new()
+            }
+            ConfigCommand::CancelRollback => {
+                self.sink.cancel_rollback();
+                Vec::new()
+            }
+            ConfigCommand::ConfirmRollback => {
+                self.sink.begin_rollback();
+                vec![ConfigEffect::Sink(ConfigSinkEffect::Rollback)]
+            }
+            ConfigCommand::SinkFinished { remote, result } => {
+                self.sink.finish_write(remote, result);
+                Vec::new()
+            }
+            ConfigCommand::SinkRemotesLoaded {
+                remotes,
+                rollback_available,
+                rollback_reason,
+            } => {
+                self.sink.set_remotes(remotes);
+                self.sink
+                    .set_rollback_availability(rollback_available, rollback_reason);
                 Vec::new()
             }
             ConfigCommand::Reset => {
@@ -1308,5 +1402,326 @@ mod tests {
         });
         assert!(state.draft.as_ref().unwrap().values.is_empty());
         assert!(!format!("{:?}", state.draft).contains("SENTINEL"));
+    }
+
+    #[test]
+    fn sink_handoff_uses_only_public_values() {
+        let catalog = catalog(vec![backend(
+            "webdav",
+            vec![
+                option("url", None, true, false, false),
+                option("pass", None, true, true, false),
+            ],
+        )]);
+        let mut state = ConfigPageState::default();
+        let generation = state.catalog.begin_load();
+        state.apply(ConfigCommand::LoadSucceeded {
+            generation,
+            catalog,
+        });
+        let url = OptionId::bare("url");
+        let pass = OptionId::bare("pass");
+        state.apply(ConfigCommand::SelectBackend("webdav".to_owned()));
+        state.apply(ConfigCommand::SetRemote("my_drive".to_owned()));
+        state.apply(ConfigCommand::SetValue {
+            id: url,
+            value: "https://example.invalid".to_owned(),
+        });
+        state.apply(ConfigCommand::SetSecret {
+            id: pass.clone(),
+            set: true,
+        });
+        state.apply(ConfigCommand::BeginReview);
+        state.apply(ConfigCommand::Confirm);
+        let effects = state.apply(ConfigCommand::WriteAndConnect {
+            secrets: vec![(pass, "SENTINEL".to_owned())],
+        });
+        assert!(state.sink.is_writing());
+        assert!(!format!("{state:?}").contains("SENTINEL"));
+        assert!(!format!("{effects:?}").contains("SENTINEL"));
+        state.apply(ConfigCommand::SinkFinished {
+            remote: "my_drive".to_owned(),
+            result: Err(ConfigSinkFailure::RemoteConflict),
+        });
+        assert!(!state.sink.is_writing());
+        assert_eq!(
+            state.sink.failure(),
+            Some(ConfigSinkFailure::RemoteConflict)
+        );
+        state.apply(ConfigCommand::SinkRemotesLoaded {
+            remotes: vec!["my_drive".to_owned()],
+            rollback_available: true,
+            rollback_reason: None,
+        });
+        assert_eq!(state.sink.remotes(), ["my_drive"]);
+        state.apply(ConfigCommand::AskDeleteRemote("my_drive".to_owned()));
+        assert_eq!(state.sink.pending_delete(), Some("my_drive"));
+        let effects = state.apply(ConfigCommand::DeleteRemote);
+        assert!(matches!(
+            &effects[0],
+            ConfigEffect::Sink(ConfigSinkEffect::Delete { remote }) if remote == "my_drive"
+        ));
+    }
+}
+
+/// Outcome categories for the app-owned config sink. No secret, config value,
+/// raw stderr or user-supplied path is representable here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSinkFailure {
+    InvalidDraft,
+    RemoteConflict,
+    MissingSecret,
+    RcloneMissing,
+    BackupFailed,
+    WriteFailed,
+    RollbackFailed,
+    PermissionDenied,
+    UnexpectedChange,
+    ProbeFailed,
+}
+
+impl ConfigSinkFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::InvalidDraft => {
+                "配置无效或 remote 名冲突检查失败。请返回修改后重试；没有写入任何文件。"
+            }
+            Self::RemoteConflict => {
+                "同名 remote 已存在于应用独占配置中，Olyvo 不会覆盖。请换个名字，或先在账号页删除旧 remote。"
+            }
+            Self::MissingSecret => {
+                "密钥值缺失。请重新填写标记为已设置的字段后重试；没有写入任何文件。"
+            }
+            Self::RcloneMissing => {
+                "没有找到 rclone。请先安装 rclone 1.76.0 或更高版本；配置未改动。"
+            }
+            Self::BackupFailed => {
+                "写前备份失败，已停止写入。原配置保持不变；请检查目录权限与磁盘空间。"
+            }
+            Self::WriteFailed => "rclone 拒绝写入，原配置已从备份恢复。请检查字段后重试。",
+            Self::RollbackFailed => {
+                "写入失败且自动恢复也失败了。请保留应用数据目录并联系支持，不要删除备份文件。"
+            }
+            Self::PermissionDenied => {
+                "没有权限访问应用独占配置目录。请检查 ~/Library/Application Support/Olyvo 权限；原配置保持不变。"
+            }
+            Self::UnexpectedChange => {
+                "配置在写入期间发生变化，已停止操作。请重试；如反复出现请检查其他程序是否同时修改文件。"
+            }
+            Self::ProbeFailed => {
+                "配置已写入，但 live probe 未通过，因此不会显示为已连接。请检查网络与凭据后重试。"
+            }
+        }
+    }
+}
+
+impl From<crate::app_owned_config::ConfigSinkError> for ConfigSinkFailure {
+    fn from(error: crate::app_owned_config::ConfigSinkError) -> Self {
+        use crate::app_owned_config::ConfigSinkError as E;
+        match error {
+            E::InvalidDraft => Self::InvalidDraft,
+            E::RemoteConflict => Self::RemoteConflict,
+            E::MissingSecret => Self::MissingSecret,
+            E::RcloneMissing => Self::RcloneMissing,
+            E::BackupFailed => Self::BackupFailed,
+            E::WriteFailed => Self::WriteFailed,
+            E::RollbackFailed => Self::RollbackFailed,
+            E::PermissionDenied => Self::PermissionDenied,
+            E::UnexpectedChange => Self::UnexpectedChange,
+            E::ProbeFailed => Self::ProbeFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfigSinkState {
+    writing: bool,
+    failure: Option<ConfigSinkFailure>,
+    success: Option<String>,
+    remotes: Vec<String>,
+    pending_delete: Option<String>,
+    pending_rollback: bool,
+    /// Whether an immutable backup exists. Never shown as available without
+    /// adapter-confirmed evidence.
+    rollback_available: bool,
+    /// Fixed, secret-free reason token when rollback is unavailable.
+    rollback_reason: Option<&'static str>,
+}
+
+impl ConfigSinkState {
+    pub fn is_writing(&self) -> bool {
+        self.writing
+    }
+
+    pub fn failure(&self) -> Option<ConfigSinkFailure> {
+        self.failure
+    }
+
+    pub fn success(&self) -> Option<&str> {
+        self.success.as_deref()
+    }
+
+    pub fn remotes(&self) -> &[String] {
+        &self.remotes
+    }
+
+    pub fn pending_delete(&self) -> Option<&str> {
+        self.pending_delete.as_deref()
+    }
+
+    pub fn pending_rollback(&self) -> bool {
+        self.pending_rollback
+    }
+
+    pub fn rollback_available(&self) -> bool {
+        self.rollback_available
+    }
+
+    pub fn set_rollback_availability(&mut self, available: bool, reason: Option<&'static str>) {
+        self.rollback_available = available;
+        self.rollback_reason = if available { None } else { reason };
+    }
+
+    pub fn rollback_reason(&self) -> Option<&'static str> {
+        self.rollback_reason
+    }
+
+    pub fn begin_write(&mut self) {
+        self.writing = true;
+        self.failure = None;
+        self.success = None;
+    }
+
+    pub fn finish_write(&mut self, remote: String, result: Result<(), ConfigSinkFailure>) {
+        self.writing = false;
+        match result {
+            Ok(()) => {
+                self.failure = None;
+                self.success = Some(remote);
+            }
+            Err(failure) => {
+                self.failure = Some(failure);
+                self.success = None;
+            }
+        }
+    }
+
+    pub fn set_remotes(&mut self, remotes: Vec<String>) {
+        self.remotes = remotes;
+    }
+
+    pub fn ask_delete(&mut self, remote: String) {
+        self.pending_delete = Some(remote);
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete = None;
+    }
+
+    pub fn clear_notice(&mut self) {
+        self.failure = None;
+        self.success = None;
+    }
+
+    pub fn ask_rollback(&mut self) {
+        self.pending_rollback = true;
+    }
+
+    pub fn cancel_rollback(&mut self) {
+        self.pending_rollback = false;
+    }
+
+    pub fn begin_rollback(&mut self) {
+        self.pending_rollback = false;
+        self.writing = true;
+        self.failure = None;
+        self.success = None;
+    }
+}
+
+/// Effects carrying only public values. Raw secrets are passed to the store's
+/// background task by the view at dispatch time, never stored in session state.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ConfigSinkEffect {
+    Rollback,
+    Write {
+        remote: String,
+        backend: String,
+        values: Vec<ConfirmationValue>,
+        secrets: Vec<(OptionId, String)>,
+    },
+    Delete {
+        remote: String,
+    },
+    RefreshRemotes,
+}
+
+impl fmt::Debug for ConfigSinkEffect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rollback => f.write_str("Rollback"),
+            Self::Write {
+                remote,
+                backend,
+                values,
+                secrets,
+            } => f
+                .debug_struct("Write")
+                .field("remote", remote)
+                .field("backend", backend)
+                .field("values", &values.len())
+                .field("secrets", &secrets.len())
+                .finish_non_exhaustive(),
+            Self::Delete { remote } => f.debug_tuple("Delete").field(remote).finish(),
+            Self::RefreshRemotes => f.write_str("RefreshRemotes"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod rollback_availability_tests {
+    use super::{ConfigCommand, ConfigPageState};
+
+    #[test]
+    fn rollback_is_offered_only_for_available_state_with_a_reason_token() {
+        let mut state = ConfigPageState::default();
+
+        // NoBackup: rollback must not be offered, and there is no reason token.
+        state.apply(ConfigCommand::SinkRemotesLoaded {
+            remotes: Vec::new(),
+            rollback_available: false,
+            rollback_reason: None,
+        });
+        assert!(!state.sink.rollback_available());
+        assert_eq!(state.sink.rollback_reason(), None);
+        state.apply(ConfigCommand::AskRollback);
+        assert!(!state.sink.pending_rollback());
+
+        // Available: rollback may be offered; no error reason is shown.
+        state.apply(ConfigCommand::SinkRemotesLoaded {
+            remotes: Vec::new(),
+            rollback_available: true,
+            rollback_reason: None,
+        });
+        assert!(state.sink.rollback_available());
+        assert_eq!(state.sink.rollback_reason(), None);
+        state.apply(ConfigCommand::AskRollback);
+        assert!(state.sink.pending_rollback());
+
+        // Unavailable: even though a backup path may exist, rollback must be
+        // disabled and the fixed reason token surfaced to the UI.
+        state.apply(ConfigCommand::CancelRollback);
+        state.apply(ConfigCommand::SinkRemotesLoaded {
+            remotes: Vec::new(),
+            rollback_available: false,
+            rollback_reason: Some("backup directory unreadable"),
+        });
+        assert!(!state.sink.rollback_available());
+        assert_eq!(
+            state.sink.rollback_reason(),
+            Some("backup directory unreadable")
+        );
+        state.apply(ConfigCommand::AskRollback);
+        assert!(!state.sink.pending_rollback());
     }
 }

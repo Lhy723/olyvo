@@ -195,12 +195,24 @@ pub enum Connection {
     NoRemotes,
 }
 
+/// Which rclone config a listing effect must use. `Default` keeps the
+/// existing memory-only/default rclone behaviour; `AppOwned` routes through
+/// the ADR-0012 app-owned config with an explicit `--config=<path>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigScope {
+    #[default]
+    Default,
+    AppOwned,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListError {
     NotFound,
     CommandFailed(Option<i32>),
     Io(String),
     InvalidResponse,
+    /// App-owned config path/remote could not be used. Never carries stderr.
+    AppOwnedConfig(&'static str),
 }
 
 impl ListError {
@@ -220,6 +232,9 @@ impl ListError {
             Self::InvalidResponse => {
                 "rclone 返回了无法识别的数据，请确认 rclone 版本 >= 1.76.0 后重试。".to_owned()
             }
+            Self::AppOwnedConfig(detail) => format!(
+                "应用独占配置读取失败（{detail}）。请检查 ~/Library/Application Support/Olyvo/rclone.conf 与目录权限后重试；不会回退到你的 rclone 配置。"
+            ),
         }
     }
 }
@@ -483,6 +498,7 @@ impl PaneState {
         let effect = Effect::List {
             request,
             path: path.clone(),
+            scope: ConfigScope::default(),
         };
         self.location = Some(path.clone());
         self.listing = Listing::Loading;
@@ -964,6 +980,12 @@ pub struct SessionState {
     accounts: AccountsState,
     setup: SetupState,
     config: ConfigPageState,
+    /// Remotes that live only in the app-owned config. Used solely to choose
+    /// the listing config scope; presence here is not "connected" evidence.
+    app_owned_remotes: BTreeSet<String>,
+    /// Subset of app-owned remotes with a successful live probe. Only these
+    /// participate in the shell's connection state.
+    verified_app_owned: BTreeSet<String>,
 }
 
 impl SessionState {
@@ -997,6 +1019,8 @@ impl SessionState {
             accounts: AccountsState::default(),
             setup: SetupState::default(),
             config: ConfigPageState::default(),
+            app_owned_remotes: BTreeSet::new(),
+            verified_app_owned: BTreeSet::new(),
         }
     }
 
@@ -1044,6 +1068,58 @@ impl SessionState {
 
     pub fn config(&self) -> &ConfigPageState {
         &self.config
+    }
+
+    /// All remotes the shell may show as present (default-probed plus
+    /// live-verified app-owned). Never includes merely configured remotes.
+    pub fn visible_remotes(&self) -> Vec<String> {
+        let mut remotes = self.remotes.clone();
+        remotes.extend(self.verified_app_owned.iter().cloned());
+        remotes.sort();
+        remotes.dedup();
+        remotes
+    }
+
+    /// Registers remotes found in the app-owned config for listing scope only.
+    pub fn set_app_owned_remotes(&mut self, remotes: Vec<String>) {
+        self.app_owned_remotes = remotes.into_iter().collect();
+        self.verified_app_owned
+            .retain(|remote| self.app_owned_remotes.contains(remote));
+        self.apply_probe_state();
+    }
+
+    /// Only call after a successful live probe of an app-owned remote.
+    pub fn verify_app_owned_remote(&mut self, remote: String) {
+        self.app_owned_remotes.insert(remote.clone());
+        self.verified_app_owned.insert(remote);
+        // A successful live probe is evidence of connectivity even if a prior
+        // failure left the shell at NoRemotes.
+        if matches!(self.connection, Connection::Probing | Connection::NoRemotes) {
+            self.connection = Connection::Ready;
+        }
+        self.apply_probe_state();
+    }
+
+    /// Drop connected evidence for one remote while keeping its listing scope,
+    /// so a failed probe cannot leave a stale "connected" label and the remote
+    /// remains browsable/retryable with the app-owned config.
+    pub fn unverify_app_owned_remote_keep_scope(&mut self, remote: &str) {
+        self.verified_app_owned.remove(remote);
+        self.apply_probe_state();
+    }
+
+    pub fn unverify_app_owned_remote(&mut self, remote: &str) {
+        self.app_owned_remotes.remove(remote);
+        self.verified_app_owned.remove(remote);
+        self.apply_probe_state();
+    }
+
+    pub fn config_scope(&self, path: &CloudPath) -> ConfigScope {
+        if self.app_owned_remotes.contains(path.remote()) {
+            ConfigScope::AppOwned
+        } else {
+            ConfigScope::Default
+        }
     }
 
     /// Whether a query may be sent to the catalog. The index must exist and
@@ -1158,7 +1234,7 @@ impl SessionState {
     }
 
     pub fn apply(&mut self, command: Command) -> Vec<Effect> {
-        match command {
+        let mut effects = match command {
             Command::SetRoute(route) => {
                 self.route = route;
                 Vec::new()
@@ -1279,7 +1355,36 @@ impl SessionState {
                 .into_iter()
                 .map(Effect::from)
                 .collect(),
+            Command::AppOwnedRemotesLoaded(remotes) => {
+                self.set_app_owned_remotes(remotes);
+                Vec::new()
+            }
+            Command::AppOwnedVerified(remote) => {
+                self.verify_app_owned_remote(remote);
+                Vec::new()
+            }
+            Command::AppOwnedRemoved(remote) => {
+                self.unverify_app_owned_remote(&remote);
+                Vec::new()
+            }
+            Command::AppOwnedProbeFailed(remote) => {
+                self.unverify_app_owned_remote_keep_scope(&remote);
+                Vec::new()
+            }
+            Command::OpenAppOwned { pane, path } => {
+                self.app_owned_remotes.insert(path.remote().to_owned());
+                self.navigate(pane, path)
+            }
+        };
+        // Stamp the correct config scope on every list effect after state
+        // updates, so navigation, refresh, back/forward and reveal all use the
+        // same app-owned config path for a remote that lives only there.
+        for effect in &mut effects {
+            if let Effect::List { path, scope, .. } = effect {
+                *scope = self.config_scope(path);
+            }
         }
+        effects
     }
 
     pub fn apply_event(&mut self, event: Event) -> Vec<Effect> {
@@ -1297,6 +1402,9 @@ impl SessionState {
                 self.connection = connection.clone();
                 self.rclone_version = version.clone();
                 self.remotes = remotes.clone();
+                if connection == Connection::NoRemotes && !self.verified_app_owned.is_empty() {
+                    self.connection = Connection::Ready;
+                }
                 self.apply_probe_state();
                 let setup_state = RcloneState::from_probe(
                     version,
@@ -1696,18 +1804,19 @@ impl SessionState {
     fn apply_probe_state(&mut self) {
         match &self.connection {
             Connection::Ready => {
-                let remotes = self.remotes.clone();
+                let remotes = self.visible_remotes();
                 for pane in PaneId::ALL {
                     let state = &mut self.panes[pane.index()];
                     if state.remote_missing(&remotes) {
                         state.reset();
                     }
                 }
-                if self.remotes.is_empty() {
+                let visible = self.visible_remotes();
+                if visible.is_empty() {
                     self.connection = Connection::NoRemotes;
                     self.reset_panes("尚未配置任何云盘");
                 } else {
-                    let status = format!("已连接 {} 个存储位置", self.remotes.len());
+                    let status = format!("已连接 {} 个存储位置", visible.len());
                     self.set_idle_pane_status(&status);
                 }
             }
@@ -1809,6 +1918,22 @@ pub enum Command {
     Accounts(AccountsCommand),
     Setup(SetupCommand),
     Config(ConfigCommand),
+    /// App-owned remotes observed in the app-owned config file (not evidence
+    /// of connectivity). Drives listing scope only.
+    AppOwnedRemotesLoaded(Vec<String>),
+    /// Only dispatch after a successful live probe through app-owned config.
+    AppOwnedVerified(String),
+    AppOwnedRemoved(String),
+    /// Live probe failed after a write (or a write failed after backup). The
+    /// config may have been restored; connected evidence must be dropped while
+    /// listing scope is kept so the remote can still be retried.
+    AppOwnedProbeFailed(String),
+    /// Register a remote as app-owned and immediately browse it. Used by the
+    /// Accounts card so listing uses the explicit app-owned config path.
+    OpenAppOwned {
+        pane: PaneId,
+        path: CloudPath,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1819,6 +1944,7 @@ pub enum Effect {
     List {
         request: RequestId,
         path: CloudPath,
+        scope: ConfigScope,
     },
     Search {
         request: SearchRequestId,
@@ -2760,7 +2886,7 @@ mod tests {
             pane: PaneId::Primary,
             hit: search_hit("drive", "docs/report.pdf"),
         });
-        let Effect::List { request, path } = effects[0].clone() else {
+        let Effect::List { request, path, .. } = effects[0].clone() else {
             panic!("reveal must request a live listing");
         };
         assert_eq!(path.to_string(), "drive:docs");
@@ -3147,7 +3273,7 @@ mod tests {
             pane: PaneId::Primary,
             hit: row.as_action_hit(),
         });
-        let Effect::List { request, path } = effects[0].clone() else {
+        let Effect::List { request, path, .. } = effects[0].clone() else {
             panic!("recent reveal must request a live listing");
         };
         assert_eq!(path.to_string(), "drive:docs");
@@ -3173,5 +3299,107 @@ mod tests {
         let debug = format!("{:?}", session.search());
         assert!(!debug.contains("PRIVATE-QUERY-SENTINEL"));
         assert!(debug.contains("query_len"));
+    }
+    #[test]
+    fn app_owned_navigation_uses_app_owned_config_scope() {
+        let mut session = SessionState::new(Route::Browse);
+        let effects = session.apply(Command::OpenAppOwned {
+            pane: PaneId::Primary,
+            path: CloudPath::parse("my_drive:docs").unwrap(),
+        });
+        let Effect::List {
+            path,
+            scope,
+            request: _,
+        } = effects[0].clone()
+        else {
+            panic!("expected a list effect");
+        };
+        assert_eq!(path.remote(), "my_drive");
+        assert_eq!(scope, ConfigScope::AppOwned);
+
+        // Refresh and back/forward keep the same scope for that remote.
+        let refresh = session.apply(Command::Refresh {
+            pane: PaneId::Primary,
+        });
+        assert!(matches!(
+            &refresh[0],
+            Effect::List {
+                scope: ConfigScope::AppOwned,
+                ..
+            }
+        ));
+
+        // A normal remote still uses the default config.
+        let normal = session.apply(Command::Navigate {
+            pane: PaneId::Secondary,
+            path: CloudPath::parse("drive:root").unwrap(),
+        });
+        assert!(matches!(
+            &normal[0],
+            Effect::List {
+                scope: ConfigScope::Default,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn app_owned_live_verification_drives_connection_without_default_probe() {
+        let mut session = SessionState::new(Route::Browse);
+        session.apply(Command::AppOwnedRemotesLoaded(vec!["my_drive".to_owned()]));
+        assert!(
+            session.config_scope(&CloudPath::parse("my_drive:").unwrap()) == ConfigScope::AppOwned
+        );
+        // Merely configured is not connected.
+        assert_ne!(session.connection(), &Connection::Ready);
+
+        session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
+        assert_eq!(session.connection(), &Connection::Ready);
+        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+
+        // A default probe that sees no remotes must not clear a verified
+        // app-owned remote, because it never reads the app-owned config.
+        let effects = session.apply(Command::Probe);
+        let Effect::Probe { request } = effects[0].clone() else {
+            panic!("expected probe");
+        };
+        session.apply_event(Event::ProbeFinished {
+            request,
+            connection: Connection::NoRemotes,
+            version: Some("v1.76.0".to_owned()),
+            remotes: vec![],
+        });
+        assert_eq!(session.connection(), &Connection::Ready);
+        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+
+        // Removal drops the verified remote.
+        session.apply(Command::AppOwnedRemoved("my_drive".to_owned()));
+        assert!(!session.visible_remotes().contains(&"my_drive".to_owned()));
+    }
+    #[test]
+    fn reprobe_failure_drops_connected_evidence_but_keeps_app_owned_scope() {
+        let mut session = SessionState::new(Route::Browse);
+        session.apply(Command::AppOwnedRemotesLoaded(vec!["my_drive".to_owned()]));
+        session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
+        assert_eq!(session.connection(), &Connection::Ready);
+        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+
+        // A write whose live probe failed rolls the config back; the shell must
+        // no longer show the remote as connected, but its listing must stay
+        // app-owned-config scoped so a retry still works.
+        let effects = session.apply(Command::AppOwnedProbeFailed("my_drive".to_owned()));
+        assert!(effects.is_empty());
+        assert!(!session.visible_remotes().contains(&"my_drive".to_owned()));
+        assert_ne!(session.connection(), &Connection::Ready);
+        assert_eq!(
+            session.config_scope(&CloudPath::parse("my_drive:").unwrap()),
+            ConfigScope::AppOwned
+        );
+
+        // A fresh successful probe can restore connected state.
+        session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
+        assert_eq!(session.connection(), &Connection::Ready);
+        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
     }
 }

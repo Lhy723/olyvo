@@ -7,6 +7,7 @@ mod account_gateway;
 mod accounts_model;
 mod add_cloud;
 mod app;
+mod app_owned_config;
 mod backend_config_model;
 mod browse;
 mod catalog_service;

@@ -188,9 +188,32 @@ impl SessionStore {
                     })
                     .detach();
                 }
-                Effect::List { request, path } => {
-                    let work = cx
-                        .background_spawn(async move { RcloneClient::new().list_directory(&path) });
+                Effect::List {
+                    request,
+                    path,
+                    scope,
+                } => {
+                    let work = cx.background_spawn(async move {
+                        match scope {
+                            crate::session::ConfigScope::Default => RcloneClient::new()
+                                .list_directory(&path)
+                                .map_err(list_error_from_rclone),
+                            crate::session::ConfigScope::AppOwned => {
+                                let Some(dir) = olyvo_journal::default_data_dir() else {
+                                    return Err(crate::session::ListError::AppOwnedConfig(
+                                        "无法确定应用数据目录",
+                                    ));
+                                };
+                                let sink = crate::app_owned_config::ConfigSink::new(
+                                    dir,
+                                    RcloneClient::new(),
+                                );
+                                sink.list_directory(&path).map_err(|error| {
+                                    crate::session::ListError::AppOwnedConfig(error.message())
+                                })
+                            }
+                        }
+                    });
                     cx.spawn(async move |this, cx| {
                         let result = work.await;
                         let _ = this.update(cx, |store, cx| {
@@ -322,7 +345,14 @@ impl SessionStore {
         effect: crate::backend_config_model::ConfigEffect,
         cx: &mut Context<Self>,
     ) {
-        let crate::backend_config_model::ConfigEffect::LoadCatalog { generation } = effect;
+        use crate::backend_config_model::ConfigEffect;
+        let ConfigEffect::LoadCatalog { generation } = effect else {
+            let ConfigEffect::Sink(effect) = effect else {
+                unreachable!();
+            };
+            self.run_config_sink_effect(effect, cx);
+            return;
+        };
         let work = cx.background_spawn(async move {
             olyvo_rclone::RcloneClient::new().backend_catalog(
                 olyvo_rclone::DEFAULT_TIMEOUT,
@@ -348,6 +378,202 @@ impl SessionStore {
             });
         })
         .detach();
+    }
+
+    /// Runs one app-owned config write/delete off the UI thread. Only public
+    /// values come back to the reducer; no secret, config value or stderr is
+    /// retained in session state.
+    fn run_config_sink_effect(
+        &mut self,
+        effect: crate::backend_config_model::ConfigSinkEffect,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::backend_config_model::{ConfigSinkEffect, ConfigSinkFailure};
+
+        let dir = olyvo_journal::default_data_dir();
+        let Some(directory) = dir else {
+            let effects = self.state.apply(crate::session::Command::Config(
+                crate::backend_config_model::ConfigCommand::SinkFinished {
+                    remote: String::new(),
+                    result: Err(ConfigSinkFailure::PermissionDenied),
+                },
+            ));
+            self.run_effects(effects, cx);
+            return;
+        };
+
+        match effect {
+            ConfigSinkEffect::Rollback => {
+                let work = cx.background_spawn(async move {
+                    crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    )
+                    .rollback()
+                    .map_err(ConfigSinkFailure::from)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let command = crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                                remote: String::new(),
+                                result,
+                            },
+                        );
+                        let effects = store.state.apply(command);
+                        store.run_effects(effects, cx);
+                        let refresh = store.state.apply(crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                        ));
+                        store.run_effects(refresh, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+            ConfigSinkEffect::RefreshRemotes => {
+                let work = cx.background_spawn(async move {
+                    crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    )
+                    .list_remotes()
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let remotes = result.unwrap_or_default();
+                        let rollback = crate::app_owned_config::ConfigSink::new(
+                            olyvo_journal::default_data_dir()
+                                .expect("data dir required for app-owned config"),
+                            olyvo_rclone::RcloneClient::new(),
+                        )
+                        .rollback_state();
+                        let (rollback_available, rollback_reason) = rollback_availability(rollback);
+                        let command = crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::SinkRemotesLoaded {
+                                remotes: remotes.clone(),
+                                rollback_available,
+                                rollback_reason,
+                            },
+                        );
+                        let effects = store.state.apply(command);
+                        store.run_effects(effects, cx);
+                        let effects = store
+                            .state
+                            .apply(crate::session::Command::AppOwnedRemotesLoaded(remotes));
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+            ConfigSinkEffect::Write {
+                remote,
+                backend,
+                values,
+                secrets,
+            } => {
+                let work_remote = remote.clone();
+                let work = cx.background_spawn(async move {
+                    let sink = crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    );
+                    let mut secret_map = std::collections::BTreeMap::new();
+                    for (id, value) in secrets {
+                        secret_map.insert(id, value);
+                    }
+                    sink.write_and_probe(&crate::app_owned_config::WriteRequest {
+                        confirmation: crate::backend_config_model::ConfigConfirmResult {
+                            backend,
+                            remote: work_remote,
+                            values,
+                        },
+                        secrets: secret_map,
+                    })
+                    .map(|_| ())
+                    .map_err(ConfigSinkFailure::from)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ =
+                        this.update(cx, |store, cx| {
+                            let succeeded = result.is_ok();
+                            let verified_remote = remote.clone();
+                            let command = crate::session::Command::Config(
+                                crate::backend_config_model::ConfigCommand::SinkFinished {
+                                    remote,
+                                    result,
+                                },
+                            );
+                            let effects = store.state.apply(command);
+                            store.run_effects(effects, cx);
+                            let refresh = store.state.apply(crate::session::Command::Config(
+                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                            ));
+                            store.run_effects(refresh, cx);
+                            // Do NOT run the default-config probe: it never sees
+                            // app-only remotes and would reset their connection.
+                            // write_and_probe already did a live lsjson through the
+                            // app-owned config; only that evidence verifies state.
+                            if succeeded {
+                                let effects = store.state.apply(
+                                    crate::session::Command::AppOwnedVerified(verified_remote),
+                                );
+                                store.run_effects(effects, cx);
+                            } else {
+                                // Any failed write (including a failed live probe
+                                // whose config was rolled back) must drop stale
+                                // connected evidence for this remote.
+                                let effects = store.state.apply(
+                                    crate::session::Command::AppOwnedProbeFailed(verified_remote),
+                                );
+                                store.run_effects(effects, cx);
+                            }
+                            store.changed(cx);
+                        });
+                })
+                .detach();
+            }
+            ConfigSinkEffect::Delete { remote } => {
+                let work_remote = remote.clone();
+                let work = cx.background_spawn(async move {
+                    crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    )
+                    .delete_remote(&work_remote)
+                    .map(|_| ())
+                    .map_err(ConfigSinkFailure::from)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let removed_remote = remote.clone();
+                        let command = crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                                remote,
+                                result,
+                            },
+                        );
+                        let effects = store.state.apply(command);
+                        store.run_effects(effects, cx);
+                        let refresh = store.state.apply(crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                        ));
+                        store.run_effects(refresh, cx);
+                        let effects = store
+                            .state
+                            .apply(crate::session::Command::AppOwnedRemoved(removed_remote));
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     fn probe_live_account(&mut self, remote: String, cx: &mut Context<Self>) {
@@ -511,20 +737,37 @@ impl SessionStore {
     fn finish_listing(
         &mut self,
         request: crate::session::RequestId,
-        result: Result<Vec<CloudEntry>, RcloneError>,
+        result: Result<Vec<CloudEntry>, ListError>,
         cx: &mut Context<Self>,
     ) {
-        let result = result.map_err(|error| match error {
-            RcloneError::NotFound => ListError::NotFound,
-            RcloneError::CommandFailed(code) => ListError::CommandFailed(code),
-            RcloneError::Io(error) => ListError::Io(error.kind().to_string()),
-            RcloneError::InvalidResponse => ListError::InvalidResponse,
-        });
         let effects = self
             .state
             .apply_event(Event::ListingFinished { request, result });
         self.run_effects(effects, cx);
         self.changed(cx);
+    }
+}
+
+/// Map rollback state to UI availability. Only an actually restorable
+/// snapshot enables rollback; an `Unavailable` state yields a fixed,
+/// secret-free reason token that the UI can show.
+fn rollback_availability(
+    state: crate::app_owned_config::RollbackState,
+) -> (bool, Option<&'static str>) {
+    use crate::app_owned_config::RollbackState;
+    match state {
+        RollbackState::Available { .. } => (true, None),
+        RollbackState::NoBackup => (false, None),
+        RollbackState::Unavailable { reason } => (false, Some(reason)),
+    }
+}
+
+fn list_error_from_rclone(error: RcloneError) -> ListError {
+    match error {
+        RcloneError::NotFound => ListError::NotFound,
+        RcloneError::CommandFailed(code) => ListError::CommandFailed(code),
+        RcloneError::Io(error) => ListError::Io(error.kind().to_string()),
+        RcloneError::InvalidResponse => ListError::InvalidResponse,
     }
 }
 
@@ -623,5 +866,25 @@ mod tests {
         assert!(tokens.is_empty());
         assert!(first.is_cancelled());
         assert!(second.is_cancelled());
+    }
+    #[test]
+    fn rollback_availability_maps_all_three_states() {
+        use super::rollback_availability;
+        use crate::app_owned_config::RollbackState;
+
+        let available = RollbackState::Available {
+            path: std::path::PathBuf::from("/tmp/Olyvo/rclone.conf.olyvo-backup.1"),
+        };
+        assert_eq!(rollback_availability(available), (true, None));
+        assert_eq!(
+            rollback_availability(RollbackState::NoBackup),
+            (false, None)
+        );
+        assert_eq!(
+            rollback_availability(RollbackState::Unavailable {
+                reason: "backup directory unreadable"
+            }),
+            (false, Some("backup directory unreadable"))
+        );
     }
 }

@@ -97,6 +97,14 @@ impl OlyvoApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, initial_route: Route) -> Self {
         let store = cx.new(|_| SessionStore::new(initial_route));
         store.update(cx, |store, cx| store.dispatch(Command::Probe, cx));
+        // Load the app-owned remote registry so remotes written in a previous
+        // session are recognized for config-aware listing from startup.
+        store.update(cx, |store, cx| {
+            store.dispatch(
+                Command::Config(crate::backend_config_model::ConfigCommand::RefreshManagedRemotes),
+                cx,
+            )
+        });
         let primary_download: DownloadHandler = {
             let this = cx.entity().downgrade();
             Rc::new(move |parent, entry, window, cx| {
@@ -2520,6 +2528,203 @@ impl OlyvoApp {
                 );
         }
         body = body.child(cards);
+
+        // ADR-0012 app-owned config remotes are deliberately separate from the
+        // Olyvo-managed account cards above; they are never labeled as managed.
+        let sink = self.store.read(cx).state().config().sink.clone();
+        let mut config_remotes = card("应用独占配置 remote（非 Olyvo 托管账号）", cx)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("来自 ~/Library/Application Support/Olyvo/rclone.conf；仅 live probe 成功才算已连接，不进入 OAuth/Keychain 账号列表。"),
+            )
+            .child(
+                Button::new("accounts-refresh-config-remotes")
+                    .ghost()
+                    .small()
+                    .label("刷新列表")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch(crate::session::Command::Config(
+                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                        ), cx);
+                    })),
+            );
+        if sink.remotes().is_empty() {
+            config_remotes = config_remotes.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("还没有应用独占 remote。"),
+            );
+        }
+        for remote in sink.remotes() {
+            let remote = remote.clone();
+            let remote_id = remote.clone();
+            let delete_remote = remote.clone();
+            config_remotes = config_remotes.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().text_sm().child(remote.clone()))
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "config-remote-browse-{remote_id}"
+                        )))
+                        .ghost()
+                        .small()
+                        .label("浏览")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                let Ok(path) = CloudPath::root(&remote) else {
+                                    return;
+                                };
+                                let pane = this.active_pane(cx);
+                                this.dispatch(crate::session::Command::SetRoute(Route::Browse), cx);
+                                this.dispatch(
+                                    crate::session::Command::OpenAppOwned { pane, path },
+                                    cx,
+                                );
+                                this.focus_pane(pane, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "config-remote-delete-{remote_id}"
+                        )))
+                        .ghost()
+                        .small()
+                        .label("删除")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch(
+                                crate::session::Command::Config(
+                                    crate::backend_config_model::ConfigCommand::AskDeleteRemote(
+                                        delete_remote.clone(),
+                                    ),
+                                ),
+                                cx,
+                            );
+                        })),
+                    ),
+            );
+        }
+        if let Some(pending) = sink.pending_delete() {
+            let pending = pending.to_owned();
+            config_remotes = config_remotes
+                .child(
+                    Alert::warning(
+                        "config-remote-delete-confirm",
+                        format!("确认删除应用独占 remote “{pending}”？写前会再次备份 0600 文件；不会触碰其他 remote 或你自己的 rclone 配置。"),
+                    )
+                    .title("删除确认"),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("config-remote-delete-yes")
+                                .primary()
+                                .small()
+                                .label("确认删除")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(crate::session::Command::Config(
+                                        crate::backend_config_model::ConfigCommand::DeleteRemote,
+                                    ), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("config-remote-delete-no")
+                                .ghost()
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(crate::session::Command::Config(
+                                        crate::backend_config_model::ConfigCommand::CancelDeleteRemote,
+                                    ), cx);
+                                })),
+                        ),
+                );
+        }
+        if let Some(failure) = sink.failure() {
+            config_remotes = config_remotes.child(
+                Alert::error("config-remote-failure", failure.message()).title("配置操作未成功"),
+            );
+            if let Some(reason) = sink.rollback_reason() {
+                config_remotes = config_remotes.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(format!("当前无法从备份恢复：{reason}。")),
+                );
+            }
+            config_remotes = config_remotes
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("config-remote-rollback-ask")
+                                .ghost()
+                                .small()
+                                .label("从 0600 备份恢复")
+                                .disabled(!sink.rollback_available())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(crate::session::Command::Config(
+                                        crate::backend_config_model::ConfigCommand::AskRollback,
+                                    ), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("config-remote-failure-dismiss")
+                                .ghost()
+                                .small()
+                                .label("知道了")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(crate::session::Command::Config(
+                                        crate::backend_config_model::ConfigCommand::DismissSinkNotice,
+                                    ), cx);
+                                })),
+                        ),
+                );
+        }
+        if sink.pending_rollback() {
+            config_remotes = config_remotes
+                .child(
+                    Alert::warning(
+                        "config-remote-rollback-confirm",
+                        "确认用上次 0600 备份覆盖应用独占配置？这会撤销最近一次写入或删除；不会触碰你自己的 rclone 配置。",
+                    )
+                    .title("回滚确认"),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("config-remote-rollback-yes")
+                                .primary()
+                                .small()
+                                .label("确认回滚")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(crate::session::Command::Config(
+                                        crate::backend_config_model::ConfigCommand::ConfirmRollback,
+                                    ), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("config-remote-rollback-no")
+                                .ghost()
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch(crate::session::Command::Config(
+                                        crate::backend_config_model::ConfigCommand::CancelRollback,
+                                    ), cx);
+                                })),
+                        ),
+                );
+        }
+        body = body.child(config_remotes);
 
         body.child(
             card("rclone 环境", cx)
