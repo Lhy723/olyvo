@@ -1,6 +1,6 @@
 # Architecture and boundaries
 
-Status: target architecture for the 2026-11-15 reset (direction B, ADR-0007). The left column of each table says what exists today; **planned** means designed here but not implemented. Do not infer an implementation from a diagram.
+Status: target architecture for the 2026-11-15 reset (direction B, ADR-0007), plus the narrow app-owned-config path approved 2026-11-17 (ADR-0012). The left column of each table says what exists today; **planned** means designed here but not implemented. Do not infer an implementation from a diagram or an approval from this document.
 
 ## Package map
 
@@ -67,13 +67,37 @@ The diagram mixes implemented and target wiring. On 2026-11-16 (main `df031aa`) 
 
 1. **`domain` is pure.** No I/O, no process, no SQLite, no GPUI, no token persistence, no secret types. `CloudPath` stays remote-relative (never a local filesystem path).
 2. **`journal` is local storage.** No UI, no rclone, no network, no credentials. It is the durability boundary, not an orchestrator.
-3. **`rclone-adapter` is a process adapter.** No shell (`sh -c`, `cmd /c`), no RC server, no config dumps, no `rclone config` writes, no OAuth HTTP. Its write commands are copy/copyto (`--ignore-existing`) and W4D's non-destructive, idempotent `mkdir`; there is no upload/delete/move/sync command. The managed env builder clears the child environment and emits only `PATH`/`HOME`/`TMPDIR` plus generated `RCLONE_CONFIG_OLYVO_*`; the only bearer credential is a short-lived access token; no refresh token or Microsoft/Dropbox secret can be represented; Google’s public desktop `client_secret` is the only accepted client secret. Every managed child uses `--config=` and an absolute rclone path. Managed copy only targets managed remotes in the session; imported destinations are a gap.
+3. **`rclone-adapter` is a process adapter.** No shell (`sh -c`, `cmd /c`), no RC server and no config dumps. Managed calls never write a config. The ADR-0012 app-owned config write is a planned, separately reviewed capability for generic remotes only, under the path/confirmation/backup rules above; it is not implemented here. No OAuth HTTP. Its write commands are copy/copyto (`--ignore-existing`) and W4D's non-destructive, idempotent `mkdir`; there is no upload/delete/move/sync command. The managed env builder clears the child environment and emits only `PATH`/`HOME`/`TMPDIR` plus generated `RCLONE_CONFIG_OLYVO_*`; the only bearer credential is a short-lived access token; no refresh token or Microsoft/Dropbox secret can be represented; Google’s public desktop `client_secret` is the only accepted client secret. Every managed child uses `--config=` and an absolute rclone path. Managed copy only targets managed remotes in the session; imported destinations are a gap.
 4. **`transfer` owns task state.** It survives view destruction. No view may own a running task, and closing a dialog must not detach a run from its journal/result path.
 5. **`catalog` never lists remotes itself.** It consumes a streaming listing source; `catalog-rclone` is the only composition point that knows both catalog and adapter. `cargo tree -p olyvo-catalog` must contain no HTTP/TLS/rclone crate.
 6. **`oauth` never stores tokens and does not depend on the credential store.** It exchanges and refreshes token sets and exposes a commit step; the caller converts/persists through `credentials`. It defines its own redacting `SecretString` and never imports GPUI or rclone.
 7. **`credentials` never falls back to plaintext.** If the Keychain is unavailable, the account flow fails with an actionable error; it must not write a token file. `probe_write` gates onboarding before the browser flow; `list` returns attributes only; schema 1 is closed. The crate owns its `SecretString` and does not depend on `olyvo-domain`.
 8. **UI holds no token.** `apps/desktop` stores account IDs and display models. Token values exist only in the credential, OAuth and adapter boundary code, in local variables, for the shortest possible lifetime.
 9. **Enforcement.** `scripts/check_scaffold.py` rejects the known forbidden coupling: domain/rclone imports; journal GPUI/rclone; catalog network/TLS/rclone/GPUI dependencies and imports; transfer GPUI/rclone/process spawning; credentials file/database storage dependencies and raw file writes; oauth GPUI/rclone/SQLite/credentials dependencies; catalog-rclone GPUI/SQLite/network/process coupling; every directory under `crates/` must be a workspace member. It also rejects `sync`/`delete`/`purge`/shell argv in the adapter. The script is structural, not a compile; review still greps for `gpui_kit` imports in non-UI crates and `olyvo_rclone`/`olyvo_journal` imports in view modules.
+
+## App-owned rclone config (ADR-0012; approved design, not implemented)
+
+On 2026-11-17 the owner approved the A route for a generic rclone-config UI, with the exact path `~/Library/Application Support/Olyvo/rclone.conf`. This is an additional capability with its own supervision and hardening, not a replacement for managed accounts. No code, writer or schema reader is present in this worktree.
+
+| Property | Managed OAuth path (unchanged, implemented) | App-owned generic config (ADR-0012, planned) |
+| --- | --- | --- |
+| Config source | cleared env + `RCLONE_CONFIG_OLYVO_*`, `--config=` memory-only | typed schema from `rclone config providers`; written values live only in the app-owned file |
+| File path | none; no config at rest | `~/Library/Application Support/Olyvo/rclone.conf` only (`0600`, data directory `0700`); never `~/.config/rclone/rclone.conf` or `RCLONE_CONFIG` user paths |
+| Credential model | short-lived access token, refresh token only in Keychain | user-entered backend fields may persist in plaintext; owner knowingly accepted argv/`ps`, plaintext and `.old` backup exposure |
+| UI state | account display models, never token values | remote name + non-sensitive fields; sensitive fields displayed only as “set/unset”; full command display/copy allowed only with an explicit exposure warning |
+| Backup/rollback | not applicable (nothing is written) | `0600` same-directory backup before overwrite, user-confirmed rollback; failed backup aborts the write |
+| Connection claim | live probe only | live probe only; writing a config entry is not “connected” and is not an Olyvo-managed account |
+
+**Write flow (planned):** user chooses a backend from the typed schema → form masks `Sensitive=true`/`IsPassword=true` fields (`Required` is not an auth signal) → confirmation lists remote name, backend, non-sensitive values and “set” markers, names the target path and explains plaintext/argv/backup risks → explicit confirm → back up an existing app-owned config `0600` → write argv-only (never a shell) → probe and report real state. Failure states say what was preserved and what to try; rollback is a separate user action, never an automatic retry.
+
+**Coexistence:** an app-owned config remote is never injected into a managed child’s allowlist and never journaled as an OAuth account. Managed accounts retain `--config=`, the cleared env and the adapter’s managed env builder (`crates/rclone-adapter/src/managed.rs`). The generic config path does not grant permission for RC, `sync`/`delete`/`purge`/`move`/overwrite, automatic rclone install/upgrade, provider registration/signing, new OAuth scopes, `rclone authorize`, telemetry or any read/write of the user’s config. See `docs/SECURITY.md` for the full exception and residual-risk statement.
+
+**Implementation order (all build missions, none merged by ADR-0012):**
+
+1. **S7a** — adapter-only read-only `rclone config providers` parser into typed schema metadata plus sensitivity flags; bounded timeout/typed error; no config writes, no UI, no new dependency.
+2. **S7b** — desktop generic “add cloud” surface (search/grouping/details, common templates, advanced fields, pre-write confirmation and “set/unset” masking); consumes S7a; requires on-screen evidence; does not write by itself.
+3. **S7c** — approved generic config sink for non-OAuth backends: app-owned path, `0600`/`0700`, explicit confirmation, `0600` backup/rollback, sentinel/permission/argv tests proving no secret in logs/Debug/journal/export and no touch of the user config.
+4. **S7d** — generic OAuth/provider registration, signing/provisioning and scopes: **not approved**, blocked pending separate human decisions; do not reuse `rclone authorize`.
 
 ## Desktop state ownership
 
@@ -184,7 +208,7 @@ Details that constrain the implementation:
 - **Refresh token never leaves Keychain + process memory.** rclone receives no refresh token; the only bearer credential it receives is a short-lived access token. `rclone`'s env-only remotes do not persist a rotated refresh token (`fs/configmap.go` skips sections absent from the config file); handing it the refresh token would silently lose Microsoft's rotated token. Olyvo refreshes and persists it itself.
 - **`--config=` / `--config /dev/null`** keeps rclone's config memory-only. This is the only zero-disk token path; it also means rclone cannot see the user's existing remotes, so each managed account gets its own env and probe.
 - **Env, not argv.** Access tokens go into `RCLONE_CONFIG_OLYVO_<P>_<ID>_TOKEN` with a real RFC3339 expiry (minus 60 s), plus type/client-id/drive-id fields. `env_clear()` + a whitelist (`PATH`, `HOME`, `TMPDIR`, and only the generated `RCLONE_CONFIG_OLYVO_*` variables) prevents inheriting `RCLONE_CONFIG_PASS` or unrelated remotes. Google’s public desktop `client_secret` may be passed because rclone’s Drive backend requires it; it is not a bearer credential. Microsoft/Dropbox client secrets and every refresh token never enter the child environment or argv. Same-user processes can read a child's environment (`ps -E`); the mitigation is a short lifetime and minimal scope, not a claim of secrecy.
-- **No config writes, no RC.** `rclone config create/update` persists tokens and leaves a `.old` backup; `rclone authorize` prints tokens to stdout, uses a fixed port and backend defaults without PKCE/minimal scopes; RC is equivalent to shell access. All three are rejected (ADR-0009).
+- **No managed-account config writes, no RC.** `rclone config create/update` persists tokens and leaves a `.old` backup; `rclone authorize` prints tokens to stdout, uses a fixed port and backend defaults without PKCE/minimal scopes; RC is equivalent to shell access. All three remain rejected for managed accounts (ADR-0009). ADR-0012 separately approves an app-owned config for generic remotes only, with the owner accepting plaintext/argv/backup risks; it is a planned capability, not current code, and does not permit RC or `rclone authorize`.
 - **Provider scopes:** Google Drive `drive.readonly` in v1; OneDrive `Files.Read` + `Files.ReadWrite` + `offline_access` + `User.Read`; Dropbox `account_info.read` + `files.metadata.read` + `files.content.read` + `files.content.write`. **`Files.ReadWrite` and `files.content.write` are broad write scopes that technically permit delete/move; the no-delete/no-move/no-overwrite guarantee is enforced by argv/code (`copy`/`copyto`, `--ignore-existing`, no `sync`/`delete`/`move`/`purge`, conflict skip before the adapter), not by OAuth scope.** No separate sharing scope is requested. Google write scopes are a separate approval; copying *to* Google uses an imported rclone remote until approved.
 - **Failure mapping:** `invalid_grant`/`access_denied` → re-authorize; network → retry; missing scope → name the capability that will not work; `errSecMissingEntitlement` → “this build cannot use the system keychain; install the signed build”; expired access token → refresh once, then re-authorize.
 - **UI boundary:** views receive account cards, never tokens. A view-model test constructs a sentinel token and asserts no rendered string contains it.
@@ -235,7 +259,7 @@ Details that constrain the implementation:
 
 - Never invoke a shell; pass argv arrays.
 - Never enable the rclone RC server, even loopback-only.
-- Never write `rclone.conf` or call `rclone config create/update` on the user's behalf.
+- Never write the user’s `rclone.conf` or call `rclone config create/update` on their behalf. ADR-0012 permits only the separately approved app-owned `~/Library/Application Support/Olyvo/rclone.conf` path under its confirmation/masking/backup rules; no writer is implemented in this pass.
 - Never log argv/env containing tokens, request/response bodies, stderr or filenames by default.
 - Keep subprocess, SQLite and file IO off the UI thread; use request IDs/generation tokens.
 - Release builds use an absolute, bundled, signed rclone path and verify `>=1.76.0`; development may use `PATH` with a warning.
@@ -255,6 +279,7 @@ Details that constrain the implementation:
 | Credentials | `olyvo-credentials`: Keychain store, `probe_write`, attributes-only `list`, closed schema 1, no plaintext fallback; 37 tests; live Keychain **BLOCKED `-34018`** | Signed-build roundtrip + real wiring behind O5's gateways |
 | OAuth | `crates/oauth` protocol 68 tests; `apps/oauth-spike` 13 tests; O5/M31 UI with mock browser/credential gateways | real OAuth wiring + provider registrations |
 | Managed env | Adapter `ManagedEnvBuilder`/`ManagedRclone`: cleared env + allowlist, short-lived access token, no refresh token, `--config=`, absolute rclone; W4D adds managed `create_directory`, W4E adds a read-only capability probe; adapter 91 tests total | real O5 wiring via gateways; imported destinations are not supported |
+| App-owned config (ADR-0012) | Approved design only: app-owned `rclone.conf` path, confirmation/masking, `0600` backup/rollback, full-command display/copy warning; no writer or schema reader implemented by this docs pass | S7a typed schema reader → S7b desktop form → S7c config sink; S7d generic OAuth/provider registration remains unapproved |
 | Shell | Single-window shell merged (W5A/M11): sidebar routes, Kit `DataTable`/`TableState` Browse with multi-select/keyboard/filter/sort, `EchoTracker`, optional inspector, two-pane toggle, `window.txt` geometry/route restore; W3 added service-backed live dock rows and U5/M28 added the receipt/failure dialogs; collapsed dock visible on screen, other GUI flows **unobserved** | On-screen shell/receipt/cancel/retry QA |
 | Download/open | None | Temp download + default app + receipt |
 | CLI | `doctor`, `remotes`, `ls`, `plan-copy`, `transfers`, `catalog status` (C4/M24; 43 tests) | Add read-only `search`; no writes |

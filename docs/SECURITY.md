@@ -2,7 +2,7 @@
 
 This is a file-management product. The biggest failure is not a crash: it is silently corrupting, exposing or deleting user data.
 
-Status: contract for the 2026-11-15 reset (ADRs 0007–0011). “Planned” means designed but **not implemented**. Do not describe a planned control as present.
+Status: contract for the 2026-11-15 reset (ADRs 0007–0011), with the narrow ADR-0012 app-owned-config exception approved 2026-11-17. “Planned” means designed but **not implemented**. Do not describe a planned control as present.
 
 ## Threat model and boundary
 
@@ -10,10 +10,26 @@ Olyvo protects:
 
 - **Remote file data** from silent overwrite, deletion or truncation by Olyvo.
 - **Long-lived refresh tokens** from disk theft, other apps and other users, by storing them only in the macOS data-protection Keychain.
-- **Short-lived access tokens** by minimizing their lifetime and scope and never putting them in argv, logs, the journal or the UI.
+- **Short-lived access tokens for OAuth-managed accounts** by minimizing their lifetime and scope and never putting them in argv, logs, the journal or the UI. (The approved generic-config path can persist other backend secrets in argv and a plaintext file, but never an OAuth access/refresh token.) The separately approved generic-config path (ADR-0012) deliberately accepts that rclone config secrets enter argv/`ps` and a plaintext app-owned file; that is an explicit exception, not a general relaxation.
 - **Filename metadata** in the catalog by local-only storage, opt-in defaults, restrictive permissions and one-action deletion.
+- **The app-owned generic config** (ADR-0012, approved 2026-11-17) from the user’s own rclone config by using only `~/Library/Application Support/Olyvo/rclone.conf` (`0600`), never reading or modifying `~/.config/rclone/rclone.conf` or another user-managed config.
 
 Olyvo does **not** protect against a compromised same-user session. A malicious process running as the user can read Olyvo's memory, attach to it, or read a child’s environment (`ps -E` works for same-user processes). Keychain protects data at rest and isolates other apps/users; it does not make a live process invulnerable. Crash dumps and swap are a residual risk that cannot be fully controlled from the app. Do not overpromise “the token cannot leak”.
+
+## ADR-0012 exception — app-owned rclone config (approved 2026-11-17)
+
+The owner explicitly chose route A after the M41 survey and approved three exceptions: (1) accept that rclone config secrets can enter argv and be visible to same-user `ps`, that an app-owned `rclone.conf` persists secrets in plaintext, and that an `.old` backup may retain an older secret; (2) use only `~/Library/Application Support/Olyvo/rclone.conf`, `0600` in the `0700` Olyvo data directory, and never read, write, rename or back up the user’s `~/.config/rclone/rclone.conf` (or a config selected by `RCLONE_CONFIG`); (3) allow the user to display and copy the complete command including secrets. Exception (3) is an explicit user choice with a warning about clipboard/screen exposure — it does **not** authorize logging argv/env, stderr or a diagnostic export, or placing secrets in the UI state, journal, settings, catalog or tests.
+
+Hardening required before any config write (design only in this docs pass):
+
+- A confirmation page names the target file and remote and lists backend type and non-sensitive fields; `Sensitive=true`/`IsPassword=true` fields (tokens, client secrets, passwords, access keys) appear only as **已设置 / set**, never as values or partial values.
+- The confirmation explains plaintext storage, argv/`ps` exposure and `.old` backup retention; writing requires an explicit action. Existing app-owned config files get a same-directory `0600` backup and a user-confirmed rollback; a failed backup aborts the write. The user’s config is never touched.
+- Schema metadata comes from `rclone config providers` as typed, masked data; `Required` is not treated as an authentication requirement. No secret is accepted through a schema form for OAuth: no token receipt, no `rclone authorize`, no provider registration, new client ID/secret or new scope under this approval.
+- The managed OAuth path is unchanged and remains the default: cleared child environment, `RCLONE_CONFIG_OLYVO_*`, short-lived access token and `--config=` memory-only config. A config-file remote is never presented as an Olyvo-managed account, and “connected” still requires a live probe.
+
+**Still forbidden under this exception:** rclone RC (equivalent to shell access; `config/dump` exposes credentials); `sync`, `delete`, `purge`, `move` and overwrite; automatic rclone install/upgrade; any read/write of the user’s config; provider registration/signing and new OAuth scopes; and telemetry. Copy stays `copy`/`copyto` with `--ignore-existing` and the existing approval/journal rules.
+
+**Residual risk and user responsibility:** a same-user process can inspect argv via `ps` and read the plaintext file while it exists; clipboard managers, screen sharing and backups can retain a revealed/copied command; rotation does not erase a secret from an `.old` file or a filesystem snapshot. The UI must state this before the write. FileVault guidance applies, but no encryption claim is made. Any encrypted/keychain-backed secret store or non-macOS store needs a separate ADR/approval.
 
 ## Current state (2026-11-15)
 
@@ -70,12 +86,12 @@ env:  PATH=/usr/bin:/bin  HOME=<user home>  TMPDIR=<tmp>
 Rules:
 
 - `env_clear()` then an explicit allowlist. Never inherit `RCLONE_CONFIG_PASS`, arbitrary `RCLONE_*` variables or the user's remotes.
-- `--config=` (empty) or `--config /dev/null` makes rclone's config memory-only; the child sees only the env-defined managed remote. Never pass `--config <path>` to a file containing managed tokens.
+- `--config=` (empty) or `--config /dev/null` makes rclone's config memory-only; the child sees only the env-defined managed remote. Never pass `--config <path>` to a file containing managed OAuth tokens. The ADR-0012 app-owned file is a separate generic-config capability and must never be used to persist managed-account tokens.
 - Use a real expiry (now + `expires_in` − 60 s). A fake far-future expiry produces opaque 401s after real expiry.
 - No refresh token, no Microsoft/Dropbox client secret, and no bearer token in argv. Google’s public desktop `client_secret` may be present because rclone’s Drive backend requires it; it is not a bearer credential and is not treated as a security boundary.
 - Absolute rclone path in release builds, bundled and signed, with a `>=1.76.0` version check. Development `PATH` use is allowed only with a warning; a hijacked rclone inherits the access token.
 - Never parse stderr. Copy stdout/stderr are null; probe commands read stdout only. Error classification uses exit code + local token state, not stderr text.
-- Never invoke `rclone config create/update`, `rclone authorize`, or the RC server on the user's behalf. The RC API is equivalent to shell access; `config/dump` exposes credentials; it is excluded.
+- Never invoke `rclone config create/update`, `rclone authorize`, or the RC server on the user's behalf. The RC API is equivalent to shell access; `config/dump` exposes credentials; it is excluded. **ADR-0012 (2026-11-17)** permits writes only to the app-owned Olyvo config under the confirmation/masking/backup rules above; it does not permit `rclone authorize`, the user’s config, provider registration or automatic install. No config writer is present in this docs pass.
 
 ### Refresh, rotation, revocation
 
@@ -131,6 +147,7 @@ Implemented: `olyvo_journal::ensure_data_dir()` creates the directory with `0700
 
 - Google write scopes (`drive`/`drive.file`); copying *to* Google uses an imported rclone remote.
 - Distribution channel / MAS vs Developer ID; decide after O1.
+- ADR-0012 S7d generic OAuth/provider registration, new scopes/client IDs and rclone auto-install/upgrade: **not approved** by the config-file exception.
 - SQLCipher (separate ADR + benchmark; no encryption claim until implemented and verified).
 - Changing the biometrics or cross-platform OAuth defaults.
 - Brand/privacy policy/domain, rclone bundling/signing, telemetry, “keep both”, local-disk location.
@@ -156,7 +173,7 @@ The consent screen must state: what is read, what is written (only files the use
 
 - Argument vectors only; never a shell.
 - Absolute executable in release; version check; no user-supplied path in managed mode.
-- Clear environment + allowlist; memory-only config; no RC; no config dump; no `config` subcommand.
+- Clear environment + allowlist; memory-only config for managed accounts; no RC; no config dump. Any `rclone config` invocation for generic remotes is limited to the approved app-owned file and the ADR-0012 confirmation/backup rules; it is not implemented in this docs pass.
 - Null stdio for copy; stdout-only for probes; typed errors; no stderr in the UI or logs.
 - Cancellation kills **and reaps** the child; no orphan process may continue after the UI says “cancelled”.
 - Bundled rclone is signed and version-pinned; upgrades run the env-injection regression tests.
@@ -182,4 +199,6 @@ The consent screen must state: what is read, what is written (only files the use
 - [ ] Catalog has no network/rclone/GPUI dependencies; logs contain no query/path/filename.
 - [ ] Fault injection: kill during copy, rclone exit codes, invalid JSON, DB lock/corruption/disk full, permission denied, revoked token, quota error → no silent overwrite/delete, actionable message.
 - [ ] `ps -E` check: a running managed child has an access token and no refresh token.
+- [ ] ADR-0012 (when implemented): app-owned config and its `.old` backup are `0600` inside a `0700` data directory; the user’s `~/.config/rclone/rclone.conf` is untouched; a sentinel secret appears in no log, `Debug`, journal, settings, catalog row or diagnostic export.
+- [ ] ADR-0012 (when implemented): a pre-write confirmation masks sensitive fields as “set”, an explicit rollback restores the `0600` backup, and a failed backup blocks the write.
 - [ ] Crash smoke: `kill -9` the child; best-effort check that no sentinel appears in `~/Library/Logs/DiagnosticReports` (manual, system-policy dependent).

@@ -2,7 +2,7 @@
 
 > Agents: choose **one** task at a time. One Task ID per branch/PR. Mark a task done only with commands, tests or on-screen evidence that match its acceptance. The default branch remains non-destructive: no delete, move, overwrite or sync.
 >
-> Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`. The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
+> Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the approved ADR-0012 app-owned-config design and pending S7a/S7b/S7c build missions. The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
 ## Current state (2026-11-16, main `df031aa`)
 
@@ -33,6 +33,23 @@
 | C4 — CLI catalog status | M24 | **merged** `f836f60` | Read-only `olyvo-cli catalog status` over `olyvo_catalog::read_status`: database size/existence, indexing flag, account counts by scan state, entry/dir counts, last scan times, stale/partial accounts. Never creates/migrates the DB, never writes, never invokes rclone/network, and prints no filename/path/query. 10 catalog status tests; CLI 43 tests total. |
 | C3 + U3 — desktop search and Home | M26 | **merged** `0f6ce6b` | `CatalogService` (`apps/desktop/src/catalog_service.rs`) owns the `Catalog` + `RcloneListingSource` on one worker thread: global + per-account opt-in, sequential scans of enabled accounts with 250 ms progress and a shared `CancelToken`, cancel/clear, and search over the existing index. Home/Search render the search field, privacy CTA, per-account index cards with status/scan-error detail, scan/cancel/disable/clear controls, grouped results (50 per account) with loading/empty/error/stale/partial/truncated states, and a 150 ms debounce; result actions re-list the parent folder and build the copy request from the live entry before the existing W3 approval dialog. Cmd-K focuses search. Desktop 103 tests. **Limits:** search queues behind a running scan; Recent lists only local journal copy records until U3 consumes C5's merged `recent_files`; `CloudPath`-incompatible remote names cannot be opened/copied from search; GUI, 1M p95 and screenshot QA were not observed. |
 | C5 — catalog recent query | M29 | **merged** `3d24134` | `Catalog::recent_files` (source `65a270f`): read-only query over existing index rows on the `query_only` connection, ordered by `COALESCE(modified_at, indexed_at) DESC` with account/path tie-breaks, `MAX_RECENT_FILES = 200`, `truncated`/`partial`/`stale` flags, redacted `Debug`; never creates rows, scans or contacts a provider. 7 integration + 1 unit test (catalog 73). **Not wired:** Home/Recent still show journal copy records until U3 consumes it. |
+
+## ADR-0012 — app-owned rclone config (approved 2026-11-17; docs only)
+
+The owner chose route A and explicitly accepted its risks: secrets in rclone argv/same-user `ps`, a persisted plaintext app-owned `rclone.conf` and possible `.old` backups; chose an app-owned config (`~/Library/Application Support/Olyvo/rclone.conf`, `0600`, never the user’s `~/.config/rclone/rclone.conf`); and explicitly allowed displaying/copying the full command including secrets. ADR-0012 records the hardening and the residual-risk/user-responsibility statement. **This is a design approval, not an implementation or a general reversal of the no-config rule.**
+
+- Existing managed path is unchanged: cleared env + `RCLONE_CONFIG_OLYVO_*`, short-lived access token, `--config=` memory-only config. The app-owned file is never an OAuth-managed account; a live probe is still required before “connected”.
+- Required before any config write: confirmation naming the target file, remote and backend; non-sensitive values visible; `Sensitive=true`/`IsPassword=true` fields shown only as “set”; explicit warning about plaintext, argv/`ps` and `.old` backup exposure; `0600` file in the `0700` data directory; same-directory `0600` backup and user-confirmed rollback, with a failed backup aborting the write. Never touch the user’s config or its backup.
+- Still forbidden: RC, `sync`/`delete`/`purge`/`move`/overwrite, automatic rclone install/upgrade, provider registration/signing, new OAuth scopes/client IDs, `rclone authorize`, telemetry, and secrets in logs/Debug/journal/settings/catalog/export.
+
+### S7 build missions (pending; no code in this docs task)
+
+| Mission | Scope | Deliverable / acceptance | Depends | Status |
+| --- | --- | --- | --- | --- |
+| **S7a** — typed backend schema | `crates/rclone-adapter` only | Read-only `rclone config providers` parser into typed metadata + sensitivity flags; bounded timeout, typed errors, no config writes, no new dependency; tests for required/password/sensitive flags. | none | **Not started** |
+| **S7b** — generic add-cloud form | `apps/desktop` | Search/grouping/details, common templates, advanced fields, pre-write confirmation with “set/unset” masking and exposure warning; consumes S7a; no config writer; on-screen evidence required. | S7a | **Not started** |
+| **S7c** — app-owned config sink | adapter/service boundary | Only the approved app-owned path, `0600`/`0700`, explicit confirmation, `0600` backup/rollback, non-OAuth backends first; sentinel/permission/argv tests prove no secret in logs/Debug/journal/export and no user-config access. | S7a, S7b | **Not started; separately reviewable** |
+| **S7d** — generic OAuth/provider setup | auth/signing | Provider registration, new client IDs/scopes, signing/provisioning; never reuse `rclone authorize`. | separate human approvals | **Not approved — do not start** |
 
 ## P0 — close before building new surfaces
 
@@ -286,13 +303,13 @@ Detailed status is in `docs/DECISIONS.md` → “Human approvals: recorded and p
 
 **Approved 2026-11-15:** provider scopes (Google `drive.readonly`; OneDrive/Dropbox copy-destination write; delete/move forbidden by code/argv, not scope); signing spike O1 (distribution channel and Developer ID vs MAS/App Sandbox are **not** decided); v1 plain SQLite + `0700`/`0600` + FileVault + opt-in; minimal dependency set (HTTP/TLS, Security framework, `zeroize`, `sha2`, `base64`, `rand`, `url`, `rusqlite` bundled, `unicode-normalization`); biometrics off; non-macOS OAuth disabled with no plaintext fallback.
 
-**Still unapproved:** Google write scopes; MAS/App Sandbox distribution; SQLCipher; changing biometrics or cross-platform OAuth defaults; GPUI Kit 0.9.1; rclone bundling/signing; brand/privacy/domain; telemetry; “keep both”; local-disk location; upload/delete/move/overwrite/sync.
+**Still unapproved:** Google write scopes; MAS/App Sandbox distribution; SQLCipher; changing biometrics or cross-platform OAuth defaults; GPUI Kit 0.9.1; rclone bundling/signing; brand/privacy/domain; telemetry; “keep both”; local-disk location; upload/delete/move/overwrite/sync; ADR-0012 S7d generic OAuth/provider registration, new scopes/client IDs and automatic rclone install/upgrade. ADR-0012 approves only the narrow app-owned generic-config design and S7a–S7c, not the still-forbidden operations listed in its decision.
 
 No task may start a still-unapproved capability. Provider write scopes beyond the approved copy-destination set (Google write) remain blocked.
 
 ## Suggested next wave (build missions, no code in this reset)
 
-These are the first build missions after this documentation reset. Each has a disjoint primary scope, a reviewable diff and verifiable acceptance. **Status 2026-11-16 on main `df031aa`: W1A, W1B, W1C, W2+W2B, W3/M21, W4+W4B, W4C/M23, W4D/M27, W5A/M11, W6, O2, O3, O4, O5/M31, W4E/M33, U3-recent/M32, R1A/M22, C4/M24, C3/U3/M26, C5/M29 and U5/M28 are merged.** The next wave is M35 capability consumption, R2 download/open, U6 DnD/IME and R3 packaging/signing (R4 release QA follows); real OAuth/Keychain, DnD/IME, packaging and GUI observation remain pending.
+These are the first build missions after this documentation reset. Each has a disjoint primary scope, a reviewable diff and verifiable acceptance. The 2026-11-17 ADR-0012 S7a/S7b/S7c missions are listed in their own section above and are pending. **Status 2026-11-16 on main `df031aa`: W1A, W1B, W1C, W2+W2B, W3/M21, W4+W4B, W4C/M23, W4D/M27, W5A/M11, W6, O2, O3, O4, O5/M31, W4E/M33, U3-recent/M32, R1A/M22, C4/M24, C3/U3/M26, C5/M29 and U5/M28 are merged.** The next wave is M35 capability consumption, R2 download/open, U6 DnD/IME and R3 packaging/signing (R4 release QA follows); real OAuth/Keychain, DnD/IME, packaging and GUI observation remain pending.
 
 ### W1 — Foundation hardening (F2 + F3 + F4, optionally F5)
 
