@@ -3169,13 +3169,6 @@ impl OlyvoApp {
                     .child(SETUP_ADD_CLOUD_NOTICE),
             )
             .child(
-                Button::new("setup-add-cloud-primary")
-                    .primary()
-                    .icon(IconName::Cloud)
-                    .label("添加云端（全部 rclone 后端）")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_add_cloud(window, cx))),
-            )
-            .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
