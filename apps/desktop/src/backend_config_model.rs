@@ -1,0 +1,1117 @@
+//! Pure state machine for the universal "添加云端" page.
+//!
+//! The catalog is schema metadata from `rclone config providers`; this module
+//! never spawns a process. Draft values are in-memory only. Secret option values
+//! are deliberately **not** representable in the draft: they become a set/unset
+//! flag, and a redacted preview is the only text stored in confirmation state.
+//! A full command is assembled on demand by [`ConfigDraft::full_command`] from
+//! values held by the view's masked inputs, after an explicit exposure warning.
+//!
+//! M46 consumption interface: read [`ConfigPageState::confirmed`]
+//! (`ConfigConfirmResult { backend, remote, values }`). Field identity is
+//! [`OptionId`] `(provider, key)` with `config_key()` for rclone; `values` holds
+//! only non-secret strings and `ConfirmationValue { secret: true, set: true }`
+//! markers for secrets. The confirmed value is produced only through
+//! `ConfigCommand::Confirm` after `BeginReview`, and it carries no secret value
+//! or filesystem path. M46 must still require its own write confirmation,
+//! create/verify the app-owned `0600` config with a `0600` rollback, and never
+//! touch the user's config. Approval for provider registration/OAuth scopes,
+//! automatic rclone install/upgrade and S7d generic OAuth is still pending.
+
+use olyvo_rclone::{BackendCatalog, BackendOption, BackendSpec};
+use std::collections::BTreeMap;
+
+/// Friendly titles and required-field guidance for the common backends.
+pub const COMMON_TEMPLATES: [(&str, &str, &str); 7] = [
+    ("local", "本机文件夹", "填写本机路径（path）后添加。"),
+    (
+        "alias",
+        "别名 / 快捷方式",
+        "填写要指向的远端（remote）后添加。",
+    ),
+    (
+        "webdav",
+        "WebDAV",
+        "填写地址（url）、用户名（user）和密码（pass）。",
+    ),
+    (
+        "ftp",
+        "FTP",
+        "填写主机（host）、用户名（user）和密码（pass）。",
+    ),
+    (
+        "sftp",
+        "SFTP / SSH",
+        "填写主机（host）、用户名（user）；密钥或密码按需设置。",
+    ),
+    (
+        "s3",
+        "S3 兼容对象存储",
+        "填写 provider、access_key_id 和 secret_access_key。",
+    ),
+    (
+        "crypt",
+        "加密层（crypt）",
+        "填写要包装的 remote，以及 password / password2。",
+    ),
+];
+
+pub const EXPOSURE_WARNING: &str = "完整命令包含明文密钥，可能留在屏幕、剪贴板历史或其他进程的 ps 输出中。只有在确认周围无人观看、且之后会清空剪贴板时再显示或复制。";
+pub const NEXT_STEP_NOTICE: &str = "下一步（M46）才会把草稿写入应用独占的 ~/Library/Application Support/Olyvo/rclone.conf（0600）。当前页面不会写入任何文件，也不会把云盘标记为已连接。";
+pub const CONFIG_SAFETY_NOTICE: &str =
+    "不会读取或修改你自己的 rclone 配置；不会启用 RC、authorize、sync、delete、move 或覆盖。";
+
+/// Desktop-owned view over the adapter's typed catalog. Keeping a local view
+/// makes the model testable from plain `BackendSpec` values while the real data
+/// still comes only from M44's typed parser.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogView {
+    backends: Vec<BackendSpec>,
+}
+
+impl Eq for CatalogView {}
+
+impl CatalogView {
+    pub fn from_catalog(catalog: BackendCatalog) -> Self {
+        Self {
+            backends: catalog.into_backends(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_specs(backends: Vec<BackendSpec>) -> Self {
+        Self { backends }
+    }
+
+    pub fn backends(&self) -> &[BackendSpec] {
+        &self.backends
+    }
+
+    pub fn get(&self, name: &str) -> Option<&BackendSpec> {
+        self.backends.iter().find(|backend| backend.name == name)
+    }
+}
+
+/// Stable identity for one schema option. `Provider` is part of the identity
+/// because real rclone repeats keys such as `password` across provider variants.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OptionId {
+    pub provider: Option<String>,
+    pub key: String,
+}
+
+impl OptionId {
+    pub fn new(option: &BackendOption) -> Self {
+        Self {
+            provider: option.provider.clone(),
+            key: option.key.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn bare(key: &str) -> Self {
+        Self {
+            provider: None,
+            key: key.to_owned(),
+        }
+    }
+
+    /// Config key passed to rclone. Options without a provider use the bare key.
+    pub fn config_key(&self) -> String {
+        match &self.provider {
+            Some(provider) if !provider.is_empty() => format!("{}_{}", provider, self.key),
+            _ => self.key.clone(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.provider {
+            Some(provider) if !provider.is_empty() => format!("{} ({})", self.key, provider),
+            _ => self.key.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FieldSection {
+    Required,
+    Standard,
+    Provider,
+    Advanced,
+    Hidden,
+}
+
+impl FieldSection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Required => "必填",
+            Self::Standard => "常用",
+            Self::Provider => "provider 专用",
+            Self::Advanced => "高级",
+            Self::Hidden => "隐藏字段",
+        }
+    }
+}
+
+fn section(option: &BackendOption) -> FieldSection {
+    if option.required {
+        FieldSection::Required
+    } else if option.hide > 0 {
+        FieldSection::Hidden
+    } else if option.advanced {
+        FieldSection::Advanced
+    } else if option.provider.is_some() {
+        FieldSection::Provider
+    } else {
+        FieldSection::Standard
+    }
+}
+
+/// A field ready to render. `default`/`examples` are placeholders only: an
+/// untouched field has no value and is never written into the draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormField {
+    pub id: OptionId,
+    pub section: FieldSection,
+    pub help: Option<String>,
+    pub kind: String,
+    pub placeholder: Option<String>,
+    pub example: Option<String>,
+    pub required: bool,
+    pub secret: bool,
+}
+
+impl FormField {
+    pub fn from_option(option: &BackendOption, advanced: bool) -> Option<Self> {
+        let section = section(option);
+        if !advanced && matches!(section, FieldSection::Advanced | FieldSection::Hidden) {
+            return None;
+        }
+        let secret = option.is_secret();
+        Some(Self {
+            id: OptionId::new(option),
+            section,
+            help: option.help.clone(),
+            kind: option.kind.to_string(),
+            // Secret schema metadata carries no default/example; enforce the
+            // invariant at this boundary too.
+            placeholder: if secret { None } else { option.default.clone() },
+            example: if secret {
+                None
+            } else {
+                option.examples.first().map(|example| example.value.clone())
+            },
+            required: option.required,
+            secret,
+        })
+    }
+}
+
+/// Fields for one selected backend in display order, honouring advanced mode.
+pub fn form_fields(backend: &BackendSpec, advanced: bool) -> Vec<FormField> {
+    let mut fields: Vec<FormField> = backend
+        .options
+        .iter()
+        .filter_map(|option| FormField::from_option(option, advanced))
+        .collect();
+    fields.sort_by(|left, right| {
+        left.section
+            .cmp(&right.section)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    fields
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendGroup {
+    Common,
+    Tier(Option<String>),
+    Virtual,
+    Alias,
+    Hidden,
+}
+
+impl BackendGroup {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Common => "常用".to_owned(),
+            Self::Tier(Some(tier)) => format!("{tier} 后端"),
+            Self::Tier(None) => "按层级".to_owned(),
+            Self::Virtual => "虚拟后端".to_owned(),
+            Self::Alias => "别名 / 链接".to_owned(),
+            Self::Hidden => "隐藏后端".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendRow {
+    pub name: String,
+    pub description: String,
+    pub group: BackendGroup,
+    pub common: bool,
+}
+
+fn is_common(name: &str) -> bool {
+    COMMON_TEMPLATES
+        .iter()
+        .any(|(backend, _, _)| *backend == name)
+}
+
+fn backend_matches(backend: &BackendSpec, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let query = query.to_lowercase();
+    backend.name.to_lowercase().contains(&query)
+        || backend.description.to_lowercase().contains(&query)
+        || backend.prefix.to_lowercase().contains(&query)
+        || backend
+            .aliases
+            .iter()
+            .any(|alias| alias.to_lowercase().contains(&query))
+}
+
+/// Groups backends for display: common templates lead, then a Tier group per
+/// distinct tier, then virtual/alias/hidden buckets. Every row names a real
+/// catalog backend; templates never invent a backend.
+pub fn group_backends(catalog: &CatalogView, query: &str) -> Vec<BackendRow> {
+    let filtered: Vec<&BackendSpec> = catalog
+        .backends()
+        .iter()
+        .filter(|backend| backend_matches(backend, query))
+        .collect();
+    let mut rows = Vec::new();
+    // Common entries follow the whitelist order rather than rclone's catalog
+    // order, so "local"/"alias" etc. stay in the familiar guided sequence.
+    for (name, _, _) in COMMON_TEMPLATES {
+        if let Some(backend) = filtered.iter().copied().find(|b| b.name == name) {
+            rows.push(row(backend, BackendGroup::Common, true));
+        }
+    }
+    let mut tier_order: Vec<Option<String>> = Vec::new();
+    for backend in filtered.iter().copied().filter(|b| !is_common(&b.name)) {
+        let tier = backend
+            .overview
+            .as_ref()
+            .and_then(|overview| overview.tier.clone());
+        if !tier_order.contains(&tier) {
+            tier_order.push(tier.clone());
+        }
+    }
+    for tier in tier_order {
+        for backend in filtered.iter().copied().filter(|b| !is_common(&b.name)) {
+            let this_tier = backend
+                .overview
+                .as_ref()
+                .and_then(|overview| overview.tier.clone());
+            if this_tier != tier {
+                continue;
+            }
+            let virtual_backend = backend
+                .overview
+                .as_ref()
+                .and_then(|overview| overview.virtual_backend)
+                .unwrap_or(false);
+            let group = if virtual_backend {
+                BackendGroup::Virtual
+            } else if backend.name.contains("alias") {
+                BackendGroup::Alias
+            } else if backend.hidden {
+                BackendGroup::Hidden
+            } else {
+                BackendGroup::Tier(tier.clone())
+            };
+            rows.push(row(backend, group, false));
+        }
+    }
+    rows
+}
+
+fn row(backend: &BackendSpec, group: BackendGroup, common: bool) -> BackendRow {
+    BackendRow {
+        name: backend.name.clone(),
+        description: backend.description.clone(),
+        group,
+        common,
+    }
+}
+
+/// Olyvo-generated remote names use a deliberately narrow grammar.
+pub fn valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// In-memory draft for one remote. Secret values are absent by design;
+/// `secrets_set` records only whether the user supplied each masked field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigDraft {
+    pub backend: String,
+    pub remote: String,
+    pub values: BTreeMap<OptionId, String>,
+    pub secrets_set: Vec<OptionId>,
+    pub advanced: bool,
+}
+
+impl ConfigDraft {
+    pub fn new(backend: impl Into<String>) -> Self {
+        Self {
+            backend: backend.into(),
+            remote: String::new(),
+            values: BTreeMap::new(),
+            secrets_set: Vec::new(),
+            advanced: false,
+        }
+    }
+
+    pub fn set_value(&mut self, id: OptionId, value: String) {
+        if value.is_empty() {
+            self.values.remove(&id);
+        } else {
+            self.values.insert(id, value);
+        }
+    }
+
+    /// Records a secret field as set. The value itself is never retained.
+    pub fn mark_secret_set(&mut self, id: OptionId) {
+        if !self.secrets_set.contains(&id) {
+            self.secrets_set.push(id);
+        }
+    }
+
+    pub fn clear_secret(&mut self, id: OptionId) {
+        self.secrets_set.retain(|candidate| candidate != &id);
+    }
+
+    pub fn secret_is_set(&self, id: &OptionId) -> bool {
+        self.secrets_set.contains(id)
+    }
+
+    /// Non-secret required fields need a value; secret required fields are
+    /// satisfied by the set flag alone.
+    pub fn missing_required(&self, catalog: &CatalogView) -> Vec<OptionId> {
+        let Some(backend) = catalog.get(&self.backend) else {
+            return Vec::new();
+        };
+        backend
+            .options
+            .iter()
+            .filter(|option| option.required)
+            .filter(|option| {
+                let id = OptionId::new(option);
+                if option.is_secret() {
+                    !self.secret_is_set(&id)
+                } else {
+                    self.values
+                        .get(&id)
+                        .is_none_or(|value| value.trim().is_empty())
+                }
+            })
+            .map(OptionId::new)
+            .collect()
+    }
+
+    pub fn can_confirm(&self, catalog: &CatalogView) -> bool {
+        valid_remote_name(&self.remote) && self.missing_required(catalog).is_empty()
+    }
+
+    /// Safe values for the confirmation page. Secret entries carry only a
+    /// `set` flag and never a value or partial value.
+    pub fn confirmation_values(&self) -> Vec<ConfirmationValue> {
+        let mut values: Vec<ConfirmationValue> = self
+            .values
+            .iter()
+            .map(|(id, value)| ConfirmationValue {
+                id: id.clone(),
+                display: value.clone(),
+                secret: false,
+                set: true,
+            })
+            .collect();
+        for id in &self.secrets_set {
+            values.push(ConfirmationValue {
+                id: id.clone(),
+                display: "已设置".to_owned(),
+                secret: true,
+                set: true,
+            });
+        }
+        values.sort_by(|left, right| left.id.cmp(&right.id));
+        values
+    }
+
+    /// Builds the full command only when explicitly requested. `secret_values`
+    /// is supplied by the caller at that moment (from masked inputs), so the
+    /// draft and confirmation state never own raw secrets.
+    pub fn full_command(
+        &self,
+        secret_values: &BTreeMap<OptionId, String>,
+    ) -> Result<String, FullCommandError> {
+        if !valid_remote_name(&self.remote) || self.backend.is_empty() {
+            return Err(FullCommandError::InvalidDraft);
+        }
+        let mut pairs: Vec<(String, String)> = self
+            .values
+            .iter()
+            .map(|(id, value)| (id.config_key(), value.clone()))
+            .collect();
+        for id in &self.secrets_set {
+            let value = secret_values
+                .get(id)
+                .filter(|value| !value.is_empty())
+                .ok_or(FullCommandError::MissingSecret)?;
+            pairs.push((id.config_key(), value.clone()));
+        }
+        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut command = format!("rclone config create {} {}", self.remote, self.backend);
+        for (key, value) in pairs {
+            command.push_str(&format!(" {key}={value}"));
+        }
+        Ok(command)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmationValue {
+    pub id: OptionId,
+    pub display: String,
+    pub secret: bool,
+    pub set: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullCommandError {
+    InvalidDraft,
+    MissingSecret,
+}
+
+/// Result of an explicit confirmation. M46 consumes this value; it contains no
+/// secret values and cannot itself write a config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigConfirmResult {
+    pub backend: String,
+    pub remote: String,
+    pub values: Vec<ConfirmationValue>,
+}
+
+/// Template compatibility is checked against real option keys, not a hardcoded
+/// list. The option identity includes its provider.
+#[cfg(test)]
+pub fn template_prefill(
+    catalog: &CatalogView,
+    backend: &str,
+    template: &[(&str, &str)],
+) -> Result<(BTreeMap<OptionId, String>, Vec<OptionId>), TemplateError> {
+    let Some(spec) = catalog.get(backend) else {
+        return Err(TemplateError::UnknownBackend);
+    };
+    let mut values = BTreeMap::new();
+    let mut skipped = Vec::new();
+    for (key, value) in template {
+        let option = spec
+            .options
+            .iter()
+            .find(|option| option.key == *key && !option.is_secret());
+        match option {
+            Some(option) => {
+                values.insert(OptionId::new(option), (*value).to_owned());
+            }
+            None => skipped.push(OptionId::bare(key)),
+        }
+    }
+    Ok((values, skipped))
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateError {
+    UnknownBackend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigStatus {
+    Idle,
+    Loading,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogFailure {
+    RcloneUnavailable,
+    CommandFailed,
+    InvalidResponse,
+    TimedOut,
+    Cancelled,
+    OutputTooLarge,
+}
+
+impl CatalogFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::RcloneUnavailable => {
+                "没有找到 rclone。请先安装 rclone 1.76.0 或更高版本，然后重试。"
+            }
+            Self::CommandFailed => {
+                "读取后端列表失败。请检查 rclone 是否可用，然后重试；当前没有写入任何配置。"
+            }
+            Self::InvalidResponse => {
+                "rclone 返回了无法识别的后端信息。请确认版本不低于 1.76.0 后重试。"
+            }
+            Self::TimedOut => "读取后端列表超时。请稍后重试；当前没有写入任何配置。",
+            Self::Cancelled => "读取已取消，后端列表没有更新。",
+            Self::OutputTooLarge => {
+                "后端信息超出可处理大小。请升级 rclone 或重试；当前没有写入任何配置。"
+            }
+        }
+    }
+}
+
+/// Pure catalog-loading state. Results carry a generation and are dropped when
+/// a newer load has started.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackendCatalogState {
+    status: ConfigStatus,
+    catalog: Option<CatalogView>,
+    failure: Option<CatalogFailure>,
+    generation: u64,
+    query: String,
+}
+
+impl Default for BackendCatalogState {
+    fn default() -> Self {
+        Self {
+            status: ConfigStatus::Idle,
+            catalog: None,
+            failure: None,
+            generation: 0,
+            query: String::new(),
+        }
+    }
+}
+
+impl BackendCatalogState {
+    pub fn status(&self) -> ConfigStatus {
+        self.status
+    }
+
+    pub fn catalog(&self) -> Option<&CatalogView> {
+        self.catalog.as_ref()
+    }
+
+    pub fn failure(&self) -> Option<CatalogFailure> {
+        self.failure
+    }
+
+    pub fn begin_load(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.status = ConfigStatus::Loading;
+        self.failure = None;
+        self.generation
+    }
+
+    pub fn apply_loaded(&mut self, generation: u64, catalog: CatalogView) -> bool {
+        if generation != self.generation || self.status != ConfigStatus::Loading {
+            return false;
+        }
+        self.catalog = Some(catalog);
+        self.status = ConfigStatus::Ready;
+        self.failure = None;
+        true
+    }
+
+    pub fn apply_failed(&mut self, generation: u64, failure: CatalogFailure) -> bool {
+        if generation != self.generation || self.status != ConfigStatus::Loading {
+            return false;
+        }
+        self.status = ConfigStatus::Error;
+        self.failure = Some(failure);
+        true
+    }
+
+    pub fn set_query(&mut self, query: String) {
+        self.query = query;
+    }
+
+    pub fn rows(&self) -> Vec<BackendRow> {
+        self.catalog
+            .as_ref()
+            .map(|catalog| group_backends(catalog, &self.query))
+            .unwrap_or_default()
+    }
+}
+
+/// Page-level state: catalog, one draft, and whether the confirmation page is
+/// showing the explicitly exposed command.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ConfigPageState {
+    pub catalog: BackendCatalogState,
+    pub draft: Option<ConfigDraft>,
+    pub confirm: bool,
+    pub command_exposed: bool,
+    pub confirmed: Option<ConfigConfirmResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCommand {
+    Open,
+    Reload,
+    LoadSucceeded {
+        generation: u64,
+        catalog: CatalogView,
+    },
+    LoadFailed {
+        generation: u64,
+        failure: CatalogFailure,
+    },
+    SetQuery(String),
+    SelectBackend(String),
+    ApplyTemplate {
+        backend: String,
+        values: BTreeMap<OptionId, String>,
+    },
+    SetRemote(String),
+    SetValue {
+        id: OptionId,
+        value: String,
+    },
+    SetSecret {
+        id: OptionId,
+        set: bool,
+    },
+    ToggleAdvanced,
+    BeginReview,
+    BackToForm,
+    ExposeCommand,
+    Confirm,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigEffect {
+    LoadCatalog { generation: u64 },
+}
+
+impl ConfigPageState {
+    pub fn apply(&mut self, command: ConfigCommand) -> Vec<ConfigEffect> {
+        match command {
+            ConfigCommand::Open | ConfigCommand::Reload => {
+                self.confirm = false;
+                self.command_exposed = false;
+                vec![ConfigEffect::LoadCatalog {
+                    generation: self.catalog.begin_load(),
+                }]
+            }
+            ConfigCommand::LoadSucceeded {
+                generation,
+                catalog,
+            } => {
+                self.catalog.apply_loaded(generation, catalog);
+                Vec::new()
+            }
+            ConfigCommand::LoadFailed {
+                generation,
+                failure,
+            } => {
+                self.catalog.apply_failed(generation, failure);
+                Vec::new()
+            }
+            ConfigCommand::SetQuery(query) => {
+                self.catalog.set_query(query);
+                Vec::new()
+            }
+            ConfigCommand::SelectBackend(backend) => {
+                if self
+                    .catalog
+                    .catalog()
+                    .is_some_and(|catalog| catalog.get(&backend).is_some())
+                {
+                    self.draft = Some(ConfigDraft::new(backend));
+                    self.confirm = false;
+                    self.command_exposed = false;
+                    self.confirmed = None;
+                }
+                Vec::new()
+            }
+            ConfigCommand::ApplyTemplate { backend, values } => {
+                if let Some(draft) = &mut self.draft
+                    && draft.backend == backend
+                {
+                    for (id, value) in values {
+                        draft.set_value(id, value);
+                    }
+                }
+                Vec::new()
+            }
+            ConfigCommand::SetRemote(remote) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.remote = remote;
+                }
+                Vec::new()
+            }
+            ConfigCommand::SetValue { id, value } => {
+                let secret = self.option_is_secret(&id);
+                if let Some(draft) = &mut self.draft
+                    && !secret
+                {
+                    draft.set_value(id, value);
+                }
+                Vec::new()
+            }
+            ConfigCommand::SetSecret { id, set } => {
+                let secret = self.option_is_secret(&id);
+                if let Some(draft) = &mut self.draft
+                    && secret
+                {
+                    if set {
+                        draft.mark_secret_set(id);
+                    } else {
+                        draft.clear_secret(id);
+                    }
+                }
+                Vec::new()
+            }
+            ConfigCommand::ToggleAdvanced => {
+                if let Some(draft) = &mut self.draft {
+                    draft.advanced = !draft.advanced;
+                }
+                Vec::new()
+            }
+            ConfigCommand::BeginReview => {
+                if let (Some(draft), Some(catalog)) = (&self.draft, self.catalog.catalog())
+                    && draft.can_confirm(catalog)
+                {
+                    self.confirm = true;
+                    self.command_exposed = false;
+                }
+                Vec::new()
+            }
+            ConfigCommand::BackToForm => {
+                self.confirm = false;
+                self.command_exposed = false;
+                Vec::new()
+            }
+            ConfigCommand::ExposeCommand => {
+                if self.confirm {
+                    self.command_exposed = true;
+                }
+                Vec::new()
+            }
+            ConfigCommand::Confirm => {
+                if let (Some(draft), Some(catalog)) = (&self.draft, self.catalog.catalog())
+                    && self.confirm
+                    && draft.can_confirm(catalog)
+                {
+                    self.confirmed = Some(ConfigConfirmResult {
+                        backend: draft.backend.clone(),
+                        remote: draft.remote.clone(),
+                        values: draft.confirmation_values(),
+                    });
+                }
+                Vec::new()
+            }
+            ConfigCommand::Reset => {
+                *self = Self::default();
+                Vec::new()
+            }
+        }
+    }
+
+    fn option_is_secret(&self, id: &OptionId) -> bool {
+        let backend = self
+            .draft
+            .as_ref()
+            .map(|draft| draft.backend.as_str())
+            .unwrap_or_default();
+        self.catalog
+            .catalog()
+            .and_then(|catalog| catalog.get(backend))
+            .and_then(|spec| {
+                spec.options
+                    .iter()
+                    .find(|option| OptionId::new(option) == *id)
+            })
+            .is_some_and(|option| option.is_secret())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use olyvo_rclone::{BackendOption, BackendOptionType, BackendOverview};
+
+    fn option(
+        key: &str,
+        provider: Option<&str>,
+        required: bool,
+        secret: bool,
+        advanced: bool,
+    ) -> BackendOption {
+        BackendOption {
+            key: key.to_owned(),
+            provider: provider.map(str::to_owned),
+            kind: BackendOptionType::String,
+            required,
+            is_password: secret,
+            sensitive: false,
+            advanced,
+            hide: 0,
+            default: if secret {
+                None
+            } else {
+                Some("default".to_owned())
+            },
+            examples: if secret {
+                Vec::new()
+            } else {
+                vec![olyvo_rclone::BackendOptionExample {
+                    value: "example".to_owned(),
+                    help: None,
+                }]
+            },
+            help: None,
+        }
+    }
+
+    fn backend(name: &str, options: Vec<BackendOption>) -> BackendSpec {
+        BackendSpec {
+            name: name.to_owned(),
+            description: format!("{name} description"),
+            prefix: name.to_owned(),
+            aliases: Vec::new(),
+            hidden: false,
+            overview: None,
+            options,
+        }
+    }
+
+    fn catalog(specs: Vec<BackendSpec>) -> CatalogView {
+        CatalogView::from_specs(specs)
+    }
+
+    fn overview(tier: Option<&str>, virtual_backend: Option<bool>) -> BackendOverview {
+        BackendOverview {
+            backend: None,
+            name: None,
+            tier: tier.map(str::to_owned),
+            maintainers: None,
+            features_score: None,
+            integration_tests: None,
+            data_integrity: None,
+            performance: None,
+            adoption: None,
+            docs: None,
+            security: None,
+            virtual_backend,
+            remote: None,
+            features: Vec::new(),
+            hashes: Vec::new(),
+            precision: None,
+        }
+    }
+
+    #[test]
+    fn search_matches_name_description_prefix_and_aliases() {
+        let mut webdav = backend("webdav", Vec::new());
+        webdav.description = "Remote WebDAV service".to_owned();
+        webdav.prefix = "wd".to_owned();
+        webdav.aliases = vec!["dav-legacy".to_owned()];
+        let catalog = catalog(vec![webdav]);
+        for query in ["WEB", "service", "WD", "legacy"] {
+            assert_eq!(group_backends(&catalog, query).len(), 1, "{query}");
+        }
+        assert!(group_backends(&catalog, "missing").is_empty());
+    }
+
+    #[test]
+    fn common_backends_lead_and_groups_are_stable() {
+        let local = backend("local", Vec::new());
+        let mut drive = backend("drive", Vec::new());
+        drive.overview = Some(overview(Some("Tier 1"), None));
+        let mut union = backend("union", Vec::new());
+        union.overview = Some(overview(None, Some(true)));
+        let rows = group_backends(&catalog(vec![drive, union, local]), "");
+        assert_eq!(rows[0].name, "local");
+        assert_eq!(rows[0].group, BackendGroup::Common);
+        assert!(rows.iter().any(|row| row.group == BackendGroup::Virtual));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row.group, BackendGroup::Tier(_)))
+        );
+    }
+
+    #[test]
+    fn catalog_load_uses_a_generation_guard() {
+        let mut state = BackendCatalogState::default();
+        let first = state.begin_load();
+        let second = state.begin_load();
+        assert_ne!(first, second);
+        let fresh = catalog(vec![backend("local", Vec::new())]);
+        assert!(!state.apply_loaded(first, fresh.clone()));
+        assert_eq!(state.status(), ConfigStatus::Loading);
+        assert!(state.apply_loaded(second, fresh));
+        assert_eq!(state.status(), ConfigStatus::Ready);
+        assert_eq!(state.rows().len(), 1);
+
+        let third = state.begin_load();
+        assert!(!state.apply_failed(second, CatalogFailure::CommandFailed));
+        assert!(state.apply_failed(third, CatalogFailure::TimedOut));
+        assert_eq!(state.failure(), Some(CatalogFailure::TimedOut));
+    }
+
+    #[test]
+    fn secret_fields_are_masked_and_never_prefilled() {
+        let secret = option("pass", None, true, true, false);
+        let field = FormField::from_option(&secret, false).unwrap();
+        assert!(field.secret);
+        assert!(field.placeholder.is_none());
+        assert!(field.example.is_none());
+        let advanced = option("chunk", None, false, false, true);
+        assert!(FormField::from_option(&advanced, false).is_none());
+        assert!(FormField::from_option(&advanced, true).is_some());
+        let regular = option("url", None, true, false, false);
+        let field = FormField::from_option(&regular, false).unwrap();
+        assert_eq!(field.placeholder.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn provider_same_key_fields_keep_distinct_identities() {
+        let first = option("password", Some("koofr"), false, true, false);
+        let second = option("password", Some("koofrnet"), false, true, false);
+        assert_ne!(OptionId::new(&first), OptionId::new(&second));
+        assert_eq!(OptionId::new(&first).config_key(), "koofr_password");
+        assert_eq!(OptionId::new(&second).config_key(), "koofrnet_password");
+    }
+
+    #[test]
+    fn required_validation_and_remote_name_validation() {
+        let catalog = catalog(vec![backend(
+            "webdav",
+            vec![
+                option("url", None, true, false, false),
+                option("pass", None, true, true, false),
+            ],
+        )]);
+        let mut draft = ConfigDraft::new("webdav");
+        draft.remote = "WebDAV".to_owned();
+        assert!(!valid_remote_name(&draft.remote));
+        assert_eq!(draft.missing_required(&catalog).len(), 2);
+        draft.remote = "web_dav1".to_owned();
+        let url = OptionId::new(&catalog.get("webdav").unwrap().options[0]);
+        let pass = OptionId::new(&catalog.get("webdav").unwrap().options[1]);
+        draft.set_value(url, "https://x".to_owned());
+        draft.mark_secret_set(pass);
+        assert!(draft.can_confirm(&catalog));
+        for invalid in ["", "Upper", "has-dash", "has.dot", "中文"] {
+            assert!(!valid_remote_name(invalid), "{invalid}");
+        }
+        assert!(valid_remote_name("a_b9"));
+    }
+
+    #[test]
+    fn template_prefill_only_uses_real_option_keys_and_non_secret_fields() {
+        let catalog = catalog(vec![backend(
+            "webdav",
+            vec![
+                option("url", None, true, false, false),
+                option("pass", None, true, true, false),
+            ],
+        )]);
+        let (values, skipped) = template_prefill(
+            &catalog,
+            "webdav",
+            &[
+                ("url", "https://example.invalid"),
+                ("pass", "SENTINEL"),
+                ("bogus", "x"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(skipped.len(), 2);
+        assert!(values.values().all(|value| !value.contains("SENTINEL")));
+        assert_eq!(
+            template_prefill(&catalog, "missing", &[]),
+            Err(TemplateError::UnknownBackend)
+        );
+    }
+
+    #[test]
+    fn confirmation_masks_secrets_and_full_command_is_opt_in() {
+        let catalog = catalog(vec![backend(
+            "webdav",
+            vec![
+                option("url", None, true, false, false),
+                option("pass", None, true, true, false),
+            ],
+        )]);
+        let mut state = ConfigPageState::default();
+        let generation = state.catalog.begin_load();
+        state.apply(ConfigCommand::LoadSucceeded {
+            generation,
+            catalog: catalog.clone(),
+        });
+        let url = OptionId::new(&catalog.get("webdav").unwrap().options[0]);
+        let pass = OptionId::new(&catalog.get("webdav").unwrap().options[1]);
+        state.apply(ConfigCommand::SelectBackend("webdav".to_owned()));
+        state.apply(ConfigCommand::SetRemote("my_drive".to_owned()));
+        state.apply(ConfigCommand::SetValue {
+            id: url,
+            value: "https://example.invalid".to_owned(),
+        });
+        state.apply(ConfigCommand::SetSecret {
+            id: pass.clone(),
+            set: true,
+        });
+        state.apply(ConfigCommand::BeginReview);
+        assert!(state.confirm);
+        assert!(!state.command_exposed);
+        let values = state.draft.as_ref().unwrap().confirmation_values();
+        assert!(
+            values
+                .iter()
+                .any(|value| value.id == pass && value.display == "已设置")
+        );
+        state.apply(ConfigCommand::Confirm);
+        let confirmed = state.confirmed.clone().unwrap();
+        assert!(format!("{confirmed:?}").contains("已设置"));
+
+        let draft = state.draft.clone().unwrap();
+        let mut secrets = BTreeMap::new();
+        secrets.insert(pass, "SENTINEL".to_owned());
+        let command = draft.full_command(&secrets).unwrap();
+        assert!(command.contains("SENTINEL"));
+        assert!(!format!("{draft:?}").contains("SENTINEL"));
+        assert!(draft.full_command(&BTreeMap::new()).is_err());
+        state.apply(ConfigCommand::ExposeCommand);
+        assert!(state.command_exposed);
+        state.apply(ConfigCommand::BackToForm);
+        assert!(!state.confirm && !state.command_exposed);
+    }
+
+    #[test]
+    fn secret_value_cannot_be_written_through_set_value() {
+        let catalog = catalog(vec![backend(
+            "crypt",
+            vec![option("password", None, false, true, false)],
+        )]);
+        let mut state = ConfigPageState::default();
+        let generation = state.catalog.begin_load();
+        state.apply(ConfigCommand::LoadSucceeded {
+            generation,
+            catalog,
+        });
+        state.apply(ConfigCommand::SelectBackend("crypt".to_owned()));
+        let id = OptionId::bare("password");
+        state.apply(ConfigCommand::SetValue {
+            id,
+            value: "SENTINEL".to_owned(),
+        });
+        assert!(state.draft.as_ref().unwrap().values.is_empty());
+        assert!(!format!("{:?}", state.draft).contains("SENTINEL"));
+    }
+}
