@@ -85,7 +85,8 @@ CI 有两个 job：`headless`（Ubuntu：scaffold、fmt、domain/journal/rclone/
 
 数据目录（macOS `~/Library/Application Support/Olyvo/`，Linux `$XDG_DATA_HOME/olyvo/`，Windows `%APPDATA%\Olyvo\`）：
 
-- `transfers.jsonl`：复制记录（仅路径、项目名与状态，不含文件内容与凭据）。
+- `transfers.jsonl`：复制记录（仅路径、项目名与状态，不含文件内容与凭据；ADR-0012 app-owned config 凭证也不写入）。
+- `rclone.conf`：仅 ADR-0012 批准的通用 config 能力可写的应用独占配置（`0600`，写入前需显式确认；备份/回滚文件同为 `0600`）。绝不读写用户 `~/.config/rclone/rclone.conf` 或 `RCLONE_CONFIG` 指定的用户配置；OAuth 受管账号仍使用内存 `--config=`，两条路径不混用。
 - `settings.txt`：仅主题。
 - `window.txt`：窗口大小与最后使用的路由（不含凭据）。
 - `catalog.sqlite3`：可选的本地文件名索引（C3/U3 起由 `CatalogService` 接线到 Home/Search；C5/M29 只读 `recent_files` 查询已由 M32 接到 Home/Recent）；默认关闭，只存元数据。`olyvo-cli catalog status` 只读汇总，不会创建或迁移数据库。
