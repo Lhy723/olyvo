@@ -38,12 +38,8 @@ impl TabSnapshot {
         }
     }
 
-    /// A snapshot for a tab left on Browse, remembering its folder. M53's tab
+    /// A snapshot for a tab left on Browse, remembering its folder. The tab
     /// bar reads it from the active pane on persist.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "persist site lands with the M53 tab bar UI")
-    )]
     pub(crate) fn from_browse(path: &CloudPath) -> Self {
         Self {
             route: Route::Browse,
@@ -79,6 +75,9 @@ impl Default for UiPrefs {
 impl UiPrefs {
     /// Geometry from a live window plus the route to restore, with the same
     /// minimum-size guard as loading from disk. One tab: the pre-tabs default.
+    /// Production persists through [`Self::with_tabs`]; this constructor
+    /// remains for the settings tests and as the legacy single-tab shape.
+    #[cfg(test)]
     pub(crate) fn with_geometry(width: f32, height: f32, route: Route) -> Self {
         Self {
             width,
@@ -90,11 +89,7 @@ impl UiPrefs {
         .sanitized()
     }
 
-    /// Geometry plus the full tab session, for M53's tab-bar wiring.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "persist site lands with the M53 tab bar UI")
-    )]
+    /// Geometry plus the full tab session, for the tab bar's persist path.
     pub(crate) fn with_tabs(width: f32, height: f32, tabs: &[TabSnapshot], active: usize) -> Self {
         Self {
             width,

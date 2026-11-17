@@ -18,7 +18,6 @@ use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
 use std::collections::BTreeSet;
 use std::fmt;
-
 /// Rows moved by Page Up / Page Down in the table.
 const PAGE_ROWS: usize = 10;
 
@@ -1245,6 +1244,9 @@ impl SessionState {
                 // state is reached; a page never opens or closes tabs.
                 Vec::new()
             }
+            // Results returning from background effects are handled by
+            // TabsState too: a page result is never re-applied by a page.
+            Command::SetupResult { .. } | Command::ConfigResult { .. } => Vec::new(),
             Command::SetRoute(route) => {
                 self.route = route;
                 Vec::new()
@@ -1964,8 +1966,7 @@ impl TabState {
         &self.state
     }
 
-    /// Derived title for the M53 tab bar.
-    #[allow(dead_code)]
+    /// Derived title for the tab bar.
     pub fn title(&self) -> String {
         tab_title(&self.state)
     }
@@ -2003,8 +2004,7 @@ impl TabsState {
         &self.tabs
     }
 
-    /// The active tab's id (M53 tab bar wiring).
-    #[allow(dead_code)]
+    /// The active tab's id (tab bar wiring).
     pub fn active_id(&self) -> TabId {
         self.tabs[self.active].id()
     }
@@ -2022,8 +2022,22 @@ impl TabsState {
             // A debounce timer may fire after a switch; the search belongs to
             // the tab that armed it, not to whichever tab is active now.
             Command::BeginSearch { request } => self.apply_begin_search(request),
+            // Setup/config results come back stamped with their owning tab:
+            // applying them to the active tab would paste one page's outcome
+            // onto another (a stuck `writing` spinner, a foreign notice, or a
+            // live-list result accepted across coinciding per-tab generations).
+            Command::SetupResult { owner, command } => {
+                self.apply_page_result(owner, Command::Setup(command))
+            }
+            Command::ConfigResult { owner, command } => {
+                self.apply_page_result(owner, Command::Config(command))
+            }
             command if is_environment_command(&command) => self.apply_command_everywhere(command),
-            command => self.tabs[self.active].state.apply(command),
+            command => {
+                let owner = self.tabs[self.active].id();
+                let effects = self.tabs[self.active].state.apply(command);
+                stamp_owner(owner, effects)
+            }
         }
     }
 
@@ -2150,6 +2164,17 @@ impl TabsState {
             .apply(Command::BeginSearch { request })
     }
 
+    /// Routes a setup/config result to the tab that owns it. A result whose
+    /// tab has since been closed is dropped without touching any other tab,
+    /// exactly like a stale listing.
+    fn apply_page_result(&mut self, owner: TabId, command: Command) -> Vec<Effect> {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id() == owner) else {
+            return Vec::new();
+        };
+        let effects = self.tabs[index].state.apply(command);
+        stamp_owner(owner, effects)
+    }
+
     fn apply_probe_finished(
         &mut self,
         request: ProbeId,
@@ -2256,30 +2281,50 @@ fn is_environment_command(command: &Command) -> bool {
     )
 }
 
+/// Stamps page effects with the tab that produced them, so the store can
+/// route each result home. Environment effects keep their payload: their
+/// results are environment commands that broadcast on their own.
+fn stamp_owner(owner: TabId, effects: Vec<Effect>) -> Vec<Effect> {
+    effects
+        .into_iter()
+        .map(|effect| match effect {
+            Effect::Setup {
+                owner: from,
+                effect,
+            } => Effect::Setup {
+                owner,
+                effect: {
+                    debug_assert_eq!(from, TabId(0), "page effect stamped twice");
+                    effect
+                },
+            },
+            Effect::Config {
+                owner: from,
+                effect,
+            } => Effect::Config {
+                owner,
+                effect: {
+                    debug_assert_eq!(from, TabId(0), "page effect stamped twice");
+                    effect
+                },
+            },
+            effect => effect,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     SetRoute(Route),
     /// Opens a new tab seeded with the current shell facts, focused on Home.
-    /// Constructed by the M53 tab bar; the state layer handles it today.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "dispatch site lands with the M53 tab bar UI")
-    )]
+    /// Constructed by the M53 tab bar and ⌘T.
     NewTab,
     /// Closes the tab with this id; at least one tab always remains, and
     /// closing the active tab selects an adjacent one. Unknown ids are no-ops.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "dispatch site lands with the M53 tab bar UI")
-    )]
     CloseTab {
         id: TabId,
     },
     /// Focuses the tab with this id. Unknown ids are no-ops.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "dispatch site lands with the M53 tab bar UI")
-    )]
     SelectTab {
         id: TabId,
     },
@@ -2353,6 +2398,19 @@ pub enum Command {
     Accounts(AccountsCommand),
     Setup(SetupCommand),
     Config(ConfigCommand),
+    /// A setup-page result returning from a background effect. The store
+    /// re-wraps the finished work with the effect's owning tab so the shell
+    /// applies it there, never on whichever tab is active when it lands.
+    SetupResult {
+        owner: TabId,
+        command: SetupCommand,
+    },
+    /// A config-page result returning from a background effect; routed home
+    /// like [`Command::SetupResult`].
+    ConfigResult {
+        owner: TabId,
+        command: ConfigCommand,
+    },
     /// App-owned remotes observed in the app-owned config file (not evidence
     /// of connectivity). Drives listing scope only.
     AppOwnedRemotesLoaded(Vec<String>),
@@ -2392,19 +2450,31 @@ pub enum Effect {
         request: RecentRequestId,
     },
     Accounts(AccountsEffect),
-    Setup(SetupEffect),
-    Config(ConfigEffect),
+    Setup {
+        owner: TabId,
+        effect: SetupEffect,
+    },
+    Config {
+        owner: TabId,
+        effect: ConfigEffect,
+    },
 }
 
 impl From<SetupEffect> for Effect {
     fn from(effect: SetupEffect) -> Self {
-        Self::Setup(effect)
+        Self::Setup {
+            owner: TabId(0),
+            effect,
+        }
     }
 }
 
 impl From<ConfigEffect> for Effect {
     fn from(effect: ConfigEffect) -> Self {
-        Self::Config(effect)
+        Self::Config {
+            owner: TabId(0),
+            effect,
+        }
     }
 }
 
@@ -4147,5 +4217,210 @@ mod tests {
                 .visible_remotes()
                 .contains(&"my_drive".to_owned())
         );
+    }
+
+    /// Arms a confirmed config write on the active tab's page, the same path
+    /// the Add Cloud view drives through the reducer.
+    fn arm_config_write(tabs: &mut TabsState, remote: &str) {
+        let effects = tabs.apply(Command::Config(ConfigCommand::Open));
+        let Effect::Config {
+            effect: ConfigEffect::LoadCatalog { generation },
+            ..
+        } = effects[0].clone()
+        else {
+            panic!("open must load the catalog");
+        };
+        tabs.apply(Command::Config(ConfigCommand::LoadSucceeded {
+            generation,
+            catalog: config_catalog(),
+        }));
+        tabs.apply(Command::Config(ConfigCommand::SelectBackend(
+            "webdav".to_owned(),
+        )));
+        tabs.apply(Command::Config(ConfigCommand::SetRemote(remote.to_owned())));
+        tabs.apply(Command::Config(ConfigCommand::SetValue {
+            id: config_url_option(),
+            value: "https://example.com/dav".to_owned(),
+        }));
+        tabs.apply(Command::Config(ConfigCommand::BeginReview));
+        tabs.apply(Command::Config(ConfigCommand::Confirm));
+        let effects = tabs.apply(Command::Config(ConfigCommand::WriteAndConnect {
+            secrets: Vec::new(),
+        }));
+        assert!(
+            matches!(effects.as_slice(), [Effect::Config { .. }]),
+            "a confirmed draft must emit one sink effect, got {effects:?}"
+        );
+        assert!(tabs.active_state().config().sink.is_writing());
+    }
+
+    fn config_catalog() -> crate::backend_config_model::CatalogView {
+        use olyvo_rclone::{BackendOption, BackendOptionType, BackendSpec};
+        crate::backend_config_model::CatalogView::from_specs(vec![BackendSpec {
+            name: "webdav".to_owned(),
+            description: "WebDAV".to_owned(),
+            prefix: "webdav".to_owned(),
+            aliases: Vec::new(),
+            hidden: false,
+            overview: None,
+            options: vec![BackendOption {
+                key: "url".to_owned(),
+                provider: None,
+                kind: BackendOptionType::String,
+                required: true,
+                is_password: false,
+                sensitive: false,
+                advanced: false,
+                hide: 0,
+                default: None,
+                examples: Vec::new(),
+                help: None,
+            }],
+        }])
+    }
+
+    fn config_url_option() -> crate::backend_config_model::OptionId {
+        use olyvo_rclone::{BackendOption, BackendOptionType};
+        crate::backend_config_model::OptionId::new(&BackendOption {
+            key: "url".to_owned(),
+            provider: None,
+            kind: BackendOptionType::String,
+            required: true,
+            is_password: false,
+            sensitive: false,
+            advanced: false,
+            hide: 0,
+            default: None,
+            examples: Vec::new(),
+            help: None,
+        })
+    }
+
+    #[test]
+    fn config_results_route_to_the_owning_tab_after_a_switch() {
+        let mut tabs = TabsState::new(Route::AddCloud);
+        let owner = tabs.active_id();
+        arm_config_write(&mut tabs, "drive");
+        tabs.apply(Command::NewTab);
+        let other = tabs.active_id();
+        assert_ne!(owner, other);
+
+        // Tab B's page has its own untouched sink state.
+        assert!(!tabs.active_state().config().sink.is_writing());
+
+        // The store reports A's finished write while B is active.
+        tabs.apply(Command::ConfigResult {
+            owner,
+            command: ConfigCommand::SinkFinished {
+                remote: "drive".to_owned(),
+                result: Ok(()),
+            },
+        });
+        // The outcome landed in A: no stuck spinner, correct success notice.
+        let home_tab = tabs
+            .tabs()
+            .iter()
+            .find(|tab| tab.id() == owner)
+            .expect("owning tab is open")
+            .state();
+        assert!(!home_tab.config().sink.is_writing());
+        assert_eq!(home_tab.config().sink.success(), Some("drive"));
+        // B never saw A's outcome: no notice, no stuck writing state.
+        let away_tab = tabs
+            .tabs()
+            .iter()
+            .find(|tab| tab.id() == other)
+            .expect("active tab is open")
+            .state();
+        assert!(!away_tab.config().sink.is_writing());
+        assert!(away_tab.config().sink.success().is_none());
+        assert!(away_tab.config().sink.failure().is_none());
+    }
+
+    #[test]
+    fn a_config_result_for_a_closed_tab_is_dropped_without_touching_the_active_page() {
+        let mut tabs = TabsState::new(Route::AddCloud);
+        let owner = tabs.active_id();
+        arm_config_write(&mut tabs, "drive");
+
+        tabs.apply(Command::NewTab);
+        tabs.apply(Command::CloseTab { id: owner });
+        assert_eq!(tabs.active_id(), TabId(1));
+
+        // The late result finds no owner and is silently dropped, exactly
+        // like a stale listing; the surviving tab's page stays clean.
+        tabs.apply(Command::ConfigResult {
+            owner,
+            command: ConfigCommand::SinkFinished {
+                remote: "drive".to_owned(),
+                result: Err(crate::backend_config_model::ConfigSinkFailure::WriteFailed),
+            },
+        });
+        assert!(!tabs.active_state().config().sink.is_writing());
+        assert!(tabs.active_state().config().sink.failure().is_none());
+        assert!(tabs.active_state().config().sink.success().is_none());
+    }
+
+    #[test]
+    fn setup_generation_results_never_cross_tabs() {
+        let mut tabs = TabsState::new(Route::Setup);
+        // Tab A selects a remote: its live listing starts at generation 1.
+        let owner = tabs.active_id();
+        let tab_a = &mut tabs.tabs[0].state;
+        tab_a.setup.rclone = RcloneState::HasRemotes {
+            version: Some("rclone v1.76.0".to_owned()),
+            remotes: vec!["drive".to_owned()],
+        };
+        tab_a
+            .setup
+            .apply(SetupCommand::SelectRemote {
+                remote: "drive".to_owned(),
+            })
+            .into_iter()
+            .for_each(|effect| {
+                let SetupEffect::LiveList { generation, .. } = effect else {
+                    panic!("select must start a live listing");
+                };
+                assert_eq!(generation, 1);
+            });
+
+        // Tab B runs the same selection and coincidentally reaches the same
+        // generation counter value — the collision the M52 finding describes.
+        tabs.apply(Command::NewTab);
+        let other = tabs.active_id();
+        let active_ix = tabs.active;
+        let tab_b = &mut tabs.tabs[active_ix].state;
+        tab_b.setup.rclone = RcloneState::HasRemotes {
+            version: Some("rclone v1.76.0".to_owned()),
+            remotes: vec!["drive".to_owned()],
+        };
+        tab_b
+            .setup
+            .apply(SetupCommand::SelectRemote {
+                remote: "drive".to_owned(),
+            })
+            .into_iter()
+            .for_each(|effect| {
+                let SetupEffect::LiveList { generation, .. } = effect else {
+                    panic!("select must start a live listing");
+                };
+                assert_eq!(generation, 1);
+            });
+
+        // A's success arrives while B is active, addressed to A: it must land
+        // in A and never decide B's probe outcome.
+        tabs.apply(Command::SetupResult {
+            owner,
+            command: SetupCommand::ProbeSucceeded { generation: 1 },
+        });
+        let home_tab = tabs
+            .tabs()
+            .iter()
+            .find(|tab| tab.id() == owner)
+            .expect("owning tab is open")
+            .state();
+        assert!(home_tab.setup.connected());
+        assert!(!tabs.active_state().setup.connected());
+        let _ = other;
     }
 }

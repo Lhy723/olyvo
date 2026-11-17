@@ -64,6 +64,16 @@ impl SessionStore {
         self.tabs.active_state()
     }
 
+    /// Every open tab in tab-bar order, for the M53 title bar's tab strip.
+    pub(crate) fn tabs(&self) -> &[crate::session::TabState] {
+        self.tabs.tabs()
+    }
+
+    /// The active tab's id, for the M53 title bar's selection and ⌘W.
+    pub(crate) fn active_tab_id(&self) -> crate::session::TabId {
+        self.tabs.active_id()
+    }
+
     pub(crate) fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
         let effects = self.tabs.apply(command);
         self.run_effects(effects, cx);
@@ -240,8 +250,8 @@ impl SessionStore {
                     self.catalog.recent(request.0, RECENT_UI_LIMIT, token);
                 }
                 Effect::Accounts(effect) => self.run_accounts_effect(effect, cx),
-                Effect::Setup(effect) => self.run_setup_effect(effect, cx),
-                Effect::Config(effect) => self.run_config_effect(effect, cx),
+                Effect::Setup { owner, effect } => self.run_setup_effect(owner, effect, cx),
+                Effect::Config { owner, effect } => self.run_config_effect(owner, effect, cx),
             }
         }
     }
@@ -342,8 +352,11 @@ impl SessionStore {
 
     /// Loads the typed backend catalog off the UI thread. `--config=` inside
     /// M44's read-only command ensures the user's config is never touched.
+    /// Results return through [`Command::ConfigResult`] so they land on the
+    /// tab that owns the page, even after a tab switch.
     fn run_config_effect(
         &mut self,
+        owner: crate::session::TabId,
         effect: crate::backend_config_model::ConfigEffect,
         cx: &mut Context<Self>,
     ) {
@@ -352,7 +365,7 @@ impl SessionStore {
             let ConfigEffect::Sink(effect) = effect else {
                 unreachable!();
             };
-            self.run_config_sink_effect(effect, cx);
+            self.run_config_sink_effect(owner, effect, cx);
             return;
         };
         let work = cx.background_spawn(async move {
@@ -374,7 +387,7 @@ impl SessionStore {
                         failure: map_catalog_failure(failure),
                     },
                 };
-                let effects = store.tabs.apply(Command::Config(command));
+                let effects = store.tabs.apply(Command::ConfigResult { owner, command });
                 store.run_effects(effects, cx);
                 store.changed(cx);
             });
@@ -387,6 +400,7 @@ impl SessionStore {
     /// retained in session state.
     fn run_config_sink_effect(
         &mut self,
+        owner: crate::session::TabId,
         effect: crate::backend_config_model::ConfigSinkEffect,
         cx: &mut Context<Self>,
     ) {
@@ -394,12 +408,13 @@ impl SessionStore {
 
         let dir = olyvo_journal::default_data_dir();
         let Some(directory) = dir else {
-            let effects = self.tabs.apply(crate::session::Command::Config(
-                crate::backend_config_model::ConfigCommand::SinkFinished {
+            let effects = self.tabs.apply(Command::ConfigResult {
+                owner,
+                command: crate::backend_config_model::ConfigCommand::SinkFinished {
                     remote: String::new(),
                     result: Err(ConfigSinkFailure::PermissionDenied),
                 },
-            ));
+            });
             self.run_effects(effects, cx);
             return;
         };
@@ -417,12 +432,13 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
-                        let command = crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                        let command = Command::ConfigResult {
+                            owner,
+                            command: crate::backend_config_model::ConfigCommand::SinkFinished {
                                 remote: String::new(),
                                 result,
                             },
-                        );
+                        };
                         let effects = store.tabs.apply(command);
                         store.run_effects(effects, cx);
                         let refresh = store.tabs.apply(crate::session::Command::Config(
@@ -503,12 +519,13 @@ impl SessionStore {
                     let _ = this.update(cx, |store, cx| {
                         let succeeded = result.is_ok();
                         let verified_remote = remote.clone();
-                        let command = crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                        let command = Command::ConfigResult {
+                            owner,
+                            command: crate::backend_config_model::ConfigCommand::SinkFinished {
                                 remote,
                                 result,
                             },
-                        );
+                        };
                         let effects = store.tabs.apply(command);
                         store.run_effects(effects, cx);
                         let refresh = store.tabs.apply(crate::session::Command::Config(
@@ -556,12 +573,13 @@ impl SessionStore {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
                         let removed_remote = remote.clone();
-                        let command = crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::SinkFinished {
+                        let command = Command::ConfigResult {
+                            owner,
+                            command: crate::backend_config_model::ConfigCommand::SinkFinished {
                                 remote,
                                 result,
                             },
-                        );
+                        };
                         let effects = store.tabs.apply(command);
                         store.run_effects(effects, cx);
                         let refresh = store.tabs.apply(crate::session::Command::Config(
@@ -611,8 +629,11 @@ impl SessionStore {
 
     /// Runs the wizard's side effects. Refresh reuses the same read-only
     /// rclone probe as the shell; live listing decides connection state.
+    /// Results return through [`Command::SetupResult`] so each outcome lands
+    /// on the tab whose wizard started it.
     fn run_setup_effect(
         &mut self,
+        owner: crate::session::TabId,
         effect: crate::setup_model::SetupEffect,
         cx: &mut Context<Self>,
     ) {
@@ -630,10 +651,13 @@ impl SessionStore {
                 let path = match olyvo_domain::CloudPath::root(&remote) {
                     Ok(path) => path,
                     Err(_) => {
-                        let effects = self.tabs.apply(Command::Setup(SetupCommand::ProbeFailed {
-                            failure: ProbeFailure::Unknown,
-                            generation,
-                        }));
+                        let effects = self.tabs.apply(Command::SetupResult {
+                            owner,
+                            command: SetupCommand::ProbeFailed {
+                                failure: ProbeFailure::Unknown,
+                                generation,
+                            },
+                        });
                         self.run_effects(effects, cx);
                         return;
                     }
@@ -662,7 +686,7 @@ impl SessionStore {
                                 generation,
                             },
                         };
-                        let effects = store.tabs.apply(Command::Setup(command));
+                        let effects = store.tabs.apply(Command::SetupResult { owner, command });
                         store.run_effects(effects, cx);
                         store.changed(cx);
                     });

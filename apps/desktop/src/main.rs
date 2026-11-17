@@ -67,7 +67,9 @@ actions!(
         ExtendSelectionFirst,
         ExtendSelectionLast,
         ExtendSelectionPageUp,
-        ExtendSelectionPageDown
+        ExtendSelectionPageDown,
+        NewTab,
+        CloseTab
     ]
 );
 
@@ -124,6 +126,12 @@ fn main() {
                 ExtendSelectionPageDown,
                 Some(EXPLORER_CONTEXT),
             ),
+            // Tab shortcuts live outside the explorer context so they work on
+            // every route, like the window chrome they extend. Cmd-W closes
+            // only the in-app tab (the last one stays open); the real window
+            // close is Cmd-Shift-W's job and is not bound here.
+            KeyBinding::new(new_tab_keystroke(is_mac), NewTab, None),
+            KeyBinding::new(close_tab_keystroke(is_mac), CloseTab, None),
         ]);
         let prefs = settings::load_ui_prefs();
         let mut options = WindowOptions {
@@ -140,9 +148,8 @@ fn main() {
         if let Some(titlebar) = options.titlebar.as_mut() {
             titlebar.title = Some("Olyvo".into());
         }
-        let initial_route = prefs.route;
         open_window(options, cx, move |window, cx| {
-            cx.new(|cx| OlyvoApp::new(window, cx, initial_route))
+            cx.new(|cx| OlyvoApp::new(window, cx, prefs))
         })
         .expect("Failed to create Olyvo window");
         cx.activate(true);
@@ -196,6 +203,18 @@ fn select_all_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-a" } else { "ctrl-a" }
 }
 
+/// Browser-consistent tab shortcut: Cmd-T opens, Ctrl-T on other platforms.
+fn new_tab_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-t" } else { "ctrl-t" }
+}
+
+/// Cmd-W closes the active in-app tab; Ctrl-W elsewhere. No existing binding
+/// uses these (routes use Cmd-1/2/3, the explorer map has no W), so the
+/// browser habit carries over without a conflict.
+fn close_tab_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-w" } else { "ctrl-w" }
+}
+
 /// DESIGN.md: Cmd-. cancels the active transfer; cancellation confirms only
 /// after the child process was killed and reaped.
 fn cancel_transfer_keystroke(is_mac: bool) -> &'static str {
@@ -217,8 +236,9 @@ mod tests {
     // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
     use super::{
-        cancel_transfer_keystroke, pane_focus_keystrokes, retry_transfer_keystroke,
-        route_keystrokes, search_keystroke, select_all_keystroke, shell_keystrokes,
+        cancel_transfer_keystroke, close_tab_keystroke, new_tab_keystroke, pane_focus_keystrokes,
+        retry_transfer_keystroke, route_keystrokes, search_keystroke, select_all_keystroke,
+        shell_keystrokes,
     };
     use gpui_kit::Keystroke;
 
@@ -247,6 +267,8 @@ mod tests {
             for raw in [
                 cancel_transfer_keystroke(is_mac),
                 retry_transfer_keystroke(is_mac),
+                new_tab_keystroke(is_mac),
+                close_tab_keystroke(is_mac),
             ] {
                 assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
             }
