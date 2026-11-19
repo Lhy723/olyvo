@@ -59,7 +59,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_catalog::SearchHit;
 use olyvo_domain::CloudPath;
-use olyvo_rclone::RcloneClient;
+
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -76,11 +76,8 @@ const CATALOG_POLL_INTERVAL: Duration = Duration::from_millis(60);
 pub(crate) struct OlyvoApp {
     store: Entity<SessionStore>,
     browse: [Entity<BrowsePane>; 2],
-    /// Universal backend-config page; owns only its input entities.
-    add_cloud: Entity<crate::add_cloud::AddCloudView>,
-    /// Shared by Home and Search; only one route renders it at a time.
-    search_input: Entity<InputState>,
-    search_value: String,
+    controls: std::collections::BTreeMap<crate::session::TabId, TabControls>,
+    active_controls: crate::session::TabId,
     /// Owns running copy tasks, their cancellation tokens and the journal.
     service: TransferService,
     /// Owns running download tasks; dialogs only observe and cancel them.
@@ -94,6 +91,12 @@ pub(crate) struct OlyvoApp {
     /// window is gone, so geometry must be remembered before that.
     last_bounds: Bounds<Pixels>,
     _subscriptions: Vec<Subscription>,
+}
+
+struct TabControls {
+    search_input: Entity<InputState>,
+    add_cloud: Entity<crate::add_cloud::AddCloudView>,
+    _search_subscription: Subscription,
 }
 
 impl OlyvoApp {
@@ -144,11 +147,8 @@ impl OlyvoApp {
                 )
             }),
         ];
-        let add_cloud = cx.new(|cx| crate::add_cloud::AddCloudView::new(store.clone(), window, cx));
-
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索所有云盘的文件名…"));
-
+        let active_controls = store.read(cx).active_tab_id();
+        let controls = [(active_controls, Self::new_controls(&store, window, cx))].into();
         let route_subscription = cx.observe(&store, |this, store, cx| {
             let route = store.read(cx).state().route();
             if route != this.last_persisted_route {
@@ -157,25 +157,6 @@ impl OlyvoApp {
             }
             cx.notify();
         });
-
-        let search_subscription = cx.subscribe_in(
-            &search_input,
-            window,
-            |this, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    let value = input.read(cx).value().to_string();
-                    if value != this.search_value {
-                        this.search_value = value.clone();
-                        this.dispatch(Command::SetSearchQuery(value), cx);
-                    }
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.dispatch(Command::SetRoute(Route::Search), cx);
-                    this.focus_search(window, cx);
-                }
-                _ => {}
-            },
-        );
 
         let close_store = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -231,9 +212,8 @@ impl OlyvoApp {
         let mut app = Self {
             store,
             browse,
-            add_cloud,
-            search_input,
-            search_value: String::new(),
+            active_controls,
+            controls,
             service: TransferService::open_default(),
             downloads: DownloadService::new(),
             download_panel: None,
@@ -241,17 +221,70 @@ impl OlyvoApp {
             history_generation: 0,
             last_persisted_route: initial_route,
             last_bounds: window.bounds(),
-            _subscriptions: vec![
-                route_subscription,
-                search_subscription,
-                bounds_subscription,
-                quit_subscription,
-            ],
+            _subscriptions: vec![route_subscription, bounds_subscription, quit_subscription],
         };
         poll.detach();
         catalog_poll.detach();
         app.refresh_history(cx);
         app
+    }
+
+    fn new_controls(
+        store: &Entity<SessionStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabControls {
+        let owner = store.read(cx).active_tab_id();
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索所有云盘的文件名…")
+                .default_value(store.read(cx).state().search().query().to_owned())
+        });
+        let add_cloud = cx.new(|cx| crate::add_cloud::AddCloudView::new(store.clone(), window, cx));
+        let subscription = cx.subscribe_in(
+            &search_input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if this.store.read(cx).active_tab_id() != owner {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        let value = input.read(cx).value().to_string();
+                        if value != this.store.read(cx).state().search().query() {
+                            this.dispatch(Command::SetSearchQuery(value), cx);
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.dispatch(Command::SetRoute(Route::Search), cx);
+                        this.focus_search(window, cx);
+                    }
+                    _ => {}
+                }
+            },
+        );
+        TabControls {
+            search_input,
+            add_cloud,
+            _search_subscription: subscription,
+        }
+    }
+
+    fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let active = store.active_tab_id();
+        self.controls
+            .retain(|id, _| store.tabs().iter().any(|tab| tab.id() == *id));
+        if self.active_controls == active {
+            return;
+        }
+        self.controls
+            .entry(active)
+            .or_insert_with(|| Self::new_controls(&self.store, window, cx));
+        self.active_controls = active;
+        if self.store.read(cx).state().route() == Route::Search {
+            self.focus_search(window, cx);
+        }
     }
 
     fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -315,21 +348,21 @@ impl OlyvoApp {
         for (index, snapshot) in prefs.tabs.iter().enumerate() {
             let target = store.tabs().get(index).map(|tab| tab.id());
             let Some(id) = target else { continue };
-            let route_command = match snapshot.route {
-                Route::Browse => snapshot.browse_path.as_deref().and_then(|raw| {
-                    let path = CloudPath::parse(raw).ok()?;
-                    Some(Command::OpenAppOwned {
+            store.dispatch(Command::SelectTab { id }, cx);
+            store.dispatch(Command::SetRoute(snapshot.route), cx);
+            if snapshot.route == Route::Browse
+                && let Some(path) = snapshot
+                    .browse_path
+                    .as_deref()
+                    .and_then(|raw| CloudPath::parse(raw).ok())
+            {
+                store.dispatch(
+                    Command::Navigate {
                         pane: PaneId::Primary,
                         path,
-                    })
-                }),
-                route => Some(Command::SetRoute(route)),
-            };
-            if index != active_index {
-                store.dispatch(Command::SelectTab { id }, cx);
-            }
-            if let Some(command) = route_command {
-                store.dispatch(command, cx);
+                    },
+                    cx,
+                );
             }
         }
         if let Some(id) = store.tabs().get(active_index).map(|tab| tab.id()) {
@@ -415,7 +448,8 @@ impl OlyvoApp {
 
     /// Cmd-K: the search field owns focus from every route.
     fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_input
+        self.controls[&self.active_controls]
+            .search_input
             .update(cx, |input, cx| input.focus_handle(cx).focus(window, cx));
     }
 
@@ -464,12 +498,50 @@ impl OlyvoApp {
         });
     }
 
-    fn enable_index_handler(
-        cx: &mut Context<Self>,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        let this = cx.entity().downgrade();
-        move |_, _, cx| {
-            let _ = this.update(cx, |app, cx| app.enable_indexing(cx));
+    fn search_setup(&self, cx: &mut Context<Self>) -> Div {
+        let state = self.store.read(cx).state();
+        let remotes = state.visible_remotes();
+        if remotes.is_empty() {
+            return card("搜索云盘中的文件", cx)
+                .child("连接云盘后，可以选择在本机索引哪些账号的文件名。")
+                .child(
+                    Button::new("search-add-first")
+                        .primary()
+                        .small()
+                        .label("添加第一个云盘")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_connection(window, cx)),
+                        ),
+                );
+        }
+        let mut panel = card("为云盘启用文件名搜索", cx)
+            .child("索引保存在本机，只记录文件名、路径、大小和修改时间。选择账号后开始扫描，可在首页关闭或清除索引。");
+        for remote in remotes {
+            let name = olyvo_domain::account_label(&remote);
+            panel = panel.child(
+                Button::new(SharedString::from(format!("enable-search-{remote}")))
+                    .primary()
+                    .small()
+                    .label(format!("为 {name} 启用文件名搜索"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.enable_indexing(cx);
+                        this.toggle_account_indexing(remote.clone(), true, cx);
+                        this.start_index_scan(cx);
+                        this.focus_search(window, cx);
+                    })),
+            );
+        }
+        panel
+    }
+
+    fn open_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.store.read(cx).state().connection(),
+            Connection::MissingRclone | Connection::Broken(_)
+        ) {
+            self.open_setup(cx);
+        } else {
+            self.open_add_cloud(window, cx);
         }
     }
 
@@ -527,13 +599,30 @@ impl OlyvoApp {
     /// request is built from that live entry, never from index metadata. The
     /// approval dialog and the transfer service still own the actual write.
     fn search_copy(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(destination) = self.store.read(cx).state().copy_destination().cloned() else {
+        let Ok(source) = search_model::hit_parent_path(&hit) else {
             self.dispatch(
-                Command::SetSearchNotice(Some(SearchNotice::NoDestination)),
+                Command::SetSearchNotice(Some(SearchNotice::Failure(
+                    search_model::SearchActionFailure::UnsupportedAccount,
+                ))),
                 cx,
             );
             return;
         };
+        let app = cx.entity().downgrade();
+        self.choose_destination(source, window, cx, move |path, window, cx| {
+            let _ = app.update(cx, |app, cx| {
+                app.plan_search_copy(hit.clone(), path, window, cx)
+            });
+        });
+    }
+
+    fn plan_search_copy(
+        &mut self,
+        hit: SearchHit,
+        destination: CloudPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Ok(parent) = search_model::hit_parent_path(&hit) else {
             self.dispatch(
                 Command::SetSearchNotice(Some(SearchNotice::Failure(
@@ -545,7 +634,8 @@ impl OlyvoApp {
         };
         let journal_available = self.service.journal_available();
         let this = cx.entity().downgrade();
-        let work = cx.background_spawn(async move { RcloneClient::new().list_directory(&parent) });
+        let work =
+            cx.background_spawn(async move { crate::rclone_backend::list_location(&parent) });
         window
             .spawn(cx, async move |cx| {
                 let result = work.await;
@@ -597,7 +687,8 @@ impl OlyvoApp {
             return;
         }
         let this = cx.entity().downgrade();
-        let work = cx.background_spawn(async move { RcloneClient::new().list_directory(&parent) });
+        let work =
+            cx.background_spawn(async move { crate::rclone_backend::list_location(&parent) });
         window
             .spawn(cx, async move |cx| {
                 let result = work.await;
@@ -846,13 +937,40 @@ impl OlyvoApp {
         let Ok(selection) = self.store.read(cx).state().copy_selection() else {
             return;
         };
-        let request = TransferRequest {
-            source: selection.source,
-            destination: selection.destination,
-            items: selection.items,
-        };
-        let journal_available = self.service.journal_available();
-        self.open_copy_plan(request, journal_available, window, cx);
+        let owner = cx.entity().downgrade();
+        self.choose_destination(
+            selection.source.clone(),
+            window,
+            cx,
+            move |destination, window, cx| {
+                let _ = owner.update(cx, |app, cx| {
+                    let request = TransferRequest {
+                        source: selection.source.clone(),
+                        destination,
+                        items: selection.items.clone(),
+                    };
+                    app.open_copy_plan(request, app.service.journal_available(), window, cx);
+                });
+            },
+        );
+    }
+
+    fn choose_destination(
+        &self,
+        source: CloudPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        choose: impl Fn(CloudPath, &mut Window, &mut App) + 'static,
+    ) {
+        let state = self.store.read(cx).state();
+        crate::destination_picker::open(
+            source,
+            state.visible_remotes(),
+            state.copy_destination().cloned(),
+            window,
+            cx,
+            choose,
+        );
     }
 
     fn start_approved(
@@ -1113,22 +1231,22 @@ impl OlyvoApp {
                 .map(|path| path.remote().to_owned());
             let hint = match state.connection() {
                 Connection::Probing => "正在检测...",
-                Connection::Ready if state.remotes().is_empty() => "尚未配置云盘",
+                Connection::Ready if state.visible_remotes().is_empty() => "尚未配置云盘",
                 Connection::Ready => "",
                 Connection::MissingRclone => "未检测到 rclone",
                 Connection::Broken(_) => "rclone 暂不可用",
                 Connection::NoRemotes => "尚未配置云盘",
             };
-            (state.route(), state.remotes().to_vec(), active_remote, hint)
+            (state.route(), state.visible_remotes(), active_remote, hint)
         };
 
         let mut nav = SidebarGroup::new("导航");
         nav = nav.child(
-            SidebarMenuItem::new("配置向导")
+            SidebarMenuItem::new("添加云盘")
                 .icon(Icon::new(IconName::WandSparkles).small())
-                .active(route == Route::Setup)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_setup(cx);
+                .active(matches!(route, Route::Setup | Route::AddCloud))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_connection(window, cx);
                 })),
         );
         for (label, icon, destination) in NAV_ITEMS {
@@ -1149,7 +1267,7 @@ impl OlyvoApp {
                     route == Route::Browse && active_remote.as_deref() == Some(remote.as_str());
                 let name = remote.clone();
                 locations = locations.child(
-                    SidebarMenuItem::new(remote)
+                    SidebarMenuItem::new(olyvo_domain::account_label(&remote))
                         .icon(Icon::new(IconName::Cloud).small())
                         .active(active)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1221,7 +1339,7 @@ impl OlyvoApp {
             )
         };
         let copy_tooltip = match &copy_state {
-            Ok(_) => SharedString::from("复制选中项到另一栏；开始前会确认并在本地先写记录"),
+            Ok(_) => SharedString::from("选择目标文件夹，然后预览要复制的项目"),
             Err(reason) => SharedString::from(reason.message()),
         };
 
@@ -1229,7 +1347,7 @@ impl OlyvoApp {
             .primary()
             .small()
             .icon(IconName::Copy)
-            .label("复制")
+            .label("复制到…")
             .disabled(copy_state.is_err())
             .tooltip(copy_tooltip);
         if copy_state.is_ok() {
@@ -1377,12 +1495,17 @@ impl OlyvoApp {
     }
 
     fn open_add_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_cloud.update(cx, |view, cx| view.open(window, cx));
+        self.controls[&self.active_controls]
+            .add_cloud
+            .update(cx, |view, cx| view.open(window, cx));
         self.dispatch(Command::SetRoute(Route::AddCloud), cx);
     }
 
     fn render_add_cloud(&self, _cx: &mut Context<Self>) -> AnyElement {
-        self.add_cloud.clone().into_any_element()
+        self.controls[&self.active_controls]
+            .add_cloud
+            .clone()
+            .into_any_element()
     }
 
     fn dispatch_setup(&mut self, command: SetupCommand, cx: &mut Context<Self>) {
@@ -1654,7 +1777,7 @@ impl OlyvoApp {
                     .rclone_version()
                     .map(SharedString::from)
                     .unwrap_or_else(|| SharedString::from("未检测到")),
-                state.remotes().to_vec(),
+                state.visible_remotes(),
                 state.index_snapshot().clone(),
                 state.index_phase(),
                 state.scanning().cloned(),
@@ -1672,8 +1795,8 @@ impl OlyvoApp {
 
         let mut page = page("home", "首页", "所有云盘，一个空间", cx)
             .child(search_view::search_field(
-                &self.search_input,
-                scanning.is_some(),
+                &self.controls[&self.active_controls].search_input,
+                false,
                 cx,
             ))
             .child(
@@ -1819,8 +1942,7 @@ impl OlyvoApp {
                 &actions,
             ));
         } else {
-            let enable = Self::enable_index_handler(cx);
-            page = page.child(search_view::index_off_panel(cx, enable));
+            page = page.child(self.search_setup(cx));
         }
 
         let mut accounts = card("账号与索引", cx);
@@ -1829,7 +1951,7 @@ impl OlyvoApp {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("尚未配置云盘。请在 rclone 中添加账号后重新检测。"),
+                    .child("已连接的云盘会显示在这里。"),
             );
             accounts = accounts.child(
                 h_flex()
@@ -2031,8 +2153,8 @@ impl OlyvoApp {
         let query_empty = search.query().trim().is_empty();
         let mut page = page("search", "搜索", "文件名搜索 · 结果按账号分组", cx)
             .child(search_view::search_field(
-                &self.search_input,
-                scanning.is_some(),
+                &self.controls[&self.active_controls].search_input,
+                false,
                 cx,
             ))
             .child(
@@ -2065,9 +2187,8 @@ impl OlyvoApp {
                     ),
             );
 
-        if !snapshot.enabled {
-            let enable = Self::enable_index_handler(cx);
-            page = page.child(search_view::index_off_panel(cx, enable));
+        if !snapshot.enabled || snapshot.enabled_count() == 0 {
+            page = page.child(self.search_setup(cx));
             if !query_empty {
                 page = page.child(
                     div()
@@ -2090,7 +2211,7 @@ impl OlyvoApp {
                             Alert::info(
                                 "search-scanning",
                                 format!(
-                                    "正在索引 {}；搜索会等待扫描结束。已读取 {} 个文件。",
+                                    "正在更新 {}，已读取 {} 个文件。搜索显示已提交的索引结果。",
                                     scan.remote, scan.entries
                                 ),
                             )
@@ -2162,8 +2283,7 @@ impl OlyvoApp {
                                 ),
                         );
                     if failure == IndexFailure::NotOptedIn {
-                        let enable = Self::enable_index_handler(cx);
-                        page = page.child(search_view::index_off_panel(cx, enable));
+                        page = page.child(self.search_setup(cx));
                     }
                 }
             }
@@ -2263,8 +2383,7 @@ impl OlyvoApp {
                 ),
             );
         } else {
-            let enable = Self::enable_index_handler(cx);
-            page = page.child(search_view::index_off_panel(cx, enable));
+            page = page.child(self.search_setup(cx));
         }
 
         page.child(
@@ -3180,16 +3299,14 @@ impl OlyvoApp {
             }
         }
         body = body.child(progress);
-        body = body
-            .child(Alert::info("setup-oauth-notice", PLACEHOLDER_NOTICE).title("OAuth 配置占位"))
-            .child(
-                Button::new("setup-universal-add-cloud")
-                    .primary()
-                    .small()
-                    .icon(IconName::Cloud)
-                    .label("添加云端（全部 rclone 后端）")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_add_cloud(window, cx))),
-            );
+        body = body.child(
+            Button::new("setup-universal-add-cloud")
+                .primary()
+                .small()
+                .icon(IconName::Cloud)
+                .label("添加云端（全部 rclone 后端）")
+                .on_click(cx.listener(|this, _, window, cx| this.open_add_cloud(window, cx))),
+        );
 
         let version = setup
             .rclone
@@ -4276,6 +4393,7 @@ impl OlyvoApp {
 
 impl Render for OlyvoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_controls(window, cx);
         let theme = cx.theme();
         // The window title follows the active tab (its derived page title), so
         // the AX tree and the platform window both describe what is on screen.

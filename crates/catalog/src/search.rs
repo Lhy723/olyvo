@@ -148,6 +148,16 @@ struct Candidate {
 }
 
 impl Catalog {
+    pub fn search(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<SearchResponse, CatalogError> {
+        self.reader.search(query, options)
+    }
+}
+
+impl crate::CatalogReader {
     /// Searches the local index. Never triggers a scan, refresh or network
     /// request.
     pub fn search(

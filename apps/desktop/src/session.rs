@@ -404,7 +404,6 @@ impl PaneState {
         self.listing == Listing::Loading
     }
 
-    #[cfg(test)]
     pub fn pending_request(&self) -> Option<RequestId> {
         self.request
     }
@@ -787,25 +786,20 @@ fn sort_entries(entries: &mut [CloudEntry], sort: Sort) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopySelection {
     pub source: CloudPath,
-    pub destination: CloudPath,
     pub items: Vec<CopyPreviewItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyUnavailable {
     NotBrowsing,
-    NoDestination,
     NoSelection,
-    SameLocation,
 }
 
 impl CopyUnavailable {
     pub fn message(self) -> &'static str {
         match self {
             Self::NotBrowsing => "请先打开一个文件夹，再选择要复制的项目。",
-            Self::NoDestination => "切换到双栏布局并选择目标文件夹后，才能复制项目。",
             Self::NoSelection => "先选择要复制的项目。",
-            Self::SameLocation => "源与目标是同一个文件夹，请切换目标栏到其他位置。",
         }
     }
 }
@@ -1078,7 +1072,11 @@ impl SessionState {
     /// live-verified app-owned). Never includes merely configured remotes.
     pub fn visible_remotes(&self) -> Vec<String> {
         let mut remotes = self.remotes.clone();
-        remotes.extend(self.verified_app_owned.iter().cloned());
+        remotes.extend(
+            self.verified_app_owned
+                .iter()
+                .map(|name| format!("app/{name}")),
+        );
         remotes.sort();
         remotes.dedup();
         remotes
@@ -1119,7 +1117,7 @@ impl SessionState {
     }
 
     pub fn config_scope(&self, path: &CloudPath) -> ConfigScope {
-        if self.app_owned_remotes.contains(path.remote()) {
+        if path.is_app_owned() {
             ConfigScope::AppOwned
         } else {
             ConfigScope::Default
@@ -1202,22 +1200,11 @@ impl SessionState {
 
     /// Whether the active pane can offer "copy to the other pane" right now.
     pub fn copy_selection(&self) -> Result<CopySelection, CopyUnavailable> {
-        if self.pane_layout != PaneLayout::TwoPane {
-            return Err(CopyUnavailable::NoDestination);
-        }
         let source = self.active();
-        let destination = self.pane(self.destination());
         let source_path = source
             .location()
             .cloned()
             .ok_or(CopyUnavailable::NotBrowsing)?;
-        let destination_path = destination
-            .location()
-            .cloned()
-            .ok_or(CopyUnavailable::NoDestination)?;
-        if source_path == destination_path {
-            return Err(CopyUnavailable::SameLocation);
-        }
         let entries = source.selected_entries();
         if entries.is_empty() {
             return Err(CopyUnavailable::NoSelection);
@@ -1232,7 +1219,6 @@ impl SessionState {
             .collect();
         Ok(CopySelection {
             source: source_path,
-            destination: destination_path,
             items,
         })
     }
@@ -1384,8 +1370,8 @@ impl SessionState {
                 Vec::new()
             }
             Command::OpenAppOwned { pane, path } => {
-                self.app_owned_remotes.insert(path.remote().to_owned());
-                self.navigate(pane, path)
+                self.app_owned_remotes.insert(path.remote_name().to_owned());
+                self.navigate(pane, path.in_app_config())
             }
         };
         // Stamp the correct config scope on every list effect after state
@@ -3063,15 +3049,12 @@ mod tests {
     }
 
     #[test]
-    fn copy_adapter_requires_two_panes_and_a_selection() {
+    fn copy_selection_is_independent_of_destination_layout() {
         let (mut session, _) = loaded_session(vec![
             entry("a.txt", false, Some(10)),
             entry("docs", true, None),
         ]);
-        assert_eq!(
-            session.copy_selection(),
-            Err(CopyUnavailable::NoDestination)
-        );
+        assert_eq!(session.copy_selection(), Err(CopyUnavailable::NoSelection));
 
         session.apply(Command::SetPaneLayout(PaneLayout::TwoPane));
         let destination_effects = session.apply(Command::Navigate {
@@ -3099,18 +3082,27 @@ mod tests {
         });
         let selection = session.copy_selection().expect("copy selection");
         assert_eq!(selection.source.to_string(), "drive:Projects");
-        assert_eq!(selection.destination.to_string(), "backup:Projects");
+        assert_eq!(
+            session.copy_destination().unwrap().to_string(),
+            "backup:Projects"
+        );
         assert_eq!(selection.items.len(), 2);
         assert_eq!(selection.items[0].name, "docs");
         assert!(selection.items[0].is_dir);
         assert_eq!(selection.items[1].name, "a.txt");
         assert!(!selection.items[1].is_dir);
 
+        // Navigating the destination pane does not clear the source
+        // selection, but it does move the active pane; refocus the source to
+        // verify the selection survives a destination-layout change.
         session.apply(Command::Navigate {
             pane: PaneId::Secondary,
             path: CloudPath::parse("drive:Projects").unwrap(),
         });
-        assert_eq!(session.copy_selection(), Err(CopyUnavailable::SameLocation));
+        session.apply(Command::SetActivePane(PaneId::Primary));
+        assert!(session.copy_selection().is_ok());
+        session.apply(Command::SetPaneLayout(PaneLayout::Single));
+        assert_eq!(session.copy_selection().unwrap(), selection);
     }
 
     #[test]
@@ -3820,7 +3812,7 @@ mod tests {
         else {
             panic!("expected a list effect");
         };
-        assert_eq!(path.remote(), "my_drive");
+        assert_eq!(path.remote(), "app/my_drive");
         assert_eq!(scope, ConfigScope::AppOwned);
 
         // Refresh and back/forward keep the same scope for that remote.
@@ -3854,14 +3846,19 @@ mod tests {
         let mut session = SessionState::new(Route::Browse);
         session.apply(Command::AppOwnedRemotesLoaded(vec!["my_drive".to_owned()]));
         assert!(
-            session.config_scope(&CloudPath::parse("my_drive:").unwrap()) == ConfigScope::AppOwned
+            session.config_scope(&CloudPath::parse("app/my_drive:").unwrap())
+                == ConfigScope::AppOwned
         );
         // Merely configured is not connected.
         assert_ne!(session.connection(), &Connection::Ready);
 
         session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
         assert_eq!(session.connection(), &Connection::Ready);
-        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+        assert!(
+            session
+                .visible_remotes()
+                .contains(&"app/my_drive".to_owned())
+        );
 
         // A default probe that sees no remotes must not clear a verified
         // app-owned remote, because it never reads the app-owned config.
@@ -3876,11 +3873,19 @@ mod tests {
             remotes: vec![],
         });
         assert_eq!(session.connection(), &Connection::Ready);
-        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+        assert!(
+            session
+                .visible_remotes()
+                .contains(&"app/my_drive".to_owned())
+        );
 
         // Removal drops the verified remote.
         session.apply(Command::AppOwnedRemoved("my_drive".to_owned()));
-        assert!(!session.visible_remotes().contains(&"my_drive".to_owned()));
+        assert!(
+            !session
+                .visible_remotes()
+                .contains(&"app/my_drive".to_owned())
+        );
     }
     #[test]
     fn reprobe_failure_drops_connected_evidence_but_keeps_app_owned_scope() {
@@ -3888,24 +3893,36 @@ mod tests {
         session.apply(Command::AppOwnedRemotesLoaded(vec!["my_drive".to_owned()]));
         session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
         assert_eq!(session.connection(), &Connection::Ready);
-        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+        assert!(
+            session
+                .visible_remotes()
+                .contains(&"app/my_drive".to_owned())
+        );
 
         // A write whose live probe failed rolls the config back; the shell must
         // no longer show the remote as connected, but its listing must stay
         // app-owned-config scoped so a retry still works.
         let effects = session.apply(Command::AppOwnedProbeFailed("my_drive".to_owned()));
         assert!(effects.is_empty());
-        assert!(!session.visible_remotes().contains(&"my_drive".to_owned()));
+        assert!(
+            !session
+                .visible_remotes()
+                .contains(&"app/my_drive".to_owned())
+        );
         assert_ne!(session.connection(), &Connection::Ready);
         assert_eq!(
-            session.config_scope(&CloudPath::parse("my_drive:").unwrap()),
+            session.config_scope(&CloudPath::parse("app/my_drive:").unwrap()),
             ConfigScope::AppOwned
         );
 
         // A fresh successful probe can restore connected state.
         session.apply(Command::AppOwnedVerified("my_drive".to_owned()));
         assert_eq!(session.connection(), &Connection::Ready);
-        assert!(session.visible_remotes().contains(&"my_drive".to_owned()));
+        assert!(
+            session
+                .visible_remotes()
+                .contains(&"app/my_drive".to_owned())
+        );
     }
 
     fn tab_ids(tabs: &TabsState) -> Vec<TabId> {
@@ -4209,13 +4226,13 @@ mod tests {
         tabs.apply(Command::NewTab);
         assert_eq!(
             tabs.active_state()
-                .config_scope(&CloudPath::parse("my_drive:").unwrap()),
+                .config_scope(&CloudPath::parse("app/my_drive:").unwrap()),
             ConfigScope::AppOwned
         );
         assert!(
             tabs.active_state()
                 .visible_remotes()
-                .contains(&"my_drive".to_owned())
+                .contains(&"app/my_drive".to_owned())
         );
     }
 

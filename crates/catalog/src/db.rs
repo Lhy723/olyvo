@@ -33,7 +33,33 @@ pub struct Catalog {
     data_dir: PathBuf,
     database: PathBuf,
     write: Connection,
-    read: Connection,
+    pub(crate) reader: CatalogReader,
+}
+
+/// A query connection. Opening a snapshot never creates or migrates an index.
+/// The deferred transaction pins all statements in a query to one WAL revision.
+pub struct CatalogReader(Connection);
+
+impl CatalogReader {
+    pub fn snapshot(data_dir: &Path) -> Result<Self, CatalogError> {
+        let path = data_dir.join(DATABASE_FILE_NAME);
+        if !path.try_exists()? {
+            return Err(CatalogError::new(CatalogErrorKind::Missing));
+        }
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        configure_read(&connection)?;
+        connection.execute_batch("BEGIN DEFERRED")?;
+        crate::status::validate_schema(&connection)?;
+        let enabled = crate::scan::read_meta(&connection, "indexing_enabled")?;
+        if enabled.as_deref() != Some("1") {
+            return Err(CatalogError::new(CatalogErrorKind::NotOptedIn));
+        }
+        Ok(Self(connection))
+    }
+
+    pub(crate) fn read(&self) -> &Connection {
+        &self.0
+    }
 }
 
 impl Catalog {
@@ -57,7 +83,7 @@ impl Catalog {
             data_dir,
             database,
             write,
-            read,
+            reader: CatalogReader(read),
         };
         catalog.recover_interrupted_scans()?;
         Ok(catalog)
@@ -80,7 +106,7 @@ impl Catalog {
     }
 
     pub(crate) fn read(&self) -> &Connection {
-        &self.read
+        self.reader.read()
     }
 
     /// Deletes the database, WAL, SHM and migration backups, then recreates an

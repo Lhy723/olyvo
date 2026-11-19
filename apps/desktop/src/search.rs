@@ -63,95 +63,6 @@ pub(crate) fn search_field(
     )
 }
 
-/// Privacy CTA shown whenever the local index is off. The copy states every
-/// approved default: filename metadata only, local, no content, no upload.
-pub(crate) fn index_off_panel(
-    cx: &App,
-    on_enable: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Div {
-    let theme = cx.theme();
-    v_flex()
-        .w_full()
-        .gap_3()
-        .p_4()
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.muted.opacity(0.35))
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Icon::new(IconName::ShieldCheck)
-                        .small()
-                        .text_color(theme.primary),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme.foreground)
-                        .child("本地文件名索引（默认关闭）"),
-                ),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("打开后 Olyvo 才会在后台建立索引。索引只包含文件名、大小与修改时间。"),
-        )
-        .child(bullet(cx, "不读取、不上传任何文件内容；索引只保存在本机。"))
-        .child(bullet(cx, "目录权限 0700、数据库 0600，可随时一键清除。"))
-        .child(bullet(
-            cx,
-            "复制或在浏览中显示之前，会重新读取云端文件夹；索引不会被当作写入依据。",
-        ))
-        .child(bullet(
-            cx,
-            "启用总开关后，还需要为每个账号单独打开索引，才会读取该账号的文件名。",
-        ))
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    Button::new("index-enable")
-                        .primary()
-                        .small()
-                        .icon(IconName::ShieldCheck)
-                        .label("启用本地索引")
-                        .on_click(on_enable),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("关闭状态下 Olyvo 不会列出任何云端目录来建立索引。"),
-                ),
-        )
-}
-
-fn bullet(cx: &App, text: &'static str) -> Div {
-    h_flex()
-        .w_full()
-        .gap_2()
-        .items_start()
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("·"),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(text),
-        )
-}
-
 /// Index status plus scan/cancel/clear controls.
 pub(crate) fn index_status_panel(
     snapshot: &IndexSnapshot,
@@ -213,7 +124,7 @@ pub(crate) fn index_status_panel(
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(format!(
-                            "正在索引 {}{}；索引期间搜索会等待扫描完成。",
+                            "正在索引 {}{}；搜索显示已提交的索引结果。",
                             scan.remote,
                             if scan.entries > 0 {
                                 format!("（已读取 {} 个文件）", scan.entries)
@@ -582,7 +493,7 @@ fn result_row(hit: &SearchHit, actions: &HitActions, cx: &App) -> Stateful<Div> 
             )))
             .small()
             .icon(IconName::Copy)
-            .label("复制到目标栏")
+            .label("复制到…")
             .tooltip("先重新读取云端文件夹，再打开复制审批")
             .on_click(move |_, window, cx| copy(copy_hit.clone(), window, cx)),
         )
@@ -834,7 +745,7 @@ fn recent_row(row: &RecentRow, actions: &HitActions, compact: bool, cx: &App) ->
                 )))
                 .small()
                 .icon(IconName::Copy)
-                .label("复制到目标栏")
+                .label("复制到…")
                 .tooltip("先重新读取云端文件夹，再打开复制审批")
                 .on_click(move |_, window, cx| copy(copy_hit.clone(), window, cx)),
             )

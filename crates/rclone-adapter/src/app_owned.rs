@@ -344,7 +344,7 @@ impl AppOwnedRclone {
         path: &CloudPath,
         cancel: &AtomicBool,
     ) -> Result<Vec<CloudEntry>, AppOwnedConfigError> {
-        if !valid_token(path.remote()) {
+        if !valid_token(path.remote_name()) {
             return Err(AppOwnedConfigError::InvalidRemoteName);
         }
         let config = format!("--config={}", config_arg(&self.config_path)?);

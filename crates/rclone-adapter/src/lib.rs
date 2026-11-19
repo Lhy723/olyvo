@@ -31,7 +31,6 @@ use std::{
     ffi::OsString,
     fmt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::RecvTimeoutError,
@@ -149,6 +148,7 @@ pub struct StreamingOptions {
 #[derive(Debug, Clone)]
 pub struct RcloneClient {
     executable: PathBuf,
+    owned: Option<AppOwnedConfigPath>,
 }
 impl Default for RcloneClient {
     fn default() -> Self {
@@ -159,12 +159,49 @@ impl RcloneClient {
     pub fn new() -> Self {
         Self {
             executable: PathBuf::from("rclone"),
+            owned: None,
         }
     }
 
     /// Primarily for tests and managed installs. Never accept an untrusted binary path.
     pub fn with_executable(executable: PathBuf) -> Self {
-        Self { executable }
+        Self {
+            executable,
+            owned: None,
+        }
+    }
+
+    /// Allows qualified locations to address the one application configuration.
+    /// Unqualified locations continue through the imported-rclone route.
+    pub fn with_app_config(mut self, path: AppOwnedConfigPath) -> Self {
+        self.owned = Some(path);
+        self
+    }
+
+    fn location_config(&self, path: &CloudPath) -> Result<Option<String>, RcloneFailure> {
+        if !path.is_app_owned() {
+            return Ok(None);
+        }
+        let config = self.owned.as_ref().ok_or(RcloneFailure::InvalidResponse)?;
+        let name = config
+            .config_path()
+            .to_str()
+            .ok_or(RcloneFailure::InvalidResponse)?;
+        Ok(Some(format!("--config={name}")))
+    }
+
+    /// Starts a read-only download to the caller's freshly reserved local path.
+    pub fn start_download(
+        &self,
+        path: &CloudPath,
+        target: &Path,
+    ) -> Result<std::process::Child, RcloneFailure> {
+        let target = target.to_str().ok_or(RcloneFailure::InvalidResponse)?;
+        let source = path.as_rclone_arg();
+        let config = self.location_config(path)?;
+        let mut args = vec!["copyto", &source, target, "--ignore-existing", "--stats=0"];
+        args.extend(config.as_deref());
+        process::spawn_null_stdio(&self.executable, &args, None)
     }
 
     /// Probe only the explicit capabilities reported by `rclone backend
@@ -260,8 +297,10 @@ impl RcloneClient {
         cancel: &AtomicBool,
     ) -> Result<Vec<CloudEntry>, RcloneFailure> {
         let target = path.as_rclone_arg();
-        let raw =
-            self.execute_bounded(&["lsjson", "--max-depth", "1", &target], timeout, cancel)?;
+        let config = self.location_config(path)?;
+        let mut args = vec!["lsjson", "--max-depth", "1", &target];
+        args.extend(config.as_deref());
+        let raw = self.execute_bounded(&args, timeout, cancel)?;
         parse::parse_entries(&raw)
     }
 
@@ -278,25 +317,19 @@ impl RcloneClient {
         let source = request.source.as_rclone_arg();
         let destination = request.destination.as_rclone_arg();
         // Output and stdin are null: rclone output may contain paths or credentials.
-        let mut child = Command::new(&self.executable)
-            .args([
-                subcommand,
-                source.as_str(),
-                destination.as_str(),
-                "--ignore-existing",
-                "--stats=0",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    RcloneError::NotFound
-                } else {
-                    RcloneError::Io(err)
-                }
-            })?;
+        if request.source.is_app_owned() != request.destination.is_app_owned() {
+            return Err(RcloneError::InvalidResponse);
+        }
+        let config = self.location_config(&request.source)?;
+        let mut args = vec![
+            subcommand,
+            &source,
+            &destination,
+            "--ignore-existing",
+            "--stats=0",
+        ];
+        args.extend(config.as_deref());
+        let mut child = process::spawn_null_stdio(&self.executable, &args, None)?;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -355,13 +388,10 @@ impl RcloneClient {
             return Ok(MkdirOutcome::Cancelled);
         }
         let target = path.as_rclone_arg();
-        match process::run_null_stdio(
-            &self.executable,
-            &["mkdir", target.as_str()],
-            None,
-            timeout,
-            cancel,
-        ) {
+        let config = self.location_config(path)?;
+        let mut args = vec!["mkdir", target.as_str()];
+        args.extend(config.as_deref());
+        match process::run_null_stdio(&self.executable, &args, None, timeout, cancel) {
             Ok(_) => Ok(MkdirOutcome::Ensured),
             Err(RcloneFailure::Cancelled) => Ok(MkdirOutcome::Cancelled),
             Err(failure) => Err(failure),
@@ -501,14 +531,10 @@ impl RcloneClient {
         F: FnMut(RecursiveEntry),
     {
         let target = path.as_rclone_arg();
-        stream_recursive_listing_with_env(
-            &self.executable,
-            &streaming_argv(&target, options),
-            None,
-            timeout,
-            cancel,
-            on_entry,
-        )
+        let config = self.location_config(path)?;
+        let mut args = streaming_argv(&target, options);
+        args.extend(config.as_deref());
+        stream_recursive_listing_with_env(&self.executable, &args, None, timeout, cancel, on_entry)
     }
 }
 

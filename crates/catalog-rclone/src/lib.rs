@@ -272,6 +272,7 @@ fn account_path(account: &str, directory: &str) -> Result<CloudPath, CatalogErro
 }
 
 fn validate_account(account: &str) -> Result<(), CatalogError> {
+    let account = account.strip_prefix("app/").unwrap_or(account);
     if account.is_empty()
         || account.chars().any(char::is_control)
         || account.contains(':')

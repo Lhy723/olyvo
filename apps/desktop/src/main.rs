@@ -12,6 +12,7 @@ mod backend_config_model;
 mod browse;
 mod catalog_service;
 mod copy_plan;
+mod destination_picker;
 mod download_dialog;
 mod download_model;
 mod download_service;

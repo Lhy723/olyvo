@@ -181,6 +181,11 @@ pub(crate) fn plan_remote(
     // RcloneBackend::with_client_and_capabilities (None on probe failure).
     // The unmanaged adapter probe inherits the process environment and cannot
     // append `--config=`, so this mission deliberately does not invoke it.
+    if request.source.is_app_owned() != request.destination.is_app_owned() {
+        return Err(PlanFailure::Message(
+            "这两个账号使用不同的配置，尚未复制任何文件。请选择同一配置来源中的目标账号。".into(),
+        ));
+    }
     let backend = RcloneBackend::new();
     let plan = plan_with_backend(&backend, request, cancel)?;
     Ok(PlanOutcome {

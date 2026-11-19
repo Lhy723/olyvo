@@ -50,7 +50,10 @@ pub fn parse_remote_listing(raw: &str) -> RemoteListing {
 }
 
 pub(crate) fn is_valid_remote_name(name: &str) -> bool {
-    !name.trim().is_empty() && !name.chars().any(|c| c == ':' || c.is_control())
+    !name.trim().is_empty()
+        && !name
+            .chars()
+            .any(|c| matches!(c, ':' | '/' | '\\') || c.is_control())
 }
 
 /// rclone's version as printed by `rclone version` (for example `v1.76.0`).
