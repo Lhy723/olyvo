@@ -19,13 +19,14 @@
 //! - A failed journal write before the first remote write ends the task as
 //!   failed with zero backend calls; nothing is copied without a local record.
 
-use crate::rclone_backend::RcloneBackend;
+use crate::rclone_backend::{RcloneBackend, location_client, probe_location_capabilities};
 use olyvo_domain::{
     CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, FailureCause,
     HashCapability, ReceiptState, TransferManifest, TransferReceipt, TransferState,
     VerificationLevel,
 };
 use olyvo_journal::TransferJournal;
+use olyvo_rclone::RcloneClient;
 use olyvo_transfer::{
     ApprovedTransfer, CancelToken, CapabilityAvailability, CaseSensitivity, HashKind, IssueReason,
     JournalFailure, PlanError, PlanOptions, RemoteBackend, TransferObserver, TransferOutcome,
@@ -38,8 +39,11 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Bounded timeout for destination capability probing during transfer planning.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Task rows kept in the dock. Older terminal rows fall off first.
 const MAX_TASKS: usize = 16;
@@ -176,17 +180,32 @@ pub(crate) fn plan_remote(
     request: &TransferRequest,
     cancel: &CancelToken,
 ) -> Result<PlanOutcome, PlanFailure> {
-    // O5 wiring point: once a managed account is available in this process,
-    // call ManagedRclone::probe_capabilities and hand the typed result to
-    // RcloneBackend::with_client_and_capabilities (None on probe failure).
-    // The unmanaged adapter probe inherits the process environment and cannot
-    // append `--config=`, so this mission deliberately does not invoke it.
+    plan_remote_with_client(location_client(RcloneClient::new()), request, cancel)
+}
+
+/// Planning against a specific rclone client, allowing probe injection and
+/// testing without subprocess side effects.
+pub(crate) fn plan_remote_with_client(
+    client: RcloneClient,
+    request: &TransferRequest,
+    cancel: &CancelToken,
+) -> Result<PlanOutcome, PlanFailure> {
+    if cancel.is_cancelled() {
+        return Err(PlanFailure::Cancelled);
+    }
     if request.source.is_app_owned() != request.destination.is_app_owned() {
         return Err(PlanFailure::Message(
             "这两个账号使用不同的配置，尚未复制任何文件。请选择同一配置来源中的目标账号。".into(),
         ));
     }
-    let backend = RcloneBackend::new();
+    // M35: Probe destination backend capabilities with a bounded timeout (3s).
+    // If the probe fails, times out, or cancel is requested, fall back gracefully
+    // to None (conservative defaults) without failing the plan.
+    let probed = probe_location_capabilities(&client, &request.destination, PROBE_TIMEOUT, cancel);
+    if cancel.is_cancelled() {
+        return Err(PlanFailure::Cancelled);
+    }
+    let backend = RcloneBackend::with_client_and_capabilities(client, probed);
     let plan = plan_with_backend(&backend, request, cancel)?;
     Ok(PlanOutcome {
         plan,
@@ -2224,5 +2243,248 @@ mod tests {
         assert_eq!(receipt.summary().verified(), 0);
         assert_eq!(receipt.summary().copied_unverified, 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn mock_plan_rclone_script(
+        name: &str,
+        probe_features_json: Option<&str>,
+    ) -> (RcloneClient, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir(name);
+        let path = dir.join("rclone");
+        let script = match probe_features_json {
+            Some(features) => format!(
+                r#"#!/bin/sh
+case "$*" in
+    *"backend features"*)
+        cat <<'OLYVO_JSON'
+{features}
+OLYVO_JSON
+        exit 0
+        ;;
+    *"lsjson"*drive:*)
+        cat <<'OLYVO_JSON'
+[{{"Path":"a.txt","Name":"a.txt","Size":5,"IsDir":false,"ModTime":"2026-11-16T12:00:00Z"}}]
+OLYVO_JSON
+        exit 0
+        ;;
+    *"lsjson"*backup:*)
+        echo '[]'
+        exit 0
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+"#
+            ),
+            None => r#"#!/bin/sh
+case "$*" in
+    *"backend features"*)
+        echo "simulated probe failure" >&2
+        exit 1
+        ;;
+    *"lsjson"*drive:*)
+        cat <<'OLYVO_JSON'
+[{"Path":"a.txt","Name":"a.txt","Size":5,"IsDir":false,"ModTime":"2026-11-16T12:00:00Z"}]
+OLYVO_JSON
+        exit 0
+        ;;
+    *"lsjson"*backup:*)
+        echo '[]'
+        exit 0
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+"#
+            .to_string(),
+        };
+        fs::write(&path, script).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        (RcloneClient::with_executable(path), dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_capability_probe_feeds_through_to_plan_outcome() {
+        let (client, dir) = mock_plan_rclone_script(
+            "probe-success",
+            Some(
+                r#"{"Hashes":["md5","sha256"],"Precision":1,"Features":{"Copy":true,"CaseInsensitive":false,"Versioning":true}}"#,
+            ),
+        );
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let outcome = plan_remote_with_client(client, &request, &CancelToken::new())
+            .expect("plan should succeed");
+
+        assert_eq!(outcome.capabilities.hash, HashCapability::Sha256);
+        assert_eq!(
+            outcome.capabilities.server_side_copy,
+            CapabilityAvailability::Supported
+        );
+        assert_eq!(
+            outcome.capabilities.case_sensitivity,
+            Some(CaseSensitivity::Sensitive)
+        );
+        assert_eq!(
+            outcome.capabilities.mod_time,
+            CapabilityAvailability::Supported
+        );
+        assert_eq!(
+            outcome.capabilities.versioning,
+            CapabilityAvailability::Supported
+        );
+        assert_eq!(outcome.plan.manifest().file_count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_capability_probe_falls_back_safely_to_conservative_defaults() {
+        let (client, dir) = mock_plan_rclone_script("probe-failed", None);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let outcome = plan_remote_with_client(client, &request, &CancelToken::new())
+            .expect("plan should succeed despite probe failure");
+
+        assert_eq!(outcome.capabilities.hash, HashCapability::Unavailable);
+        assert_eq!(
+            outcome.capabilities.server_side_copy,
+            CapabilityAvailability::Unknown
+        );
+        assert_eq!(outcome.capabilities.case_sensitivity, None);
+        assert_eq!(
+            outcome.capabilities.mod_time,
+            CapabilityAvailability::Unknown
+        );
+        assert_eq!(
+            outcome.capabilities.versioning,
+            CapabilityAvailability::Unknown
+        );
+        assert_eq!(outcome.plan.manifest().file_count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_cancelled_plan_remote_returns_cancelled_without_probing() {
+        let (client, dir) = mock_plan_rclone_script("probe-cancelled", None);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = plan_remote_with_client(client, &request, &cancel);
+        assert_eq!(result.err(), Some(PlanFailure::Cancelled));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipts_generated_from_planned_outcomes_reflect_capabilities() {
+        let dir = temp_dir("receipt-planned-probed");
+        let mut service = service_with_journal(&dir);
+
+        // 1. Probed SHA-256 capability from plan outcome yields SHA-256 verified receipt
+        let (probed_client, probed_script_dir) = mock_plan_rclone_script(
+            "receipt-plan-sha",
+            Some(
+                r#"{"Hashes":["sha256"],"Precision":1,"Features":{"Copy":true,"CaseInsensitive":true,"Versioning":true}}"#,
+            ),
+        );
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let outcome_probed = plan_remote_with_client(probed_client, &request, &CancelToken::new())
+            .expect("plan remote should succeed");
+        assert_eq!(outcome_probed.capabilities.hash, HashCapability::Sha256);
+
+        let backend = FakeBackend::default();
+        backend.set_hash(HashKind::Sha256);
+        backend.file("drive:a.txt", 5);
+
+        let approved_probed = outcome_probed.plan.approve();
+        service
+            .start_with_capabilities(
+                approved_probed,
+                backend.clone(),
+                Some(outcome_probed.capabilities),
+            )
+            .unwrap();
+        let finished_probed = run_until_terminal(&mut service, Duration::from_secs(5));
+
+        assert_eq!(finished_probed.state, TaskState::Completed);
+        assert_eq!(finished_probed.verification, VerificationLevel::Hash);
+        assert_eq!(finished_probed.verification_label(), "已校验内容哈希");
+        let receipt_probed = finished_probed.receipt().expect("probed terminal receipt");
+        assert_eq!(receipt_probed.hash_capability(), HashCapability::Sha256);
+        assert_eq!(
+            receipt_probed.items()[0].status(),
+            olyvo_domain::ReceiptStatus::VerifiedSha256
+        );
+        assert!(receipt_probed.is_complete());
+
+        // 2. Fallback outcome (probed failed) yields Size-only verified receipt
+        let (fallback_client, fallback_script_dir) =
+            mock_plan_rclone_script("receipt-plan-fallback", None);
+        let outcome_fallback =
+            plan_remote_with_client(fallback_client, &request, &CancelToken::new())
+                .expect("plan remote fallback should succeed");
+        assert_eq!(
+            outcome_fallback.capabilities.hash,
+            HashCapability::Unavailable
+        );
+
+        let fallback_backend = FakeBackend::default();
+        fallback_backend.file("drive:a.txt", 5);
+
+        let approved_fallback = outcome_fallback.plan.approve();
+        service
+            .start_with_capabilities(
+                approved_fallback,
+                fallback_backend,
+                Some(outcome_fallback.capabilities),
+            )
+            .unwrap();
+        let finished_fallback = run_until_terminal(&mut service, Duration::from_secs(5));
+
+        assert_eq!(finished_fallback.state, TaskState::Completed);
+        assert_eq!(finished_fallback.verification, VerificationLevel::Size);
+        assert_eq!(finished_fallback.verification_label(), "已校验大小");
+        let receipt_fallback = finished_fallback
+            .receipt()
+            .expect("fallback terminal receipt");
+        assert_eq!(
+            receipt_fallback.hash_capability(),
+            HashCapability::Unavailable
+        );
+        assert_eq!(
+            receipt_fallback.items()[0].status(),
+            olyvo_domain::ReceiptStatus::VerifiedSize
+        );
+        assert!(receipt_fallback.is_complete());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&probed_script_dir);
+        let _ = fs::remove_dir_all(&fallback_script_dir);
     }
 }

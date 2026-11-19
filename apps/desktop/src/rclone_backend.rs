@@ -52,6 +52,23 @@ pub(crate) fn list_location(path: &CloudPath) -> Result<Vec<CloudEntry>, RcloneE
     location_client(RcloneClient::new()).list_directory(path)
 }
 
+/// Probes explicit capabilities for a location. Bounded to `timeout` (e.g. 3s).
+/// If the probe fails, times out, or cancel is requested, returns `None`
+/// (conservative fallback) without failing.
+pub(crate) fn probe_location_capabilities(
+    client: &RcloneClient,
+    path: &CloudPath,
+    timeout: std::time::Duration,
+    cancel: &CancelToken,
+) -> Option<AdapterCapabilities> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    client
+        .probe_capabilities_for_path(path, timeout, cancel.flag())
+        .ok()
+}
+
 impl RcloneBackend {
     pub(crate) fn new() -> Self {
         Self::with_client(location_client(RcloneClient::new()))
@@ -74,6 +91,10 @@ impl RcloneBackend {
                 probed.map(map_adapter_capabilities).unwrap_or_default(),
             )),
         }
+    }
+
+    pub(crate) fn capabilities(&self) -> BackendCapabilities {
+        <Self as RemoteBackend>::capabilities(self)
     }
 
     fn listings(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, CloudEntry>>> {
@@ -557,5 +578,24 @@ mod tests {
         assert_eq!(error.kind, BackendErrorKind::Failed);
         let missing = backend_error(RcloneError::NotFound);
         assert_eq!(missing.kind, BackendErrorKind::Io);
+    }
+
+    #[test]
+    fn probe_location_capabilities_returns_none_on_cancelled_or_error() {
+        use std::time::Duration;
+
+        let client = RcloneClient::with_executable(PathBuf::from("olyvo-nonexistent-rclone"));
+        let path = CloudPath::parse("drive:").unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(
+            probe_location_capabilities(&client, &path, Duration::from_secs(1), &cancel).is_none()
+        );
+
+        let uncancelled = CancelToken::new();
+        assert!(
+            probe_location_capabilities(&client, &path, Duration::from_secs(1), &uncancelled)
+                .is_none()
+        );
     }
 }
