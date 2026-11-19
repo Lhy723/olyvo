@@ -49,17 +49,26 @@ pub(crate) struct IndexActions {
     pub disable: IndexHandler,
 }
 
-pub(crate) fn search_field(
+/// A centered, bounded-width search field for the Home and Search hero areas. On wide
+/// windows this keeps the primary action focused instead of stretching an
+/// input across the whole content pane.
+pub(crate) fn hero_search_field(
     input: &Entity<InputState>,
     disabled: bool,
     cx: &App,
 ) -> impl IntoElement {
-    h_flex().w_full().gap_2().child(
-        Input::new(input).cleanable(true).disabled(disabled).prefix(
-            Icon::new(IconName::Search)
-                .small()
-                .text_color(cx.theme().muted_foreground),
-        ),
+    h_flex().w_full().justify_center().child(
+        h_flex()
+            .w_full()
+            .max_w(crate::design::SEARCH_MAX_WIDTH)
+            .gap_2()
+            .child(
+                Input::new(input).cleanable(true).disabled(disabled).prefix(
+                    Icon::new(IconName::Search)
+                        .small()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+            ),
     )
 }
 

@@ -1,5 +1,5 @@
-//! Window shell: sidebar, 44 px toolbar, route container, inspector, transfer
-//! dock placeholder and status bar.
+//! Window shell: sidebar, toolbar, route container, inspector, transfer dock
+//! and status bar.
 //!
 //! All application state lives in [`SessionStore`]; this view dispatches
 //! commands, renders the active route and owns only the durable transfer
@@ -15,6 +15,10 @@ use crate::backend_config_model::{CONFIG_PATH_NOTICE, CONFIG_SAFETY_NOTICE};
 use crate::browse::BrowsePane;
 use crate::browse::DownloadHandler;
 use crate::copy_plan;
+use crate::design::{
+    CARD_MIN_WIDTH, DOCK_MAX_HEIGHT, INSPECTOR_WIDTH, SEARCH_MAX_WIDTH, SIDEBAR_WIDTH,
+    TOOLBAR_HEIGHT, card_surface, tabular_figures,
+};
 use crate::download_dialog::{self, DownloadPanelHandle};
 use crate::download_model::{DownloadFailure, download_from_live_entry, download_from_selection};
 use crate::download_service::{DownloadId, DownloadService, DownloadSnapshot, DownloadState};
@@ -63,10 +67,6 @@ use olyvo_domain::CloudPath;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// Width of the right-hand inspector when open.
-const INSPECTOR_WIDTH: Pixels = px(300.);
-/// DESIGN.md layout: sidebar 220 px, main content min 480 px.
-const SIDEBAR_WIDTH: Pixels = px(220.);
 /// Transfer events are drained at 2 Hz; elapsed time repaints at 1 Hz.
 const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Catalog events are drained faster so a warm search result lands well inside
@@ -1104,12 +1104,11 @@ impl OlyvoApp {
         (SharedString::from(route.label()), subtitle)
     }
 
-    /// The custom-drawn title bar: the app's tab strip fills the 34 px bar
-    /// behind the traffic lights, clearly its own layer — the tab_bar tokens
-    /// and the folder-tab shape differ from the 44 px toolbar below, and the
-    /// empty strip area stays a drag handle.
+    /// The custom title bar hosts the in-app tab strip. The macOS traffic
+    /// lights occupy the left 80 px; the tabs begin after them and the rest of
+    /// the strip stays a drag handle. The product name lives once, in the
+    /// sidebar header, so it is not repeated here.
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let (tabs, active_id, at_cap) = {
             let store = self.store.read(cx);
             let tabs = store
@@ -1210,15 +1209,7 @@ impl OlyvoApp {
                     }),
             );
 
-        TitleBar::new()
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(theme.foreground)
-                    .child("Olyvo"),
-            )
-            .child(tab_strip)
+        TitleBar::new().child(tab_strip)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1356,7 +1347,7 @@ impl OlyvoApp {
         }
 
         h_flex()
-            .h(px(44.))
+            .h(TOOLBAR_HEIGHT)
             .flex_shrink_0()
             .px_3()
             .gap_2()
@@ -1794,7 +1785,7 @@ impl OlyvoApp {
         };
 
         let mut page = page("home", "首页", "所有云盘，一个空间", cx)
-            .child(search_view::search_field(
+            .child(search_view::hero_search_field(
                 &self.controls[&self.active_controls].search_input,
                 false,
                 cx,
@@ -1802,27 +1793,33 @@ impl OlyvoApp {
             .child(
                 h_flex()
                     .w_full()
-                    .gap_2()
-                    .items_center()
+                    .justify_center()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                        h_flex()
+                            .w_full()
+                            .max_w(SEARCH_MAX_WIDTH)
+                            .gap_2()
+                            .items_center()
                             .child(
-                                "⌘K 随时聚焦搜索；输入文件名的一部分即可，中文两个字符也能搜索。",
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "⌘K 随时聚焦搜索；输入文件名的一部分即可，中文两个字符也能搜索。",
+                                    ),
+                            )
+                            .child(
+                                Button::new("home-search")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Search)
+                                    .label("打开搜索")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dispatch(Command::SetRoute(Route::Search), cx);
+                                    })),
                             ),
-                    )
-                    .child(
-                        Button::new("home-search")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Search)
-                            .label("打开搜索")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(Command::SetRoute(Route::Search), cx);
-                            })),
                     ),
             );
 
@@ -2152,7 +2149,7 @@ impl OlyvoApp {
         };
         let query_empty = search.query().trim().is_empty();
         let mut page = page("search", "搜索", "文件名搜索 · 结果按账号分组", cx)
-            .child(search_view::search_field(
+            .child(search_view::hero_search_field(
                 &self.controls[&self.active_controls].search_input,
                 false,
                 cx,
@@ -3777,7 +3774,7 @@ impl OlyvoApp {
                     .w_full()
                     .gap_2()
                     .p_3()
-                    .max_h(px(320.))
+                    .max_h(DOCK_MAX_HEIGHT)
                     .overflow_y_scroll();
                 if tasks.is_empty() {
                     list = list.child(
@@ -4604,13 +4601,13 @@ fn card(title: &'static str, cx: &App) -> Div {
     let theme = cx.theme();
     v_flex()
         .flex_1()
-        .min_w(px(260.))
-        .gap_2()
+        .min_w(CARD_MIN_WIDTH)
+        .gap_3()
         .p_4()
         .rounded(theme.radius_lg)
         .border_1()
         .border_color(theme.border)
-        .bg(theme.muted.opacity(0.35))
+        .bg(card_surface(theme))
         .child(
             div()
                 .text_sm()
@@ -4640,6 +4637,7 @@ fn detail_row(label: &'static str, value: SharedString, cx: &App) -> Div {
                 .truncate()
                 .text_right()
                 .text_sm()
+                .font_features(tabular_figures())
                 .text_color(cx.theme().foreground)
                 .child(value),
         )

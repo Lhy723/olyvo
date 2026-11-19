@@ -134,6 +134,8 @@ These counts are design targets; they must be validated by usability testing, no
 - Motion 120–160 ms ease-out; respect Reduce Motion; no decorative gradients or glow.
 - Contrast ≥4.5:1 for body text; focus ring 2 px and always visible; color is never the only state indicator.
 
+**Implementation status (2026-11-19):** the shared dimensions, the tabular-figure helper, the common card surface and the single empty-state primitive live in `apps/desktop/src/design.rs`; the app-owned theme tuning keeps the 34 px custom title bar aligned with macOS traffic lights (it is intentionally *not* raised to a 48 px Windows-style bar) and re-applies after light/dark switches. Home/Search use a centered, bounded search field. These conform to the dimensions above without changing the approved IA. **On-screen observation is still outstanding** for this visual pass: CoreGraphics confirmed the window on screen, but screen capture was blocked by the machine's lock/record-permission state, so no visual claim is made (see "Screenshot QA").
+
 ## Keyboard map (macOS; Ctrl on Windows/Linux)
 
 | Action | Shortcut | Scope |
@@ -214,3 +216,5 @@ GPUI Kit has open macOS Pinyin issues (notably #3605, candidate popup surviving 
 ## Screenshot QA
 
 Every user-facing task closes only after on-screen observation on macOS (or the target platform). If screen recording is unavailable, say “window present, content not observed” and leave the task open. Never claim a UI was visually verified when it was not.
+
+**2026-11-19 UI-polish pass:** “window present, content not observed.” The app launched and CoreGraphics listed the Olyvo window on screen (1180×761 at 145,85), but both `screencapture -x` and per-window capture (`-l <window-id>`) returned “could not create image from display/window”. The visual changes (centered search, de-duplicated title bar, tabular figures, unified cards/empty states, rounder surfaces) are therefore **not** screen-verified; a human should re-run `cargo run -p olyvo-desktop` with an unlocked screen and confirm Home, Search and Browse before closing this pass.

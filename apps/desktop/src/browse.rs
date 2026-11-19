@@ -8,6 +8,7 @@
 //! [`TableState::select_on_modifier_click`], while the table's own single
 //! selection tracks the keyboard focus row.
 
+use crate::design::{empty_state, tabular_figures};
 use crate::session::{
     ClickModifiers, Command, PaneId, PaneLayout, Sort, SortColumn, SortDirection,
 };
@@ -310,6 +311,7 @@ impl TableDelegate for BrowseTableDelegate {
                 .w_full()
                 .text_right()
                 .text_color(muted_color)
+                .font_features(tabular_figures())
                 .child(if is_dir {
                     SharedString::from("—")
                 } else {
@@ -322,6 +324,7 @@ impl TableDelegate for BrowseTableDelegate {
                 .w_full()
                 .truncate()
                 .text_color(muted_color)
+                .font_features(tabular_figures())
                 .child(
                     modified_at
                         .as_deref()
@@ -372,20 +375,18 @@ impl TableDelegate for BrowseTableDelegate {
             .pane(self.pane)
             .filter()
             .is_empty();
-        let message = if filter_empty {
-            "此文件夹为空"
+        let (title, hint) = if filter_empty {
+            (
+                SharedString::from("此文件夹为空"),
+                Some(SharedString::from("选择其他云盘或文件夹继续浏览。")),
+            )
         } else {
-            "没有匹配的项目"
+            (
+                SharedString::from("没有匹配的项目"),
+                Some(SharedString::from("清除筛选条件以再次显示所有项目。")),
+            )
         };
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(Icon::new(IconName::FolderOpen).small())
-            .child(message)
+        empty_state(IconName::FolderOpen, title, hint, cx)
     }
 }
 
@@ -764,35 +765,20 @@ impl BrowsePane {
     }
 
     fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (foreground, muted_foreground) = {
-            let theme = cx.theme();
-            (theme.foreground, theme.muted_foreground)
-        };
         let state = self.store.read(cx).state();
         let pane = state.pane(self.pane);
 
         if pane.location().is_none() {
-            return centered_panel(
-                v_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(if self.pane == PaneId::Primary {
-                            IconName::Cloud
-                        } else {
-                            IconName::FolderOpen
-                        })
-                        .large()
-                        .text_color(muted_foreground),
-                    )
-                    .child(div().text_color(foreground).child(self.empty_title()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted_foreground)
-                            .child(self.empty_detail()),
-                    ),
-            )
+            return centered_panel(empty_state(
+                if self.pane == PaneId::Primary {
+                    IconName::Cloud
+                } else {
+                    IconName::FolderOpen
+                },
+                self.empty_title(),
+                Some(self.empty_detail()),
+                cx,
+            ))
             .into_any_element();
         }
 
