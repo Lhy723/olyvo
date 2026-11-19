@@ -4569,7 +4569,15 @@ fn account_error(state: &crate::accounts_model::AccountsState) -> Option<&Onboar
     }
 }
 
-fn page(id: &'static str, title: &'static str, subtitle: &'static str, cx: &App) -> Stateful<Div> {
+/// Content shell for a route. The toolbar already shows the route title and
+/// subtitle, so this deliberately does not repeat them as a large page heading;
+/// content starts directly with its search field or cards.
+fn page(
+    id: &'static str,
+    _title: &'static str,
+    _subtitle: &'static str,
+    _cx: &App,
+) -> Stateful<Div> {
     v_flex()
         .id(id)
         .flex_1()
@@ -4577,30 +4585,13 @@ fn page(id: &'static str, title: &'static str, subtitle: &'static str, cx: &App)
         .w_full()
         .overflow_y_scroll()
         .p_6()
+        .pt_5()
         .gap_4()
-        .child(
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(subtitle),
-                ),
-        )
 }
 
 fn card(title: &'static str, cx: &App) -> Div {
     let theme = cx.theme();
     v_flex()
-        .flex_1()
         .min_w(CARD_MIN_WIDTH)
         .gap_3()
         .p_4()

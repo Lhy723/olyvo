@@ -30,15 +30,75 @@ pub(crate) fn tabular_figures() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-/// Apply the small, global theme adjustments that give the whole app a calmer,
-/// more consistent rhythm. Safe to call again after a light/dark switch, which
-/// reloads the palette and resets these fields.
+// Brand palette — centralized here so no UI view hardcodes a hex value. The
+// approved DESIGN.md calls a teal accent the brand action color; GPUI Kit's
+// default theme has no teal (its accent is neutral gray), so we install it on
+// the primary-action tokens at startup. Values are chosen for >= 4.5:1 text
+// contrast on their respective surfaces.
+/// Teal brand fill for primary buttons in dark mode (cyan-400).
+fn brand_dark() -> Hsla {
+    rgb(0x22d3ee).into()
+}
+/// Teal brand fill for primary buttons in light mode (cyan-700).
+fn brand_light() -> Hsla {
+    rgb(0x0e7490).into()
+}
+/// Hover shade for the dark brand fill (cyan-300).
+fn brand_dark_hover() -> Hsla {
+    rgb(0x67e8f9).into()
+}
+/// Hover shade for the light brand fill (cyan-800).
+fn brand_light_hover() -> Hsla {
+    rgb(0x155e75).into()
+}
+/// Dark-mode app background — a lifted charcoal (zinc-800) instead of the
+/// Kit default near-black (neutral-950), so layered surfaces stay visible.
+fn dark_background() -> Hsla {
+    rgb(0x27272a).into()
+}
+/// Dark-mode sidebar/title-bar surface, one step above the background.
+fn dark_chrome() -> Hsla {
+    rgb(0x1f1f22).into()
+}
+/// Foreground on a teal primary fill.
+fn on_brand() -> Hsla {
+    rgb(0xffffff).into()
+}
+
+/// Apply the global palette and rhythm adjustments that give the whole app a
+/// calm, branded look. Safe to call again after a light/dark switch, which
+/// reloads the default palette and resets these fields.
 pub(crate) fn apply_theme_tuning(cx: &mut App) {
     gpui_kit::component::Theme::update(cx, |theme| {
-        // Slightly rounder surfaces and cards than the Kit default, without
-        // changing any color semantics.
+        // Slightly rounder surfaces and cards than the Kit default.
         theme.radius = px(6.);
         theme.radius_lg = px(10.);
+
+        let is_dark = theme.mode.is_dark();
+        let brand = if is_dark { brand_dark() } else { brand_light() };
+        let brand_hover = if is_dark {
+            brand_dark_hover()
+        } else {
+            brand_light_hover()
+        };
+
+        // Teal brand for every primary action (the reconcile step in
+        // Theme::update copies these onto the button render tokens).
+        theme.colors.button_primary = brand;
+        theme.colors.button_primary_hover = brand_hover;
+        theme.colors.button_primary_active = brand;
+        theme.colors.button_primary_foreground = on_brand();
+        theme.colors.primary = brand;
+        theme.colors.primary_hover = brand_hover;
+        theme.colors.primary_active = brand;
+        theme.colors.primary_foreground = on_brand();
+
+        if is_dark {
+            // Lift the dark surfaces so cards and borders have room to breathe.
+            theme.colors.background = dark_background();
+            theme.colors.sidebar = dark_chrome();
+            theme.colors.title_bar = dark_chrome();
+        }
     });
 }
 
