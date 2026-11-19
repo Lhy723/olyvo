@@ -37,9 +37,24 @@ pub(crate) struct RcloneBackend {
     capabilities: Mutex<Option<BackendCapabilities>>,
 }
 
+/// Constructs the desktop data-plane client. A missing data directory leaves
+/// qualified locations unavailable, without falling back to imported remotes.
+pub(crate) fn location_client(client: RcloneClient) -> RcloneClient {
+    match olyvo_journal::default_data_dir()
+        .and_then(|dir| olyvo_rclone::AppOwnedConfigPath::new(dir).ok())
+    {
+        Some(path) => client.with_app_config(path),
+        None => client,
+    }
+}
+
+pub(crate) fn list_location(path: &CloudPath) -> Result<Vec<CloudEntry>, RcloneError> {
+    location_client(RcloneClient::new()).list_directory(path)
+}
+
 impl RcloneBackend {
     pub(crate) fn new() -> Self {
-        Self::with_client(RcloneClient::new())
+        Self::with_client(location_client(RcloneClient::new()))
     }
 
     pub(crate) fn with_client(client: RcloneClient) -> Self {
@@ -69,7 +84,7 @@ impl RcloneBackend {
     }
 
     fn invalidate_parent(&self, path: &CloudPath) {
-        self.listings().remove(&path.parent().as_rclone_arg());
+        self.listings().remove(&path.parent().to_string());
     }
 }
 
@@ -150,7 +165,7 @@ impl RemoteBackend for RcloneBackend {
         }
         let parent = path.parent();
         let name = path.relative_path().rsplit('/').next().unwrap_or_default();
-        let key = parent.as_rclone_arg();
+        let key = parent.to_string();
         if let Some(entries) = self.listings().get(&key) {
             return Ok(entries.get(name).map(remote_object));
         }

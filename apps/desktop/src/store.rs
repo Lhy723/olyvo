@@ -310,6 +310,7 @@ impl SessionStore {
                             let effects = store.tabs.apply(Command::Accounts(command));
                             store.run_effects(effects, cx);
                         }
+                        store.update_catalog_accounts();
                         store.changed(cx);
                     });
                 })
@@ -590,6 +591,7 @@ impl SessionStore {
                             .tabs
                             .apply(crate::session::Command::AppOwnedRemoved(removed_remote));
                         store.run_effects(effects, cx);
+                        store.update_catalog_accounts();
                         store.changed(cx);
                     });
                 })
@@ -757,9 +759,14 @@ impl SessionStore {
         self.run_effects(account_effects, cx);
         // The account list is display data for the index cards; the worker
         // only stores it and never creates a database from it.
+        self.update_catalog_accounts();
+        self.changed(cx);
+    }
+
+    fn update_catalog_accounts(&self) {
+        let remotes = self.state().visible_remotes();
         self.catalog.set_known_remotes(remotes.clone());
         self.catalog.refresh_status(remotes);
-        self.changed(cx);
     }
 
     fn finish_listing(
@@ -768,9 +775,26 @@ impl SessionStore {
         result: Result<Vec<CloudEntry>, ListError>,
         cx: &mut Context<Self>,
     ) {
+        let verified = result
+            .is_ok()
+            .then(|| {
+                self.tabs.tabs().iter().find_map(|tab| {
+                    let pane = tab.state().pane(request.pane);
+                    (pane.pending_request() == Some(request))
+                        .then(|| pane.location())
+                        .flatten()
+                        .filter(|path| path.is_app_owned())
+                        .map(|path| path.remote_name().to_owned())
+                })
+            })
+            .flatten();
         let effects = self
             .tabs
             .apply_event(Event::ListingFinished { request, result });
+        if let Some(name) = verified {
+            self.tabs.apply(Command::AppOwnedVerified(name));
+            self.update_catalog_accounts();
+        }
         self.run_effects(effects, cx);
         self.changed(cx);
     }

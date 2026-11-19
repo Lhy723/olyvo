@@ -39,7 +39,7 @@ mod scan;
 mod search;
 mod status;
 
-pub use db::{APPLICATION_ID, Catalog, SCHEMA_VERSION};
+pub use db::{APPLICATION_ID, Catalog, CatalogReader, SCHEMA_VERSION};
 pub use error::{CatalogError, CatalogErrorKind};
 pub use grams::{NameGrams, NormalizedQuery, normalize};
 pub use listing::{

@@ -856,6 +856,7 @@ fn static_scan_error(token: &str) -> &'static str {
 }
 
 fn validate_account_name(remote: &str) -> Result<(), CatalogError> {
+    let remote = remote.strip_prefix("app/").unwrap_or(remote);
     if remote.is_empty()
         || remote.chars().any(char::is_control)
         || remote.contains(':')
@@ -868,7 +869,10 @@ fn validate_account_name(remote: &str) -> Result<(), CatalogError> {
     }
 }
 
-fn read_meta(connection: &Connection, key: &str) -> Result<Option<String>, CatalogError> {
+pub(crate) fn read_meta(
+    connection: &Connection,
+    key: &str,
+) -> Result<Option<String>, CatalogError> {
     connection
         .query_row(
             "SELECT value FROM meta WHERE key = ?1",

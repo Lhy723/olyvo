@@ -57,20 +57,11 @@ pub(crate) fn receipt_failure(receipt: &TransferReceipt) -> Option<FailurePanel>
 pub(crate) fn search_failure(notice: SearchNotice) -> Option<FailurePanel> {
     match notice {
         SearchNotice::PathCopied => None,
-        SearchNotice::NoDestination => Some(FailurePanel {
-            title: SharedString::from("复制目标还没有准备好"),
-            happened: SharedString::from(notice.message()),
-            preserved: SharedString::from("已保留：没有写入任何云端文件。"),
-            next_step: SharedString::from(
-                "下一步：在浏览页打开双栏，并把另一栏切换到目标文件夹后重试。",
-            ),
-            retry: false,
-        }),
         SearchNotice::ListingFailed => Some(FailurePanel {
             title: SharedString::from("无法读取云端文件夹"),
             happened: SharedString::from(notice.message()),
             preserved: SharedString::from("已保留：没有写入任何云端文件。"),
-            next_step: SharedString::from("下一步：检查网络与账号授权后，重新点击“复制到目标栏”。"),
+            next_step: SharedString::from("下一步：检查网络与账号授权后，重新点击“复制到…”。"),
             retry: false,
         }),
         SearchNotice::Failure(failure) => Some(FailurePanel {

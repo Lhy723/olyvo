@@ -3,15 +3,15 @@
 //! state; the session never receives a secret value.
 
 use crate::backend_config_model::{
-    COMMON_TEMPLATES, CONFIG_PATH_NOTICE, CONFIG_SAFETY_NOTICE, ConfigCommand, ConfigDraft,
-    EXPOSURE_STORAGE_NOTICE, EXPOSURE_WARNING, FieldSection, OptionId, WRITE_ACTION_NOTICE,
-    common_template_prefill, form_fields, retained_secret_values, valid_remote_name,
+    COMMON_TEMPLATES, CONFIG_PATH_NOTICE, ConfigCommand, ConfigDraft, EXPOSURE_STORAGE_NOTICE,
+    EXPOSURE_WARNING, FieldSection, OptionId, WRITE_ACTION_NOTICE, common_template_prefill,
+    form_fields, retained_secret_values, valid_remote_name,
 };
 use crate::session::{Command, SessionState};
 use crate::store::SessionStore;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -29,11 +29,12 @@ pub(crate) struct AddCloudView {
     store: Entity<SessionStore>,
     search_input: Entity<InputState>,
     remote_input: Entity<InputState>,
-    value_input: Entity<InputState>,
+    fields: BTreeMap<OptionId, (Entity<InputState>, Subscription)>,
+    all_types: bool,
+    name_blurred: bool,
+    owner: crate::session::TabId,
     search_value: String,
     remote_value: String,
-    field_value: String,
-    selected_field: Option<OptionId>,
     /// Masked secret values retained only for the explicit full-command reveal.
     /// Never dispatched into the session or copied into confirmation state.
     secret_values: BTreeMap<OptionId, String>,
@@ -51,7 +52,6 @@ impl AddCloudView {
             cx.new(|cx| InputState::new(window, cx).placeholder("按名称、描述、prefix、别名搜索…"));
         let remote_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("remote 名：a-z0-9_"));
-        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("填写所选字段的值"));
         let search_sub = cx.subscribe_in(
             &search_input,
             window,
@@ -68,145 +68,135 @@ impl AddCloudView {
         let remote_sub = cx.subscribe_in(
             &remote_input,
             window,
-            |this, input, event: &InputEvent, window, cx| {
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Blur) && !this.remote_value.is_empty() {
+                    this.name_blurred = true;
+                    cx.notify();
+                }
                 if matches!(event, InputEvent::Change) {
                     let value = input.read(cx).value().to_string();
                     if value != this.remote_value {
                         this.remote_value = value.clone();
-                        this.sync_input_mask(window, cx);
                         this.dispatch_config(ConfigCommand::SetRemote(value), cx);
                     }
                 }
             },
         );
-        let value_sub = cx.subscribe_in(
-            &value_input,
-            window,
-            |this, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value().to_string();
-                    if value != this.field_value {
-                        this.field_value = value.clone();
-                        this.sync_input_mask(window, cx);
-                        this.commit_selected_field(window, cx);
-                    }
-                }
-            },
-        );
+        let owner = store.read(cx).active_tab_id();
         Self {
             store,
             search_input,
             remote_input,
-            value_input,
+            fields: BTreeMap::new(),
+            all_types: false,
+            name_blurred: false,
+            owner,
             search_value: String::new(),
             remote_value: String::new(),
-            field_value: String::new(),
-            selected_field: None,
             secret_values: BTreeMap::new(),
             exposed_command: None,
-            _subscriptions: vec![search_sub, remote_sub, value_sub],
+            _subscriptions: vec![search_sub, remote_sub],
         }
     }
 
     fn dispatch_config(&mut self, command: ConfigCommand, cx: &mut Context<Self>) {
+        if self.store.read(cx).active_tab_id() != self.owner {
+            return;
+        }
         self.store
             .update(cx, |store, cx| store.dispatch(Command::Config(command), cx));
     }
 
-    pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.exposed_command = None;
         self.dispatch_config(ConfigCommand::Open, cx);
-        self.sync_input_mask(window, cx);
-    }
-
-    /// Mirror the selected field's secret flag into the input's masked mode.
-    fn sync_input_mask(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let secret = self
-            .selected_field
-            .as_ref()
-            .and_then(|id| self.field_secret(id, cx))
-            .unwrap_or(false);
-        self.value_input
-            .update(cx, |input, cx| input.set_masked(secret, window, cx));
-    }
-
-    fn field_secret(&self, id: &OptionId, cx: &mut App) -> Option<bool> {
-        let state = self.store.read(cx).state();
-        let backend = state.config().draft.as_ref()?.backend.as_str();
-        state
-            .config()
-            .catalog
-            .catalog()
-            .and_then(|catalog| catalog.get(backend))
-            .and_then(|spec| {
-                spec.options
-                    .iter()
-                    .find(|option| OptionId::new(option) == *id)
-            })
-            .map(|option| option.is_secret())
-    }
-
-    /// A secret field is committed as a boolean flag only. Its typed value
-    /// remains inside the masked input entity and is never copied into state.
-    fn commit_selected_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_field.clone() else {
-            return;
-        };
-        let secret = self.field_secret(&id, cx).unwrap_or(false);
-        if secret {
-            let set = !self.field_value.is_empty();
-            if set {
-                self.secret_values
-                    .insert(id.clone(), self.field_value.clone());
-            } else {
-                self.secret_values.remove(&id);
-            }
-            self.dispatch_config(ConfigCommand::SetSecret { id, set }, cx);
-        } else {
-            let value = self.field_value.clone();
-            self.secret_values.remove(&id);
-            self.dispatch_config(ConfigCommand::SetValue { id, value }, cx);
-        }
-        self.sync_input_mask(window, cx);
-    }
-
-    fn select_field(&mut self, id: OptionId, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_field = Some(id.clone());
-        self.field_value.clear();
-        self.value_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        let existing = self
-            .store
-            .read(cx)
-            .state()
-            .config()
-            .draft
-            .as_ref()
-            .and_then(|draft| {
-                if draft.secret_is_set(&id) {
-                    None
-                } else {
-                    draft.values.get(&id).cloned()
-                }
-            });
-        if let Some(value) = existing {
-            self.field_value = value.clone();
-            self.value_input
-                .update(cx, |input, cx| input.set_value(value, window, cx));
-        } else if self.field_secret(&id, cx) == Some(false) {
-            self.secret_values.remove(&id);
-        }
-        self.sync_input_mask(window, cx);
     }
 
     fn select_backend(&mut self, backend: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_field = None;
-        self.field_value.clear();
-        self.exposed_command = None;
-        self.value_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_form(window, cx);
         self.dispatch_config(ConfigCommand::SelectBackend(backend), cx);
-        self.sync_input_mask(window, cx);
+    }
+
+    fn clear_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields.clear();
+        self.secret_values.clear();
+        self.exposed_command = None;
+        self.name_blurred = false;
+        self.remote_value.clear();
+        self.remote_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn prepare_fields(
+        &mut self,
+        state: &SessionState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let config = state.config();
+        let Some(draft) = &config.draft else {
+            self.fields.clear();
+            return;
+        };
+        let Some(spec) = config.catalog.catalog().and_then(|c| c.get(&draft.backend)) else {
+            return;
+        };
+        for field in form_fields(spec, draft.advanced) {
+            let id = field.id;
+            if self.fields.contains_key(&id) {
+                continue;
+            }
+            let secret = field.secret;
+            let value = if secret {
+                self.secret_values.get(&id)
+            } else {
+                draft.values.get(&id)
+            }
+            .cloned()
+            .unwrap_or_default();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(secret)
+                    .placeholder(field_label(&id))
+                    .default_value(value)
+            });
+            let key = id.clone();
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, event: &InputEvent, _, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let value = input.read(cx).value().to_string();
+                    this.exposed_command = None;
+                    if secret {
+                        let set = !value.is_empty();
+                        if set {
+                            this.secret_values.insert(key.clone(), value);
+                        } else {
+                            this.secret_values.remove(&key);
+                        }
+                        this.dispatch_config(
+                            ConfigCommand::SetSecret {
+                                id: key.clone(),
+                                set,
+                            },
+                            cx,
+                        );
+                    } else {
+                        this.dispatch_config(
+                            ConfigCommand::SetValue {
+                                id: key.clone(),
+                                value,
+                            },
+                            cx,
+                        );
+                    }
+                },
+            );
+            self.fields.insert(id, (input, sub));
+        }
     }
 
     fn apply_template(&mut self, backend: &str, cx: &mut Context<Self>) {
@@ -220,6 +210,7 @@ impl AddCloudView {
                 Err(_) => return,
             }
         };
+        self.fields.clear();
         self.dispatch_config(
             ConfigCommand::ApplyTemplate {
                 backend: backend.to_owned(),
@@ -245,15 +236,7 @@ impl AddCloudView {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_field = None;
-        self.field_value.clear();
-        self.secret_values.clear();
-        self.exposed_command = None;
-        self.remote_value.clear();
-        self.remote_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.value_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_form(window, cx);
         self.search_value.clear();
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -262,8 +245,9 @@ impl AddCloudView {
 }
 
 impl Render for AddCloudView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.store.read(cx).state().clone();
+        self.prepare_fields(&state, window, cx);
         let config = state.config();
         let mut page = v_flex()
             .id("add-cloud-page")
@@ -324,7 +308,7 @@ impl Render for AddCloudView {
                                 .p_4()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("没有匹配的后end。请换一个关键词，或重新加载 schema。"),
+                                .child("没有匹配的服务。请换一个关键词，或重新加载 schema。"),
                         );
                     }
                     page = page.child(self.backend_list_page(cx, &state));
@@ -346,12 +330,12 @@ fn page_title(cx: &App) -> Div {
     let theme = cx.theme();
     v_flex()
         .gap_1()
-        .child(div().text_lg().font_semibold().child("添加云端"))
+        .child(div().text_lg().font_semibold().child("你要连接哪个服务？"))
         .child(
             div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("全部 rclone 后端 · schema 来自本机 rclone · 当前页面只生成内存草稿"),
+                .child("从本机支持的服务中选择，填写连接信息。"),
         )
 }
 
@@ -376,45 +360,34 @@ impl AddCloudView {
     }
 
     fn toolbar_and_notices(&self, cx: &mut Context<Self>) -> Div {
-        h_flex()
-            .flex_1()
-            .flex_col()
-            .gap_4()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(420.))
-                            .child(Input::new(&self.search_input).small().cleanable(true)),
-                    )
-                    .child(
-                        Button::new("add-cloud-reload")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label("重新加载")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch_config(ConfigCommand::Reload, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("add-cloud-reset")
-                            .ghost()
-                            .small()
-                            .label("重置草稿")
-                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
-                    ),
-            )
-            .child(Alert::info("add-cloud-safety", CONFIG_SAFETY_NOTICE).title("安全边界"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(CONFIG_PATH_NOTICE),
-            )
+        h_flex().flex_1().flex_col().gap_4().child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(420.))
+                        .child(Input::new(&self.search_input).small().cleanable(true)),
+                )
+                .child(
+                    Button::new("add-cloud-reload")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("重新加载")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dispatch_config(ConfigCommand::Reload, cx)
+                        })),
+                )
+                .child(
+                    Button::new("add-cloud-reset")
+                        .ghost()
+                        .small()
+                        .label("重置草稿")
+                        .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
+                ),
+        )
     }
 
     fn backend_list_page(&self, cx: &mut Context<Self>, state: &SessionState) -> AnyElement {
@@ -423,7 +396,11 @@ impl AddCloudView {
         let rows = config.catalog.rows();
         let mut list = v_flex().gap_1().p_2();
         let mut last_group = String::new();
+        let expanded = self.all_types || !self.search_value.trim().is_empty();
         for row in rows {
+            if !expanded && !matches!(row.name.as_str(), "webdav" | "s3" | "sftp" | "ftp") {
+                continue;
+            }
             if last_group != row.group.label() {
                 last_group = row.group.label();
                 list = list.child(
@@ -446,7 +423,12 @@ impl AddCloudView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().font_semibold().child(row.name.clone()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(self.backend_title(&row.name)),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -454,20 +436,40 @@ impl AddCloudView {
                                     .child(row.description),
                             ),
                     )
-                    .child(Button::new(id).small().label("配置").on_click(cx.listener(
-                        move |this, _, window, cx| this.select_backend(backend.clone(), window, cx),
-                    ))),
+                    .child(
+                        Button::new(id)
+                            .small()
+                            .label(format!("连接 {}", self.backend_title(&backend)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_backend(backend.clone(), window, cx)
+                            })),
+                    ),
             );
         }
-        card("全部后端", cx)
-            .child(list)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("常用模板置顶；其余按 Tier / 虚拟 / 别名 / 隐藏分组。"),
-            )
-            .into_any_element()
+        card(
+            if expanded {
+                "全部类型"
+            } else {
+                "常用服务"
+            },
+            cx,
+        )
+        .child(list)
+        .child(
+            Button::new("all-backends")
+                .ghost()
+                .small()
+                .label(if self.all_types {
+                    "显示常用服务"
+                } else {
+                    "全部类型"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.all_types = !this.all_types;
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
     }
 
     fn backend_form_page(
@@ -476,11 +478,6 @@ impl AddCloudView {
         state: &SessionState,
         draft: &ConfigDraft,
     ) -> AnyElement {
-        let selected_secret = self
-            .selected_field
-            .as_ref()
-            .and_then(|id| self.field_secret(id, cx))
-            .unwrap_or(false);
         let theme = cx.theme();
         let config = state.config();
         let mut form = card("配置草稿", cx)
@@ -509,66 +506,6 @@ impl AddCloudView {
                         .unwrap_or("按 schema 填写；高级字段可在下方开启。"),
                 ),
             );
-        if let (Some(spec), Some(overview)) = (
-            config
-                .catalog
-                .catalog()
-                .and_then(|catalog| catalog.get(&draft.backend)),
-            config
-                .catalog
-                .catalog()
-                .and_then(|catalog| catalog.get(&draft.backend))
-                .and_then(|spec| spec.overview.as_ref()),
-        ) {
-            form = form
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "概览：{} · 层级 {} · 远端 {}",
-                            spec.name,
-                            overview.tier.as_deref().unwrap_or("未知"),
-                            overview.remote.as_deref().unwrap_or("—")
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "功能：{}",
-                            if overview.features.is_empty() {
-                                "未提供".to_owned()
-                            } else {
-                                overview.features.join("、")
-                            }
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "哈希：{}",
-                            if overview.hashes.is_empty() {
-                                "未提供".to_owned()
-                            } else {
-                                overview.hashes.join("、")
-                            }
-                        )),
-                );
-        }
-        for template in COMMON_TEMPLATES {
-            if template.backend == draft.backend {
-                form = form.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{}：{}", template.title, template.guidance)),
-                );
-            }
-        }
         let apply_template = draft.backend.clone();
         form = form.child(
             Button::new("add-cloud-template")
@@ -583,7 +520,7 @@ impl AddCloudView {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(div().w(px(180.)).text_sm().child("remote 名"))
+                .child(div().w(px(180.)).text_sm().child("账号名称"))
                 .child(
                     div()
                         .w(px(320.))
@@ -594,13 +531,13 @@ impl AddCloudView {
         form = form.child(
             div()
                 .text_xs()
-                .text_color(if remote_ok {
+                .text_color(if remote_ok || !self.name_blurred {
                     theme.muted_foreground
                 } else {
                     theme.danger
                 })
-                .child(if remote_ok {
-                    "名称可用于应用独占配置（仅 a-z0-9_）。"
+                .child(if remote_ok || !self.name_blurred {
+                    "使用小写字母、数字或下划线，例如 work_drive。"
                 } else {
                     "名称无效：只使用小写字母、数字和下划线，且不能为空。"
                 }),
@@ -624,80 +561,36 @@ impl AddCloudView {
                             .child(field.section.label()),
                     );
                 }
-                let selected = self
-                    .selected_field
-                    .as_ref()
-                    .is_some_and(|id| id == &field.id);
-                let value_state = if field.secret {
-                    if draft.secret_is_set(&field.id) {
-                        "已设置".to_owned()
-                    } else {
-                        "未设置".to_owned()
-                    }
-                } else {
-                    draft
-                        .values
-                        .get(&field.id)
-                        .cloned()
-                        .unwrap_or_else(|| "未填写".to_owned())
+                let Some((input, _)) = self.fields.get(&field.id) else {
+                    continue;
                 };
-                let id = field.id.clone();
-                let field_id = SharedString::from(format!(
-                    "add-cloud-field-{}-{}",
-                    field.id.provider.clone().unwrap_or_default(),
-                    field.id.key
-                ));
+                let editor = Input::new(input).small();
+                let editor = if field.secret {
+                    editor.content_type(InputContentType::Password)
+                } else {
+                    editor
+                };
                 form = form.child(
                     h_flex()
                         .w_full()
                         .gap_2()
                         .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_sm().child(field.id.label()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(value_state),
-                                )
-                                .when_some(field.help, |this, help| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(help),
-                                    )
-                                }),
-                        )
-                        .child(
-                            Button::new(field_id)
+                        .child(div().w(px(180.)).text_sm().child(field_label(&field.id)))
+                        .child(div().flex_1().min_w_0().child(editor))
+                        .when_some(field.help, |row, help| {
+                            row.child(
+                                Button::new(SharedString::from(format!(
+                                    "help-{}",
+                                    field.id.label()
+                                )))
                                 .ghost()
                                 .small()
-                                .selected(selected)
-                                .label(if selected { "编辑中" } else { "编辑" })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_field(id.clone(), window, cx)
-                                })),
-                        ),
+                                .label("?")
+                                .tooltip(help),
+                            )
+                        }),
                 );
             }
-            form = form.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().w(px(180.)).text_sm().child("字段值"))
-                    .child(div().w(px(320.)).child({
-                        let input = Input::new(&self.value_input).small().cleanable(true);
-                        if selected_secret {
-                            input.content_type(InputContentType::Password).mask_toggle()
-                        } else {
-                            input
-                        }
-                    })),
-            );
         }
         form = form.child(
             Button::new("add-cloud-advanced")
@@ -755,15 +648,7 @@ impl AddCloudView {
         // Returning to the list page discards the in-memory draft together
         // with every view-side value: secret input text, field selection and
         // both line inputs.
-        self.selected_field = None;
-        self.field_value.clear();
-        self.secret_values.clear();
-        self.exposed_command = None;
-        self.remote_value.clear();
-        self.value_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.remote_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_form(window, cx);
         self.dispatch_config(ConfigCommand::DeselectBackend, cx);
     }
 
@@ -942,6 +827,19 @@ impl AddCloudView {
             );
         }
         card_panel.into_any_element()
+    }
+}
+
+fn field_label(id: &OptionId) -> String {
+    if id.provider.is_some() {
+        return id.label();
+    }
+    match id.key.as_str() {
+        "url" => "服务器地址".into(),
+        "host" => "主机地址".into(),
+        "user" => "用户名".into(),
+        "pass" | "password" => "密码".into(),
+        _ => id.label(),
     }
 }
 

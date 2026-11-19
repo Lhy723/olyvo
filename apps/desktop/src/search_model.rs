@@ -156,7 +156,6 @@ impl From<DomainError> for SearchActionFailure {
 /// User-facing line under the search results. No query or path is included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchNotice {
-    NoDestination,
     Failure(SearchActionFailure),
     ListingFailed,
     PathCopied,
@@ -165,9 +164,6 @@ pub enum SearchNotice {
 impl SearchNotice {
     pub fn message(self) -> &'static str {
         match self {
-            Self::NoDestination => {
-                "请先在浏览页打开双栏，并把另一栏切换到目标文件夹，再从搜索结果复制。"
-            }
             Self::Failure(failure) => failure.message(),
             Self::ListingFailed => {
                 "无法重新读取云端文件夹，未开始复制。请检查网络与账号授权后重试。"
@@ -440,7 +436,6 @@ mod tests {
     #[test]
     fn notices_are_actionable_and_never_echo_the_query() {
         for notice in [
-            SearchNotice::NoDestination,
             SearchNotice::ListingFailed,
             SearchNotice::PathCopied,
             SearchNotice::Failure(SearchActionFailure::Missing),

@@ -172,7 +172,7 @@ fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn validate_schema(connection: &Connection) -> Result<(), CatalogError> {
+pub(crate) fn validate_schema(connection: &Connection) -> Result<(), CatalogError> {
     let application_id: i64 =
         connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let user_version: i64 =

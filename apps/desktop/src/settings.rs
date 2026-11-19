@@ -43,7 +43,7 @@ impl TabSnapshot {
     pub(crate) fn from_browse(path: &CloudPath) -> Self {
         Self {
             route: Route::Browse,
-            browse_path: Some(path.as_rclone_arg()),
+            browse_path: Some(path.to_string()),
         }
     }
 }
@@ -246,7 +246,7 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                         if value.trim().is_empty() {
                             tabs[index].browse_path = None;
                         } else if let Ok(path) = CloudPath::parse(value.trim()) {
-                            tabs[index].browse_path = Some(path.as_rclone_arg());
+                            tabs[index].browse_path = Some(path.to_string());
                         }
                     }
                     _ => {}

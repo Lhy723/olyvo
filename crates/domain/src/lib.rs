@@ -41,6 +41,14 @@ impl fmt::Display for DomainError {
 }
 impl Error for DomainError {}
 
+/// User-facing name for a catalog or session account key.
+pub fn account_label(key: &str) -> String {
+    match key.strip_prefix("app/") {
+        Some(name) => format!("{name}（应用配置）"),
+        None => key.to_owned(),
+    }
+}
+
 /// A virtual path: `remote:dir/file.ext`. Never a local file path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CloudPath {
@@ -55,12 +63,13 @@ impl CloudPath {
 
     pub fn parse(input: &str) -> Result<Self, DomainError> {
         let (remote, path) = input.split_once(':').ok_or(DomainError::InvalidRemote)?;
-        if remote.is_empty()
-            || !remote
+        let name = remote.strip_prefix("app/").unwrap_or(remote);
+        if name.is_empty()
+            || !name
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric())
-            || !remote
+            || !name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         {
@@ -88,6 +97,23 @@ impl CloudPath {
     pub fn remote(&self) -> &str {
         &self.remote
     }
+    /// The qualified key remains distinct in the catalog, history and session.
+    /// A slash cannot occur in an imported rclone remote name.
+    pub fn in_app_config(mut self) -> Self {
+        if !self.is_app_owned() {
+            self.remote = format!("app/{}", self.remote);
+        }
+        self
+    }
+
+    pub fn is_app_owned(&self) -> bool {
+        self.remote.starts_with("app/")
+    }
+
+    pub fn remote_name(&self) -> &str {
+        self.remote.strip_prefix("app/").unwrap_or(&self.remote)
+    }
+
     pub fn relative_path(&self) -> &str {
         &self.path
     }
@@ -95,7 +121,7 @@ impl CloudPath {
         self.path.is_empty()
     }
     pub fn as_rclone_arg(&self) -> String {
-        format!("{}:{}", self.remote, self.path)
+        format!("{}:{}", self.remote_name(), self.path)
     }
 
     pub fn join(&self, entry_name: &str) -> Result<Self, DomainError> {
@@ -149,7 +175,7 @@ impl CloudPath {
 
 impl fmt::Display for CloudPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.as_rclone_arg())
+        write!(f, "{}:{}", self.remote, self.path)
     }
 }
 
@@ -927,8 +953,8 @@ impl JournalEvent {
         Self::Started {
             id: id.into(),
             at,
-            source: source.as_rclone_arg(),
-            destination: destination.as_rclone_arg(),
+            source: source.to_string(),
+            destination: destination.to_string(),
             items: items
                 .iter()
                 .map(|(name, is_dir)| JournalItem {

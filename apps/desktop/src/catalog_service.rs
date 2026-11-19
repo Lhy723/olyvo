@@ -55,19 +55,16 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Commands the UI sends to the index worker.
 enum CatalogCommand {
-    RefreshStatus {
-        remotes: Vec<String>,
-    },
+    RefreshStatus { remotes: Vec<String> },
     SetKnownRemotes(Vec<String>),
-    SetIndexingEnabled {
-        enabled: bool,
-    },
-    SetAccountEnabled {
-        remote: String,
-        enabled: bool,
-    },
+    SetIndexingEnabled { enabled: bool },
+    SetAccountEnabled { remote: String, enabled: bool },
     StartScan,
     ClearIndex,
+    Shutdown,
+}
+
+enum Query {
     Search {
         request: u64,
         query: String,
@@ -205,6 +202,8 @@ impl ScanControl {
 /// worker to stop but never blocks the closing window on a remote listing.
 pub(crate) struct CatalogService {
     commands: Sender<CatalogCommand>,
+    queries: Sender<Query>,
+    reader: Option<JoinHandle<()>>,
     events: Receiver<CatalogEvent>,
     scan: Arc<ScanControl>,
     worker: Option<JoinHandle<()>>,
@@ -213,7 +212,12 @@ pub(crate) struct CatalogService {
 impl CatalogService {
     /// Production service: the rclone adapter supplies the listing source.
     pub(crate) fn new(data_dir: Option<PathBuf>) -> Self {
-        Self::spawn(data_dir, Box::new(RcloneListingSource::new()))
+        Self::spawn(
+            data_dir,
+            Box::new(RcloneListingSource::with_client(
+                crate::rclone_backend::location_client(olyvo_rclone::RcloneClient::new()),
+            )),
+        )
     }
 
     /// Test/service-injection constructor: any listing source can be used, so
@@ -231,10 +235,62 @@ impl CatalogService {
         let (event_tx, events) = mpsc::channel();
         let scan = Arc::new(ScanControl::default());
         let worker_scan = scan.clone();
+        let (queries, query_rx) = mpsc::channel();
+        let query_events = event_tx.clone();
+        let query_dir = data_dir.clone();
+        // Clear unlinks the SQLite files. Wait for open snapshots only for
+        // that operation; a remote scan never holds this mutex.
+        let lifecycle = Arc::new(Mutex::new(()));
+        let reader_lock = lifecycle.clone();
+        let reader = thread::Builder::new()
+            .name("olyvo-catalog-query".into())
+            .spawn(move || {
+                while let Ok(query) = query_rx.recv() {
+                    let _guard = reader_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let open = || {
+                        let dir = query_dir.as_deref().ok_or(IndexFailure::NoDataDir)?;
+                        olyvo_catalog::CatalogReader::snapshot(dir).map_err(|e| match e.kind() {
+                            CatalogErrorKind::Missing => IndexFailure::NotOptedIn,
+                            kind => IndexFailure::from_kind(kind),
+                        })
+                    };
+                    let event = match query {
+                        Query::Shutdown => break,
+                        Query::Search {
+                            request,
+                            query,
+                            cancel,
+                        } if !cancel.is_cancelled() => {
+                            let result = open().and_then(|reader| {
+                                reader
+                                    .search(&query, &SearchOptions::with_cancel(cancel))
+                                    .map_err(|e| IndexFailure::from_kind(e.kind()))
+                            });
+                            CatalogEvent::SearchFinished { request, result }
+                        }
+                        Query::Recent {
+                            request,
+                            limit,
+                            cancel,
+                        } if !cancel.is_cancelled() => {
+                            let result = open().and_then(|reader| {
+                                reader
+                                    .recent_files(limit)
+                                    .map_err(|e| IndexFailure::from_kind(e.kind()))
+                            });
+                            CatalogEvent::RecentFinished { request, result }
+                        }
+                        _ => continue,
+                    };
+                    let _ = query_events.send(event);
+                }
+            })
+            .expect("failed to spawn the catalog query worker");
         let worker = thread::Builder::new()
             .name("olyvo-catalog".to_owned())
             .spawn(move || {
                 Worker {
+                    lifecycle,
                     data_dir,
                     source,
                     catalog: None,
@@ -247,6 +303,8 @@ impl CatalogService {
             .expect("failed to spawn the catalog worker");
         let service = Self {
             commands,
+            queries,
+            reader: Some(reader),
             events,
             scan,
             worker: Some(worker),
@@ -287,7 +345,7 @@ impl CatalogService {
     }
 
     pub(crate) fn search(&self, request: u64, query: String, cancel: CancelToken) {
-        let _ = self.commands.send(CatalogCommand::Search {
+        let _ = self.queries.send(Query::Search {
             request,
             query,
             cancel,
@@ -298,7 +356,7 @@ impl CatalogService {
     /// command carries its own request id and cancel token so superseded reads
     /// are dropped in the store, exactly like search.
     pub(crate) fn recent(&self, request: u64, limit: usize, cancel: CancelToken) {
-        let _ = self.commands.send(CatalogCommand::Recent {
+        let _ = self.queries.send(Query::Recent {
             request,
             limit,
             cancel,
@@ -323,7 +381,11 @@ impl CatalogService {
     #[cfg(test)]
     pub(crate) fn shutdown(mut self) {
         self.scan.cancel();
+        let _ = self.queries.send(Query::Shutdown);
         let _ = self.commands.send(CatalogCommand::Shutdown);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -333,17 +395,20 @@ impl CatalogService {
 impl Drop for CatalogService {
     fn drop(&mut self) {
         self.scan.cancel();
+        let _ = self.queries.send(Query::Shutdown);
         let _ = self.commands.send(CatalogCommand::Shutdown);
         // Joining would freeze the closing window behind a remote listing; the
         // adapter kills and reaps its child on cancellation and the process is
         // exiting anyway. Dropping the handle detaches the worker thread.
         if let Some(worker) = self.worker.take() {
             drop(worker);
+            drop(self.reader.take());
         }
     }
 }
 
 struct Worker {
+    lifecycle: Arc<Mutex<()>>,
     data_dir: Option<PathBuf>,
     source: Box<dyn ListingSource + Send>,
     catalog: Option<Catalog>,
@@ -377,16 +442,6 @@ impl Worker {
             }
             CatalogCommand::StartScan => self.start_scan(),
             CatalogCommand::ClearIndex => self.clear_index(),
-            CatalogCommand::Search {
-                request,
-                query,
-                cancel,
-            } => self.search(request, &query, cancel),
-            CatalogCommand::Recent {
-                request,
-                limit,
-                cancel,
-            } => self.recent(request, limit, cancel),
         }
         false
     }
@@ -673,6 +728,8 @@ impl Worker {
     }
 
     fn clear_index(&mut self) {
+        let lifecycle = self.lifecycle.clone();
+        let _guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         match self.index_state_readonly() {
             Err(failure) => {
                 self.fail(IndexAction::Clear, failure);
@@ -717,57 +774,6 @@ impl Worker {
             }
         }
         self.emit_snapshot();
-    }
-
-    fn open_for_query(&mut self) -> Result<(), IndexFailure> {
-        if self.catalog.is_none() {
-            match self.index_state_readonly() {
-                Err(failure) => return Err(failure),
-                Ok(None) => return Err(IndexFailure::NotOptedIn),
-                Ok(Some((false, _))) => return Err(IndexFailure::NotOptedIn),
-                Ok(Some((true, _))) => self.ensure_open()?,
-            }
-        }
-        let catalog = self.catalog.as_ref().expect("opened above");
-        match catalog.indexing_enabled() {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(IndexFailure::NotOptedIn),
-            Err(error) => Err(IndexFailure::from_kind(error.kind())),
-        }
-    }
-
-    fn search(&mut self, request: u64, query: &str, cancel: CancelToken) {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let result = self.open_for_query().and_then(|()| {
-            self.catalog
-                .as_ref()
-                .expect("opened above")
-                .search(query, &SearchOptions::with_cancel(cancel))
-                .map_err(|error| IndexFailure::from_kind(error.kind()))
-        });
-        let _ = self
-            .events
-            .send(CatalogEvent::SearchFinished { request, result });
-    }
-
-    /// Read-only view over the existing local index. This never lists a remote
-    /// and never writes, so an empty index is reported honestly as empty.
-    fn recent(&mut self, request: u64, limit: usize, cancel: CancelToken) {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let result = self.open_for_query().and_then(|()| {
-            self.catalog
-                .as_ref()
-                .expect("opened above")
-                .recent_files(limit)
-                .map_err(|error| IndexFailure::from_kind(error.kind()))
-        });
-        let _ = self
-            .events
-            .send(CatalogEvent::RecentFinished { request, result });
     }
 }
 

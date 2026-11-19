@@ -100,6 +100,12 @@ impl std::fmt::Debug for RecentFilesResponse {
 }
 
 impl Catalog {
+    pub fn recent_files(&self, limit: usize) -> Result<RecentFilesResponse, CatalogError> {
+        self.reader.recent_files(limit)
+    }
+}
+
+impl crate::CatalogReader {
     /// Returns the most recently modified indexed files, newest first.
     ///
     /// This is a pure read over an already-open catalog: it never creates the

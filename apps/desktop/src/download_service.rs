@@ -14,7 +14,7 @@ use crate::download_model::{
 };
 use olyvo_transfer::CancelToken;
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
@@ -105,7 +105,7 @@ enum DownloadEvent {
 #[derive(Debug, Clone)]
 struct DownloadCommand {
     executable: PathBuf,
-    source: String,
+    source: olyvo_domain::CloudPath,
     destination: PathBuf,
 }
 
@@ -118,26 +118,12 @@ impl DownloadCommand {
         cancel: &CancelToken,
         on_progress: impl Fn(u64),
     ) -> Result<CopyStatus, DownloadFailure> {
-        let destination = self.destination.to_string_lossy().into_owned();
-        let mut child = Command::new(&self.executable)
-            .args([
-                "copyto",
-                self.source.as_str(),
-                destination.as_str(),
-                "--ignore-existing",
-                "--stats=0",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    DownloadFailure::ListingFailed
-                } else {
-                    DownloadFailure::TempDir
-                }
-            })?;
+        let client = crate::rclone_backend::location_client(
+            olyvo_rclone::RcloneClient::with_executable(self.executable.clone()),
+        );
+        let mut child = client
+            .start_download(&self.source, &self.destination)
+            .map_err(|_| DownloadFailure::CopyFailed)?;
         loop {
             if cancel.is_cancelled() {
                 kill_and_reap(&mut child);
@@ -247,7 +233,7 @@ impl DownloadService {
 
         let command = DownloadCommand {
             executable: self.executable.clone(),
-            source: plan.source.as_rclone_arg(),
+            source: plan.source,
             destination: path,
         };
         let sender = self.sender.clone();

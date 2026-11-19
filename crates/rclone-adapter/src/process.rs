@@ -44,6 +44,25 @@ enum CaptureRead {
     Io(io::Error),
 }
 
+fn isolate_config_environment(command: &mut Command, args: &[&str]) {
+    if args
+        .iter()
+        .any(|arg| arg.starts_with("--config=") && *arg != "--config=")
+    {
+        // A remote set in the parent environment would otherwise override
+        // a same-named section even with an explicit config file.
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("RCLONE_")
+            {
+                command.env_remove(key);
+            }
+        }
+    }
+}
+
 /// Spawn with either the inherited environment (`None`) or a cleared
 /// environment populated exactly from `env` (`Some`).
 pub(crate) fn spawn_with_env(
@@ -57,6 +76,7 @@ pub(crate) fn spawn_with_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    isolate_config_environment(&mut command, args);
     if let Some(env) = env {
         command
             .env_clear()
@@ -81,6 +101,7 @@ pub(crate) fn spawn_null_stdio(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    isolate_config_environment(&mut command, args);
     if let Some(env) = env {
         command
             .env_clear()
