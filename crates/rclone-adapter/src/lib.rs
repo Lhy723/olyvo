@@ -206,6 +206,9 @@ impl RcloneClient {
 
     /// Probe only the explicit capabilities reported by `rclone backend
     /// features <remote>: --json`.
+    ///
+    /// When configured with an [`AppOwnedConfigPath`], `--config=<path>` is
+    /// included so app-owned remotes are probed without touching user configs.
     pub fn probe_capabilities(
         &self,
         remote: &str,
@@ -214,8 +217,44 @@ impl RcloneClient {
     ) -> Result<BackendCapabilities, CapabilityProbeError> {
         capability::validate_remote_name(remote)?;
         let target = format!("{remote}:");
-        let raw = self.execute_bounded(&capability::features_argv(&target), timeout, cancel)?;
+        let mut args = capability::features_argv(&target).to_vec();
+        let config_arg;
+        if let Some(owned) = &self.owned {
+            let path_str = owned
+                .config_path()
+                .to_str()
+                .ok_or(RcloneFailure::InvalidResponse)?;
+            config_arg = format!("--config={path_str}");
+            args.push(&config_arg);
+        }
+        let raw = self.execute_bounded(&args, timeout, cancel)?;
         Ok(capability::parse_features_output(&raw)?)
+    }
+
+    /// Bounded, cancellable capability probe for a [`CloudPath`].
+    ///
+    /// Extracts the remote name and checks if it is app-owned. App-owned
+    /// locations require an [`AppOwnedConfigPath`] and probe with
+    /// `--config=<path>`. Unmanaged locations probe without `--config=`.
+    pub fn probe_capabilities_for_path(
+        &self,
+        path: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<BackendCapabilities, CapabilityProbeError> {
+        let remote = path.remote_name();
+        if path.is_app_owned() {
+            if self.owned.is_none() {
+                return Err(CapabilityProbeError::Rclone(RcloneFailure::InvalidResponse));
+            }
+            self.probe_capabilities(remote, timeout, cancel)
+        } else {
+            let unmanaged = Self {
+                executable: self.executable.clone(),
+                owned: None,
+            };
+            unmanaged.probe_capabilities(remote, timeout, cancel)
+        }
     }
 
     /// Read the complete backend schema with `--config=` so no user config is

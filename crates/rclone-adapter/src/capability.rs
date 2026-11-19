@@ -368,7 +368,7 @@ mod tests {
         let client = crate::RcloneClient::with_executable(std::path::PathBuf::from(
             "olyvo-nonexistent-rclone-capability",
         ));
-        for remote in ["", "bad:name", "bad\nname"] {
+        for remote in ["", "bad:name", "bad\nname", "app/qualified_remote"] {
             let error = client
                 .probe_capabilities(
                     remote,
@@ -378,5 +378,146 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(error, CapabilityProbeError::InvalidRemoteName));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_capabilities_with_app_config_adds_config_flag() {
+        let (client, script, args_file) = capability_shim(
+            "app-config",
+            "cat <<'OLYVO_FEATURES'\n{\"Hashes\":[\"sha256\"],\"Precision\":1,\"Features\":{\"Copy\":true}}\nOLYVO_FEATURES",
+        );
+        let data_dir =
+            std::env::temp_dir().join(format!("olyvo-cap-test-{}/Olyvo", std::process::id()));
+        let app_config = crate::AppOwnedConfigPath::new(data_dir).unwrap();
+        let client = client.with_app_config(app_config.clone());
+        let capabilities = client
+            .probe_capabilities(
+                "myremote",
+                std::time::Duration::from_secs(2),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(capabilities.hash, HashKind::Sha256);
+        assert_eq!(capabilities.server_side_copy, Availability::Supported);
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "backend",
+                "features",
+                "myremote:",
+                "--json",
+                &format!("--config={}", app_config.config_path().display())
+            ]
+        );
+        cleanup(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_capabilities_for_path_app_owned_extracts_remote_and_adds_config() {
+        let (client, script, args_file) = capability_shim(
+            "path-app-config",
+            "cat <<'OLYVO_FEATURES'\n{\"Hashes\":[\"sha256\"],\"Precision\":1,\"Features\":{\"Copy\":true}}\nOLYVO_FEATURES",
+        );
+        let data_dir =
+            std::env::temp_dir().join(format!("olyvo-cap-path-test-{}/Olyvo", std::process::id()));
+        let app_config = crate::AppOwnedConfigPath::new(data_dir).unwrap();
+        let client = client.with_app_config(app_config.clone());
+        let path = olyvo_domain::CloudPath::parse("app/webdav_backup:folder/file.txt").unwrap();
+        let capabilities = client
+            .probe_capabilities_for_path(
+                &path,
+                std::time::Duration::from_secs(2),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(capabilities.hash, HashKind::Sha256);
+        assert_eq!(capabilities.server_side_copy, Availability::Supported);
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "backend",
+                "features",
+                "webdav_backup:",
+                "--json",
+                &format!("--config={}", app_config.config_path().display())
+            ]
+        );
+        cleanup(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_capabilities_for_path_unmanaged_omits_config_even_with_app_config() {
+        let (client, script, args_file) = capability_shim(
+            "path-unmanaged",
+            "cat <<'OLYVO_FEATURES'\n{\"Hashes\":[\"md5\"],\"Precision\":1,\"Features\":{\"Copy\":false}}\nOLYVO_FEATURES",
+        );
+        let data_dir =
+            std::env::temp_dir().join(format!("olyvo-cap-unman-test-{}/Olyvo", std::process::id()));
+        let app_config = crate::AppOwnedConfigPath::new(data_dir).unwrap();
+        let client = client.with_app_config(app_config);
+        let path = olyvo_domain::CloudPath::parse("google_drive:documents").unwrap();
+        let capabilities = client
+            .probe_capabilities_for_path(
+                &path,
+                std::time::Duration::from_secs(2),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(capabilities.hash, HashKind::Md5);
+        assert_eq!(capabilities.server_side_copy, Availability::Unsupported);
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["backend", "features", "google_drive:", "--json"]
+        );
+        cleanup(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_capabilities_for_path_unmanaged_without_app_config_succeeds() {
+        let (client, script, args_file) = capability_shim(
+            "path-no-app-config",
+            "cat <<'OLYVO_FEATURES'\n{\"Hashes\":[\"sha256\"],\"Precision\":1,\"Features\":{\"Copy\":true}}\nOLYVO_FEATURES",
+        );
+        let path = olyvo_domain::CloudPath::parse("dropbox:photos").unwrap();
+        let capabilities = client
+            .probe_capabilities_for_path(
+                &path,
+                std::time::Duration::from_secs(2),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(capabilities.hash, HashKind::Sha256);
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["backend", "features", "dropbox:", "--json"]
+        );
+        cleanup(&script, &args_file);
+    }
+
+    #[test]
+    fn probe_capabilities_for_path_app_owned_without_config_fails_without_spawn() {
+        let client = crate::RcloneClient::with_executable(std::path::PathBuf::from(
+            "olyvo-nonexistent-rclone",
+        ));
+        let path = olyvo_domain::CloudPath::parse("app/my_remote:folder").unwrap();
+        let error = client
+            .probe_capabilities_for_path(
+                &path,
+                std::time::Duration::from_secs(1),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CapabilityProbeError::Rclone(RcloneFailure::InvalidResponse)
+        ));
     }
 }
