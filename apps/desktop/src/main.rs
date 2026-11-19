@@ -12,6 +12,7 @@ mod backend_config_model;
 mod browse;
 mod catalog_service;
 mod copy_plan;
+mod design;
 mod destination_picker;
 mod download_dialog;
 mod download_model;
@@ -78,6 +79,7 @@ fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
         Theme::change(load_theme_mode(), None, cx);
+        design::apply_theme_tuning(cx);
         let is_mac = cx.platform_info().is_mac();
         // DESIGN.md keyboard map: routes keep Cmd-1/2/3; pane focus uses
         // Cmd-Option-1/2 so the two maps never collide.
