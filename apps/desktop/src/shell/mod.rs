@@ -62,6 +62,7 @@ use olyvo_transfer::ApprovedTransfer;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PANE_GAP_PX: f32 = 10.0;
@@ -177,6 +178,7 @@ pub(crate) struct OlyvoApp {
     help_sheet: Entity<HelpSheet>,
     service: TransferService,
     downloads: DownloadService,
+    active_download_dirs: Arc<Mutex<BTreeSet<PathBuf>>>,
     download_sheet: Option<(DownloadId, DownloadSheetHandle)>,
     history: TransferHistory,
     history_generation: u64,
@@ -441,6 +443,7 @@ impl OlyvoApp {
         });
         let home_view = cx.new(|cx| HomeView::new(store.clone(), cx));
         let add_cloud_view = cx.new(|cx| AddCloudView::new(store.clone(), window, cx));
+        let active_download_dirs = Arc::new(Mutex::new(BTreeSet::new()));
         let settings_view = {
             let save_prefs = |app: &OlyvoApp, cx: &mut App| {
                 let prefs = app.snapshot_prefs(cx);
@@ -501,13 +504,14 @@ impl OlyvoApp {
                 },
                 on_change_default_layout: {
                     let this = weak_app.clone();
+                    let store = store.clone();
                     Rc::new(move |layout: PaneLayout, cx: &mut App| {
                         let _ = this.update(cx, |app, cx| {
                             app.default_layout = layout;
-                            app.dispatch(Command::SetPaneLayout(layout), cx);
                             save_prefs(app, cx);
                             cx.notify();
                         });
+                        store.update(cx, |s, cx| s.dispatch(Command::SetPaneLayout(layout), cx));
                     })
                 },
                 on_change_startup_page: {
@@ -541,16 +545,9 @@ impl OlyvoApp {
                     })
                 },
                 active_download_dirs: {
-                    let this = weak_app.clone();
-                    Rc::new(move |cx: &App| -> BTreeSet<PathBuf> {
-                        this.read_with(cx, |app, _| {
-                            app.downloads
-                                .tasks()
-                                .filter(|t| t.is_running())
-                                .map(|t| t.run_dir.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                    let dirs = Arc::clone(&active_download_dirs);
+                    Rc::new(move |_cx: &App| -> BTreeSet<PathBuf> {
+                        dirs.lock().map(|g| g.clone()).unwrap_or_default()
                     })
                 },
             };
@@ -706,6 +703,7 @@ impl OlyvoApp {
             help_sheet,
             service,
             downloads,
+            active_download_dirs,
             download_sheet: None,
             history: TransferHistory::default(),
             history_generation: 0,
@@ -805,6 +803,14 @@ impl OlyvoApp {
     }
 
     fn sync_active_counts_and_ticker(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut guard) = self.active_download_dirs.lock() {
+            *guard = self
+                .downloads
+                .tasks()
+                .filter(|t| t.is_running())
+                .map(|t| t.run_dir.clone())
+                .collect();
+        }
         let transfers_active = self.service.active_count();
         let downloads_active = self.downloads.tasks().filter(|t| t.is_running()).count();
         let total_active = transfers_active + downloads_active;
