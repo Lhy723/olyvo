@@ -58,6 +58,7 @@ pub(crate) struct RecentView {
     notice: Option<SearchNotice>,
     revalidating: bool,
     auto_requested_for_enabled: bool,
+    _store_subscription: Subscription,
 }
 
 impl RecentView {
@@ -66,7 +67,11 @@ impl RecentView {
         on_copy: SearchCopyHandler,
         on_download: SearchDownloadHandler,
         on_retry_record: RecentRetryRecordHandler,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let _store_subscription = cx.observe(&store, |_, _, cx| {
+            cx.notify();
+        });
         Self {
             store,
             history: TransferHistory::default(),
@@ -76,6 +81,7 @@ impl RecentView {
             notice: None,
             revalidating: false,
             auto_requested_for_enabled: false,
+            _store_subscription,
         }
     }
 
@@ -890,7 +896,7 @@ mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
     use super::RecentView;
     use crate::recent_model::{RECENT_UI_LIMIT, group_recent_files};
-    use gpui_kit::Entity;
+    use gpui_kit::{Context, Entity};
     use olyvo_catalog::RecentFilesResponse;
 
     #[test]
@@ -900,6 +906,7 @@ mod tests {
             crate::views::command_search::SearchCopyHandler,
             crate::views::command_search::SearchDownloadHandler,
             super::RecentRetryRecordHandler,
+            &mut Context<RecentView>,
         ) -> RecentView = RecentView::new;
 
         let grouped = group_recent_files(

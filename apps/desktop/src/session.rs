@@ -1335,6 +1335,20 @@ impl SessionState {
         remotes
     }
 
+    /// Every configured remote name (`raw_name`) visible in the sidebar across
+    /// managed OAuth, app-owned `rclone.conf` (including unprobed `app/*`),
+    /// and imported rclone remotes, deduplicated in sidebar order.
+    pub fn configured_remote_names(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut names = Vec::new();
+        for remote in self.sidebar_remotes() {
+            if seen.insert(remote.raw_name.clone()) {
+                names.push(remote.raw_name);
+            }
+        }
+        names
+    }
+
     /// Registers remotes found in the app-owned config for listing scope only.
     pub fn set_app_owned_remotes(&mut self, remotes: Vec<String>) {
         self.app_owned_remotes = remotes.into_iter().collect();
@@ -4163,5 +4177,42 @@ mod tests {
             path: CloudPath::parse("drive:").unwrap(),
         });
         assert_eq!(tab_title(&session), "drive");
+    }
+
+    #[test]
+    fn configured_remote_names_includes_unprobed_app_owned_and_imported_remotes() {
+        let mut session = SessionState::new(Route::Browse);
+        let probe_effects = session.apply(Command::Probe);
+        let Effect::Probe { request } = probe_effects[0] else {
+            panic!("probe must request a probe");
+        };
+        session.apply_event(Event::ProbeFinished {
+            request,
+            connection: Connection::Ready,
+            version: Some("rclone v1.76.0".into()),
+            remotes: vec!["dropbox_work".into()],
+        });
+        session.apply(Command::AppOwnedRemotesLoaded(vec![
+            "nas_a".into(),
+            "nas_b".into(),
+        ]));
+        session.apply(Command::AppOwnedVerified("nas_a".into()));
+
+        // `visible_remotes()` excludes unprobed `app/nas_b`.
+        assert_eq!(
+            session.visible_remotes(),
+            vec!["app/nas_a".to_owned(), "dropbox_work".to_owned()]
+        );
+
+        // `configured_remote_names()` includes both verified and unprobed
+        // `app/*` plus imported remotes so CopySheet & CatalogService see all.
+        assert_eq!(
+            session.configured_remote_names(),
+            vec![
+                "app/nas_a".to_owned(),
+                "app/nas_b".to_owned(),
+                "dropbox_work".to_owned(),
+            ]
+        );
     }
 }

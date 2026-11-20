@@ -538,6 +538,7 @@ impl SessionStore {
                             .apply(crate::session::Command::AppOwnedRemotesLoaded(remotes));
                         store.run_effects(effects, cx);
                         store.auto_open_initial_remote(cx);
+                        store.update_catalog_accounts();
                         store.changed(cx);
                     });
                 })
@@ -598,6 +599,7 @@ impl SessionStore {
                                 .state
                                 .apply(crate::session::Command::AppOwnedVerified(verified_remote));
                             store.run_effects(effects, cx);
+                            store.update_catalog_accounts();
                         } else {
                             // Any failed write (including a failed live probe
                             // whose config was rolled back) must drop stale
@@ -819,7 +821,7 @@ impl SessionStore {
     }
 
     fn update_catalog_accounts(&self) {
-        let remotes = self.state().visible_remotes();
+        let remotes = self.state().configured_remote_names();
         self.catalog.set_known_remotes(remotes.clone());
         self.catalog.refresh_status(remotes);
     }

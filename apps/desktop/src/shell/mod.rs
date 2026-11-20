@@ -346,12 +346,13 @@ impl OlyvoApp {
             })
         };
 
-        let recent_view = cx.new(|_| {
+        let recent_view = cx.new(|cx| {
             RecentView::new(
                 store.clone(),
                 search_copy.clone(),
                 search_download.clone(),
                 retry_record_for_recent,
+                cx,
             )
         });
 
@@ -443,8 +444,15 @@ impl OlyvoApp {
                     },
                 )
             };
-            cx.new(|_| {
-                SettingsSheet::new(store.clone(), row_density, theme_pref, on_density, on_theme)
+            cx.new(|cx| {
+                SettingsSheet::new(
+                    store.clone(),
+                    row_density,
+                    theme_pref,
+                    on_density,
+                    on_theme,
+                    cx,
+                )
             })
         };
         let help_sheet = cx.new(|_| HelpSheet::new(store.clone()));
@@ -828,7 +836,7 @@ impl OlyvoApp {
         } else {
             None
         };
-        let remotes = state.visible_remotes();
+        let remotes = state.configured_remote_names();
         let journal_available = self.service.journal_available();
         let on_approve = self.approve_transfer_handler(cx);
         copy_sheet::open_copy_sheet(
@@ -848,8 +856,12 @@ impl OlyvoApp {
         let Ok(selection) = state.copy_selection() else {
             return;
         };
-        let remotes = state.visible_remotes();
-        let prefill = state.copy_destination().cloned();
+        let remotes = state.configured_remote_names();
+        let prefill = if state.pane_layout() == PaneLayout::TwoPane {
+            state.copy_destination().cloned()
+        } else {
+            None
+        };
         let journal_available = self.service.journal_available();
         let on_approve = self.approve_transfer_handler(cx);
         copy_sheet::open_copy_sheet(
@@ -872,8 +884,7 @@ impl OlyvoApp {
         cx: &mut Context<Self>,
     ) {
         let state = self.store.read(cx).state();
-        let remotes = state.visible_remotes();
-        let prefill = state.copy_destination().cloned();
+        let remotes = state.configured_remote_names();
         let journal_available = self.service.journal_available();
         let on_approve = self.approve_transfer_handler(cx);
         let item = CopyPreviewItem {
@@ -885,7 +896,7 @@ impl OlyvoApp {
             source,
             vec![item],
             remotes,
-            prefill,
+            None,
             journal_available,
             on_approve,
             window,
@@ -900,7 +911,7 @@ impl OlyvoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let remotes = self.store.read(cx).state().visible_remotes();
+        let remotes = self.store.read(cx).state().configured_remote_names();
         let on_approve = self.approve_transfer_handler(cx);
         copy_sheet::open_copy_sheet(
             request.source,

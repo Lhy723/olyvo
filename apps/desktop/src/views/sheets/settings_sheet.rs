@@ -78,6 +78,7 @@ pub(crate) struct SettingsSheet {
     on_change_density: DensityChangeHandler,
     on_change_theme: ThemeChangeHandler,
     confirming_clear_index: bool,
+    _store_subscription: Subscription,
 }
 
 impl SettingsSheet {
@@ -87,7 +88,11 @@ impl SettingsSheet {
         theme_pref: ThemePreference,
         on_change_density: DensityChangeHandler,
         on_change_theme: ThemeChangeHandler,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let _store_subscription = cx.observe(&store, |_, _, cx| {
+            cx.notify();
+        });
         Self {
             store,
             row_density,
@@ -95,6 +100,7 @@ impl SettingsSheet {
             on_change_density,
             on_change_theme,
             confirming_clear_index: false,
+            _store_subscription,
         }
     }
 
