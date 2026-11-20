@@ -306,6 +306,7 @@ impl SessionStore {
                 Effect::Accounts(effect) => self.run_accounts_effect(effect, cx),
                 Effect::Setup { owner, effect } => self.run_setup_effect(owner, effect, cx),
                 Effect::Config { owner, effect } => self.run_config_effect(owner, effect, cx),
+                Effect::ProbeQuotas { .. } | Effect::ProbeRemotes(_) => {}
             }
         }
     }

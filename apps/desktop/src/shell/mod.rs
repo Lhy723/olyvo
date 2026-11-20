@@ -1688,6 +1688,9 @@ impl Render for OlyvoApp {
                             .cached(StyleRefinement::default().size_full()),
                     )
                     .into_any_element(),
+                WorkspaceView::Home | WorkspaceView::AddCloud | WorkspaceView::Settings => {
+                    div().flex_1().min_h_0().w_full().into_any_element()
+                }
             };
 
             v_flex()

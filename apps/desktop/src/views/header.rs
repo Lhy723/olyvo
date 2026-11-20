@@ -601,6 +601,22 @@ impl Render for WorkspaceHeaderView {
                             .child("最近文件"),
                     )
                     .into_any_element(),
+                WorkspaceView::Home | WorkspaceView::AddCloud | WorkspaceView::Settings => h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text)
+                            .child(match workspace_view {
+                                WorkspaceView::Home => "首页概览",
+                                WorkspaceView::AddCloud => "添加与管理云盘",
+                                WorkspaceView::Settings => "设置",
+                                _ => "",
+                            }),
+                    )
+                    .into_any_element(),
                 WorkspaceView::Transfers => h_flex()
                     .items_center()
                     .gap_2()

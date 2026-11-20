@@ -118,16 +118,38 @@ impl Route {
     /// and optional modal sheet.
     pub fn to_arc_state(self) -> (WorkspaceView, ActiveSheet) {
         match self {
-            Self::Browse | Self::Home => (WorkspaceView::Browse, ActiveSheet::None),
+            Self::Browse => (WorkspaceView::Browse, ActiveSheet::None),
+            Self::Home => (WorkspaceView::Home, ActiveSheet::None),
             Self::Recent => (WorkspaceView::Recent, ActiveSheet::None),
             Self::Transfers => (WorkspaceView::Transfers, ActiveSheet::None),
             Self::Search => (WorkspaceView::Browse, ActiveSheet::CommandSearch),
             Self::AddCloud | Self::Accounts | Self::Setup => {
-                (WorkspaceView::Browse, ActiveSheet::AddCloud)
+                (WorkspaceView::AddCloud, ActiveSheet::None)
             }
-            Self::Settings => (WorkspaceView::Browse, ActiveSheet::Settings),
+            Self::Settings => (WorkspaceView::Settings, ActiveSheet::None),
         }
     }
+}
+
+/// Live storage quota state for one configured cloud remote.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RemoteQuotaState {
+    #[default]
+    Unprobed,
+    Probing,
+    Available(olyvo_rclone::StorageQuota),
+    Unsupported,
+    Unavailable,
+}
+
+/// Target remote passed to background storage-quota and reachability effects.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteProbeTarget {
+    pub raw_name: String,
+    pub remote_name: String,
+    pub is_app_owned: bool,
 }
 
 /// Honest live-probe connectivity status shown in the Arc sidebar.
@@ -165,9 +187,12 @@ pub struct SidebarRemote {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkspaceView {
     #[default]
+    Home,
     Browse,
     Recent,
     Transfers,
+    AddCloud,
+    Settings,
 }
 
 /// Contextual modal sheet / overlay mounted above the floating workspace.
@@ -433,6 +458,7 @@ pub struct PaneState {
     entries: Vec<CloudEntry>,
     visible: Vec<usize>,
     filter: String,
+    show_hidden: bool,
     sort: Sort,
     selection: Selection,
     request: Option<RequestId>,
@@ -450,6 +476,7 @@ impl PaneState {
             entries: Vec::new(),
             visible: Vec::new(),
             filter: String::new(),
+            show_hidden: true,
             sort: Sort::default(),
             selection: Selection::default(),
             request: None,
@@ -500,7 +527,43 @@ impl PaneState {
     }
 
     pub fn total_count(&self) -> usize {
-        self.entries.len()
+        self.base_visible_count()
+    }
+
+    fn base_visible_count(&self) -> usize {
+        if self.show_hidden {
+            self.entries.len()
+        } else {
+            self.entries
+                .iter()
+                .filter(|entry| !entry.name.starts_with('.'))
+                .count()
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool) {
+        if self.show_hidden == show {
+            return;
+        }
+        self.show_hidden = show;
+        self.recompute_visible();
+        if self.listing == Listing::Loaded {
+            self.status = counts_status(self.rows_count(), self.base_visible_count(), &self.filter);
+        }
+    }
+
+    pub fn set_sort(&mut self, sort: Sort) {
+        if self.sort == sort {
+            return;
+        }
+        self.sort = sort;
+        sort_entries(&mut self.entries, self.sort);
+        self.recompute_visible();
     }
 
     pub fn rows_count(&self) -> usize {
@@ -624,7 +687,7 @@ impl PaneState {
         sort_entries(&mut self.entries, self.sort);
         self.recompute_visible();
         self.selection.clear();
-        self.status = format!("{} 个项目", self.entries.len());
+        self.status = counts_status(self.rows_count(), self.base_visible_count(), &self.filter);
     }
 
     fn apply_listing_error(&mut self, request: RequestId, error: ListError) -> bool {
@@ -663,11 +726,15 @@ impl PaneState {
 
     fn recompute_visible(&mut self) {
         let filter = self.filter.to_lowercase();
+        let show_hidden = self.show_hidden;
         self.visible = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
+            .filter(|(_, entry)| {
+                (show_hidden || !entry.name.starts_with('.'))
+                    && (filter.is_empty() || entry.name.to_lowercase().contains(&filter))
+            })
             .map(|(entry_ix, _)| entry_ix)
             .collect();
         let names = self.visible_names();
@@ -743,7 +810,7 @@ impl PaneState {
 
     fn clear_selection(&mut self) {
         self.selection.clear();
-        self.status = counts_status(self.rows_count(), self.entries.len(), &self.filter);
+        self.status = counts_status(self.rows_count(), self.base_visible_count(), &self.filter);
     }
 
     /// Opens a folder row, or explains why a file cannot be opened yet.
@@ -780,7 +847,7 @@ impl PaneState {
         }
         self.filter = filter;
         self.recompute_visible();
-        self.status = counts_status(self.rows_count(), self.entries.len(), &self.filter);
+        self.status = counts_status(self.rows_count(), self.base_visible_count(), &self.filter);
     }
 
     fn sort_by(&mut self, column: SortColumn) {
@@ -1068,6 +1135,9 @@ pub struct SessionState {
     verified_imported: BTreeSet<String>,
     /// Default/imported remotes whose most recent live listing failed.
     failed_imported: BTreeSet<String>,
+    /// Live `rclone about` storage quotas keyed by `SidebarRemote::raw_name`.
+    quotas: BTreeMap<String, RemoteQuotaState>,
+    quota_generation: u64,
 }
 
 impl SessionState {
@@ -1113,7 +1183,57 @@ impl SessionState {
             app_owned_meta: BTreeMap::new(),
             verified_imported: BTreeSet::new(),
             failed_imported: BTreeSet::new(),
+            quotas: BTreeMap::new(),
+            quota_generation: 0,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn remote_quota(&self, raw_name: &str) -> &RemoteQuotaState {
+        self.quotas
+            .get(raw_name)
+            .unwrap_or(&RemoteQuotaState::Unprobed)
+    }
+
+    #[allow(dead_code)]
+    pub fn quota_generation(&self) -> u64 {
+        self.quota_generation
+    }
+
+    #[allow(dead_code)]
+    pub fn has_unprobed_quotas(&self) -> bool {
+        self.sidebar_remotes().iter().any(|r| {
+            !matches!(r.source, RemoteSource::ManagedOAuth)
+                && matches!(self.remote_quota(&r.raw_name), RemoteQuotaState::Unprobed)
+        })
+    }
+
+    fn eligible_probe_targets(
+        &self,
+        only_raw: Option<&str>,
+        only_unprobed_quota: bool,
+    ) -> Vec<RemoteProbeTarget> {
+        self.sidebar_remotes()
+            .into_iter()
+            .filter(|r| !matches!(r.source, RemoteSource::ManagedOAuth))
+            .filter(|r| only_raw.is_none_or(|target| r.raw_name == target))
+            .filter(|r| {
+                !only_unprobed_quota
+                    || matches!(self.remote_quota(&r.raw_name), RemoteQuotaState::Unprobed)
+            })
+            .map(|r| {
+                let remote_name = r
+                    .raw_name
+                    .strip_prefix("app/")
+                    .unwrap_or(&r.raw_name)
+                    .to_owned();
+                RemoteProbeTarget {
+                    raw_name: r.raw_name,
+                    remote_name,
+                    is_app_owned: r.is_app_owned,
+                }
+            })
+            .collect()
     }
 
     #[allow(dead_code)]
@@ -1533,11 +1653,72 @@ impl SessionState {
                 self.workspace_view = view;
                 self.active_sheet = ActiveSheet::None;
                 self.route = match view {
+                    WorkspaceView::Home => Route::Home,
                     WorkspaceView::Browse => Route::Browse,
                     WorkspaceView::Recent => Route::Recent,
                     WorkspaceView::Transfers => Route::Transfers,
+                    WorkspaceView::AddCloud => Route::AddCloud,
+                    WorkspaceView::Settings => Route::Settings,
                 };
                 Vec::new()
+            }
+            Command::SetShowHidden(show) => {
+                for pane in &mut self.panes {
+                    pane.set_show_hidden(show);
+                }
+                Vec::new()
+            }
+            Command::SetDefaultSort(sort) => {
+                for pane in &mut self.panes {
+                    pane.set_sort(sort);
+                }
+                Vec::new()
+            }
+            Command::RefreshQuotas { only_unprobed } => {
+                let targets = self.eligible_probe_targets(None, only_unprobed);
+                if targets.is_empty() {
+                    return Vec::new();
+                }
+                self.quota_generation = self.quota_generation.wrapping_add(1);
+                let generation = self.quota_generation;
+                for target in &targets {
+                    self.quotas
+                        .insert(target.raw_name.clone(), RemoteQuotaState::Probing);
+                }
+                vec![Effect::ProbeQuotas {
+                    generation,
+                    targets,
+                }]
+            }
+            Command::RefreshRemoteQuota(raw_name) => {
+                let targets = self.eligible_probe_targets(Some(&raw_name), false);
+                if targets.is_empty() {
+                    return Vec::new();
+                }
+                self.quota_generation = self.quota_generation.wrapping_add(1);
+                let generation = self.quota_generation;
+                for target in &targets {
+                    self.quotas
+                        .insert(target.raw_name.clone(), RemoteQuotaState::Probing);
+                }
+                vec![Effect::ProbeQuotas {
+                    generation,
+                    targets,
+                }]
+            }
+            Command::ProbeAllRemotes => {
+                let targets = self.eligible_probe_targets(None, false);
+                if targets.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::ProbeRemotes(targets)]
+            }
+            Command::ProbeSingleRemote(raw_name) => {
+                let targets = self.eligible_probe_targets(Some(&raw_name), false);
+                if targets.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::ProbeRemotes(targets)]
             }
             Command::SetSplitRatio(ratio) => {
                 self.pane_split_ratio = if ratio.is_finite() {
@@ -1745,6 +1926,12 @@ impl SessionState {
                     .retain(|remote| self.remotes.contains(remote));
                 self.failed_imported
                     .retain(|remote| self.remotes.contains(remote));
+                let known: BTreeSet<String> = self
+                    .sidebar_remotes()
+                    .into_iter()
+                    .map(|r| r.raw_name)
+                    .collect();
+                self.quotas.retain(|name, _| known.contains(name));
                 if connection == Connection::NoRemotes && !self.verified_app_owned.is_empty() {
                     self.connection = Connection::Ready;
                 }
@@ -1912,6 +2099,53 @@ impl SessionState {
                     {
                         self.accounts.accounts.push(account);
                     }
+                }
+                Vec::new()
+            }
+            Event::QuotaFinished {
+                generation,
+                raw_name,
+                state,
+            } => {
+                if generation == self.quota_generation {
+                    self.quotas.insert(raw_name, state);
+                }
+                Vec::new()
+            }
+            Event::RemoteReachabilityFinished {
+                raw_name,
+                is_app_owned,
+                ok,
+                missing_rclone,
+            } => {
+                if missing_rclone {
+                    self.connection = Connection::MissingRclone;
+                    self.remotes.clear();
+                    self.quotas.clear();
+                    return Vec::new();
+                }
+                let short = raw_name
+                    .strip_prefix("app/")
+                    .unwrap_or(&raw_name)
+                    .to_owned();
+                if is_app_owned {
+                    self.app_owned_remotes.insert(short.clone());
+                    if ok {
+                        self.failed_app_owned.remove(&short);
+                        self.verified_app_owned.insert(short);
+                    } else {
+                        self.verified_app_owned.remove(&short);
+                        self.failed_app_owned.insert(short);
+                    }
+                } else if ok {
+                    self.failed_imported.remove(&raw_name);
+                    self.verified_imported.insert(raw_name);
+                } else {
+                    self.verified_imported.remove(&raw_name);
+                    self.failed_imported.insert(raw_name);
+                }
+                if ok && matches!(self.connection, Connection::Probing | Connection::NoRemotes) {
+                    self.connection = Connection::Ready;
                 }
                 Vec::new()
             }
@@ -2416,6 +2650,14 @@ pub enum Command {
         pane: PaneId,
         path: CloudPath,
     },
+    SetShowHidden(bool),
+    SetDefaultSort(Sort),
+    RefreshQuotas {
+        only_unprobed: bool,
+    },
+    RefreshRemoteQuota(String),
+    ProbeAllRemotes,
+    ProbeSingleRemote(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2438,6 +2680,11 @@ pub enum Effect {
     Recent {
         request: RecentRequestId,
     },
+    ProbeQuotas {
+        generation: u64,
+        targets: Vec<RemoteProbeTarget>,
+    },
+    ProbeRemotes(Vec<RemoteProbeTarget>),
     Accounts(AccountsEffect),
     Setup {
         owner: TabId,
@@ -2506,6 +2753,17 @@ pub enum Event {
     #[allow(dead_code)]
     AccountsAccountsSeeded {
         accounts: Vec<ManagedAccount>,
+    },
+    QuotaFinished {
+        generation: u64,
+        raw_name: String,
+        state: RemoteQuotaState,
+    },
+    RemoteReachabilityFinished {
+        raw_name: String,
+        is_app_owned: bool,
+        ok: bool,
+        missing_rclone: bool,
     },
 }
 
@@ -4111,9 +4369,91 @@ mod tests {
     }
 
     #[test]
+    fn show_hidden_filters_dotfiles_and_updates_counts_without_filter_noise() {
+        let (mut session, _) = loaded_session(vec![
+            entry(".DS_Store", false, Some(4096)),
+            entry(".hidden_dir", true, None),
+            entry("Notes.txt", false, Some(100)),
+        ]);
+        assert_eq!(session.pane(PaneId::Primary).rows_count(), 3);
+        assert_eq!(session.pane(PaneId::Primary).total_count(), 3);
+        assert_eq!(session.pane(PaneId::Primary).status(), "3 个项目");
+
+        session.apply(Command::SetShowHidden(false));
+        assert_eq!(session.pane(PaneId::Primary).rows_count(), 1);
+        assert_eq!(session.pane(PaneId::Primary).total_count(), 1);
+        assert_eq!(session.pane(PaneId::Primary).status(), "1 个项目");
+        assert_eq!(names(&session, PaneId::Primary), vec!["Notes.txt"]);
+
+        session.apply(Command::SetFilter {
+            pane: PaneId::Primary,
+            filter: "missing".to_owned(),
+        });
+        assert_eq!(session.pane(PaneId::Primary).status(), "0 / 1 个项目");
+
+        session.apply(Command::SetShowHidden(true));
+        assert_eq!(session.pane(PaneId::Primary).total_count(), 3);
+    }
+
+    #[test]
+    fn quota_generation_guard_drops_stale_probe_events() {
+        let mut session = SessionState::new(Route::Home);
+        let probe_fx = session.apply(Command::Probe);
+        let Effect::Probe { request } = probe_fx[0].clone() else {
+            panic!("expected probe");
+        };
+        session.apply_event(Event::ProbeFinished {
+            request,
+            connection: Connection::Ready,
+            version: Some("v1.76.0".to_owned()),
+            remotes: vec!["drive".to_owned()],
+        });
+
+        let fx1 = session.apply(Command::RefreshQuotas {
+            only_unprobed: false,
+        });
+        let Effect::ProbeQuotas { generation: g1, .. } = fx1[0].clone() else {
+            panic!("expected ProbeQuotas");
+        };
+        assert_eq!(*session.remote_quota("drive"), RemoteQuotaState::Probing);
+
+        let fx2 = session.apply(Command::RefreshQuotas {
+            only_unprobed: false,
+        });
+        let Effect::ProbeQuotas { generation: g2, .. } = fx2[0].clone() else {
+            panic!("expected ProbeQuotas");
+        };
+        assert_ne!(g1, g2);
+
+        session.apply_event(Event::QuotaFinished {
+            generation: g1,
+            raw_name: "drive".to_owned(),
+            state: RemoteQuotaState::Unsupported,
+        });
+        assert_eq!(*session.remote_quota("drive"), RemoteQuotaState::Probing);
+
+        let quota = olyvo_rclone::StorageQuota {
+            total_bytes: Some(1000),
+            used_bytes: Some(250),
+            free_bytes: Some(750),
+            trashed_bytes: None,
+            other_bytes: None,
+        };
+        session.apply_event(Event::QuotaFinished {
+            generation: g2,
+            raw_name: "drive".to_owned(),
+            state: RemoteQuotaState::Available(quota),
+        });
+        assert_eq!(
+            *session.remote_quota("drive"),
+            RemoteQuotaState::Available(quota)
+        );
+    }
+
+    #[test]
     fn legacy_routes_map_cleanly_to_arc_workspace_and_sheets() {
         let mut session = SessionState::new(Route::Home);
-        assert_eq!(session.workspace_view(), WorkspaceView::Browse);
+        assert_eq!(session.workspace_view(), WorkspaceView::Home);
         assert_eq!(session.active_sheet(), ActiveSheet::None);
 
         session.apply(Command::SetRoute(Route::Search));
@@ -4121,12 +4461,12 @@ mod tests {
         assert_eq!(session.active_sheet(), ActiveSheet::CommandSearch);
 
         session.apply(Command::SetRoute(Route::AddCloud));
-        assert_eq!(session.workspace_view(), WorkspaceView::Browse);
-        assert_eq!(session.active_sheet(), ActiveSheet::AddCloud);
+        assert_eq!(session.workspace_view(), WorkspaceView::AddCloud);
+        assert_eq!(session.active_sheet(), ActiveSheet::None);
 
         session.apply(Command::SetRoute(Route::Settings));
-        assert_eq!(session.workspace_view(), WorkspaceView::Browse);
-        assert_eq!(session.active_sheet(), ActiveSheet::Settings);
+        assert_eq!(session.workspace_view(), WorkspaceView::Settings);
+        assert_eq!(session.active_sheet(), ActiveSheet::None);
 
         session.apply(Command::SetWorkspaceView(WorkspaceView::Recent));
         assert_eq!(session.workspace_view(), WorkspaceView::Recent);

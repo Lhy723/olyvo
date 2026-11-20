@@ -176,6 +176,22 @@ pub(crate) struct PlanOutcome {
     pub(crate) capabilities: TransferCapabilities,
 }
 
+/// Controls whether pre-copy planning runs `rclone backend features`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapabilityProbeConfig {
+    pub enabled: bool,
+    pub timeout: Duration,
+}
+
+impl Default for CapabilityProbeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout: PROBE_TIMEOUT,
+        }
+    }
+}
+
 /// Planning against the real rclone backend. The dialog only sees this
 /// function, never the adapter. Capabilities are captured from the same
 /// backend so the preview, the dock and the receipt use one observed snapshot.
@@ -183,14 +199,31 @@ pub(crate) fn plan_remote(
     request: &TransferRequest,
     cancel: &CancelToken,
 ) -> Result<PlanOutcome, PlanFailure> {
-    plan_remote_with_client(location_client(RcloneClient::new()), request, cancel)
+    let prefs = crate::settings::load_ui_prefs();
+    let cfg = CapabilityProbeConfig {
+        enabled: prefs.probe_capabilities,
+        timeout: Duration::from_millis(prefs.capability_timeout_ms),
+    };
+    plan_remote_with_options(location_client(RcloneClient::new()), request, cfg, cancel)
 }
 
 /// Planning against a specific rclone client, allowing probe injection and
 /// testing without subprocess side effects.
+#[allow(dead_code)]
 pub(crate) fn plan_remote_with_client(
     client: RcloneClient,
     request: &TransferRequest,
+    cancel: &CancelToken,
+) -> Result<PlanOutcome, PlanFailure> {
+    plan_remote_with_options(client, request, CapabilityProbeConfig::default(), cancel)
+}
+
+/// Planning against a specific rclone client with explicit capability probe
+/// enablement and timeout settings.
+pub(crate) fn plan_remote_with_options(
+    client: RcloneClient,
+    request: &TransferRequest,
+    probe: CapabilityProbeConfig,
     cancel: &CancelToken,
 ) -> Result<PlanOutcome, PlanFailure> {
     if cancel.is_cancelled() {
@@ -201,10 +234,13 @@ pub(crate) fn plan_remote_with_client(
             "这两个账号使用不同的配置，尚未复制任何文件。请选择同一配置来源中的目标账号。".into(),
         ));
     }
-    // M35: Probe destination backend capabilities with a bounded timeout (3s).
-    // If the probe fails, times out, or cancel is requested, fall back gracefully
-    // to None (conservative defaults) without failing the plan.
-    let probed = probe_location_capabilities(&client, &request.destination, PROBE_TIMEOUT, cancel);
+    // M35: Probe destination backend capabilities when enabled in Settings.
+    // Disabled probes or failures keep conservative defaults without blocking.
+    let probed = if probe.enabled {
+        probe_location_capabilities(&client, &request.destination, probe.timeout, cancel)
+    } else {
+        None
+    };
     if cancel.is_cancelled() {
         return Err(PlanFailure::Cancelled);
     }
@@ -2415,6 +2451,38 @@ esac
         let result = plan_remote_with_client(client, &request, &cancel);
         assert_eq!(result.err(), Some(PlanFailure::Cancelled));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disabled_capability_probe_keeps_conservative_defaults() {
+        let (client, dir) = mock_plan_rclone_script(
+            "probe-disabled",
+            Some(
+                r#"{"Hashes":["sha256"],"Precision":1,"Features":{"Copy":true,"Versioning":true}}"#,
+            ),
+        );
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root("a.txt", Some(5))],
+        };
+        let outcome = plan_remote_with_options(
+            client,
+            &request,
+            CapabilityProbeConfig {
+                enabled: false,
+                timeout: Duration::from_secs(2),
+            },
+            &CancelToken::new(),
+        )
+        .expect("plan remote should succeed with disabled probe");
+        assert_eq!(outcome.capabilities.hash, HashCapability::Unavailable);
+        assert_eq!(
+            outcome.capabilities.server_side_copy,
+            CapabilityAvailability::Unknown
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

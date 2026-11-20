@@ -7,7 +7,7 @@
 //! before tabs existed, and unknown lines are ignored by both directions.
 //! Persisted values carry no secrets: routes and cloud paths only.
 
-use crate::session::{MAX_TABS, Route};
+use crate::session::{MAX_TABS, PaneLayout, Route, Sort, SortColumn, SortDirection};
 use crate::theme::apply_theme_tuning;
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode, button::Button, h_flex,
@@ -25,6 +25,144 @@ pub(crate) const MIN_WINDOW_WIDTH: f32 = 960.;
 pub(crate) const MIN_WINDOW_HEIGHT: f32 = 600.;
 pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 1180.;
 pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 760.;
+pub(crate) const DEFAULT_CAPABILITY_TIMEOUT_MS: u64 = 3000;
+
+/// Startup landing page preference stored in `window.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum StartupPage {
+    #[default]
+    Home,
+    RestoreLast,
+    Browse,
+}
+
+impl StartupPage {
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::RestoreLast => "restore",
+            Self::Browse => "browse",
+        }
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "home" => Some(Self::Home),
+            "restore" => Some(Self::RestoreLast),
+            "browse" => Some(Self::Browse),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Home => "首页概览",
+            Self::RestoreLast => "恢复上次页面",
+            Self::Browse => "文件浏览",
+        }
+    }
+
+    pub(crate) const fn resolve_route(self, persisted: Route) -> Route {
+        match self {
+            Self::Home => Route::Home,
+            Self::Browse => Route::Browse,
+            Self::RestoreLast => match persisted {
+                Route::Home | Route::Browse | Route::Recent | Route::Transfers => persisted,
+                _ => Route::Browse,
+            },
+        }
+    }
+}
+
+/// Interface motion preference stored in `window.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MotionPreference {
+    #[default]
+    System,
+    Enabled,
+    Reduced,
+}
+
+impl MotionPreference {
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Enabled => "enabled",
+            Self::Reduced => "reduced",
+        }
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "system" => Some(Self::System),
+            "enabled" => Some(Self::Enabled),
+            "reduced" => Some(Self::Reduced),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Enabled => "始终开启动效",
+            Self::Reduced => "始终减弱动效",
+        }
+    }
+}
+
+pub(crate) fn normalize_capability_timeout_ms(ms: u64) -> u64 {
+    match ms {
+        2000 | 3000 | 5000 => ms,
+        _ => DEFAULT_CAPABILITY_TIMEOUT_MS,
+    }
+}
+
+fn pane_layout_key(layout: PaneLayout) -> &'static str {
+    match layout {
+        PaneLayout::Single => "single",
+        PaneLayout::TwoPane => "two_pane",
+    }
+}
+
+fn pane_layout_from_key(raw: &str) -> Option<PaneLayout> {
+    match raw.trim() {
+        "single" => Some(PaneLayout::Single),
+        "two_pane" => Some(PaneLayout::TwoPane),
+        _ => None,
+    }
+}
+
+fn sort_column_key(column: SortColumn) -> &'static str {
+    match column {
+        SortColumn::Name => "name",
+        SortColumn::Size => "size",
+        SortColumn::Modified => "modified",
+    }
+}
+
+fn sort_column_from_key(raw: &str) -> Option<SortColumn> {
+    match raw.trim() {
+        "name" => Some(SortColumn::Name),
+        "size" => Some(SortColumn::Size),
+        "modified" => Some(SortColumn::Modified),
+        _ => None,
+    }
+}
+
+fn sort_direction_key(direction: SortDirection) -> &'static str {
+    match direction {
+        SortDirection::Ascending => "asc",
+        SortDirection::Descending => "desc",
+    }
+}
+
+fn sort_direction_from_key(raw: &str) -> Option<SortDirection> {
+    match raw.trim() {
+        "asc" => Some(SortDirection::Ascending),
+        "desc" => Some(SortDirection::Descending),
+        _ => None,
+    }
+}
 
 /// User preference for appearance mode stored in `settings.txt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -164,6 +302,14 @@ pub(crate) struct UiPrefs {
     pub sidebar_collapsed: bool,
     pub row_density: RowDensity,
     pub last_remote: Option<String>,
+    pub startup_page: StartupPage,
+    pub default_layout: PaneLayout,
+    pub default_sort_col: SortColumn,
+    pub default_sort_dir: SortDirection,
+    pub show_hidden: bool,
+    pub motion_pref: MotionPreference,
+    pub probe_capabilities: bool,
+    pub capability_timeout_ms: u64,
 }
 
 impl Default for UiPrefs {
@@ -177,11 +323,30 @@ impl Default for UiPrefs {
             sidebar_collapsed: false,
             row_density: RowDensity::Comfortable,
             last_remote: None,
+            startup_page: StartupPage::Home,
+            default_layout: PaneLayout::Single,
+            default_sort_col: SortColumn::Name,
+            default_sort_dir: SortDirection::Ascending,
+            show_hidden: true,
+            motion_pref: MotionPreference::System,
+            probe_capabilities: true,
+            capability_timeout_ms: DEFAULT_CAPABILITY_TIMEOUT_MS,
         }
     }
 }
 
 impl UiPrefs {
+    pub(crate) fn initial_route(&self) -> Route {
+        self.startup_page.resolve_route(self.route)
+    }
+
+    pub(crate) fn default_sort(&self) -> Sort {
+        Sort {
+            column: self.default_sort_col,
+            direction: self.default_sort_dir,
+        }
+    }
+
     /// Geometry from a live window plus the route to restore, with the same
     /// minimum-size guard as loading from disk. One tab: the pre-tabs default.
     /// Production persists through [`Self::with_tabs`]; this constructor
@@ -194,9 +359,7 @@ impl UiPrefs {
             route,
             tabs: vec![TabSnapshot::from_route(route)],
             active_tab: 0,
-            sidebar_collapsed: false,
-            row_density: RowDensity::Comfortable,
-            last_remote: None,
+            ..Self::default()
         }
         .sanitized()
     }
@@ -212,9 +375,7 @@ impl UiPrefs {
                 .unwrap_or(Route::Browse),
             tabs: tabs.to_vec(),
             active_tab: active,
-            sidebar_collapsed: false,
-            row_density: RowDensity::Comfortable,
-            last_remote: None,
+            ..Self::default()
         }
         .sanitized()
     }
@@ -240,6 +401,7 @@ impl UiPrefs {
             .last_remote
             .take()
             .and_then(|remote| sanitize_remote_token(&remote));
+        self.capability_timeout_ms = normalize_capability_timeout_ms(self.capability_timeout_ms);
         self
     }
 }
@@ -413,6 +575,50 @@ fn parse_prefs(raw: &str) -> UiPrefs {
             "last_remote" => {
                 prefs.last_remote = sanitize_remote_token(value);
             }
+            "startup_page" => {
+                if let Some(page) = StartupPage::from_key(value) {
+                    prefs.startup_page = page;
+                }
+            }
+            "default_layout" => {
+                if let Some(layout) = pane_layout_from_key(value) {
+                    prefs.default_layout = layout;
+                }
+            }
+            "default_sort_col" => {
+                if let Some(col) = sort_column_from_key(value) {
+                    prefs.default_sort_col = col;
+                }
+            }
+            "default_sort_dir" => {
+                if let Some(dir) = sort_direction_from_key(value) {
+                    prefs.default_sort_dir = dir;
+                }
+            }
+            "show_hidden" => {
+                prefs.show_hidden = match value.trim() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => prefs.show_hidden,
+                };
+            }
+            "motion_pref" => {
+                if let Some(pref) = MotionPreference::from_key(value) {
+                    prefs.motion_pref = pref;
+                }
+            }
+            "probe_capabilities" => {
+                prefs.probe_capabilities = match value.trim() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => prefs.probe_capabilities,
+                };
+            }
+            "capability_timeout_ms" => {
+                if let Ok(ms) = value.trim().parse::<u64>() {
+                    prefs.capability_timeout_ms = normalize_capability_timeout_ms(ms);
+                }
+            }
             // One persisted tab per line: `tabs.<index>.route=<route>` and,
             // only for a tab left on Browse, `tabs.<index>.path=<remote:path>`.
             key if key.trim().starts_with("tabs.") => {
@@ -457,13 +663,23 @@ fn parse_prefs(raw: &str) -> UiPrefs {
 
 fn format_prefs(prefs: &UiPrefs) -> String {
     let mut raw = format!(
-        "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nrow_density={}\n",
+        "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nrow_density={}\n\
+         startup_page={}\ndefault_layout={}\ndefault_sort_col={}\ndefault_sort_dir={}\n\
+         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\n",
         prefs.width.round() as i64,
         prefs.height.round() as i64,
         prefs.route.key(),
         prefs.active_tab,
         prefs.sidebar_collapsed,
         prefs.row_density.key(),
+        prefs.startup_page.key(),
+        pane_layout_key(prefs.default_layout),
+        sort_column_key(prefs.default_sort_col),
+        sort_direction_key(prefs.default_sort_dir),
+        prefs.show_hidden,
+        prefs.motion_pref.key(),
+        prefs.probe_capabilities,
+        normalize_capability_timeout_ms(prefs.capability_timeout_ms),
     );
     if let Some(last_remote) = &prefs.last_remote {
         raw.push_str(&format!("last_remote={last_remote}\n"));
@@ -551,10 +767,11 @@ mod tests {
     // Explicit imports only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
     use super::{
-        DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_TABS, RowDensity, TabSnapshot,
-        ThemePreference, UiPrefs, format_prefs, parse_prefs, write_private_text_file,
+        DEFAULT_CAPABILITY_TIMEOUT_MS, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_TABS,
+        MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference, UiPrefs,
+        format_prefs, parse_prefs, write_private_text_file,
     };
-    use crate::session::Route;
+    use crate::session::{PaneLayout, Route, SortColumn, SortDirection};
     use olyvo_domain::CloudPath;
     use std::fs;
     #[cfg(unix)]
@@ -570,9 +787,7 @@ mod tests {
                 .unwrap_or(Route::Browse),
             tabs: tabs.to_vec(),
             active_tab: active,
-            sidebar_collapsed: false,
-            row_density: RowDensity::Comfortable,
-            last_remote: None,
+            ..UiPrefs::default()
         }
     }
 
@@ -607,9 +822,7 @@ mod tests {
                 route: Route::Settings,
                 tabs: vec![TabSnapshot::from_route(Route::Settings)],
                 active_tab: 0,
-                sidebar_collapsed: false,
-                row_density: RowDensity::Comfortable,
-                last_remote: None,
+                ..UiPrefs::default()
             }
         );
         let raw = format_prefs(&prefs);
@@ -792,5 +1005,45 @@ mod tests {
         assert!(!raw.contains("token"));
         assert!(!raw.contains("secret"));
         assert!(!raw.contains("password"));
+    }
+
+    #[test]
+    fn extended_workspace_prefs_round_trip_and_sanitize() {
+        let mut prefs = UiPrefs::default();
+        assert_eq!(prefs.startup_page, StartupPage::Home);
+        assert_eq!(prefs.initial_route(), Route::Home);
+        assert!(prefs.show_hidden);
+        assert!(prefs.probe_capabilities);
+        assert_eq!(prefs.capability_timeout_ms, DEFAULT_CAPABILITY_TIMEOUT_MS);
+
+        prefs.startup_page = StartupPage::RestoreLast;
+        prefs.default_layout = PaneLayout::TwoPane;
+        prefs.default_sort_col = SortColumn::Size;
+        prefs.default_sort_dir = SortDirection::Descending;
+        prefs.show_hidden = false;
+        prefs.motion_pref = MotionPreference::Reduced;
+        prefs.probe_capabilities = false;
+        prefs.capability_timeout_ms = 5000;
+        prefs.tabs = vec![TabSnapshot::from_route(Route::Transfers)];
+        prefs.route = Route::Transfers;
+
+        let raw = format_prefs(&prefs);
+        let loaded = parse_prefs(&raw);
+        assert_eq!(loaded, prefs);
+        assert_eq!(loaded.initial_route(), Route::Transfers);
+
+        // Transient pages fall back to Browse under RestoreLast.
+        assert_eq!(
+            StartupPage::RestoreLast.resolve_route(Route::Settings),
+            Route::Browse
+        );
+        assert_eq!(
+            StartupPage::RestoreLast.resolve_route(Route::AddCloud),
+            Route::Browse
+        );
+
+        let bad = parse_prefs("capability_timeout_ms=99999\nstartup_page=bogus\n");
+        assert_eq!(bad.startup_page, StartupPage::Home);
+        assert_eq!(bad.capability_timeout_ms, DEFAULT_CAPABILITY_TIMEOUT_MS);
     }
 }

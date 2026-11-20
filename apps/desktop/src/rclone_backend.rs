@@ -554,6 +554,7 @@ mod tests {
             case_sensitivity: Some(AdapterCaseSensitivity::Insensitive),
             mod_time: AdapterAvailability::Unsupported,
             versioning: AdapterAvailability::Unknown,
+            ..AdapterCapabilities::default()
         };
         let backend = RcloneBackend::with_client_and_capabilities(
             RcloneClient::with_executable(PathBuf::from("olyvo-nonexistent-rclone-capability")),

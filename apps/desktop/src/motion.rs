@@ -28,6 +28,19 @@ pub(crate) const fn panel_spring() -> SpringConfig {
     SpringConfig::new(380.0, 32.0, 1.0)
 }
 
+/// Returns `true` when reduced motion should be applied given the user's
+/// persisted `MotionPreference` and the OS accessibility setting.
+pub(crate) const fn effective_reduce_motion(
+    pref: crate::settings::MotionPreference,
+    system_reduced: bool,
+) -> bool {
+    match pref {
+        crate::settings::MotionPreference::System => system_reduced,
+        crate::settings::MotionPreference::Enabled => false,
+        crate::settings::MotionPreference::Reduced => true,
+    }
+}
+
 /// Returns `Duration::ZERO` when `reduce_motion` is enabled, or
 /// `Duration::from_millis(ms)` otherwise.
 pub(crate) const fn effective_duration_ms(ms: u64, reduce_motion: bool) -> Duration {
@@ -80,6 +93,28 @@ mod tests {
         effective_spring, panel_spring,
     };
     use std::time::Duration;
+
+    #[test]
+    fn reduce_motion_preference_overrides_system_setting() {
+        use crate::settings::MotionPreference;
+
+        assert!(!super::effective_reduce_motion(
+            MotionPreference::System,
+            false
+        ));
+        assert!(super::effective_reduce_motion(
+            MotionPreference::System,
+            true
+        ));
+        assert!(!super::effective_reduce_motion(
+            MotionPreference::Enabled,
+            true
+        ));
+        assert!(super::effective_reduce_motion(
+            MotionPreference::Reduced,
+            false
+        ));
+    }
 
     #[test]
     fn reduce_motion_zeros_durations_and_disables_spring() {
