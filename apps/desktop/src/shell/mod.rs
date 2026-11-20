@@ -1843,14 +1843,14 @@ impl Render for OlyvoApp {
             self.render_dual_pane_cards(cx)
         } else {
             let body: AnyElement = match workspace_view {
-                WorkspaceView::Home => div()
+                WorkspaceView::Home => v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(
                         self.home_view
                             .clone()
-                            .cached(StyleRefinement::default().size_full()),
+                            .cached(StyleRefinement::default().flex_1().size_full()),
                     )
                     .into_any_element(),
                 WorkspaceView::Browse => h_flex()
@@ -1872,44 +1872,44 @@ impl Render for OlyvoApp {
                         )
                     })
                     .into_any_element(),
-                WorkspaceView::Recent => div()
+                WorkspaceView::Recent => v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(
                         self.recent_view
                             .clone()
-                            .cached(StyleRefinement::default().size_full()),
+                            .cached(StyleRefinement::default().flex_1().size_full()),
                     )
                     .into_any_element(),
-                WorkspaceView::Transfers => div()
+                WorkspaceView::Transfers => v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(
                         self.transfers_view
                             .clone()
-                            .cached(StyleRefinement::default().size_full()),
+                            .cached(StyleRefinement::default().flex_1().size_full()),
                     )
                     .into_any_element(),
-                WorkspaceView::AddCloud => div()
+                WorkspaceView::AddCloud => v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(
                         self.add_cloud_view
                             .clone()
-                            .cached(StyleRefinement::default().size_full()),
+                            .cached(StyleRefinement::default().flex_1().size_full()),
                     )
                     .into_any_element(),
-                WorkspaceView::Settings => div()
+                WorkspaceView::Settings => v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(
                         self.settings_view
                             .clone()
-                            .cached(StyleRefinement::default().size_full()),
+                            .cached(StyleRefinement::default().flex_1().size_full()),
                     )
                     .into_any_element(),
             };

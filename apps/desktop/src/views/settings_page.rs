@@ -1841,10 +1841,10 @@ impl Render for SettingsView {
                 self.storage_and_diagnostics_page(),
             ]);
 
-        v_flex()
+        div()
             .id("olyvo-settings-page-root")
-            .flex_1()
-            .w_full()
+            .size_full()
+            .min_w_0()
             .min_h_0()
             .child(settings)
     }

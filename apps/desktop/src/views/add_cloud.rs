@@ -2631,9 +2631,7 @@ impl Render for AddCloudView {
 
         div()
             .id("add-cloud-page-scroll")
-            .flex_1()
-            .w_full()
-            .min_h_0()
+            .size_full()
             .overflow_y_scroll()
             .child(
                 v_flex()
