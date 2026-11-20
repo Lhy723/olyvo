@@ -39,6 +39,7 @@ mod transfers;
 #[cfg(test)]
 mod transfers_tests;
 mod ui;
+mod views;
 
 use app::OlyvoApp;
 use gpui_kit::component::{Theme, TitleBar};
