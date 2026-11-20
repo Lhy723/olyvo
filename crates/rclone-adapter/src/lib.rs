@@ -2,6 +2,7 @@
 //! Copy and mkdir only; non-overwriting mutations; no shell; no raw secrets in
 //! errors.
 
+mod about;
 mod app_owned;
 mod backend_catalog;
 mod capability;
@@ -9,6 +10,7 @@ mod managed;
 mod parse;
 mod process;
 
+pub use about::{AboutProbeError, StorageAboutOutcome, StorageQuota};
 pub use app_owned::{
     APP_OWNED_CONFIG_FILE, AppOwnedConfigError, AppOwnedConfigPath, AppOwnedConfigRequest,
     AppOwnedRclone,
@@ -255,6 +257,48 @@ impl RcloneClient {
             };
             unmanaged.probe_capabilities(remote, timeout, cancel)
         }
+    }
+
+    /// Read-only storage quota probe (`rclone backend features` + `rclone about --json`).
+    ///
+    /// Backends that report `Features.About == false` return
+    /// [`StorageAboutOutcome::Unsupported`] without needing stderr inspection.
+    pub fn probe_storage_about(
+        &self,
+        remote: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<StorageAboutOutcome, AboutProbeError> {
+        let (_, outcome) = self.probe_storage_about_with_capabilities(remote, timeout, cancel)?;
+        Ok(outcome)
+    }
+
+    /// Probes backend capabilities and storage quota together in one bounded pass.
+    pub fn probe_storage_about_with_capabilities(
+        &self,
+        remote: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(BackendCapabilities, StorageAboutOutcome), AboutProbeError> {
+        about::validate_remote_name(remote)?;
+        let caps = self.probe_capabilities(remote, timeout, cancel)?;
+        if caps.about == Availability::Unsupported {
+            return Ok((caps, StorageAboutOutcome::Unsupported));
+        }
+        let target = format!("{remote}:");
+        let mut args = about::about_argv(&target).to_vec();
+        let config_arg;
+        if let Some(owned) = &self.owned {
+            let path_str = owned
+                .config_path()
+                .to_str()
+                .ok_or(RcloneFailure::InvalidResponse)?;
+            config_arg = format!("--config={path_str}");
+            args.push(&config_arg);
+        }
+        let raw = self.execute_bounded(&args, timeout, cancel)?;
+        let quota = about::parse_about_output(&raw)?;
+        Ok((caps, StorageAboutOutcome::Available(quota)))
     }
 
     /// Read the complete backend schema with `--config=` so no user config is

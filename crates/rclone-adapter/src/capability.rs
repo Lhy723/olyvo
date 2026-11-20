@@ -52,6 +52,7 @@ pub struct BackendCapabilities {
     pub case_sensitivity: Option<CaseSensitivity>,
     pub mod_time: Availability,
     pub versioning: Availability,
+    pub about: Availability,
 }
 
 /// Typed failure for an unmanaged capability probe. No variant carries stderr,
@@ -137,6 +138,7 @@ pub(crate) fn parse_features_output(raw: &str) -> Result<BackendCapabilities, Rc
             None => Availability::Unknown,
         },
         versioning: Availability::from_bool(flags.versioning),
+        about: Availability::from_bool(flags.about),
     })
 }
 
@@ -168,6 +170,8 @@ struct FeatureFlags {
     case_insensitive: Option<bool>,
     #[serde(rename = "Versioning")]
     versioning: Option<bool>,
+    #[serde(rename = "About")]
+    about: Option<bool>,
 }
 
 #[cfg(test)]
@@ -180,7 +184,7 @@ mod tests {
             r#"{
                 "Hashes":["md5","sha256"],
                 "Precision":1,
-                "Features":{"Copy":true,"CaseInsensitive":true,"Versioning":true}
+                "Features":{"Copy":true,"CaseInsensitive":true,"Versioning":true,"About":true}
             }"#,
         )
         .unwrap();
@@ -192,6 +196,7 @@ mod tests {
                 case_sensitivity: Some(CaseSensitivity::Insensitive),
                 mod_time: Availability::Supported,
                 versioning: Availability::Supported,
+                about: Availability::Supported,
             }
         );
     }
@@ -199,7 +204,7 @@ mod tests {
     #[test]
     fn absent_and_empty_features_never_claim_capabilities() {
         let capabilities = parse_features_output(
-            r#"{"Hashes":[],"Precision":0,"Features":{"Copy":false,"CaseInsensitive":false}}"#,
+            r#"{"Hashes":[],"Precision":0,"Features":{"Copy":false,"CaseInsensitive":false,"About":false}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -210,6 +215,7 @@ mod tests {
                 case_sensitivity: Some(CaseSensitivity::Sensitive),
                 mod_time: Availability::Unsupported,
                 versioning: Availability::Unknown,
+                about: Availability::Unsupported,
             }
         );
         assert_eq!(

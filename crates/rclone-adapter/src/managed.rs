@@ -21,10 +21,10 @@
 //! secrets are refused at construction time.
 
 use crate::{
-    BackendCapabilities, CapabilityProbeError, CopyOutcome, CopyRequest, DEFAULT_TIMEOUT,
-    MAX_CAPTURE_BYTES, MINIMUM_RCLONE_VERSION, MkdirOutcome, RcloneClient, RcloneFailure,
-    RcloneVersion, RecursiveEntry, StreamSummary, StreamingOptions, capability, parse, process,
-    stream_recursive_listing_with_env,
+    Availability, BackendCapabilities, CapabilityProbeError, CopyOutcome, CopyRequest,
+    DEFAULT_TIMEOUT, MAX_CAPTURE_BYTES, MINIMUM_RCLONE_VERSION, MkdirOutcome, RcloneClient,
+    RcloneFailure, RcloneVersion, RecursiveEntry, StorageAboutOutcome, StreamSummary,
+    StreamingOptions, about, capability, parse, process, stream_recursive_listing_with_env,
 };
 use olyvo_domain::{CloudEntry, CloudPath};
 use serde::Serialize;
@@ -787,6 +787,38 @@ impl ManagedRclone {
             .map_err(|_| ManagedError::Rclone(RcloneFailure::InvalidResponse))?;
         capability::parse_features_output(&output)
             .map_err(|failure| ManagedError::Capability(CapabilityProbeError::Rclone(failure)))
+    }
+
+    /// Read-only storage quota probe for a managed remote with cleared env
+    /// and `--config=` isolation (short-lived access token only).
+    pub fn probe_storage_about(
+        &self,
+        remote: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<StorageAboutOutcome, ManagedError> {
+        let caps = self.probe_capabilities(remote, timeout, cancel)?;
+        if caps.about == Availability::Unsupported {
+            return Ok(StorageAboutOutcome::Unsupported);
+        }
+        let account = self.account_for(remote)?;
+        let env = self.environment_for(&[account])?;
+        let target = format!("{remote}:");
+        let mut args = about::about_argv(&target).to_vec();
+        args.push("--config=");
+        let raw = process::run_capture_with_env(
+            &self.executable,
+            &args,
+            Some(env.vars()),
+            timeout,
+            cancel,
+            MAX_CAPTURE_BYTES,
+        )?;
+        let output = String::from_utf8(raw)
+            .map_err(|_| ManagedError::Rclone(RcloneFailure::InvalidResponse))?;
+        about::parse_about_output(&output)
+            .map_err(ManagedError::Rclone)
+            .map(StorageAboutOutcome::Available)
     }
 
     fn account_for(&self, remote: &str) -> Result<&ManagedAccount, ManagedError> {
@@ -1576,7 +1608,10 @@ exit 0
     fn assert_argv_safe(args: &[String], token: &str, secret: Option<&str>) {
         assert!(!args.is_empty());
         assert!(
-            ["version", "lsjson", "mkdir", "copy", "copyto", "backend"].contains(&args[0].as_str()),
+            [
+                "version", "lsjson", "mkdir", "copy", "copyto", "backend", "about"
+            ]
+            .contains(&args[0].as_str()),
             "unexpected subcommand {}",
             args[0]
         );
@@ -2340,5 +2375,47 @@ exit 0
             .unwrap_err();
         assert!(matches!(error, ManagedError::UnknownRemote(remote) if remote == "drive"));
         assert!(shim.calls().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_storage_about_uses_cleared_env_and_parses_quota() {
+        let shim = Shim::new(
+            "about-ok",
+            "if [ \"$1\" = version ]; then echo 'rclone v1.76.0'; exit 0; fi\n\
+             printf '%s\\n' \"$1\" >> \"$root/calls.txt\"\n\
+             printf '%s\\n' \"$@\" > \"$root/args.txt\"\n\
+             env > \"$root/env.txt\"\n\
+             if [ \"$1\" = backend ]; then echo '{\"Features\":{\"About\":true}}'; exit 0; fi\n\
+             if [ \"$1\" = about ]; then echo '{\"total\":4096,\"used\":1024,\"free\":3072}'; exit 0; fi\n\
+             exit 1",
+        );
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let outcome = managed
+            .probe_storage_about(
+                "olyvo_google_acct_1",
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::StorageAboutOutcome::Available(crate::StorageQuota {
+                total_bytes: Some(4096),
+                used_bytes: Some(1024),
+                free_bytes: Some(3072),
+                trashed_bytes: None,
+                other_bytes: None,
+            })
+        );
+        assert_eq!(
+            shim.args(),
+            vec!["about", "olyvo_google_acct_1:", "--json", "--config="]
+        );
+        assert_argv_safe(&shim.args(), GOOGLE_TOKEN, None);
+        assert_no_config_or_token_files(&shim, GOOGLE_TOKEN);
+        assert_eq!(shim.calls(), ["backend", "about"]);
     }
 }
