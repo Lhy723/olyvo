@@ -15,6 +15,7 @@
 use crate::account_gateway::PLACEHOLDER_NOTICE;
 use crate::accounts_model::{
     AccountProvider, AccountsCommand, CONSENT_NOTICE, NO_DELETE_NOTICE, OnboardingPhase,
+    approved_scopes,
 };
 use crate::app_owned_meta::{RemoteMeta, load_remotes_meta, upsert_remote_meta};
 use crate::backend_config_model::{
@@ -219,9 +220,21 @@ pub(crate) fn validate_friendly_label(raw: &str) -> Result<Option<String>, &'sta
     Ok(Some(trimmed.to_owned()))
 }
 
+pub(crate) fn next_expanded_scope_provider(
+    current: Option<AccountProvider>,
+    target: AccountProvider,
+) -> Option<AccountProvider> {
+    if current == Some(target) {
+        None
+    } else {
+        Some(target)
+    }
+}
+
 pub(crate) struct AddCloudSheet {
     store: Entity<SessionStore>,
     active_tab: AddCloudTab,
+    expanded_scope_provider: Option<AccountProvider>,
     email_hint_input: Entity<InputState>,
     email_hint_value: String,
     search_input: Entity<InputState>,
@@ -329,6 +342,7 @@ impl AddCloudSheet {
         Self {
             store,
             active_tab: AddCloudTab::QuickOAuth,
+            expanded_scope_provider: None,
             email_hint_input,
             email_hint_value: String::new(),
             search_input,
@@ -420,6 +434,7 @@ impl AddCloudSheet {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.expanded_scope_provider = None;
         self.exposed_command = None;
         self.copied_command_feedback = false;
         self.secret_values.clear();
@@ -583,6 +598,16 @@ impl AddCloudSheet {
         self.dispatch_config(ConfigCommand::ExposeCommand, cx);
     }
 
+    fn toggle_scope_preview(&mut self, provider: AccountProvider, cx: &mut Context<Self>) {
+        let next = next_expanded_scope_provider(self.expanded_scope_provider, provider);
+        self.expanded_scope_provider = next;
+        if next.is_some() {
+            self.dispatch_accounts(AccountsCommand::SelectProvider(provider), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn render_quick_oauth_tab(
         &self,
         state: &SessionState,
@@ -591,10 +616,11 @@ impl AddCloudSheet {
     ) -> AnyElement {
         let accounts = state.accounts();
         let selected_provider = accounts.selected_provider;
+        let mono = cx.theme().mono_font_family.clone();
 
         let mut body = v_flex()
             .w_full()
-            .gap_3()
+            .gap(px(10.))
             .child(
                 Alert::info("add-cloud-oauth-notice", PLACEHOLDER_NOTICE)
                     .title("OAuth 客户端与 Keychain 说明"),
@@ -615,6 +641,8 @@ impl AddCloudSheet {
         let mut cards = v_flex().w_full().gap_2();
         for provider in AccountProvider::ALL {
             let is_selected = selected_provider == Some(provider);
+            let is_expanded = self.expanded_scope_provider == Some(provider);
+            let card_highlighted = is_expanded || is_selected;
             let scope_badge = match provider {
                 AccountProvider::Google => "只读范围",
                 AccountProvider::OneDrive | AccountProvider::Dropbox => "读写复制目标",
@@ -632,16 +660,17 @@ impl AddCloudSheet {
                 cards.child(
                     v_flex()
                         .w_full()
-                        .gap_2()
-                        .p_3()
+                        .gap_1p5()
+                        .px_3()
+                        .py(px(10.))
                         .rounded(px(10.))
-                        .bg(if is_selected {
+                        .bg(if card_highlighted {
                             palette.selected_bg
                         } else {
                             palette.elevated_bg
                         })
                         .border_1()
-                        .border_color(if is_selected {
+                        .border_color(if card_highlighted {
                             palette.accent
                         } else {
                             palette.border
@@ -680,17 +709,19 @@ impl AddCloudSheet {
                                             )))
                                             .ghost()
                                             .small()
-                                            .selected(is_selected)
-                                            .label(if is_selected {
-                                                "已选择"
+                                            .selected(is_expanded)
+                                            .icon(if is_expanded {
+                                                IconName::ChevronUp
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .label(if is_expanded {
+                                                "收起范围"
                                             } else {
                                                 "查看范围"
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.dispatch_accounts(
-                                                    AccountsCommand::SelectProvider(provider),
-                                                    cx,
-                                                );
+                                                this.toggle_scope_preview(provider, cx);
                                             })),
                                         )
                                         .child(
@@ -726,7 +757,44 @@ impl AddCloudSheet {
                                 .text_xs()
                                 .text_color(palette.text_subtle)
                                 .child(provider.consent_detail()),
-                        ),
+                        )
+                        .when(is_expanded, |card| {
+                            let mut chips = h_flex().w_full().flex_wrap().gap_1p5();
+                            for scope in approved_scopes(provider) {
+                                chips = chips.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.))
+                                        .bg(palette.card_bg)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(palette.accent_text)
+                                        .child(*scope),
+                                );
+                            }
+                            card.child(
+                                v_flex()
+                                    .w_full()
+                                    .mt_1()
+                                    .p_2()
+                                    .gap_1p5()
+                                    .rounded(px(8.))
+                                    .bg(palette.sidebar_bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(palette.text)
+                                            .child("授权时将向提供方请求的 OAuth Scope 列表："),
+                                    )
+                                    .child(chips),
+                            )
+                        }),
                 );
         }
 
@@ -2459,7 +2527,11 @@ fn badge_chip(label: &str, bg: Hsla, fg: Hsla) -> Div {
 #[cfg(test)]
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
-    use super::{ConfirmationViewModel, valid_app_owned_remote_input, validate_friendly_label};
+    use super::{
+        ConfirmationViewModel, next_expanded_scope_provider, valid_app_owned_remote_input,
+        validate_friendly_label,
+    };
+    use crate::accounts_model::AccountProvider;
     use crate::backend_config_model::{CatalogView, ConfigDraft, OptionId};
     use olyvo_rclone::{BackendOption, BackendOptionType, BackendSpec};
     use std::collections::BTreeMap;
@@ -2590,5 +2662,17 @@ mod tests {
         );
         assert!(validate_friendly_label("bad\nlabel").is_err());
         assert!(validate_friendly_label(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn scope_preview_toggle_switches_between_collapsed_and_expanded_providers() {
+        let opened = next_expanded_scope_provider(None, AccountProvider::Google);
+        assert_eq!(opened, Some(AccountProvider::Google));
+
+        let closed = next_expanded_scope_provider(opened, AccountProvider::Google);
+        assert_eq!(closed, None);
+
+        let switched = next_expanded_scope_provider(opened, AccountProvider::OneDrive);
+        assert_eq!(switched, Some(AccountProvider::OneDrive));
     }
 }
