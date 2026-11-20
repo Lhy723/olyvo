@@ -14,8 +14,8 @@ use crate::catalog_service::{CatalogEvent, CatalogService};
 use crate::recent_model::RECENT_UI_LIMIT;
 use crate::search_model::{SEARCH_DEBOUNCE, SearchRequestId, group_search_hits};
 use crate::session::{
-    Command, Connection, Effect, Event, ListError, PaneId, RecentRequestId, Route, SessionState,
-    TabState,
+    Command, Connection, Effect, Event, ListError, PaneId, RecentRequestId, RemoteProbeTarget,
+    RemoteQuotaState, Route, SessionState, TabState, WorkspaceView,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
@@ -70,8 +70,15 @@ impl SessionStore {
 
     #[allow(dead_code)]
     pub(crate) fn from_prefs(prefs: &crate::settings::UiPrefs) -> Self {
-        let mut tab = TabState::new(prefs.route);
+        let mut tab = TabState::new(prefs.initial_route());
         tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
+        let _ = tab
+            .state
+            .apply(Command::SetPaneLayout(prefs.default_layout));
+        let _ = tab
+            .state
+            .apply(Command::SetDefaultSort(prefs.default_sort()));
+        let _ = tab.state.apply(Command::SetShowHidden(prefs.show_hidden));
         Self {
             tab,
             last_remote: prefs.last_remote.clone(),
@@ -116,10 +123,14 @@ impl SessionStore {
     }
 
     /// Lazily auto-opens the user's last remote (or first configured remote)
-    /// once on startup when at least one remote is configured and the primary
-    /// pane has not navigated yet.
+    /// once on startup when browsing, without yanking away from `Home` or
+    /// other workspace views.
     pub(crate) fn auto_open_initial_remote(&mut self, cx: &mut Context<Self>) {
-        if self.initial_remote_opened || self.state().pane(PaneId::Primary).location().is_some() {
+        if !should_auto_open_initial_remote(
+            self.state().workspace_view(),
+            self.initial_remote_opened,
+            self.state().pane(PaneId::Primary).location().is_some(),
+        ) {
             return;
         }
         let Some(target) = self
@@ -306,7 +317,11 @@ impl SessionStore {
                 Effect::Accounts(effect) => self.run_accounts_effect(effect, cx),
                 Effect::Setup { owner, effect } => self.run_setup_effect(owner, effect, cx),
                 Effect::Config { owner, effect } => self.run_config_effect(owner, effect, cx),
-                Effect::ProbeQuotas { .. } | Effect::ProbeRemotes(_) => {}
+                Effect::ProbeQuotas {
+                    generation,
+                    targets,
+                } => self.run_quota_probes(generation, targets, cx),
+                Effect::ProbeRemotes(targets) => self.run_reachability_probes(targets, cx),
             }
         }
     }
@@ -657,6 +672,82 @@ impl SessionStore {
         }
     }
 
+    fn run_quota_probes(
+        &mut self,
+        generation: u64,
+        targets: Vec<RemoteProbeTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            for chunk in targets.chunks(4) {
+                let futures: Vec<_> = chunk
+                    .iter()
+                    .cloned()
+                    .map(|target| {
+                        cx.background_spawn(async move {
+                            let state = probe_single_quota(&target);
+                            (target.raw_name, state)
+                        })
+                    })
+                    .collect();
+                for fut in futures {
+                    let (raw_name, state) = fut.await;
+                    let alive = this.update(cx, |store, cx| {
+                        let effects = store.tab.state.apply_event(Event::QuotaFinished {
+                            generation,
+                            raw_name,
+                            state,
+                        });
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn run_reachability_probes(&mut self, targets: Vec<RemoteProbeTarget>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for chunk in targets.chunks(4) {
+                let futures: Vec<_> = chunk
+                    .iter()
+                    .cloned()
+                    .map(|target| {
+                        cx.background_spawn(async move {
+                            let (ok, missing_rclone) = probe_single_reachability(&target);
+                            (target.raw_name, target.is_app_owned, ok, missing_rclone)
+                        })
+                    })
+                    .collect();
+                for fut in futures {
+                    let (raw_name, is_app_owned, ok, missing_rclone) = fut.await;
+                    let alive = this.update(cx, |store, cx| {
+                        let effects =
+                            store
+                                .tab
+                                .state
+                                .apply_event(Event::RemoteReachabilityFinished {
+                                    raw_name,
+                                    is_app_owned,
+                                    ok,
+                                    missing_rclone,
+                                });
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     fn probe_live_account(&mut self, remote: String, cx: &mut Context<Self>) {
         let account_id = self
             .state()
@@ -879,6 +970,68 @@ fn map_catalog_failure(failure: olyvo_rclone::RcloneFailure) -> CatalogFailure {
     }
 }
 
+fn should_auto_open_initial_remote(
+    view: WorkspaceView,
+    already_opened: bool,
+    has_location: bool,
+) -> bool {
+    view == WorkspaceView::Browse && !already_opened && !has_location
+}
+
+fn probe_single_quota(target: &RemoteProbeTarget) -> RemoteQuotaState {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let timeout = std::time::Duration::from_secs(5);
+    let client = if target.is_app_owned {
+        let Some(dir) = olyvo_journal::default_data_dir() else {
+            return RemoteQuotaState::Unavailable;
+        };
+        let Ok(path) = olyvo_rclone::AppOwnedConfigPath::new(dir) else {
+            return RemoteQuotaState::Unavailable;
+        };
+        RcloneClient::new().with_app_config(path)
+    } else {
+        RcloneClient::new()
+    };
+
+    match client.probe_storage_about(&target.remote_name, timeout, &cancel) {
+        Ok(olyvo_rclone::StorageAboutOutcome::Available(quota)) => {
+            RemoteQuotaState::Available(quota)
+        }
+        Ok(olyvo_rclone::StorageAboutOutcome::Unsupported) => RemoteQuotaState::Unsupported,
+        Err(_) => RemoteQuotaState::Unavailable,
+    }
+}
+
+fn probe_single_reachability(target: &RemoteProbeTarget) -> (bool, bool) {
+    let Ok(path) = olyvo_domain::CloudPath::root(&target.remote_name) else {
+        return (false, false);
+    };
+    if target.is_app_owned {
+        let Some(dir) = olyvo_journal::default_data_dir() else {
+            return (false, false);
+        };
+        let sink = crate::app_owned_config::ConfigSink::new(dir, RcloneClient::new());
+        match sink.list_directory(&path.in_app_config()) {
+            Ok(_) => (true, false),
+            Err(err) => (
+                false,
+                matches!(err, crate::app_owned_config::ConfigSinkError::RcloneMissing),
+            ),
+        }
+    } else {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        match RcloneClient::new().list_directory_bounded(
+            &path,
+            std::time::Duration::from_secs(6),
+            &cancel,
+        ) {
+            Ok(_) => (true, false),
+            Err(olyvo_rclone::RcloneFailure::NotFound) => (false, true),
+            Err(_) => (false, false),
+        }
+    }
+}
+
 fn session_event(event: CatalogEvent) -> Option<Event> {
     Some(match event {
         CatalogEvent::Snapshot(snapshot) => Event::IndexSnapshot(snapshot),
@@ -981,5 +1134,42 @@ mod tests {
             }),
             (false, Some("backup directory unreadable"))
         );
+    }
+
+    #[test]
+    fn auto_open_runs_lazily_only_in_browse_view() {
+        use super::should_auto_open_initial_remote;
+        use crate::session::WorkspaceView;
+
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::Home,
+            false,
+            false
+        ));
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::Settings,
+            false,
+            false
+        ));
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::AddCloud,
+            false,
+            false
+        ));
+        assert!(should_auto_open_initial_remote(
+            WorkspaceView::Browse,
+            false,
+            false
+        ));
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::Browse,
+            true,
+            false
+        ));
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::Browse,
+            false,
+            true
+        ));
     }
 }
