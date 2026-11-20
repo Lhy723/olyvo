@@ -1,0 +1,384 @@
+//! Arc Floating Canvas translucent left sidebar.
+//!
+//! Cached as its own GPUI `Entity` so row hover or list scrolling never
+//! rebuilds the remote list, and `SidebarCollapsible::Offcanvas` collapses
+//! cleanly to `0px` (`⌘\`) without losing keyboard clarity.
+
+use crate::session::{
+    ActiveSheet, Command, ProbeStatus, RemoteSource, SidebarRemote, WorkspaceView,
+};
+use crate::store::{SessionStore, StoreEvent};
+use crate::theme::{Palette, SIDEBAR_WIDTH, tabular_figures};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::sidebar::{
+    Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
+};
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+/// Returns the semantic `(dot_color, status_label)` for an account's honest
+/// live-probe status. Never maps `Unprobed` or `Failed` to a connected green dot.
+pub(crate) fn probe_indicator(status: ProbeStatus, palette: &Palette) -> (Hsla, &'static str) {
+    match status {
+        ProbeStatus::Connected => (palette.success, "已连接（已实测）"),
+        ProbeStatus::Failed => (palette.danger, "连接失败或需重新认证"),
+        ProbeStatus::Unprobed => (palette.text_subtle, "尚未检测"),
+    }
+}
+
+/// Maps a remote's source / backend into an appropriate icon.
+pub(crate) fn remote_icon(remote: &SidebarRemote) -> IconName {
+    match remote.source {
+        RemoteSource::ManagedOAuth => IconName::Cloud,
+        RemoteSource::AppOwned => IconName::Database,
+        RemoteSource::Imported => IconName::Folder,
+    }
+}
+
+pub(crate) struct SidebarView {
+    store: Entity<SessionStore>,
+    active_tasks_count: usize,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SidebarView {
+    pub(crate) fn new(store: Entity<SessionStore>, cx: &mut Context<Self>) -> Self {
+        let sub = cx.subscribe(&store, |_this, _store, _event: &StoreEvent, cx| {
+            cx.notify();
+        });
+        Self {
+            store,
+            active_tasks_count: 0,
+            _subscriptions: vec![sub],
+        }
+    }
+
+    pub(crate) fn set_active_tasks_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        if self.active_tasks_count != count {
+            self.active_tasks_count = count;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(cx);
+        let state = self.store.read(cx).state();
+        let collapsed = state.sidebar_collapsed();
+        let workspace_view = state.workspace_view();
+        let active_sheet = state.active_sheet();
+        let remotes = state.sidebar_remotes();
+        let active_remote = state.active().location().map(|loc| loc.remote().to_owned());
+        let active_tasks_count = self.active_tasks_count;
+
+        let store_for_toggle = self.store.clone();
+        let store_for_search = self.store.clone();
+        let store_for_add_group = self.store.clone();
+        let store_for_empty_add = self.store.clone();
+        let store_for_recent = self.store.clone();
+        let store_for_transfers = self.store.clone();
+        let store_for_footer_add = self.store.clone();
+        let store_for_footer_badge = self.store.clone();
+        let store_for_settings = self.store.clone();
+
+        let header = v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                // Clear macOS traffic lights (`(14, 14)`) while keeping the
+                // upper strip draggable.
+                h_flex()
+                    .w_full()
+                    .h(px(28.))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("sidebar-traffic-light-drag")
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        SidebarToggleButton::new()
+                            .collapsed(collapsed)
+                            .accessibility_label("折叠侧边栏")
+                            .on_click(move |_, _, cx| {
+                                store_for_toggle.update(cx, |s, cx| {
+                                    s.dispatch(Command::ToggleSidebar, cx);
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-search-pill")
+                    .w_full()
+                    .h(px(32.))
+                    .px_2p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if active_sheet == ActiveSheet::CommandSearch {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
+                    .bg(palette.elevated_bg)
+                    .hover(|s| s.border_color(palette.border_strong).bg(palette.hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_click(move |_, _, cx| {
+                        store_for_search.update(cx, |s, cx| {
+                            s.dispatch(Command::OpenSheet(ActiveSheet::CommandSearch), cx);
+                        });
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child("搜索云端文件"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(palette.card_bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .text_color(palette.text_subtle)
+                            .child("⌘K"),
+                    ),
+            );
+
+        let mut remotes_menu = SidebarMenu::new();
+        if remotes.is_empty() {
+            remotes_menu = remotes_menu.child(
+                SidebarMenuItem::new("暂无已配置网盘")
+                    .icon(IconName::Plus)
+                    .on_click(move |_, _, cx| {
+                        store_for_empty_add.update(cx, |s, cx| {
+                            s.dispatch(Command::OpenSheet(ActiveSheet::AddCloud), cx);
+                        });
+                    }),
+            );
+        } else {
+            remotes_menu = remotes_menu.children(remotes.into_iter().map(|remote| {
+                let raw_name = remote.raw_name.clone();
+                let is_active = workspace_view == WorkspaceView::Browse
+                    && active_remote.as_deref() == Some(raw_name.as_str());
+                let (dot_color, status_label) = probe_indicator(remote.probe_status, &palette);
+                let icon = remote_icon(&remote);
+                let store = self.store.clone();
+                let label = SharedString::from(remote.display_name);
+                let a11y_label = SharedString::from(format!("{label} · {status_label}"));
+
+                SidebarMenuItem::new(label)
+                    .accessibility_label(a11y_label)
+                    .icon(icon)
+                    .active(is_active)
+                    .suffix(move |_window, _cx| {
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(dot_color)
+                            .flex_shrink_0()
+                            .into_any_element()
+                    })
+                    .on_click(move |_, _, cx| {
+                        let target = raw_name.clone();
+                        store.update(cx, |s, cx| {
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::Browse), cx);
+                            s.dispatch(Command::SelectAccount(target), cx);
+                        });
+                    })
+            }));
+        }
+
+        let remotes_group = SidebarGroup::new("我的云盘")
+            .suffix(move |_window, _cx| {
+                let store = store_for_add_group.clone();
+                Button::new("sidebar-add-remote")
+                    .icon(IconName::Plus)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("添加网盘")
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |s, cx| {
+                            s.dispatch(Command::OpenSheet(ActiveSheet::AddCloud), cx);
+                        });
+                    })
+                    .into_any_element()
+            })
+            .child(remotes_menu);
+
+        let mut views_menu = SidebarMenu::new()
+            .child(
+                SidebarMenuItem::new("最近文件")
+                    .icon(IconName::Clock)
+                    .active(workspace_view == WorkspaceView::Recent)
+                    .on_click(move |_, _, cx| {
+                        store_for_recent.update(cx, |s, cx| {
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::Recent), cx);
+                        });
+                    }),
+            )
+            .child(
+                SidebarMenuItem::new("传输历史")
+                    .icon(IconName::ListChecks)
+                    .active(workspace_view == WorkspaceView::Transfers)
+                    .when(active_tasks_count > 0, |item| {
+                        item.suffix(move |_window, cx| {
+                            let p = Palette::current(cx);
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(p.accent_soft)
+                                .text_xs()
+                                .font_medium()
+                                .text_color(p.accent_text)
+                                .font_features(tabular_figures())
+                                .child(active_tasks_count.to_string())
+                                .into_any_element()
+                        })
+                    })
+                    .on_click(move |_, _, cx| {
+                        store_for_transfers.update(cx, |s, cx| {
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::Transfers), cx);
+                        });
+                    }),
+            );
+        let views_group = SidebarGroup::new("视图").child({
+            let _ = &mut views_menu;
+            views_menu
+        });
+
+        let footer = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .child(
+                Button::new("sidebar-footer-add-cloud")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label("添加网盘")
+                    .on_click(move |_, _, cx| {
+                        store_for_footer_add.update(cx, |s, cx| {
+                            s.dispatch(Command::OpenSheet(ActiveSheet::AddCloud), cx);
+                        });
+                    }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .when(active_tasks_count > 0, |this| {
+                        this.child(
+                            Button::new("sidebar-footer-active-tasks")
+                                .ghost()
+                                .xsmall()
+                                .label(format!("{active_tasks_count}"))
+                                .tooltip("查看进行中的传输")
+                                .on_click(move |_, _, cx| {
+                                    store_for_footer_badge.update(cx, |s, cx| {
+                                        s.dispatch(
+                                            Command::SetWorkspaceView(WorkspaceView::Transfers),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new("sidebar-footer-settings")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings)
+                            .tooltip("设置")
+                            .on_click(move |_, _, cx| {
+                                store_for_settings.update(cx, |s, cx| {
+                                    s.dispatch(Command::OpenSheet(ActiveSheet::Settings), cx);
+                                });
+                            }),
+                    ),
+            );
+
+        Sidebar::new("arc-sidebar")
+            .w(SIDEBAR_WIDTH)
+            .border_r_0()
+            .bg(palette.sidebar_bg)
+            .collapsible(SidebarCollapsible::Offcanvas)
+            .collapsed(collapsed)
+            .header(header)
+            .child(remotes_group)
+            .child(views_group)
+            .footer(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{probe_indicator, remote_icon};
+    use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
+    use crate::theme::Palette;
+    use gpui_kit::assets::IconName;
+
+    #[test]
+    fn unprobed_and_failed_remotes_never_receive_connected_green_dot() {
+        for is_dark in [true, false] {
+            let p = Palette::for_mode(is_dark);
+            let (connected_color, _) = probe_indicator(ProbeStatus::Connected, &p);
+            let (unprobed_color, _) = probe_indicator(ProbeStatus::Unprobed, &p);
+            let (failed_color, _) = probe_indicator(ProbeStatus::Failed, &p);
+
+            assert_eq!(connected_color, p.success);
+            assert_ne!(unprobed_color, p.success);
+            assert_ne!(failed_color, p.success);
+            assert_eq!(failed_color, p.danger);
+        }
+    }
+
+    #[test]
+    fn remote_icon_distinguishes_sources() {
+        let oauth = SidebarRemote {
+            raw_name: "olyvo-drive".into(),
+            display_name: "Google Drive".into(),
+            backend: Some("drive".into()),
+            source: RemoteSource::ManagedOAuth,
+            probe_status: ProbeStatus::Unprobed,
+            is_app_owned: false,
+        };
+        let app_owned = SidebarRemote {
+            raw_name: "app/nas".into(),
+            display_name: "NAS".into(),
+            backend: Some("webdav".into()),
+            source: RemoteSource::AppOwned,
+            probe_status: ProbeStatus::Connected,
+            is_app_owned: true,
+        };
+        assert_eq!(remote_icon(&oauth).path(), IconName::Cloud.path());
+        assert_eq!(remote_icon(&app_owned).path(), IconName::Database.path());
+    }
+}

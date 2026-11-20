@@ -6,14 +6,17 @@
 mod account_gateway;
 mod accounts_model;
 mod add_cloud;
+#[allow(dead_code)]
 mod app;
 mod app_owned_config;
 mod app_owned_meta;
 mod async_signal;
 mod backend_config_model;
+#[allow(dead_code)]
 mod browse;
 mod catalog_service;
 mod copy_plan;
+#[allow(dead_code)]
 mod design;
 mod destination_picker;
 mod download_dialog;
@@ -32,19 +35,21 @@ mod search_model;
 mod session;
 mod settings;
 mod setup_model;
+mod shell;
 mod store;
 mod theme;
 mod transfer_service;
 mod transfers;
 #[cfg(test)]
 mod transfers_tests;
+#[allow(dead_code)]
 mod ui;
 mod views;
 
-use app::OlyvoApp;
-use gpui_kit::component::{Theme, TitleBar};
+use gpui_kit::component::Theme;
 use gpui_kit::*;
 use settings::load_theme_mode;
+use shell::OlyvoApp;
 
 pub(crate) const EXPLORER_CONTEXT: &str = "OlyvoExplorer";
 
@@ -57,6 +62,7 @@ actions!(
         NavigateForward,
         RefreshRemotes,
         ToggleInspector,
+        ToggleSidebar,
         ToggleDock,
         CancelActiveTransfer,
         RetryTransfer,
@@ -64,6 +70,7 @@ actions!(
         GoBrowse,
         GoSearch,
         FocusSearch,
+        ShowHelp,
         OpenSettings,
         FocusFilter,
         FocusPrimaryPane,
@@ -83,8 +90,9 @@ actions!(
 fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
+        theme::register_root_plugin(cx);
         Theme::change(load_theme_mode(), None, cx);
-        design::apply_theme_tuning(cx);
+        theme::apply_theme_tuning(cx);
         let is_mac = cx.platform_info().is_mac();
         // DESIGN.md keyboard map: routes keep Cmd-1/2/3; pane focus uses
         // Cmd-Option-1/2 so the two maps never collide.
@@ -100,6 +108,7 @@ fn main() {
             KeyBinding::new(forward, NavigateForward, None),
             KeyBinding::new(refresh, RefreshRemotes, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(inspector, ToggleInspector, None),
+            KeyBinding::new(toggle_sidebar_keystroke(is_mac), ToggleSidebar, None),
             KeyBinding::new(dock, ToggleDock, None),
             KeyBinding::new(
                 cancel_transfer_keystroke(is_mac),
@@ -109,6 +118,7 @@ fn main() {
             KeyBinding::new(retry_transfer_keystroke(is_mac), RetryTransfer, None),
             KeyBinding::new(filter, FocusFilter, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(settings, OpenSettings, None),
+            KeyBinding::new(show_help_keystroke(is_mac), ShowHelp, None),
             KeyBinding::new(route_keys[0], GoHome, None),
             KeyBinding::new(route_keys[1], GoBrowse, None),
             KeyBinding::new(route_keys[2], GoSearch, None),
@@ -134,15 +144,9 @@ fn main() {
                 ExtendSelectionPageDown,
                 Some(EXPLORER_CONTEXT),
             ),
-            // Tab shortcuts live outside the explorer context so they work on
-            // every route, like the window chrome they extend. Cmd-W closes
-            // only the in-app tab (the last one stays open); the real window
-            // close is Cmd-Shift-W's job and is not bound here.
-            KeyBinding::new(new_tab_keystroke(is_mac), NewTab, None),
-            KeyBinding::new(close_tab_keystroke(is_mac), CloseTab, None),
         ]);
         let prefs = settings::load_ui_prefs();
-        let mut options = WindowOptions {
+        let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(
                 size(px(prefs.width), px(prefs.height)),
                 cx,
@@ -151,11 +155,15 @@ fn main() {
                 px(settings::MIN_WINDOW_WIDTH),
                 px(settings::MIN_WINDOW_HEIGHT),
             )),
-            ..TitleBar::window_options()
+            window_background: WindowBackgroundAppearance::Blurred,
+            titlebar: Some(TitlebarOptions {
+                title: Some("Olyvo".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(14.))),
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
         };
-        if let Some(titlebar) = options.titlebar.as_mut() {
-            titlebar.title = Some("Olyvo".into());
-        }
         open_window(options, cx, move |window, cx| {
             cx.new(|cx| OlyvoApp::new(window, cx, prefs))
         })
@@ -211,16 +219,12 @@ fn select_all_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-a" } else { "ctrl-a" }
 }
 
-/// Browser-consistent tab shortcut: Cmd-T opens, Ctrl-T on other platforms.
-fn new_tab_keystroke(is_mac: bool) -> &'static str {
-    if is_mac { "cmd-t" } else { "ctrl-t" }
+fn toggle_sidebar_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-\\" } else { "ctrl-\\" }
 }
 
-/// Cmd-W closes the active in-app tab; Ctrl-W elsewhere. No existing binding
-/// uses these (routes use Cmd-1/2/3, the explorer map has no W), so the
-/// browser habit carries over without a conflict.
-fn close_tab_keystroke(is_mac: bool) -> &'static str {
-    if is_mac { "cmd-w" } else { "ctrl-w" }
+fn show_help_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-/" } else { "ctrl-/" }
 }
 
 /// DESIGN.md: Cmd-. cancels the active transfer; cancellation confirms only
@@ -244,9 +248,9 @@ mod tests {
     // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
     use super::{
-        cancel_transfer_keystroke, close_tab_keystroke, new_tab_keystroke, pane_focus_keystrokes,
-        retry_transfer_keystroke, route_keystrokes, search_keystroke, select_all_keystroke,
-        shell_keystrokes,
+        cancel_transfer_keystroke, pane_focus_keystrokes, retry_transfer_keystroke,
+        route_keystrokes, search_keystroke, select_all_keystroke, shell_keystrokes,
+        show_help_keystroke, toggle_sidebar_keystroke,
     };
     use gpui_kit::Keystroke;
 
@@ -275,8 +279,8 @@ mod tests {
             for raw in [
                 cancel_transfer_keystroke(is_mac),
                 retry_transfer_keystroke(is_mac),
-                new_tab_keystroke(is_mac),
-                close_tab_keystroke(is_mac),
+                toggle_sidebar_keystroke(is_mac),
+                show_help_keystroke(is_mac),
             ] {
                 assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
             }

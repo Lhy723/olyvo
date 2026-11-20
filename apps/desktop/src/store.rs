@@ -98,6 +98,12 @@ impl SessionStore {
         self.tab.id()
     }
 
+    /// Attaches an async wakeup notifier fired whenever the background catalog
+    /// emits a scan/search/recent event.
+    pub(crate) fn set_catalog_notifier(&self, signal: crate::async_signal::SignalSender) {
+        self.catalog.set_notifier(signal);
+    }
+
     pub(crate) fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
         if let Command::SelectAccount(remote) = &command {
             self.last_remote = Some(remote.clone());
