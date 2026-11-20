@@ -21,6 +21,7 @@ mod download_service;
 mod feedback;
 mod help;
 mod index_model;
+mod motion;
 mod onboarding_service;
 mod rclone_backend;
 mod receipt;
@@ -31,6 +32,7 @@ mod session;
 mod settings;
 mod setup_model;
 mod store;
+mod theme;
 mod transfer_service;
 mod transfers;
 #[cfg(test)]

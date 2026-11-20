@@ -1,0 +1,72 @@
+//! Post-registered `OlyvoRootPlugin` overriding `WindowState`'s opaque root
+//! background so macOS `WindowBackgroundAppearance::Blurred` vibrancy shines
+//! through, while locking line-height (`1.4`) and `PingFang SC` font fallback.
+
+#![allow(dead_code)]
+
+use gpui_kit::base::{Root, RootPlugin};
+use gpui_kit::*;
+
+/// Presentation plugin registered **after** `gpui_kit::init(cx)` so its `style`
+/// hook runs after `gpui_component`'s `WindowState` plugin.
+pub(crate) struct OlyvoRootPlugin;
+
+impl OlyvoRootPlugin {
+    pub(crate) fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+        Self
+    }
+
+    pub(crate) fn root_style_refinement() -> StyleRefinement {
+        let mut refinement = StyleRefinement::default()
+            .bg(transparent_black())
+            .line_height(relative(1.4));
+        refinement.text.font_fallbacks =
+            Some(FontFallbacks::from_fonts(vec!["PingFang SC".to_string()]));
+        refinement
+    }
+}
+
+impl Render for OlyvoRootPlugin {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl RootPlugin for OlyvoRootPlugin {
+    fn prepare(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        window.set_rem_size(px(16.));
+    }
+
+    fn style(&self, surface: &mut Stateful<Div>, _window: &mut Window, _cx: &mut App) {
+        use gpui_kit::Refineable as _;
+        surface.style().refine(&Self::root_style_refinement());
+    }
+}
+
+/// Registers [`OlyvoRootPlugin`] with the `gpui_kit::base::Root` plugin
+/// registry. Must be called strictly **after** `gpui_kit::init(cx)`.
+pub(crate) fn register_root_plugin(cx: &mut App) {
+    Root::register_plugin::<OlyvoRootPlugin>(cx, OlyvoRootPlugin::new);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OlyvoRootPlugin;
+    use gpui_kit::{DefiniteLength, Fill, transparent_black};
+
+    #[test]
+    fn root_style_refinement_enables_transparency_line_height_and_pingfang_fallback() {
+        let style = OlyvoRootPlugin::root_style_refinement();
+        assert_eq!(
+            style.background,
+            Some(Fill::Color(transparent_black().into()))
+        );
+        assert_eq!(style.text.line_height, Some(DefiniteLength::Fraction(1.4)));
+        let fallbacks = style
+            .text
+            .font_fallbacks
+            .as_ref()
+            .expect("font_fallbacks must be configured");
+        assert_eq!(fallbacks.fallback_list(), &["PingFang SC".to_string()]);
+    }
+}

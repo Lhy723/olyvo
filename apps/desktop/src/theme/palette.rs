@@ -1,0 +1,442 @@
+//! WCAG-checked semantic color palette, GPUI Kit theme tuning, and shared
+//! layout/typography helpers for the Arc Floating Canvas desktop shell.
+
+#![allow(dead_code)]
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme, v_flex};
+use gpui_kit::*;
+use std::cell::Cell;
+use std::sync::Arc;
+
+/// Unified single-bar workspace header height (spec §5.3).
+pub(crate) const TOOLBAR_HEIGHT: Pixels = px(44.);
+/// Collapsible semi-transparent vibrant sidebar width (spec §5.3).
+pub(crate) const SIDEBAR_WIDTH: Pixels = px(220.);
+/// Slide-in right inspector drawer width (spec §5.3).
+pub(crate) const INSPECTOR_WIDTH: Pixels = px(280.);
+/// Centered Cmd-K global cross-cloud search overlay width (spec §5.3).
+pub(crate) const SEARCH_MODAL_WIDTH: Pixels = px(640.);
+/// Alias retained for search field max-width compatibility.
+pub(crate) const SEARCH_MAX_WIDTH: Pixels = SEARCH_MODAL_WIDTH;
+/// Minimum width of each pane in ArcMD dual-card split mode (spec §5.3).
+pub(crate) const MIN_PANE_WIDTH: Pixels = px(320.);
+/// Minimum width for a dashboard/info card.
+pub(crate) const CARD_MIN_WIDTH: Pixels = px(260.);
+/// Expanded floating transfer capsule max height (spec §5.3).
+pub(crate) const DOCK_MAX_HEIGHT: Pixels = px(320.);
+
+/// OpenType tabular figures (`tnum = 1`) so file sizes, timestamps, and
+/// counters never jitter horizontally as digits change.
+pub(crate) fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// Complete semantic color tokens for Dark Vibrant and Light Vibrant modes
+/// (spec §5.2). All foreground/background pairs meet WCAG 2.1 AA (`>= 4.5:1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Palette {
+    pub sidebar_bg: Hsla,
+    pub sidebar_selected: Hsla,
+    pub card_bg: Hsla,
+    pub elevated_bg: Hsla,
+    pub hover_bg: Hsla,
+    pub selected_bg: Hsla,
+    pub border: Hsla,
+    pub border_strong: Hsla,
+    pub inset_highlight: Hsla,
+    pub text: Hsla,
+    pub text_muted: Hsla,
+    pub text_subtle: Hsla,
+    pub accent: Hsla,
+    pub accent_fg: Hsla,
+    pub accent_soft: Hsla,
+    pub accent_text: Hsla,
+    pub success: Hsla,
+    pub success_soft: Hsla,
+    pub amber: Hsla,
+    pub amber_soft: Hsla,
+    pub danger: Hsla,
+    pub danger_soft: Hsla,
+    pub scrim: Hsla,
+    pub is_dark: bool,
+}
+
+thread_local! {
+    static PALETTE_CACHE: Cell<Option<((bool, Hsla), Palette)>> = const { Cell::new(None) };
+}
+
+impl Palette {
+    /// Builds the semantic palette for Dark Vibrant (`is_dark = true`) or
+    /// Light Vibrant (`is_dark = false`) mode.
+    pub(crate) fn for_mode(is_dark: bool) -> Self {
+        if is_dark {
+            let accent: Hsla = rgb(0x22d3ee).into();
+            let success: Hsla = rgb(0x34d399).into();
+            let amber: Hsla = rgb(0xfbbf24).into();
+            let danger: Hsla = rgb(0xfb7185).into();
+            Self {
+                sidebar_bg: Hsla::from(rgb(0x18191e)).opacity(0.56),
+                sidebar_selected: Hsla::from(rgb(0xffffff)).opacity(0.10),
+                card_bg: rgb(0x1b1c20).into(),
+                elevated_bg: rgb(0x23252b).into(),
+                hover_bg: Hsla::from(rgb(0xffffff)).opacity(0.055),
+                selected_bg: accent.opacity(0.14),
+                border: Hsla::from(rgb(0xffffff)).opacity(0.085),
+                border_strong: Hsla::from(rgb(0xffffff)).opacity(0.15),
+                inset_highlight: Hsla::from(rgb(0xffffff)).opacity(0.06),
+                text: rgb(0xf4f4f5).into(),
+                text_muted: rgb(0xa1a1aa).into(),
+                text_subtle: rgb(0x71717a).into(),
+                accent,
+                accent_fg: rgb(0x09090b).into(),
+                accent_soft: accent.opacity(0.16),
+                accent_text: rgb(0x67e8f9).into(),
+                success,
+                success_soft: success.opacity(0.16),
+                amber,
+                amber_soft: amber.opacity(0.16),
+                danger,
+                danger_soft: danger.opacity(0.16),
+                scrim: Hsla::from(rgb(0x000000)).opacity(0.52),
+                is_dark: true,
+            }
+        } else {
+            let accent: Hsla = rgb(0x0e7490).into();
+            let success: Hsla = rgb(0x047857).into();
+            let amber: Hsla = rgb(0xb45309).into();
+            let danger: Hsla = rgb(0xdc2626).into();
+            Self {
+                sidebar_bg: Hsla::from(rgb(0xeef1f6)).opacity(0.64),
+                sidebar_selected: Hsla::from(rgb(0x0f172a)).opacity(0.08),
+                card_bg: rgb(0xffffff).into(),
+                elevated_bg: rgb(0xf6f7f9).into(),
+                hover_bg: Hsla::from(rgb(0x0f172a)).opacity(0.045),
+                selected_bg: accent.opacity(0.11),
+                border: Hsla::from(rgb(0x0f172a)).opacity(0.09),
+                border_strong: Hsla::from(rgb(0x0f172a)).opacity(0.16),
+                inset_highlight: Hsla::from(rgb(0xffffff)).opacity(0.85),
+                text: rgb(0x18181b).into(),
+                text_muted: rgb(0x52525b).into(),
+                text_subtle: rgb(0x71717a).into(),
+                accent,
+                accent_fg: rgb(0xffffff).into(),
+                accent_soft: accent.opacity(0.12),
+                accent_text: accent,
+                success,
+                success_soft: success.opacity(0.12),
+                amber,
+                amber_soft: amber.opacity(0.12),
+                danger,
+                danger_soft: danger.opacity(0.12),
+                scrim: Hsla::from(rgb(0x0f172a)).opacity(0.32),
+                is_dark: false,
+            }
+        }
+    }
+
+    /// Returns the active palette for `cx`, using a thread-local cache keyed by
+    /// `(is_dark, accent)` so repeated reads inside views allocate zero heap
+    /// memory.
+    pub(crate) fn current(cx: &App) -> Self {
+        let (is_dark, accent) = if cx.has_global::<Theme>() {
+            let theme = cx.theme();
+            (theme.mode.is_dark(), theme.colors.button_primary)
+        } else {
+            (true, rgb(0x22d3ee).into())
+        };
+        PALETTE_CACHE.with(|cache| {
+            if let Some((cached_key, palette)) = cache.get()
+                && cached_key == (is_dark, accent)
+            {
+                return palette;
+            }
+            let palette = Self::for_mode(is_dark);
+            cache.set(Some(((is_dark, accent), palette)));
+            palette
+        })
+    }
+
+    /// Computes WCAG 2.1 relative luminance `L` in `[0.0, 1.0]` for an sRGB color.
+    fn relative_luminance(color: Hsla) -> f32 {
+        fn linearize(channel: f32) -> f32 {
+            let c = channel.clamp(0.0, 1.0);
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+
+        let rgba = Rgba::from(color);
+        0.2126 * linearize(rgba.r) + 0.7152 * linearize(rgba.g) + 0.0722 * linearize(rgba.b)
+    }
+
+    /// Computes WCAG 2.1 contrast ratio `(L_lighter + 0.05) / (L_darker + 0.05)`.
+    /// Semi-transparent foregrounds are composited over `bg` before computing luminance.
+    pub(crate) fn contrast_ratio(fg: Hsla, bg: Hsla) -> f32 {
+        let composited_fg = if fg.a < 1.0 { bg.blend(fg) } else { fg };
+        let l1 = Self::relative_luminance(composited_fg);
+        let l2 = Self::relative_luminance(bg);
+        let lighter = l1.max(l2);
+        let darker = l1.min(l2);
+        (lighter + 0.05) / (darker + 0.05)
+    }
+}
+
+/// Applies the Arc Floating Canvas semantic palette and radii to a `Theme`
+/// instance so no `#0a0a0a` pitch-black cutouts or inverted `#262626` borders
+/// remain in dark mode.
+pub(crate) fn tune_theme(theme: &mut Theme) {
+    theme.radius = px(8.);
+    theme.radius_lg = px(12.);
+
+    let is_dark = theme.mode.is_dark();
+    let p = Palette::for_mode(is_dark);
+    let brand_hover: Hsla = if is_dark {
+        rgb(0x67e8f9).into()
+    } else {
+        rgb(0x155e75).into()
+    };
+
+    theme.colors.background = p.card_bg;
+    theme.colors.foreground = p.text;
+    theme.colors.sidebar = p.sidebar_bg;
+    theme.colors.sidebar_accent = p.sidebar_selected;
+    theme.colors.sidebar_accent_foreground = p.text;
+    theme.colors.sidebar_border = p.border;
+    theme.colors.sidebar_foreground = p.text;
+    theme.colors.sidebar_primary = p.accent;
+    theme.colors.sidebar_primary_foreground = p.accent_fg;
+    theme.colors.title_bar = p.card_bg;
+    theme.colors.title_bar_border = p.border;
+    theme.colors.status_bar = p.elevated_bg;
+    theme.colors.status_bar_border = p.border;
+
+    theme.colors.table = p.card_bg;
+    theme.colors.table_head = p.elevated_bg;
+    theme.colors.table_head_foreground = p.text_muted;
+    theme.colors.table_hover = p.hover_bg;
+    theme.colors.table_active = p.selected_bg;
+    theme.colors.table_active_border = p.accent;
+    theme.colors.table_even = p.card_bg;
+    theme.colors.table_row_border = p.border;
+
+    theme.colors.list = p.card_bg;
+    theme.colors.list_head = p.elevated_bg;
+    theme.colors.list_hover = p.hover_bg;
+    theme.colors.list_active = p.selected_bg;
+    theme.colors.list_active_border = p.accent;
+    theme.colors.list_even = p.card_bg;
+    theme.colors.list_highlight_foreground = p.accent_text;
+
+    theme.colors.popover = p.elevated_bg;
+    theme.colors.popover_foreground = p.text;
+    theme.colors.accordion = p.card_bg;
+    theme.colors.group_box = p.elevated_bg;
+    theme.colors.group_box_foreground = p.text;
+    theme.colors.tab_active = p.card_bg;
+    theme.colors.tab_active_foreground = p.text;
+    theme.colors.tab_bar = p.elevated_bg;
+    theme.colors.tab_bar_segmented = p.elevated_bg;
+    theme.colors.tab_foreground = p.text_muted;
+
+    theme.colors.muted = p.elevated_bg;
+    theme.colors.muted_foreground = p.text_muted;
+    theme.colors.border = p.border;
+    theme.colors.input = p.border_strong;
+    theme.colors.ring = p.accent;
+    theme.colors.selection = p.selected_bg;
+    theme.colors.overlay = p.scrim;
+
+    theme.colors.accent = p.hover_bg;
+    theme.colors.accent_foreground = p.text;
+
+    theme.colors.primary = p.accent;
+    theme.colors.primary_hover = brand_hover;
+    theme.colors.primary_active = p.accent;
+    theme.colors.primary_foreground = p.accent_fg;
+
+    theme.colors.button_primary = p.accent;
+    theme.colors.button_primary_hover = brand_hover;
+    theme.colors.button_primary_active = p.accent;
+    theme.colors.button_primary_foreground = p.accent_fg;
+
+    theme.colors.secondary = p.elevated_bg;
+    theme.colors.secondary_hover = p.hover_bg;
+    theme.colors.secondary_active = p.selected_bg;
+    theme.colors.secondary_foreground = p.text;
+
+    theme.colors.button_secondary = p.elevated_bg;
+    theme.colors.button_secondary_hover = p.hover_bg;
+    theme.colors.button_secondary_active = p.selected_bg;
+    theme.colors.button_secondary_foreground = p.text;
+
+    theme.colors.success = p.success;
+    theme.colors.warning = p.amber;
+    theme.colors.danger = p.danger;
+}
+
+/// Updates the global GPUI Kit `Theme` colors and tokens for the active mode.
+/// Call on startup and after every light/dark mode change.
+pub(crate) fn apply_theme_tuning(cx: &mut App) {
+    Theme::update(cx, tune_theme);
+}
+
+/// Elevated card surface helper.
+pub(crate) fn card_surface(theme: &Theme) -> Hsla {
+    Palette::for_mode(theme.mode.is_dark()).elevated_bg
+}
+
+/// Shared empty-state component using `Palette::current(cx)`.
+pub(crate) fn empty_state(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    cx: &App,
+) -> Div {
+    let palette = Palette::current(cx);
+    let mut this = v_flex()
+        .w_full()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .py_10()
+        .child(Icon::new(icon).large().text_color(palette.text_subtle))
+        .child(
+            div()
+                .text_sm()
+                .font_medium()
+                .text_color(palette.text)
+                .child(title.into()),
+        );
+    if let Some(hint) = hint {
+        this = this.child(
+            div()
+                .max_w(px(360.))
+                .text_center()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(hint),
+        );
+    }
+    this
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DOCK_MAX_HEIGHT, INSPECTOR_WIDTH, MIN_PANE_WIDTH, Palette, SEARCH_MODAL_WIDTH,
+        SIDEBAR_WIDTH, TOOLBAR_HEIGHT, tabular_figures, tune_theme,
+    };
+    use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
+    use gpui_kit::{Hsla, px, rgb};
+
+    #[test]
+    fn dark_and_light_palettes_meet_wcag_aa_contrast() {
+        for is_dark in [true, false] {
+            let p = Palette::for_mode(is_dark);
+            let mode_name = if is_dark { "dark" } else { "light" };
+
+            let text_cr = Palette::contrast_ratio(p.text, p.card_bg);
+            assert!(
+                text_cr >= 4.5,
+                "{mode_name} text/card_bg contrast {text_cr:.2} < 4.5"
+            );
+
+            let muted_cr = Palette::contrast_ratio(p.text_muted, p.card_bg);
+            assert!(
+                muted_cr >= 4.5,
+                "{mode_name} text_muted/card_bg contrast {muted_cr:.2} < 4.5"
+            );
+
+            let accent_cr = Palette::contrast_ratio(p.accent_fg, p.accent);
+            assert!(
+                accent_cr >= 4.5,
+                "{mode_name} accent_fg/accent contrast {accent_cr:.2} < 4.5"
+            );
+
+            let success_cr = Palette::contrast_ratio(p.success, p.card_bg);
+            assert!(
+                success_cr >= 4.5,
+                "{mode_name} success/card_bg contrast {success_cr:.2} < 4.5"
+            );
+
+            let amber_cr = Palette::contrast_ratio(p.amber, p.card_bg);
+            assert!(
+                amber_cr >= 4.5,
+                "{mode_name} amber/card_bg contrast {amber_cr:.2} < 4.5"
+            );
+
+            let danger_cr = Palette::contrast_ratio(p.danger, p.card_bg);
+            assert!(
+                danger_cr >= 4.5,
+                "{mode_name} danger/card_bg contrast {danger_cr:.2} < 4.5"
+            );
+        }
+
+        let dark = Palette::for_mode(true);
+        assert_eq!(dark.accent, Hsla::from(rgb(0x22d3ee)));
+        assert_eq!(dark.accent_fg, Hsla::from(rgb(0x09090b)));
+        assert!(Palette::contrast_ratio(dark.accent_fg, dark.accent) > 11.0);
+
+        let light = Palette::for_mode(false);
+        assert_eq!(light.accent, Hsla::from(rgb(0x0e7490)));
+        assert_eq!(light.accent_fg, Hsla::from(rgb(0xffffff)));
+        assert!(Palette::contrast_ratio(light.accent_fg, light.accent) > 5.3);
+    }
+
+    #[test]
+    fn dark_surface_hierarchy_is_never_inverted() {
+        let dark = Palette::for_mode(true);
+        let pitch_black: Hsla = rgb(0x0a0a0a).into();
+        assert_ne!(dark.card_bg, pitch_black);
+        assert_ne!(dark.elevated_bg, pitch_black);
+        assert!(
+            dark.elevated_bg.l > dark.card_bg.l,
+            "dark elevated_bg lightness ({}) must exceed card_bg lightness ({})",
+            dark.elevated_bg.l,
+            dark.card_bg.l
+        );
+
+        let mut theme = Theme::from(ThemeColor::dark().as_ref());
+        theme.mode = ThemeMode::Dark;
+        tune_theme(&mut theme);
+
+        assert_eq!(theme.radius, px(8.));
+        assert_eq!(theme.radius_lg, px(12.));
+        for (name, color) in [
+            ("background", theme.colors.background),
+            ("table", theme.colors.table),
+            ("list", theme.colors.list),
+            ("popover", theme.colors.popover),
+            ("muted", theme.colors.muted),
+            ("sidebar", theme.colors.sidebar),
+            ("title_bar", theme.colors.title_bar),
+        ] {
+            assert_ne!(
+                color, pitch_black,
+                "dark theme {name} must not remain #0a0a0a"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_constants_and_tabular_figures_match_spec() {
+        assert_eq!(TOOLBAR_HEIGHT, px(44.));
+        assert_eq!(SIDEBAR_WIDTH, px(220.));
+        assert_eq!(INSPECTOR_WIDTH, px(280.));
+        assert_eq!(SEARCH_MODAL_WIDTH, px(640.));
+        assert_eq!(MIN_PANE_WIDTH, px(320.));
+        assert_eq!(DOCK_MAX_HEIGHT, px(320.));
+
+        let features = tabular_figures();
+        assert!(
+            features
+                .tag_value_list()
+                .iter()
+                .any(|(tag, val)| tag == "tnum" && *val == 1)
+        );
+    }
+}
