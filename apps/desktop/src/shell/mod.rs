@@ -1714,7 +1714,7 @@ impl Render for OlyvoApp {
             .id("olyvo-arc-root")
             .size_full()
             .relative()
-            .bg(transparent_black())
+            .bg(palette.sidebar_bg)
             .text_color(palette.text)
             .on_action(cx.listener(Self::on_action_open_selected))
             .on_action(cx.listener(Self::on_action_navigate_up))

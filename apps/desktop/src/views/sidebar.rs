@@ -333,7 +333,7 @@ impl Render for SidebarView {
         let sidebar = Sidebar::new("arc-sidebar")
             .w(SIDEBAR_WIDTH)
             .border_r_0()
-            .bg(palette.sidebar_bg)
+            .bg(transparent_black())
             .collapsible(SidebarCollapsible::Offcanvas)
             .collapsed(collapsed)
             .header(header)
