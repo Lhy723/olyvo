@@ -4,7 +4,10 @@
 //! multi-selection and stale-result handling are unit-tested without a window.
 //! [`crate::store::SessionStore`] owns one of these and executes the effects.
 
-use crate::accounts_model::{AccountsCommand, AccountsEffect, AccountsState, ManagedAccount};
+use crate::accounts_model::{
+    AccountProvider, AccountsCommand, AccountsEffect, AccountsState, ManagedAccount,
+};
+use crate::app_owned_meta::RemoteMeta;
 use crate::backend_config_model::{ConfigCommand, ConfigEffect, ConfigPageState};
 use crate::index_model::{
     IndexAction, IndexFailure, IndexPhase, IndexScan, IndexSnapshot, ScanOutcome, index_phase,
@@ -16,7 +19,7 @@ use crate::search_model::{
 use crate::setup_model::{RcloneState, SetupCommand, SetupEffect, SetupState};
 use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 /// Rows moved by Page Up / Page Down in the table.
 const PAGE_ROWS: usize = 10;
@@ -110,6 +113,73 @@ impl Route {
             Self::Browse => "浏览",
         }
     }
+
+    /// Maps legacy persisted routes into the Arc single-window workspace view
+    /// and optional modal sheet.
+    pub fn to_arc_state(self) -> (WorkspaceView, ActiveSheet) {
+        match self {
+            Self::Browse | Self::Home => (WorkspaceView::Browse, ActiveSheet::None),
+            Self::Recent => (WorkspaceView::Recent, ActiveSheet::None),
+            Self::Transfers => (WorkspaceView::Transfers, ActiveSheet::None),
+            Self::Search => (WorkspaceView::Browse, ActiveSheet::CommandSearch),
+            Self::AddCloud | Self::Accounts | Self::Setup => {
+                (WorkspaceView::Browse, ActiveSheet::AddCloud)
+            }
+            Self::Settings => (WorkspaceView::Browse, ActiveSheet::Settings),
+        }
+    }
+}
+
+/// Honest live-probe connectivity status shown in the Arc sidebar.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeStatus {
+    Unprobed,
+    Connected,
+    Failed,
+}
+
+/// Configuration origin of a remote shown in the sidebar.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteSource {
+    ManagedOAuth,
+    AppOwned,
+    Imported,
+}
+
+/// A configured cloud drive entry rendered in the Arc sidebar.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarRemote {
+    pub raw_name: String,
+    pub display_name: String,
+    pub backend: Option<String>,
+    pub source: RemoteSource,
+    pub probe_status: ProbeStatus,
+    pub is_app_owned: bool,
+}
+
+/// Main floating-island workspace surface in Option A (Arc Floating Canvas).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceView {
+    #[default]
+    Browse,
+    Recent,
+    Transfers,
+}
+
+/// Contextual modal sheet / overlay mounted above the floating workspace.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveSheet {
+    #[default]
+    None,
+    CommandSearch,
+    AddCloud,
+    Settings,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,6 +474,7 @@ impl PaneState {
         self.listing == Listing::Loading
     }
 
+    #[allow(dead_code)]
     pub fn pending_request(&self) -> Option<RequestId> {
         self.request
     }
@@ -954,6 +1025,11 @@ struct PendingReveal {
 #[derive(Debug, Clone)]
 pub struct SessionState {
     route: Route,
+    workspace_view: WorkspaceView,
+    active_sheet: ActiveSheet,
+    sidebar_collapsed: bool,
+    folder_filter_open: bool,
+    pane_split_ratio: f32,
     pane_layout: PaneLayout,
     active_pane: PaneId,
     panes: [PaneState; 2],
@@ -984,12 +1060,26 @@ pub struct SessionState {
     /// Subset of app-owned remotes with a successful live probe. Only these
     /// participate in the shell's connection state.
     verified_app_owned: BTreeSet<String>,
+    /// App-owned remotes whose most recent live probe or listing failed.
+    failed_app_owned: BTreeSet<String>,
+    /// Non-secret companion metadata (`backend` and optional `label`) for app-owned remotes.
+    app_owned_meta: BTreeMap<String, RemoteMeta>,
+    /// Default/imported remotes with a successful live listing in this session.
+    verified_imported: BTreeSet<String>,
+    /// Default/imported remotes whose most recent live listing failed.
+    failed_imported: BTreeSet<String>,
 }
 
 impl SessionState {
     pub fn new(route: Route) -> Self {
+        let (workspace_view, active_sheet) = route.to_arc_state();
         Self {
             route,
+            workspace_view,
+            active_sheet,
+            sidebar_collapsed: false,
+            folder_filter_open: false,
+            pane_split_ratio: 0.5,
             pane_layout: PaneLayout::Single,
             active_pane: PaneId::Primary,
             panes: [
@@ -1019,7 +1109,170 @@ impl SessionState {
             config: ConfigPageState::default(),
             app_owned_remotes: BTreeSet::new(),
             verified_app_owned: BTreeSet::new(),
+            failed_app_owned: BTreeSet::new(),
+            app_owned_meta: BTreeMap::new(),
+            verified_imported: BTreeSet::new(),
+            failed_imported: BTreeSet::new(),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn workspace_view(&self) -> WorkspaceView {
+        self.workspace_view
+    }
+
+    #[allow(dead_code)]
+    pub fn active_sheet(&self) -> ActiveSheet {
+        self.active_sheet
+    }
+
+    #[allow(dead_code)]
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
+        self.sidebar_collapsed = collapsed;
+    }
+
+    #[allow(dead_code)]
+    pub fn folder_filter_open(&self) -> bool {
+        self.folder_filter_open
+    }
+
+    #[allow(dead_code)]
+    pub fn pane_split_ratio(&self) -> f32 {
+        self.pane_split_ratio
+    }
+
+    #[allow(dead_code)]
+    pub fn app_owned_meta(&self) -> &BTreeMap<String, RemoteMeta> {
+        &self.app_owned_meta
+    }
+
+    pub fn set_app_owned_meta(&mut self, meta: BTreeMap<String, RemoteMeta>) {
+        self.app_owned_meta = meta;
+    }
+
+    /// Every configured remote across OAuth, app-owned `rclone.conf`, and
+    /// user-imported rclone remotes, with honest `ProbeStatus` (never
+    /// `Connected` without a live probe or listing).
+    pub fn sidebar_remotes(&self) -> Vec<SidebarRemote> {
+        let mut items = Vec::new();
+        let mut seen_default = BTreeSet::new();
+
+        for account in &self.accounts.accounts {
+            seen_default.insert(account.remote.as_str());
+            let probe_status =
+                if account.is_connected() || self.verified_imported.contains(&account.remote) {
+                    ProbeStatus::Connected
+                } else if account.needs_reauth
+                    || matches!(
+                        account.probe,
+                        crate::accounts_model::ProbeStatus::Failed(_)
+                            | crate::accounts_model::ProbeStatus::Missing
+                    )
+                    || self.failed_imported.contains(&account.remote)
+                {
+                    ProbeStatus::Failed
+                } else {
+                    ProbeStatus::Unprobed
+                };
+            items.push(SidebarRemote {
+                raw_name: account.remote.clone(),
+                display_name: account.display_name.clone(),
+                backend: Some(account.provider.as_str().to_owned()),
+                source: RemoteSource::ManagedOAuth,
+                probe_status,
+                is_app_owned: false,
+            });
+        }
+
+        for name in &self.app_owned_remotes {
+            let meta = self.app_owned_meta.get(name);
+            let display_name = meta
+                .and_then(|m| m.label.clone())
+                .unwrap_or_else(|| name.clone());
+            let backend = meta.map(|m| m.backend.clone());
+            let probe_status = if self.verified_app_owned.contains(name) {
+                ProbeStatus::Connected
+            } else if self.failed_app_owned.contains(name) {
+                ProbeStatus::Failed
+            } else {
+                ProbeStatus::Unprobed
+            };
+            items.push(SidebarRemote {
+                raw_name: format!("app/{name}"),
+                display_name,
+                backend,
+                source: RemoteSource::AppOwned,
+                probe_status,
+                is_app_owned: true,
+            });
+        }
+
+        for remote in &self.remotes {
+            if seen_default.contains(remote.as_str()) {
+                continue;
+            }
+            let managed_provider = AccountProvider::ALL
+                .into_iter()
+                .find(|provider| remote.starts_with(provider.remote_prefix()));
+            let (source, backend) = match managed_provider {
+                Some(provider) => (
+                    RemoteSource::ManagedOAuth,
+                    Some(provider.as_str().to_owned()),
+                ),
+                None => (RemoteSource::Imported, None),
+            };
+            let probe_status = if self.verified_imported.contains(remote) {
+                ProbeStatus::Connected
+            } else if self.failed_imported.contains(remote) {
+                ProbeStatus::Failed
+            } else {
+                ProbeStatus::Unprobed
+            };
+            items.push(SidebarRemote {
+                raw_name: remote.clone(),
+                display_name: remote.clone(),
+                backend,
+                source,
+                probe_status,
+                is_app_owned: false,
+            });
+        }
+
+        items
+    }
+
+    pub fn configured_remote_count(&self) -> usize {
+        self.sidebar_remotes().len()
+    }
+
+    /// True ONLY when 0 configured remotes exist across all 3 sources OR
+    /// rclone is missing/broken.
+    pub fn should_show_welcome(&self) -> bool {
+        matches!(
+            self.connection,
+            Connection::MissingRclone | Connection::Broken(_)
+        ) || self.configured_remote_count() == 0
+    }
+
+    /// Picks the initial remote to open lazily on startup: `preferred` if it
+    /// matches a configured remote, otherwise the first configured remote.
+    pub fn initial_remote_to_open(&self, preferred: Option<&str>) -> Option<String> {
+        if self.should_show_welcome() {
+            return None;
+        }
+        let remotes = self.sidebar_remotes();
+        if let Some(pref) = preferred
+            && let Some(found) = remotes
+                .iter()
+                .find(|r| r.raw_name == pref || r.display_name == pref)
+        {
+            return Some(found.raw_name.clone());
+        }
+        remotes.first().map(|r| r.raw_name.clone())
     }
 
     pub fn index_snapshot(&self) -> &IndexSnapshot {
@@ -1087,12 +1340,15 @@ impl SessionState {
         self.app_owned_remotes = remotes.into_iter().collect();
         self.verified_app_owned
             .retain(|remote| self.app_owned_remotes.contains(remote));
+        self.failed_app_owned
+            .retain(|remote| self.app_owned_remotes.contains(remote));
         self.apply_probe_state();
     }
 
     /// Only call after a successful live probe of an app-owned remote.
     pub fn verify_app_owned_remote(&mut self, remote: String) {
         self.app_owned_remotes.insert(remote.clone());
+        self.failed_app_owned.remove(&remote);
         self.verified_app_owned.insert(remote);
         // A successful live probe is evidence of connectivity even if a prior
         // failure left the shell at NoRemotes.
@@ -1107,12 +1363,15 @@ impl SessionState {
     /// remains browsable/retryable with the app-owned config.
     pub fn unverify_app_owned_remote_keep_scope(&mut self, remote: &str) {
         self.verified_app_owned.remove(remote);
+        self.failed_app_owned.insert(remote.to_owned());
         self.apply_probe_state();
     }
 
     pub fn unverify_app_owned_remote(&mut self, remote: &str) {
         self.app_owned_remotes.remove(remote);
         self.verified_app_owned.remove(remote);
+        self.failed_app_owned.remove(remote);
+        self.app_owned_meta.remove(remote);
         self.apply_probe_state();
     }
 
@@ -1225,16 +1484,84 @@ impl SessionState {
 
     pub fn apply(&mut self, command: Command) -> Vec<Effect> {
         let mut effects = match command {
-            Command::NewTab | Command::CloseTab { .. } | Command::SelectTab { .. } => {
-                // Handled by TabsState, which intercepts them before any page
-                // state is reached; a page never opens or closes tabs.
-                Vec::new()
-            }
-            // Results returning from background effects are handled by
-            // TabsState too: a page result is never re-applied by a page.
-            Command::SetupResult { .. } | Command::ConfigResult { .. } => Vec::new(),
+            Command::NewTab | Command::CloseTab { .. } | Command::SelectTab { .. } => Vec::new(),
+            Command::SetupResult { command, .. } => self.apply_setup_command(command),
+            Command::ConfigResult { command, .. } => self
+                .config
+                .apply(command)
+                .into_iter()
+                .map(Effect::from)
+                .collect(),
             Command::SetRoute(route) => {
                 self.route = route;
+                let (view, sheet) = route.to_arc_state();
+                self.workspace_view = view;
+                self.active_sheet = sheet;
+                Vec::new()
+            }
+            Command::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                Vec::new()
+            }
+            Command::SetFolderFilterOpen(open) => {
+                self.folder_filter_open = open;
+                Vec::new()
+            }
+            Command::OpenSheet(sheet) => {
+                self.active_sheet = sheet;
+                Vec::new()
+            }
+            Command::CloseSheet => {
+                self.active_sheet = ActiveSheet::None;
+                Vec::new()
+            }
+            Command::SetWorkspaceView(view) => {
+                self.workspace_view = view;
+                self.active_sheet = ActiveSheet::None;
+                self.route = match view {
+                    WorkspaceView::Browse => Route::Browse,
+                    WorkspaceView::Recent => Route::Recent,
+                    WorkspaceView::Transfers => Route::Transfers,
+                };
+                Vec::new()
+            }
+            Command::SetSplitRatio(ratio) => {
+                self.pane_split_ratio = if ratio.is_finite() {
+                    ratio.clamp(0.25, 0.75)
+                } else {
+                    0.5
+                };
+                Vec::new()
+            }
+            Command::SelectAccount(raw_remote) => {
+                self.workspace_view = WorkspaceView::Browse;
+                self.route = Route::Browse;
+                self.active_sheet = ActiveSheet::None;
+                let pane = self.active_pane;
+                if let Some(short) = raw_remote.strip_prefix("app/") {
+                    match CloudPath::root(short) {
+                        Ok(path) => {
+                            self.app_owned_remotes.insert(short.to_owned());
+                            self.navigate(pane, path.in_app_config())
+                        }
+                        Err(_) => Vec::new(),
+                    }
+                } else if self.app_owned_remotes.contains(&raw_remote)
+                    && !self.remotes.contains(&raw_remote)
+                {
+                    match CloudPath::root(&raw_remote) {
+                        Ok(path) => self.navigate(pane, path.in_app_config()),
+                        Err(_) => Vec::new(),
+                    }
+                } else {
+                    match CloudPath::root(&raw_remote) {
+                        Ok(path) => self.navigate(pane, path),
+                        Err(_) => Vec::new(),
+                    }
+                }
+            }
+            Command::AppOwnedMetaLoaded(meta) => {
+                self.set_app_owned_meta(meta);
                 Vec::new()
             }
             Command::SetPaneLayout(layout) => {
@@ -1400,6 +1727,10 @@ impl SessionState {
                 self.connection = connection.clone();
                 self.rclone_version = version.clone();
                 self.remotes = remotes.clone();
+                self.verified_imported
+                    .retain(|remote| self.remotes.contains(remote));
+                self.failed_imported
+                    .retain(|remote| self.remotes.contains(remote));
                 if connection == Connection::NoRemotes && !self.verified_app_owned.is_empty() {
                     self.connection = Connection::Ready;
                 }
@@ -1428,16 +1759,47 @@ impl SessionState {
                     }
                     return Vec::new();
                 }
+                let listed_path = self.panes[index].location.clone();
                 match result {
                     Ok(entries) => {
                         self.panes[index].apply_listing(request, entries);
-                        if self.connection == Connection::Probing {
+                        if let Some(path) = &listed_path {
+                            if path.is_app_owned() {
+                                let name = path.remote_name().to_owned();
+                                self.app_owned_remotes.insert(name.clone());
+                                self.failed_app_owned.remove(&name);
+                                self.verified_app_owned.insert(name);
+                            } else {
+                                let name = path.remote().to_owned();
+                                self.failed_imported.remove(&name);
+                                self.verified_imported.insert(name.clone());
+                                if let Some(account) =
+                                    self.accounts.accounts.iter_mut().find(|a| a.remote == name)
+                                {
+                                    account.probe =
+                                        crate::accounts_model::ProbeStatus::Success { at_unix: 1 };
+                                    account.needs_reauth = false;
+                                }
+                            }
+                        }
+                        if matches!(self.connection, Connection::Probing | Connection::NoRemotes) {
                             self.connection = Connection::Ready;
                         }
                         self.finish_reveal(request);
                     }
                     Err(error) => {
                         let missing = self.panes[index].apply_listing_error(request, error);
+                        if let Some(path) = &listed_path {
+                            if path.is_app_owned() {
+                                let name = path.remote_name().to_owned();
+                                self.verified_app_owned.remove(&name);
+                                self.failed_app_owned.insert(name);
+                            } else {
+                                let name = path.remote().to_owned();
+                                self.verified_imported.remove(&name);
+                                self.failed_imported.insert(name);
+                            }
+                        }
                         if missing {
                             self.connection = Connection::MissingRclone;
                             self.remotes.clear();
@@ -1799,26 +2161,52 @@ impl SessionState {
         vec![Effect::Probe { request }]
     }
 
+    fn known_browsable_remotes(&self) -> Vec<String> {
+        let mut remotes = self.remotes.clone();
+        remotes.extend(
+            self.app_owned_remotes
+                .iter()
+                .map(|name| format!("app/{name}")),
+        );
+        remotes.extend(self.accounts.accounts.iter().map(|a| a.remote.clone()));
+        remotes.sort();
+        remotes.dedup();
+        remotes
+    }
+
     fn apply_probe_state(&mut self) {
         match &self.connection {
             Connection::Ready => {
-                let remotes = self.visible_remotes();
+                let known = self.known_browsable_remotes();
                 for pane in PaneId::ALL {
                     let state = &mut self.panes[pane.index()];
-                    if state.remote_missing(&remotes) {
+                    if state.remote_missing(&known) {
                         state.reset();
                     }
                 }
                 let visible = self.visible_remotes();
                 if visible.is_empty() {
                     self.connection = Connection::NoRemotes;
-                    self.reset_panes("尚未配置任何云盘");
+                    if self.configured_remote_count() == 0 {
+                        self.reset_panes("尚未配置任何云盘");
+                    }
                 } else {
                     let status = format!("已连接 {} 个存储位置", visible.len());
                     self.set_idle_pane_status(&status);
                 }
             }
-            Connection::NoRemotes => self.reset_panes("尚未配置任何云盘"),
+            Connection::NoRemotes => {
+                let known = self.known_browsable_remotes();
+                for pane in PaneId::ALL {
+                    let state = &mut self.panes[pane.index()];
+                    if state.remote_missing(&known) {
+                        state.reset();
+                    }
+                }
+                if self.configured_remote_count() == 0 {
+                    self.reset_panes("尚未配置任何云盘");
+                }
+            }
             Connection::MissingRclone => self.reset_panes("未检测到 rclone"),
             Connection::Broken(_) => self.reset_panes("rclone 命令执行失败"),
             Connection::Probing => {}
@@ -1841,82 +2229,16 @@ impl SessionState {
             }
         }
     }
-
-    /// Whether any pane still waits for this listing. Routing helper for
-    /// [`TabsState`]: request ids are globally unique across tabs, so at most
-    /// one tab can own a request.
-    fn has_pending_listing(&self, request: RequestId) -> bool {
-        self.panes.iter().any(|pane| pane.request == Some(request))
-    }
-
-    fn has_pending_probe(&self, request: ProbeId) -> bool {
-        self.probe_request == Some(request)
-    }
-
-    fn has_pending_search(&self, request: SearchRequestId) -> bool {
-        self.search.request == Some(request)
-    }
-
-    fn has_pending_recent(&self, request: RecentRequestId) -> bool {
-        self.recent.request == Some(request)
-    }
-
-    /// Applies a probe result as environment truth without touching this
-    /// session's own (possibly in-flight) probe request or its wizard page.
-    /// Used to keep background tabs in sync when another tab's probe finished.
-    fn sync_probe_result(
-        &mut self,
-        connection: &Connection,
-        version: Option<&str>,
-        remotes: &[String],
-    ) {
-        self.connection = connection.clone();
-        self.rclone_version = version.map(str::to_owned);
-        self.remotes = remotes.to_vec();
-        if *connection == Connection::NoRemotes && !self.verified_app_owned.is_empty() {
-            self.connection = Connection::Ready;
-        }
-        self.apply_probe_state();
-    }
-
-    /// A fresh Home page that starts informed: environment facts are copied
-    /// from the source session, so a new tab never shows a stale "probing"
-    /// shell. Page state (panes, search, wizard, dock) starts empty, and
-    /// `request_base` reserves a globally unique request-id range for it.
-    fn spawned_from(source: &SessionState, request_base: u64) -> SessionState {
-        let mut state = Self::new(Route::Home);
-        state.next_request = request_base;
-        state.next_search = request_base;
-        state.next_recent = request_base;
-        state.connection = source.connection.clone();
-        state.remotes = source.remotes.clone();
-        state.rclone_version = source.rclone_version.clone();
-        state.accounts = source.accounts.clone();
-        state.index = source.index.clone();
-        state.index_failure = source.index_failure;
-        state.scanning = source.scanning.clone();
-        state.last_scan = source.last_scan.clone();
-        state.transfer_snapshot = source.transfer_snapshot.clone();
-        state.interrupted_dismissed = source.interrupted_dismissed;
-        state.app_owned_remotes = source.app_owned_remotes.clone();
-        state.verified_app_owned = source.verified_app_owned.clone();
-        state
-    }
 }
 
-/// Upper bound on simultaneously open tabs. A small, hard cap keeps a stray
-/// "new tab" loop from multiplying background listings; the M53 tab bar reads
-/// the same constant to disable its "+" action.
+/// Legacy tab-cap constant retained for `window.txt` backward compatibility.
 pub const MAX_TABS: usize = 8;
 
-/// Stable identity of one page tab. Ids are never reused, so a view can hold
-/// one across closing other tabs, and a stale id is a safe no-op.
+/// Single-window page identity compatibility wrapper (always `TabId(0)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TabId(pub u64);
 
-/// User-visible tab title, derived from page state: the Browse location's
-/// tail for a browsing tab (the remote name at the root), the route label
-/// otherwise. Derived, never stored, so it can never go stale.
+/// User-visible title derived from page state.
 pub fn tab_title(state: &SessionState) -> String {
     if state.route == Route::Browse {
         match state.active().location() {
@@ -1934,383 +2256,50 @@ pub fn tab_title(state: &SessionState) -> String {
     }
 }
 
-/// One tab: a stable id plus the full page state it remembers.
+/// Single-window session holder compatibility wrapper.
 #[derive(Debug)]
 pub struct TabState {
     id: TabId,
-    state: SessionState,
+    pub(crate) state: SessionState,
 }
 
 impl TabState {
+    pub fn new(initial_route: Route) -> Self {
+        Self {
+            id: TabId(0),
+            state: SessionState::new(initial_route),
+        }
+    }
+
     pub fn id(&self) -> TabId {
         self.id
     }
 
-    /// The full page state this tab remembers: route, panes, selection,
-    /// history, banners — everything the single-window session owned before.
     pub fn state(&self) -> &SessionState {
         &self.state
     }
 
-    /// Derived title for the tab bar.
     pub fn title(&self) -> String {
         tab_title(&self.state)
     }
 }
 
-/// The tabbed shell around per-page session state. Exactly one tab is active:
-/// page commands apply to it, while environment facts (probe results, the
-/// app-owned config registry, the dock snapshot, accounts) reach every tab so
-/// a switch never shows stale shell state. Request-scoped results are routed
-/// back to the tab that issued the request: every tab allocates ids from its
-/// own disjoint range, so ownership is unambiguous even across switches and
-/// closes. With a single tab the behaviour is identical to a bare
-/// [`SessionState`].
-#[derive(Debug)]
-pub struct TabsState {
-    tabs: Vec<TabState>,
-    active: usize,
-    next_tab_id: u64,
-}
-
-impl TabsState {
-    pub fn new(initial_route: Route) -> Self {
-        Self {
-            tabs: vec![TabState {
-                id: TabId(0),
-                state: SessionState::new(initial_route),
-            }],
-            active: 0,
-            next_tab_id: 1,
-        }
-    }
-
-    /// Every open tab in tab-bar order.
-    pub fn tabs(&self) -> &[TabState] {
-        &self.tabs
-    }
-
-    /// The active tab's id (tab bar wiring).
-    pub fn active_id(&self) -> TabId {
-        self.tabs[self.active].id()
-    }
-
-    /// The page state the shell should render right now.
-    pub fn active_state(&self) -> &SessionState {
-        self.tabs()[self.active].state()
-    }
-
-    pub fn apply(&mut self, command: Command) -> Vec<Effect> {
-        match command {
-            Command::NewTab => self.new_tab(),
-            Command::CloseTab { id } => self.close_tab(id),
-            Command::SelectTab { id } => self.select_tab(id),
-            // A debounce timer may fire after a switch; the search belongs to
-            // the tab that armed it, not to whichever tab is active now.
-            Command::BeginSearch { request } => self.apply_begin_search(request),
-            // Setup/config results come back stamped with their owning tab:
-            // applying them to the active tab would paste one page's outcome
-            // onto another (a stuck `writing` spinner, a foreign notice, or a
-            // live-list result accepted across coinciding per-tab generations).
-            Command::SetupResult { owner, command } => {
-                self.apply_page_result(owner, Command::Setup(command))
-            }
-            Command::ConfigResult { owner, command } => {
-                self.apply_page_result(owner, Command::Config(command))
-            }
-            command if is_environment_command(&command) => self.apply_command_everywhere(command),
-            command => {
-                let owner = self.tabs[self.active].id();
-                let effects = self.tabs[self.active].state.apply(command);
-                stamp_owner(owner, effects)
-            }
-        }
-    }
-
-    pub fn apply_event(&mut self, event: Event) -> Vec<Effect> {
-        match event {
-            Event::ProbeFinished {
-                request,
-                connection,
-                version,
-                remotes,
-            } => self.apply_probe_finished(request, connection, version, remotes),
-            Event::ListingFinished { request, result } => {
-                self.apply_listing_finished(request, result)
-            }
-            Event::SearchFinished { request, result } => {
-                self.apply_search_finished(request, result)
-            }
-            Event::RecentFinished { request, result } => {
-                self.apply_recent_finished(request, result)
-            }
-            // Index, scan and seed events describe shell-wide truth; every tab
-            // keeps its own consistent view of the global index.
-            event => self.apply_event_everywhere(event),
-        }
-    }
-
-    /// The active tab's pending debounced search, if any.
-    pub fn pending_search(&self) -> Option<SearchRequestId> {
-        self.tabs[self.active].state.pending_search()
-    }
-
-    /// Seeds an unverified account shell into every tab; only the active tab's
-    /// effect is returned, so one remote is live-probed exactly once.
-    pub fn seed_account_shell(&mut self, remote: &str) -> Vec<Effect> {
-        self.apply_to_every_tab(|state| state.seed_account_shell(remote))
-    }
-
-    pub fn set_reauth_identity(&mut self, identity: crate::account_gateway::AccountIdentity) {
-        for tab in &mut self.tabs {
-            tab.state.set_reauth_identity(identity.clone());
-        }
-    }
-
-    /// Applies to every tab, keeping only the active tab's effects so a
-    /// broadcast never multiplies background work.
-    fn apply_to_every_tab(
-        &mut self,
-        apply: impl FnMut(&mut SessionState) -> Vec<Effect>,
-    ) -> Vec<Effect> {
-        let mut apply = apply;
-        let mut effects = Vec::new();
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            let tab_effects = apply(&mut tab.state);
-            if index == self.active {
-                effects = tab_effects;
-            }
-        }
-        effects
-    }
-
-    fn apply_command_everywhere(&mut self, command: Command) -> Vec<Effect> {
-        self.apply_to_every_tab(move |state| state.apply(command.clone()))
-    }
-
-    fn apply_event_everywhere(&mut self, event: Event) -> Vec<Effect> {
-        let mut effects = Vec::new();
-        for tab in &mut self.tabs {
-            effects.extend(tab.state.apply_event(event.clone()));
-        }
-        effects
-    }
-
-    fn new_tab(&mut self) -> Vec<Effect> {
-        if self.tabs.len() >= MAX_TABS {
-            return Vec::new();
-        }
-        let id = TabId(self.next_tab_id);
-        self.next_tab_id = self.next_tab_id.wrapping_add(1);
-        // Request ids are globally unique per tab: each tab owns a disjoint
-        // 2^32-wide range of the u64 id space, so a finished result can always
-        // be routed home even after switches or closes.
-        let base = id.0.wrapping_mul(1 << 32);
-        let state = SessionState::spawned_from(&self.tabs[self.active].state, base);
-        self.tabs.push(TabState { id, state });
-        self.active = self.tabs.len() - 1;
-        Vec::new()
-    }
-
-    fn close_tab(&mut self, id: TabId) -> Vec<Effect> {
-        // At least one tab always stays open.
-        if self.tabs.len() <= 1 {
-            return Vec::new();
-        }
-        let Some(index) = self.tabs.iter().position(|tab| tab.id() == id) else {
-            return Vec::new();
-        };
-        self.tabs.remove(index);
-        if index < self.active {
-            self.active -= 1;
-        } else if self.active == self.tabs.len() {
-            // The active last tab was closed: move to its left neighbor.
-            self.active -= 1;
-        }
-        Vec::new()
-    }
-
-    fn select_tab(&mut self, id: TabId) -> Vec<Effect> {
-        if let Some(index) = self.tabs.iter().position(|tab| tab.id() == id) {
-            self.active = index;
-        }
-        Vec::new()
-    }
-
-    fn apply_begin_search(&mut self, request: SearchRequestId) -> Vec<Effect> {
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.state.has_pending_search(request))
-        else {
-            return Vec::new();
-        };
-        self.tabs[index]
-            .state
-            .apply(Command::BeginSearch { request })
-    }
-
-    /// Routes a setup/config result to the tab that owns it. A result whose
-    /// tab has since been closed is dropped without touching any other tab,
-    /// exactly like a stale listing.
-    fn apply_page_result(&mut self, owner: TabId, command: Command) -> Vec<Effect> {
-        let Some(index) = self.tabs.iter().position(|tab| tab.id() == owner) else {
-            return Vec::new();
-        };
-        let effects = self.tabs[index].state.apply(command);
-        stamp_owner(owner, effects)
-    }
-
-    fn apply_probe_finished(
-        &mut self,
-        request: ProbeId,
-        connection: Connection,
-        version: Option<String>,
-        remotes: Vec<String>,
-    ) -> Vec<Effect> {
-        // A result for a request no tab owns is stale (its tab closed, or a
-        // newer probe superseded it) and is dropped, exactly as before tabs.
-        let Some(owner) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.state.has_pending_probe(request))
-        else {
-            return Vec::new();
-        };
-        let mut effects = Vec::new();
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if index == owner {
-                let event = Event::ProbeFinished {
-                    request,
-                    connection: connection.clone(),
-                    version: version.clone(),
-                    remotes: remotes.clone(),
-                };
-                effects = tab.state.apply_event(event);
-            } else {
-                // Every other tab learns the same environment truth without
-                // clearing its own in-flight probe request, if any.
-                tab.state
-                    .sync_probe_result(&connection, version.as_deref(), &remotes);
-            }
-        }
-        effects
-    }
-
-    fn apply_listing_finished(
-        &mut self,
-        request: RequestId,
-        result: Result<Vec<CloudEntry>, ListError>,
-    ) -> Vec<Effect> {
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.state.has_pending_listing(request))
-        else {
-            return Vec::new();
-        };
-        self.tabs[index]
-            .state
-            .apply_event(Event::ListingFinished { request, result })
-    }
-
-    fn apply_search_finished(
-        &mut self,
-        request: SearchRequestId,
-        result: Result<SearchResults, IndexFailure>,
-    ) -> Vec<Effect> {
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.state.has_pending_search(request))
-        else {
-            return Vec::new();
-        };
-        self.tabs[index]
-            .state
-            .apply_event(Event::SearchFinished { request, result })
-    }
-
-    fn apply_recent_finished(
-        &mut self,
-        request: RecentRequestId,
-        result: Result<olyvo_catalog::RecentFilesResponse, IndexFailure>,
-    ) -> Vec<Effect> {
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| tab.state.has_pending_recent(request))
-        else {
-            return Vec::new();
-        };
-        self.tabs[index]
-            .state
-            .apply_event(Event::RecentFinished { request, result })
-    }
-}
-
-/// Commands carrying environment truth — probe-derived connection, the
-/// app-owned config registry, the transfer dock snapshot, the account list —
-/// describe the whole shell, not one page: every tab applies them so a switch
-/// never shows stale shell state.
-fn is_environment_command(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::SetTransferSnapshot(_)
-            | Command::DismissInterruptedBanner
-            | Command::DismissIndexFailure
-            | Command::AppOwnedRemotesLoaded(_)
-            | Command::AppOwnedVerified(_)
-            | Command::AppOwnedRemoved(_)
-            | Command::AppOwnedProbeFailed(_)
-            | Command::Accounts(_)
-    )
-}
-
-/// Stamps page effects with the tab that produced them, so the store can
-/// route each result home. Environment effects keep their payload: their
-/// results are environment commands that broadcast on their own.
-fn stamp_owner(owner: TabId, effects: Vec<Effect>) -> Vec<Effect> {
-    effects
-        .into_iter()
-        .map(|effect| match effect {
-            Effect::Setup {
-                owner: from,
-                effect,
-            } => Effect::Setup {
-                owner,
-                effect: {
-                    debug_assert_eq!(from, TabId(0), "page effect stamped twice");
-                    effect
-                },
-            },
-            Effect::Config {
-                owner: from,
-                effect,
-            } => Effect::Config {
-                owner,
-                effect: {
-                    debug_assert_eq!(from, TabId(0), "page effect stamped twice");
-                    effect
-                },
-            },
-            effect => effect,
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     SetRoute(Route),
-    /// Opens a new tab seeded with the current shell facts, focused on Home.
-    /// Constructed by the M53 tab bar and ⌘T.
+    ToggleSidebar,
+    SetFolderFilterOpen(bool),
+    OpenSheet(ActiveSheet),
+    CloseSheet,
+    SetWorkspaceView(WorkspaceView),
+    SetSplitRatio(f32),
+    SelectAccount(String),
+    AppOwnedMetaLoaded(BTreeMap<String, RemoteMeta>),
     NewTab,
-    /// Closes the tab with this id; at least one tab always remains, and
-    /// closing the active tab selects an adjacent one. Unknown ids are no-ops.
     CloseTab {
         id: TabId,
     },
-    /// Focuses the tab with this id. Unknown ids are no-ops.
     SelectTab {
         id: TabId,
     },
@@ -3925,164 +3914,235 @@ mod tests {
         );
     }
 
-    fn tab_ids(tabs: &TabsState) -> Vec<TabId> {
-        tabs.tabs().iter().map(|tab| tab.id()).collect()
+    #[test]
+    fn unprobed_app_owned_and_imported_remotes_appear_in_sidebar_with_unprobed_status() {
+        let mut session = SessionState::new(Route::Browse);
+        session.apply(Command::AppOwnedRemotesLoaded(vec!["nas".to_owned()]));
+        session.apply(Command::AppOwnedMetaLoaded(BTreeMap::from([(
+            "nas".to_owned(),
+            RemoteMeta {
+                backend: "webdav".to_owned(),
+                label: Some("家用 NAS".to_owned()),
+            },
+        )])));
+        let effects = session.apply(Command::Probe);
+        let Effect::Probe { request } = effects[0].clone() else {
+            panic!("expected probe");
+        };
+        session.apply_event(Event::ProbeFinished {
+            request,
+            connection: Connection::Ready,
+            version: Some("v1.76.0".to_owned()),
+            remotes: vec!["work".to_owned()],
+        });
+
+        let sidebar = session.sidebar_remotes();
+        assert_eq!(sidebar.len(), 2);
+        assert_eq!(session.configured_remote_count(), 2);
+        assert!(!session.should_show_welcome());
+
+        assert_eq!(
+            sidebar[0],
+            SidebarRemote {
+                raw_name: "app/nas".to_owned(),
+                display_name: "家用 NAS".to_owned(),
+                backend: Some("webdav".to_owned()),
+                source: RemoteSource::AppOwned,
+                probe_status: ProbeStatus::Unprobed,
+                is_app_owned: true,
+            }
+        );
+        assert_eq!(
+            sidebar[1],
+            SidebarRemote {
+                raw_name: "work".to_owned(),
+                display_name: "work".to_owned(),
+                backend: None,
+                source: RemoteSource::Imported,
+                probe_status: ProbeStatus::Unprobed,
+                is_app_owned: false,
+            }
+        );
+        assert_eq!(
+            session.initial_remote_to_open(Some("work")),
+            Some("work".to_owned())
+        );
+        assert_eq!(
+            session.initial_remote_to_open(None),
+            Some("app/nas".to_owned())
+        );
     }
 
-    fn navigate_active(tabs: &mut TabsState, path: &str) {
-        // The shell routes to Browse before navigating, matching app.rs.
-        tabs.apply(Command::SetRoute(Route::Browse));
-        tabs.apply(Command::Navigate {
+    #[test]
+    fn listing_success_promotes_remote_to_connected_and_failure_to_failed() {
+        let mut session = SessionState::new(Route::Browse);
+        session.apply(Command::AppOwnedRemotesLoaded(vec!["nas".to_owned()]));
+        let probe_effects = session.apply(Command::Probe);
+        let Effect::Probe {
+            request: probe_request,
+        } = probe_effects[0].clone()
+        else {
+            panic!("expected probe");
+        };
+        session.apply_event(Event::ProbeFinished {
+            request: probe_request,
+            connection: Connection::Ready,
+            version: Some("v1.76.0".to_owned()),
+            remotes: vec!["work".to_owned()],
+        });
+
+        // 1. Live listing on app/nas succeeds -> Connected
+        let effects = session.apply(Command::SelectAccount("app/nas".to_owned()));
+        let Effect::List { request, path, .. } = effects[0].clone() else {
+            panic!("expected list effect");
+        };
+        assert_eq!(path.to_string(), "app/nas:");
+        session.apply_event(Event::ListingFinished {
+            request,
+            result: Ok(vec![entry("file.txt", false, Some(10))]),
+        });
+        let nas = session
+            .sidebar_remotes()
+            .into_iter()
+            .find(|r| r.raw_name == "app/nas")
+            .unwrap();
+        assert_eq!(nas.probe_status, ProbeStatus::Connected);
+
+        // 2. Refresh on app/nas fails -> Failed
+        let refresh = session.apply(Command::Refresh {
             pane: PaneId::Primary,
-            path: CloudPath::parse(path).unwrap(),
         });
-    }
-
-    #[test]
-    fn a_new_tab_opens_home_and_keeps_the_original_page() {
-        let mut tabs = TabsState::new(Route::Browse);
-        navigate_active(&mut tabs, "drive:Docs");
-        let first_id = tabs.active_id();
-
-        tabs.apply(Command::NewTab);
-
-        // The new tab becomes active and starts at Home with an empty browser.
-        assert_eq!(tab_ids(&tabs), vec![first_id, TabId(1)]);
-        assert_eq!(tabs.active_state().route(), Route::Home);
-        assert!(
-            tabs.active_state()
-                .pane(PaneId::Primary)
-                .location()
-                .is_none()
-        );
-        // The first tab still remembers its browsing session.
-        let first = tabs
-            .tabs()
-            .iter()
-            .find(|tab| tab.id() == first_id)
-            .unwrap()
-            .state();
-        assert_eq!(first.route(), Route::Browse);
-        assert_eq!(
-            first.pane(PaneId::Primary).location().unwrap().to_string(),
-            "drive:Docs"
-        );
-    }
-
-    #[test]
-    fn a_spawned_tab_starts_with_the_current_environment_facts() {
-        let mut tabs = TabsState::new(Route::Browse);
-        tabs.apply_event(Event::IndexSnapshot(index_snapshot(
-            true,
-            vec![index_account("drive", true, AccountStatus::Complete, 7)],
-        )));
-        tabs.apply_event(Event::ScanStarted {
-            remote: "drive".to_owned(),
+        let Effect::List { request, .. } = refresh[0].clone() else {
+            panic!("expected list effect");
+        };
+        session.apply_event(Event::ListingFinished {
+            request,
+            result: Err(ListError::CommandFailed(Some(1))),
         });
-        tabs.apply_event(Event::ScanProgress { entries: 42 });
+        let nas = session
+            .sidebar_remotes()
+            .into_iter()
+            .find(|r| r.raw_name == "app/nas")
+            .unwrap();
+        assert_eq!(nas.probe_status, ProbeStatus::Failed);
 
-        tabs.apply(Command::NewTab);
+        // 3. Live listing on imported remote "work" succeeds -> Connected, then fails -> Failed
+        let effects = session.apply(Command::SelectAccount("work".to_owned()));
+        let Effect::List { request, path, .. } = effects[0].clone() else {
+            panic!("expected list effect");
+        };
+        assert_eq!(path.to_string(), "work:");
+        session.apply_event(Event::ListingFinished {
+            request,
+            result: Ok(vec![]),
+        });
+        let work = session
+            .sidebar_remotes()
+            .into_iter()
+            .find(|r| r.raw_name == "work")
+            .unwrap();
+        assert_eq!(work.probe_status, ProbeStatus::Connected);
 
-        // A new tab never shows a stale "probing" shell or an empty index: the
-        // shell facts are copied, while page state starts fresh.
-        assert!(tabs.active_state().can_search());
-        assert_eq!(tabs.active_state().index_snapshot().entries, 7);
-        assert_eq!(tabs.active_state().scanning().unwrap().entries, 42);
+        let refresh = session.apply(Command::Refresh {
+            pane: PaneId::Primary,
+        });
+        let Effect::List { request, .. } = refresh[0].clone() else {
+            panic!("expected list effect");
+        };
+        session.apply_event(Event::ListingFinished {
+            request,
+            result: Err(ListError::CommandFailed(Some(1))),
+        });
+        let work = session
+            .sidebar_remotes()
+            .into_iter()
+            .find(|r| r.raw_name == "work")
+            .unwrap();
+        assert_eq!(work.probe_status, ProbeStatus::Failed);
     }
 
     #[test]
-    fn closing_the_active_tab_selects_the_adjacent_tab() {
-        let mut tabs = TabsState::new(Route::Home);
-        tabs.apply(Command::NewTab);
-        let middle = tabs.active_id();
-        tabs.apply(Command::NewTab);
-        let last = tabs.active_id();
+    fn welcome_shows_only_when_zero_configured_remotes_or_broken_rclone() {
+        let mut session = SessionState::new(Route::Browse);
+        let effects = session.apply(Command::Probe);
+        let Effect::Probe { request } = effects[0].clone() else {
+            panic!("expected probe");
+        };
+        session.apply_event(Event::ProbeFinished {
+            request,
+            connection: Connection::NoRemotes,
+            version: Some("v1.76.0".to_owned()),
+            remotes: vec![],
+        });
+        assert_eq!(session.configured_remote_count(), 0);
+        assert!(session.should_show_welcome());
 
-        tabs.apply(Command::CloseTab { id: last });
-        assert_eq!(tabs.active_id(), middle);
-        tabs.apply(Command::CloseTab { id: middle });
-        assert_eq!(tab_ids(&tabs), vec![TabId(0)]);
-        assert_eq!(tabs.active_id(), TabId(0));
+        // Adding a single unprobed app-owned remote immediately exits welcome gate
+        session.apply(Command::AppOwnedRemotesLoaded(vec!["nas".to_owned()]));
+        assert_eq!(session.configured_remote_count(), 1);
+        assert!(!session.should_show_welcome());
+
+        // Broken or missing rclone still forces welcome/setup guidance
+        let effects = session.apply(Command::Probe);
+        let Effect::Probe { request } = effects[0].clone() else {
+            panic!("expected probe");
+        };
+        session.apply_event(Event::ProbeFinished {
+            request,
+            connection: Connection::MissingRclone,
+            version: None,
+            remotes: vec![],
+        });
+        assert!(session.should_show_welcome());
     }
 
     #[test]
-    fn closing_a_leading_tab_keeps_the_active_index_pointing_at_the_same_tab() {
-        let mut tabs = TabsState::new(Route::Home);
-        let first = tabs.active_id();
-        tabs.apply(Command::NewTab);
-        let second = tabs.active_id();
+    fn legacy_routes_map_cleanly_to_arc_workspace_and_sheets() {
+        let mut session = SessionState::new(Route::Home);
+        assert_eq!(session.workspace_view(), WorkspaceView::Browse);
+        assert_eq!(session.active_sheet(), ActiveSheet::None);
 
-        tabs.apply(Command::SelectTab { id: second });
-        tabs.apply(Command::CloseTab { id: first });
-        assert_eq!(tab_ids(&tabs), vec![second]);
-        assert_eq!(tabs.active_id(), second);
-    }
+        session.apply(Command::SetRoute(Route::Search));
+        assert_eq!(session.workspace_view(), WorkspaceView::Browse);
+        assert_eq!(session.active_sheet(), ActiveSheet::CommandSearch);
 
-    #[test]
-    fn the_last_tab_cannot_be_closed_and_unknown_ids_are_noops() {
-        let mut tabs = TabsState::new(Route::Home);
-        tabs.apply(Command::CloseTab { id: TabId(0) });
-        assert_eq!(tab_ids(&tabs), vec![TabId(0)]);
-        assert_eq!(tabs.active_id(), TabId(0));
+        session.apply(Command::SetRoute(Route::AddCloud));
+        assert_eq!(session.workspace_view(), WorkspaceView::Browse);
+        assert_eq!(session.active_sheet(), ActiveSheet::AddCloud);
 
-        tabs.apply(Command::CloseTab { id: TabId(999) });
-        tabs.apply(Command::SelectTab { id: TabId(999) });
-        assert_eq!(tab_ids(&tabs), vec![TabId(0)]);
-        assert_eq!(tabs.active_id(), TabId(0));
-    }
+        session.apply(Command::SetRoute(Route::Settings));
+        assert_eq!(session.workspace_view(), WorkspaceView::Browse);
+        assert_eq!(session.active_sheet(), ActiveSheet::Settings);
 
-    #[test]
-    fn route_and_pane_state_stay_independent_per_tab() {
-        let mut tabs = TabsState::new(Route::Home);
-        navigate_active(&mut tabs, "drive:A");
-        tabs.apply(Command::SetPaneLayout(PaneLayout::TwoPane));
-        tabs.apply(Command::SetActivePane(PaneId::Secondary));
-        let first = tabs.active_id();
+        session.apply(Command::SetWorkspaceView(WorkspaceView::Recent));
+        assert_eq!(session.workspace_view(), WorkspaceView::Recent);
+        assert_eq!(session.route(), Route::Recent);
+        assert_eq!(session.active_sheet(), ActiveSheet::None);
 
-        tabs.apply(Command::NewTab);
-        let second = tabs.active_id();
-        assert_eq!(tabs.active_state().pane_layout(), PaneLayout::Single);
-        assert_eq!(tabs.active_state().active_pane(), PaneId::Primary);
+        session.apply(Command::SetWorkspaceView(WorkspaceView::Transfers));
+        assert_eq!(session.workspace_view(), WorkspaceView::Transfers);
+        assert_eq!(session.route(), Route::Transfers);
 
-        // Tab two navigates somewhere else; tab one must not move.
-        navigate_active(&mut tabs, "backup:B");
-        tabs.apply(Command::SelectTab { id: first });
-        assert_eq!(tabs.active_state().route(), Route::Browse);
-        assert_eq!(
-            tabs.active_state()
-                .pane(PaneId::Primary)
-                .location()
-                .unwrap()
-                .to_string(),
-            "drive:A"
-        );
-        assert_eq!(tabs.active_state().active_pane(), PaneId::Secondary);
-        assert_eq!(tabs.active_state().pane_layout(), PaneLayout::TwoPane);
+        session.apply(Command::OpenSheet(ActiveSheet::Help));
+        assert_eq!(session.active_sheet(), ActiveSheet::Help);
+        session.apply(Command::CloseSheet);
+        assert_eq!(session.active_sheet(), ActiveSheet::None);
 
-        tabs.apply(Command::SelectTab { id: second });
-        assert_eq!(
-            tabs.active_state()
-                .pane(PaneId::Primary)
-                .location()
-                .unwrap()
-                .to_string(),
-            "backup:B"
-        );
-    }
+        assert!(!session.sidebar_collapsed());
+        session.apply(Command::ToggleSidebar);
+        assert!(session.sidebar_collapsed());
 
-    #[test]
-    fn at_most_eight_tabs_can_be_open() {
-        let mut tabs = TabsState::new(Route::Home);
-        for _ in 1..MAX_TABS {
-            tabs.apply(Command::NewTab);
-        }
-        assert_eq!(tabs.tabs().len(), MAX_TABS);
-        let before = tab_ids(&tabs);
+        assert!(!session.folder_filter_open());
+        session.apply(Command::SetFolderFilterOpen(true));
+        assert!(session.folder_filter_open());
 
-        // Over the cap the command is a no-op, not an error.
-        tabs.apply(Command::NewTab);
-        assert_eq!(tabs.tabs().len(), MAX_TABS);
-        assert_eq!(tab_ids(&tabs), before);
+        assert_eq!(session.pane_split_ratio(), 0.5);
+        session.apply(Command::SetSplitRatio(0.1));
+        assert_eq!(session.pane_split_ratio(), 0.25);
+        session.apply(Command::SetSplitRatio(0.9));
+        assert_eq!(session.pane_split_ratio(), 0.75);
+        session.apply(Command::SetSplitRatio(0.6));
+        assert_eq!(session.pane_split_ratio(), 0.6);
     }
 
     #[test]
@@ -4090,354 +4150,18 @@ mod tests {
         assert_eq!(tab_title(&SessionState::new(Route::Home)), "首页");
         assert_eq!(tab_title(&SessionState::new(Route::Transfers)), "传输");
 
-        let plain = SessionState::new(Route::Browse);
-        assert_eq!(tab_title(&plain), "浏览");
-        let mut tabs = TabsState::new(Route::Browse);
-        navigate_active(&mut tabs, "drive:Docs/Reports");
-        assert_eq!(tab_title(tabs.active_state()), "Reports");
-
-        // At a remote root the remote name is the meaningful tail.
-        let mut root = TabsState::new(Route::Browse);
-        navigate_active(&mut root, "drive:");
-        assert_eq!(tab_title(root.active_state()), "drive");
-    }
-
-    #[test]
-    fn listing_results_reach_the_tab_that_issued_the_request() {
-        let mut tabs = TabsState::new(Route::Home);
-        navigate_active(&mut tabs, "drive:A");
-        let first_request = match &tabs.tabs()[0].state.panes[PaneId::Primary.index()].request {
-            Some(request) => *request,
-            None => panic!("navigate must record a pending listing"),
-        };
-
-        tabs.apply(Command::NewTab);
-        navigate_active(&mut tabs, "backup:B");
-        let second_request = match tabs.active_state().pane(PaneId::Primary).pending_request() {
-            Some(request) => request,
-            None => panic!("second navigate must record a pending listing"),
-        };
-        assert_ne!(first_request, second_request);
-
-        // The active tab's result is applied; then a late result for the
-        // first tab still finds its owner even though tab one is inactive.
-        tabs.apply_event(Event::ListingFinished {
-            request: second_request,
-            result: Ok(vec![entry("b.txt", false, Some(1))]),
+        let mut session = SessionState::new(Route::Browse);
+        assert_eq!(tab_title(&session), "浏览");
+        session.apply(Command::Navigate {
+            pane: PaneId::Primary,
+            path: CloudPath::parse("drive:Docs/Reports").unwrap(),
         });
-        assert_eq!(tabs.active_state().pane(PaneId::Primary).total_count(), 1);
-        tabs.apply_event(Event::ListingFinished {
-            request: first_request,
-            result: Ok(vec![entry("a.txt", false, Some(1))]),
+        assert_eq!(tab_title(&session), "Reports");
+
+        session.apply(Command::Navigate {
+            pane: PaneId::Primary,
+            path: CloudPath::parse("drive:").unwrap(),
         });
-        assert_eq!(tabs.tabs()[0].state.pane(PaneId::Primary).total_count(), 1);
-        assert_eq!(tabs.active_state().pane(PaneId::Primary).total_count(), 1);
-    }
-
-    #[test]
-    fn results_for_closed_tabs_are_dropped_without_panicking() {
-        let mut tabs = TabsState::new(Route::Home);
-        navigate_active(&mut tabs, "drive:A");
-        let closed_tab_request = match tabs.active_state().pane(PaneId::Primary).pending_request() {
-            Some(request) => request,
-            None => panic!("navigate must record a pending listing"),
-        };
-        let closed_tab = tabs.active_id();
-        tabs.apply(Command::NewTab);
-        assert_ne!(tabs.active_id(), closed_tab);
-
-        // Close the tab that issued the listing request while another one is
-        // open, so the shell keeps running.
-        tabs.apply(Command::CloseTab { id: closed_tab });
-        assert_eq!(tab_ids(&tabs).len(), 1);
-
-        // The closed tab's request ids are never reused; a late result finds
-        // no owner and is silently dropped without touching the active tab.
-        tabs.apply_event(Event::ListingFinished {
-            request: closed_tab_request,
-            result: Ok(vec![entry("late.txt", false, Some(1))]),
-        });
-        assert!(tabs.active_state().pane(PaneId::Primary).error().is_none());
-        assert_eq!(tabs.active_state().pane(PaneId::Primary).total_count(), 0);
-        assert_eq!(tabs.active_state().route(), Route::Home);
-        assert!(
-            tabs.active_state()
-                .pane(PaneId::Primary)
-                .location()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn environment_commands_and_events_reach_every_tab() {
-        let mut tabs = TabsState::new(Route::Home);
-        tabs.apply(Command::NewTab);
-        tabs.apply(Command::NewTab);
-
-        tabs.apply(Command::SetTransferSnapshot(TransferSnapshot {
-            total: 3,
-            interrupted: 1,
-            resumable: 1,
-            ..TransferSnapshot::default()
-        }));
-        for tab in tabs.tabs() {
-            assert_eq!(tab.state.transfer_snapshot().interrupted, 1);
-        }
-
-        tabs.apply_event(Event::IndexSnapshot(index_snapshot(
-            true,
-            vec![index_account("drive", true, AccountStatus::Complete, 4)],
-        )));
-        for tab in tabs.tabs() {
-            assert!(tab.state.can_search());
-        }
-    }
-
-    #[test]
-    fn switching_tabs_does_not_reset_global_services_or_in_flight_state() {
-        let mut tabs = TabsState::new(Route::Search);
-        tabs.apply_event(Event::IndexSnapshot(index_snapshot(
-            true,
-            vec![index_account("drive", true, AccountStatus::Complete, 10)],
-        )));
-        tabs.apply(Command::SetSearchQuery("report".to_owned()));
-        let request = tabs.pending_search().expect("a query is pending");
-        let first = tabs.active_id();
-
-        tabs.apply(Command::NewTab);
-        // The store only schedules the active tab's debounce, but the first
-        // tab's query stays armed and its timer result still lands there.
-        tabs.apply(Command::BeginSearch { request });
-        tabs.apply_event(Event::SearchFinished {
-            request,
-            result: Ok(search_results(vec![search_hit("drive", "docs/a.txt")])),
-        });
-        tabs.apply(Command::SelectTab { id: first });
-        assert_eq!(tabs.active_state().search().status(), SearchStatus::Ready);
-        assert!(tabs.active_state().search().results().is_some());
-    }
-
-    #[test]
-    fn app_owned_scope_survives_a_tab_spawn() {
-        let mut tabs = TabsState::new(Route::Browse);
-        tabs.apply(Command::AppOwnedRemotesLoaded(vec!["my_drive".to_owned()]));
-        tabs.apply(Command::AppOwnedVerified("my_drive".to_owned()));
-
-        tabs.apply(Command::NewTab);
-        assert_eq!(
-            tabs.active_state()
-                .config_scope(&CloudPath::parse("app/my_drive:").unwrap()),
-            ConfigScope::AppOwned
-        );
-        assert!(
-            tabs.active_state()
-                .visible_remotes()
-                .contains(&"app/my_drive".to_owned())
-        );
-    }
-
-    /// Arms a confirmed config write on the active tab's page, the same path
-    /// the Add Cloud view drives through the reducer.
-    fn arm_config_write(tabs: &mut TabsState, remote: &str) {
-        let effects = tabs.apply(Command::Config(ConfigCommand::Open));
-        let Effect::Config {
-            effect: ConfigEffect::LoadCatalog { generation },
-            ..
-        } = effects[0].clone()
-        else {
-            panic!("open must load the catalog");
-        };
-        tabs.apply(Command::Config(ConfigCommand::LoadSucceeded {
-            generation,
-            catalog: config_catalog(),
-        }));
-        tabs.apply(Command::Config(ConfigCommand::SelectBackend(
-            "webdav".to_owned(),
-        )));
-        tabs.apply(Command::Config(ConfigCommand::SetRemote(remote.to_owned())));
-        tabs.apply(Command::Config(ConfigCommand::SetValue {
-            id: config_url_option(),
-            value: "https://example.com/dav".to_owned(),
-        }));
-        tabs.apply(Command::Config(ConfigCommand::BeginReview));
-        tabs.apply(Command::Config(ConfigCommand::Confirm));
-        let effects = tabs.apply(Command::Config(ConfigCommand::WriteAndConnect {
-            secrets: Vec::new(),
-        }));
-        assert!(
-            matches!(effects.as_slice(), [Effect::Config { .. }]),
-            "a confirmed draft must emit one sink effect, got {effects:?}"
-        );
-        assert!(tabs.active_state().config().sink.is_writing());
-    }
-
-    fn config_catalog() -> crate::backend_config_model::CatalogView {
-        use olyvo_rclone::{BackendOption, BackendOptionType, BackendSpec};
-        crate::backend_config_model::CatalogView::from_specs(vec![BackendSpec {
-            name: "webdav".to_owned(),
-            description: "WebDAV".to_owned(),
-            prefix: "webdav".to_owned(),
-            aliases: Vec::new(),
-            hidden: false,
-            overview: None,
-            options: vec![BackendOption {
-                key: "url".to_owned(),
-                provider: None,
-                kind: BackendOptionType::String,
-                required: true,
-                is_password: false,
-                sensitive: false,
-                advanced: false,
-                hide: 0,
-                default: None,
-                examples: Vec::new(),
-                help: None,
-            }],
-        }])
-    }
-
-    fn config_url_option() -> crate::backend_config_model::OptionId {
-        use olyvo_rclone::{BackendOption, BackendOptionType};
-        crate::backend_config_model::OptionId::new(&BackendOption {
-            key: "url".to_owned(),
-            provider: None,
-            kind: BackendOptionType::String,
-            required: true,
-            is_password: false,
-            sensitive: false,
-            advanced: false,
-            hide: 0,
-            default: None,
-            examples: Vec::new(),
-            help: None,
-        })
-    }
-
-    #[test]
-    fn config_results_route_to_the_owning_tab_after_a_switch() {
-        let mut tabs = TabsState::new(Route::AddCloud);
-        let owner = tabs.active_id();
-        arm_config_write(&mut tabs, "drive");
-        tabs.apply(Command::NewTab);
-        let other = tabs.active_id();
-        assert_ne!(owner, other);
-
-        // Tab B's page has its own untouched sink state.
-        assert!(!tabs.active_state().config().sink.is_writing());
-
-        // The store reports A's finished write while B is active.
-        tabs.apply(Command::ConfigResult {
-            owner,
-            command: ConfigCommand::SinkFinished {
-                remote: "drive".to_owned(),
-                result: Ok(()),
-            },
-        });
-        // The outcome landed in A: no stuck spinner, correct success notice.
-        let home_tab = tabs
-            .tabs()
-            .iter()
-            .find(|tab| tab.id() == owner)
-            .expect("owning tab is open")
-            .state();
-        assert!(!home_tab.config().sink.is_writing());
-        assert_eq!(home_tab.config().sink.success(), Some("drive"));
-        // B never saw A's outcome: no notice, no stuck writing state.
-        let away_tab = tabs
-            .tabs()
-            .iter()
-            .find(|tab| tab.id() == other)
-            .expect("active tab is open")
-            .state();
-        assert!(!away_tab.config().sink.is_writing());
-        assert!(away_tab.config().sink.success().is_none());
-        assert!(away_tab.config().sink.failure().is_none());
-    }
-
-    #[test]
-    fn a_config_result_for_a_closed_tab_is_dropped_without_touching_the_active_page() {
-        let mut tabs = TabsState::new(Route::AddCloud);
-        let owner = tabs.active_id();
-        arm_config_write(&mut tabs, "drive");
-
-        tabs.apply(Command::NewTab);
-        tabs.apply(Command::CloseTab { id: owner });
-        assert_eq!(tabs.active_id(), TabId(1));
-
-        // The late result finds no owner and is silently dropped, exactly
-        // like a stale listing; the surviving tab's page stays clean.
-        tabs.apply(Command::ConfigResult {
-            owner,
-            command: ConfigCommand::SinkFinished {
-                remote: "drive".to_owned(),
-                result: Err(crate::backend_config_model::ConfigSinkFailure::WriteFailed),
-            },
-        });
-        assert!(!tabs.active_state().config().sink.is_writing());
-        assert!(tabs.active_state().config().sink.failure().is_none());
-        assert!(tabs.active_state().config().sink.success().is_none());
-    }
-
-    #[test]
-    fn setup_generation_results_never_cross_tabs() {
-        let mut tabs = TabsState::new(Route::Setup);
-        // Tab A selects a remote: its live listing starts at generation 1.
-        let owner = tabs.active_id();
-        let tab_a = &mut tabs.tabs[0].state;
-        tab_a.setup.rclone = RcloneState::HasRemotes {
-            version: Some("rclone v1.76.0".to_owned()),
-            remotes: vec!["drive".to_owned()],
-        };
-        tab_a
-            .setup
-            .apply(SetupCommand::SelectRemote {
-                remote: "drive".to_owned(),
-            })
-            .into_iter()
-            .for_each(|effect| {
-                let SetupEffect::LiveList { generation, .. } = effect else {
-                    panic!("select must start a live listing");
-                };
-                assert_eq!(generation, 1);
-            });
-
-        // Tab B runs the same selection and coincidentally reaches the same
-        // generation counter value — the collision the M52 finding describes.
-        tabs.apply(Command::NewTab);
-        let other = tabs.active_id();
-        let active_ix = tabs.active;
-        let tab_b = &mut tabs.tabs[active_ix].state;
-        tab_b.setup.rclone = RcloneState::HasRemotes {
-            version: Some("rclone v1.76.0".to_owned()),
-            remotes: vec!["drive".to_owned()],
-        };
-        tab_b
-            .setup
-            .apply(SetupCommand::SelectRemote {
-                remote: "drive".to_owned(),
-            })
-            .into_iter()
-            .for_each(|effect| {
-                let SetupEffect::LiveList { generation, .. } = effect else {
-                    panic!("select must start a live listing");
-                };
-                assert_eq!(generation, 1);
-            });
-
-        // A's success arrives while B is active, addressed to A: it must land
-        // in A and never decide B's probe outcome.
-        tabs.apply(Command::SetupResult {
-            owner,
-            command: SetupCommand::ProbeSucceeded { generation: 1 },
-        });
-        let home_tab = tabs
-            .tabs()
-            .iter()
-            .find(|tab| tab.id() == owner)
-            .expect("owning tab is open")
-            .state();
-        assert!(home_tab.setup.connected());
-        assert!(!tabs.active_state().setup.connected());
-        let _ = other;
+        assert_eq!(tab_title(&session), "drive");
     }
 }
