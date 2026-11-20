@@ -2,6 +2,7 @@ pub(crate) mod command_search;
 pub(crate) mod file_list;
 pub(crate) mod format;
 pub(crate) mod header;
+pub(crate) mod home;
 pub(crate) mod inspector;
 pub(crate) mod recent;
 pub(crate) mod sheets;
