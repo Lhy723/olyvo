@@ -1,0 +1,718 @@
+//! Floating bottom-right `TransferPillView` (`views/transfer_pill.rs`, Task 9 / spec §5.3.8).
+//!
+//! Replaces the fixed bottom dock bar with an unobtrusive floating pill:
+//! - Hidden automatically when idle and there are no active, unseen, or
+//!   interrupted journal tasks (`should_show_pill`).
+//! - Collapsed `36px` capsule ↔ expanded `380px` floating card using
+//!   `panel_spring()` (`380, 32, 1.0`) when `!cx.reduce_motion()`.
+//! - Surfacing startup `Interrupted` journal runs in amber on first paint so
+//!   crashed transfers are never hidden silently.
+//! - Progress bar caps at `99%` (`display_progress_percent`) while running,
+//!   verifying, or cancelling, returning `100` ONLY after terminal verified
+//!   completion.
+//! - Cancellation shows `"正在取消…"` until the adapter confirms the child
+//!   process has been killed and reaped (`TaskState::Cancelled` -> `"已取消"`).
+
+#![allow(dead_code)]
+
+use crate::motion::effective_spring;
+use crate::theme::palette::{DOCK_MAX_HEIGHT, Palette, tabular_figures};
+use crate::transfer_service::{TaskId, TaskSnapshot, TaskState};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    spinner::Spinner,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use olyvo_transfer::TransferPhase;
+use std::rc::Rc;
+
+const PILL_HEIGHT: Pixels = px(36.);
+const EXPANDED_WIDTH: Pixels = px(380.);
+
+pub(crate) type PillCancelHandler = Rc<dyn Fn(TaskId, &mut App)>;
+pub(crate) type PillRetryTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut App)>;
+pub(crate) type PillOpenReceiptHandler = Rc<dyn Fn(TaskSnapshot, &mut Window, &mut App)>;
+pub(crate) type PillOpenHistoryHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Determines whether the bottom-right floating transfer pill should be visible.
+///
+/// Hidden when idle (`tasks` has no running runs and no unseen terminal runs)
+/// and either `interrupted_journal_count == 0` or `dismissed` is true for idle
+/// startup alerts. An active running task ALWAYS shows the pill.
+pub(crate) fn should_show_pill(
+    tasks: &[TaskSnapshot],
+    interrupted_journal_count: usize,
+    dismissed: bool,
+) -> bool {
+    if tasks.iter().any(TaskSnapshot::is_running) {
+        return true;
+    }
+    if dismissed {
+        return false;
+    }
+    !tasks.is_empty() || interrupted_journal_count > 0
+}
+
+/// Computes an honest integer percentage `[0, 100]` for a task's progress bar.
+///
+/// Honesty rule (spec §5.3.8):
+/// - While running, verifying, or cancelling, percentage is strictly capped at
+///   `99` even if item counts or copied bytes equal 100%, so the UI never
+///   claims completion before verification settles.
+/// - Returns `Some(100)` ONLY on `TaskState::Completed` when the run finished
+///   all items cleanly.
+/// - Incomplete failed/cancelled runs return their actual unfinished fraction
+///   capped at `99` (never `100`).
+pub(crate) fn display_progress_percent(task: &TaskSnapshot) -> Option<u8> {
+    if task.cancelling && task.is_running() {
+        return raw_progress_percent(task).map(|p| p.min(99));
+    }
+    match task.state {
+        TaskState::Running => raw_progress_percent(task).map(|p| p.min(99)),
+        TaskState::Completed => {
+            if task.failed == 0 && task.pending == 0 {
+                Some(100)
+            } else {
+                raw_progress_percent(task).map(|p| p.min(99))
+            }
+        }
+        TaskState::Failed | TaskState::Cancelled => raw_progress_percent(task).map(|p| p.min(99)),
+    }
+}
+
+fn raw_progress_percent(task: &TaskSnapshot) -> Option<u8> {
+    if let (Some(copied), Some(total)) = (task.bytes_copied, task.bytes_total)
+        && total > 0
+    {
+        let pct = ((copied as u128 * 100) / total as u128).min(100) as u8;
+        return Some(pct);
+    }
+    let total_items = task.total();
+    if total_items > 0 {
+        let pct = ((task.done() as u128 * 100) / total_items as u128).min(100) as u8;
+        return Some(pct);
+    }
+    None
+}
+
+/// Maps `TaskState` and the explicit `cancelling` flag to the status chip label.
+/// `TaskState::Running` with `cancelling == true` ALWAYS renders `"正在取消…"`
+/// until child kill+reap confirms `TaskState::Cancelled` -> `"已取消"`.
+pub(crate) fn status_chip_label_for_task(task: &TaskSnapshot) -> &'static str {
+    if task.is_running() && task.cancelling {
+        return "正在取消…";
+    }
+    if task.is_running() && task.phase == Some(TransferPhase::Verifying) {
+        return "校验中…";
+    }
+    status_chip_label(task.state)
+}
+
+/// Maps a [`TaskState`] directly to its status chip label.
+pub(crate) fn status_chip_label(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Running => "进行中",
+        TaskState::Completed => "已完成",
+        TaskState::Failed => "未完成",
+        TaskState::Cancelled => "已取消",
+    }
+}
+
+/// Cached floating bottom-right transfer capsule (`36px` ↔ `380px`).
+pub(crate) struct TransferPillView {
+    tasks: Vec<TaskSnapshot>,
+    interrupted_journal_count: usize,
+    expanded: bool,
+    dismissed: bool,
+    on_cancel: PillCancelHandler,
+    on_retry_task: PillRetryTaskHandler,
+    on_open_receipt: PillOpenReceiptHandler,
+    on_open_history: PillOpenHistoryHandler,
+}
+
+impl TransferPillView {
+    pub(crate) fn new(
+        on_cancel: PillCancelHandler,
+        on_retry_task: PillRetryTaskHandler,
+        on_open_receipt: PillOpenReceiptHandler,
+        on_open_history: PillOpenHistoryHandler,
+    ) -> Self {
+        Self {
+            tasks: Vec::new(),
+            interrupted_journal_count: 0,
+            expanded: false,
+            dismissed: false,
+            on_cancel,
+            on_retry_task,
+            on_open_receipt,
+            on_open_history,
+        }
+    }
+
+    /// Synchronizes latest task snapshots and startup interrupted journal count.
+    /// Automatically un-dismisses when a new active task starts or a new
+    /// interrupted run appears.
+    pub(crate) fn sync(
+        &mut self,
+        tasks: Vec<TaskSnapshot>,
+        interrupted_journal_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let had_active = self.tasks.iter().any(TaskSnapshot::is_running);
+        let has_active = tasks.iter().any(TaskSnapshot::is_running);
+        if (!had_active && has_active)
+            || tasks.len() > self.tasks.len()
+            || interrupted_journal_count > self.interrupted_journal_count
+        {
+            self.dismissed = false;
+        }
+        self.tasks = tasks;
+        self.interrupted_journal_count = interrupted_journal_count;
+        cx.notify();
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        should_show_pill(&self.tasks, self.interrupted_journal_count, self.dismissed)
+    }
+
+    pub(crate) fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.expanded = expanded;
+        cx.notify();
+    }
+
+    fn toggle_expanded(&mut self, cx: &mut Context<Self>) {
+        self.expanded = !self.expanded;
+        cx.notify();
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.dismissed = true;
+        self.expanded = false;
+        cx.notify();
+    }
+
+    fn summary_text(&self) -> SharedString {
+        let running: Vec<&TaskSnapshot> = self.tasks.iter().filter(|t| t.is_running()).collect();
+        if let Some(first) = running.first() {
+            let chip = status_chip_label_for_task(first);
+            let pct = display_progress_percent(first)
+                .map(|p| format!(" {p}%"))
+                .unwrap_or_default();
+            if running.len() > 1 {
+                return SharedString::from(format!(
+                    "{chip}{pct} · 共 {} 个后台传输",
+                    running.len()
+                ));
+            }
+            return SharedString::from(format!("{chip}{pct} · {}", first.progress_label()));
+        }
+
+        if self.interrupted_journal_count > 0 {
+            return SharedString::from(format!(
+                "{} 个上次中断任务待处理",
+                self.interrupted_journal_count
+            ));
+        }
+
+        if let Some(latest) = self.tasks.last() {
+            return SharedString::from(format!(
+                "{} · {}",
+                status_chip_label_for_task(latest),
+                latest.progress_label()
+            ));
+        }
+
+        SharedString::from("传输空闲")
+    }
+
+    fn render_progress_bar(&self, task: &TaskSnapshot, palette: &Palette) -> Option<Div> {
+        let pct = display_progress_percent(task)?;
+        let bar_color = match task.state {
+            TaskState::Running if task.cancelling => palette.amber,
+            TaskState::Running => palette.accent,
+            TaskState::Completed => palette.success,
+            TaskState::Failed => palette.danger,
+            TaskState::Cancelled => palette.amber,
+        };
+        Some(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(palette.border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(f32::from(pct) / 100.0))
+                        .rounded_full()
+                        .bg(bar_color),
+                ),
+        )
+    }
+
+    fn render_task_card_row(&self, task: &TaskSnapshot, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let theme = cx.theme();
+        let chip = status_chip_label_for_task(task);
+        let chip_color = if task.is_running() && task.cancelling {
+            palette.amber
+        } else {
+            match task.state {
+                TaskState::Running => palette.accent_text,
+                TaskState::Completed => palette.success,
+                TaskState::Failed => palette.danger,
+                TaskState::Cancelled => palette.amber,
+            }
+        };
+        let id = task.id;
+        let pct_label = display_progress_percent(task)
+            .map(|p| format!("{p}%"))
+            .unwrap_or_default();
+
+        let mut actions = h_flex().flex_shrink_0().items_center().gap_1();
+        if task.is_running() {
+            let mut cancel_btn = Button::new(SharedString::from(format!("pill-cancel-{id}")))
+                .danger()
+                .xsmall()
+                .icon(IconName::X)
+                .label(if task.cancelling {
+                    "正在取消…"
+                } else {
+                    "取消"
+                })
+                .disabled(task.cancelling);
+            if !task.cancelling {
+                cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _, cx| {
+                    (this.on_cancel)(id, cx);
+                }));
+            }
+            actions = actions.child(cancel_btn);
+        } else {
+            if task.retry_affordance() {
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("pill-retry-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::RefreshCw)
+                        .label("重试")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            (this.on_retry_task)(id, window, cx);
+                        })),
+                );
+            }
+            let receipt_snapshot = task.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("pill-receipt-{id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::File)
+                    .label("回执")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        (this.on_open_receipt)(receipt_snapshot.clone(), window, cx);
+                    })),
+            );
+        }
+
+        let mut row = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1p5()
+            .p_2p5()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.elevated_bg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(chip_color)
+                            .child(chip),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(palette.text)
+                            .child(SharedString::from(format!(
+                                "{} → {}",
+                                task.source, task.destination
+                            ))),
+                    )
+                    .child(actions),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(palette.text_muted)
+                    .child(SharedString::from(format!(
+                        "{} · {} · {}s",
+                        task.progress_label(),
+                        task.bytes_label(),
+                        task.elapsed_secs
+                    )))
+                    .when(!pct_label.is_empty(), |this| {
+                        this.child(SharedString::from(pct_label))
+                    }),
+            );
+
+        if let Some(bar) = self.render_progress_bar(task, &palette) {
+            row = row.child(bar);
+        }
+        row
+    }
+
+    fn render_collapsed_pill(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let palette = Palette::current(cx);
+        let has_running = self.tasks.iter().any(TaskSnapshot::is_running);
+        let has_interrupted = self.interrupted_journal_count > 0;
+        let has_failed = self.tasks.iter().any(|t| t.state == TaskState::Failed);
+
+        let accent_border = if has_interrupted && !has_running {
+            palette.amber.opacity(0.65)
+        } else if has_failed && !has_running {
+            palette.danger.opacity(0.65)
+        } else {
+            palette.border_strong
+        };
+
+        let dot_color = if has_running {
+            palette.accent
+        } else if has_interrupted {
+            palette.amber
+        } else if has_failed {
+            palette.danger
+        } else {
+            palette.success
+        };
+
+        h_flex()
+            .id("transfer-pill-collapsed")
+            .h(PILL_HEIGHT)
+            .px_3()
+            .gap_2()
+            .items_center()
+            .rounded_full()
+            .border_1()
+            .border_color(accent_border)
+            .bg(if has_interrupted && !has_running {
+                palette.amber_soft
+            } else {
+                palette.elevated_bg
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_expanded(cx);
+            }))
+            .child(if has_running {
+                Spinner::new().xsmall().into_any_element()
+            } else {
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(dot_color)
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .font_features(tabular_figures())
+                    .text_color(if has_interrupted && !has_running {
+                        palette.amber
+                    } else {
+                        palette.text
+                    })
+                    .child(self.summary_text()),
+            )
+            .child(
+                Icon::new(IconName::ChevronUp)
+                    .xsmall()
+                    .text_color(palette.text_muted),
+            )
+    }
+
+    fn render_expanded_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(cx);
+        let has_running = self.tasks.iter().any(TaskSnapshot::is_running);
+        let spring_opt = effective_spring(cx.reduce_motion());
+
+        let mut card = v_flex()
+            .id("transfer-pill-expanded")
+            .w(EXPANDED_WIDTH)
+            .max_h(DOCK_MAX_HEIGHT)
+            .rounded(px(12.))
+            .border_1()
+            .border_color(if self.interrupted_journal_count > 0 && !has_running {
+                palette.amber.opacity(0.65)
+            } else {
+                palette.border_strong
+            })
+            .bg(palette.card_bg)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .bg(palette.elevated_bg)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::ListChecks)
+                                    .small()
+                                    .text_color(palette.accent_text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text)
+                                    .child("后台传输胶囊"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("pill-open-history")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("全部记录")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        (this.on_open_history)(window, cx);
+                                    })),
+                            )
+                            .when(!has_running, |this| {
+                                this.child(
+                                    Button::new("pill-dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .tooltip("收起并隐藏空闲提示")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dismiss(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("pill-collapse")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ChevronDown)
+                                    .tooltip("折叠为悬浮胶囊")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_expanded(cx);
+                                    })),
+                            ),
+                    ),
+            );
+
+        let mut body: Stateful<Div> = v_flex()
+            .id("transfer-pill-body")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .p_3()
+            .overflow_y_scroll();
+
+        if self.interrupted_journal_count > 0 {
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(palette.amber.opacity(0.5))
+                    .bg(palette.amber_soft)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(palette.amber)
+                            .child(SharedString::from(format!(
+                                "检测到 {} 个上次未完成的复制任务；重试会跳过同名文件且绝不覆盖。",
+                                self.interrupted_journal_count
+                            ))),
+                    )
+                    .child(
+                        Button::new("pill-view-interrupted")
+                            .xsmall()
+                            .label("查看")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                (this.on_open_history)(window, cx);
+                            })),
+                    ),
+            );
+        }
+
+        for task in self.tasks.iter().rev() {
+            body = body.child(self.render_task_card_row(task, cx));
+        }
+
+        card = card.child(body);
+        if let Some(spring_cfg) = spring_opt {
+            card.with_spring(
+                "transfer-pill-spring-expand",
+                gpui_kit::SpringAnimation::new(spring_cfg)
+                    .to(1.0_f32)
+                    .from(0.0_f32),
+                |el, val| {
+                    let t = val.clamp(0.0, 1.0);
+                    let offset_y = (1.0 - t) * 12.0;
+                    el.opacity(t).mt(px(offset_y))
+                },
+            )
+            .into_any_element()
+        } else {
+            card.into_any_element()
+        }
+    }
+}
+
+impl Render for TransferPillView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.is_visible() {
+            return div().id("transfer-pill-hidden").into_any_element();
+        }
+
+        if self.expanded {
+            self.render_expanded_card(cx).into_any_element()
+        } else {
+            self.render_collapsed_pill(cx).into_any_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
+    use super::{
+        display_progress_percent, should_show_pill, status_chip_label, status_chip_label_for_task,
+    };
+    use crate::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
+    use olyvo_domain::{CloudPath, VerificationLevel};
+    use olyvo_transfer::TransferPhase;
+
+    fn sample_task(state: TaskState) -> TaskSnapshot {
+        TaskSnapshot {
+            id: 1,
+            run_id: "run-1".to_owned(),
+            source: CloudPath::parse("drive:docs").unwrap(),
+            destination: CloudPath::parse("backup:docs").unwrap(),
+            state,
+            phase: Some(TransferPhase::Copying),
+            files_total: 10,
+            dirs_total: 0,
+            copied: 10,
+            skipped: 0,
+            failed: 0,
+            pending: 0,
+            bytes_total: Some(1_000),
+            bytes_copied: Some(1_000),
+            current_item: None,
+            cancelling: false,
+            elapsed_secs: 4,
+            issues: Vec::new(),
+            journal_error: None,
+            checkpoint_failures: 0,
+            verification: VerificationLevel::Size,
+            capabilities: TransferCapabilities::default(),
+            roots: Vec::new(),
+            receipt: None,
+        }
+    }
+
+    #[test]
+    fn pill_hides_when_idle_and_no_unseen_or_interrupted_runs() {
+        assert!(!should_show_pill(&[], 0, false));
+        assert!(!should_show_pill(&[], 0, true));
+
+        // Startup interrupted run surfaces the pill until dismissed.
+        assert!(should_show_pill(&[], 2, false));
+        assert!(!should_show_pill(&[], 2, true));
+
+        // Unseen completed run shows until dismissed.
+        let completed = sample_task(TaskState::Completed);
+        assert!(should_show_pill(std::slice::from_ref(&completed), 0, false));
+        assert!(!should_show_pill(&[completed], 0, true));
+
+        // Running tasks always keep the pill visible even if dismissed earlier.
+        let running = sample_task(TaskState::Running);
+        assert!(should_show_pill(&[running], 0, true));
+    }
+
+    #[test]
+    fn progress_caps_at_99_percent_before_verification_completes() {
+        let mut running_full_bytes = sample_task(TaskState::Running);
+        running_full_bytes.phase = Some(TransferPhase::Copying);
+        assert_eq!(display_progress_percent(&running_full_bytes), Some(99));
+
+        running_full_bytes.phase = Some(TransferPhase::Verifying);
+        assert_eq!(display_progress_percent(&running_full_bytes), Some(99));
+
+        running_full_bytes.cancelling = true;
+        assert_eq!(display_progress_percent(&running_full_bytes), Some(99));
+
+        let mut failed_full_bytes = sample_task(TaskState::Failed);
+        failed_full_bytes.phase = None;
+        assert_eq!(display_progress_percent(&failed_full_bytes), Some(99));
+
+        let mut completed_with_pending = sample_task(TaskState::Completed);
+        completed_with_pending.pending = 1;
+        assert_eq!(display_progress_percent(&completed_with_pending), Some(99));
+
+        let mut verified_completed = sample_task(TaskState::Completed);
+        verified_completed.phase = None;
+        assert_eq!(display_progress_percent(&verified_completed), Some(100));
+    }
+
+    #[test]
+    fn cancelling_state_never_claims_cancelled_before_reap() {
+        let mut task = sample_task(TaskState::Running);
+        task.cancelling = true;
+        assert_eq!(status_chip_label_for_task(&task), "正在取消…");
+        assert_ne!(status_chip_label_for_task(&task), "已取消");
+
+        task.state = TaskState::Cancelled;
+        task.cancelling = false;
+        task.phase = None;
+        assert_eq!(status_chip_label_for_task(&task), "已取消");
+        assert_eq!(status_chip_label(TaskState::Cancelled), "已取消");
+    }
+}

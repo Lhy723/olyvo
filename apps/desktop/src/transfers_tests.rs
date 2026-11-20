@@ -6,7 +6,7 @@
 
 // Deliberately no `use super::*` and no Kit glob: GPUI re-exports its own
 // `test` macro, which would shadow the standard `#[test]` attribute.
-use crate::transfers::{
+use crate::views::transfers::{
     TransferHistory, counts_label, paths_label, record_age_label, retry_preview_items,
 };
 use gpui_kit::SharedString;

@@ -393,8 +393,8 @@ impl TaskSnapshot {
             (Some(copied), Some(total)) => {
                 format!(
                     "{} / {}",
-                    crate::ui::human_bytes(copied),
-                    crate::ui::human_bytes(total)
+                    crate::views::format::human_bytes(copied),
+                    crate::views::format::human_bytes(total)
                 )
             }
             _ => "大小未知".to_owned(),

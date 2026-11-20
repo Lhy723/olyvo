@@ -1628,8 +1628,12 @@ mod tests {
             ("catalog_service.rs", include_str!("catalog_service.rs")),
             ("search_model.rs", include_str!("search_model.rs")),
             ("index_model.rs", include_str!("index_model.rs")),
-            ("search.rs", include_str!("search.rs")),
-            ("app.rs", include_str!("app.rs")),
+            (
+                "views/command_search.rs",
+                include_str!("views/command_search.rs"),
+            ),
+            ("views/recent.rs", include_str!("views/recent.rs")),
+            ("shell/mod.rs", include_str!("shell/mod.rs")),
             ("store.rs", include_str!("store.rs")),
             ("session.rs", include_str!("session.rs")),
         ] {

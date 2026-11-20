@@ -7,8 +7,8 @@
 //! before tabs existed, and unknown lines are ignored by both directions.
 //! Persisted values carry no secrets: routes and cloud paths only.
 
-use crate::design::apply_theme_tuning;
 use crate::session::{MAX_TABS, Route};
+use crate::theme::apply_theme_tuning;
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode, button::Button, h_flex,
     v_flex,

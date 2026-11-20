@@ -1,0 +1,452 @@
+//! Keyboard-shortcut reference sheet (`HelpSheet`) generated from the active
+//! macOS / cross-platform shortcut table in the Arc Floating Canvas workspace.
+//!
+//! Fixes the legacy `help.rs` bug where `Cmd-K` was labeled `"即将支持"`.
+
+#![allow(dead_code)]
+
+use crate::session::Command;
+use crate::store::SessionStore;
+use crate::theme::palette::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, StyledExt as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
+use gpui_kit::*;
+
+/// One active keyboard shortcut entry displayed in `HelpSheet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShortcutRow {
+    pub category: &'static str,
+    pub action: &'static str,
+    pub glyph: &'static str,
+    pub keystroke: &'static str,
+}
+
+impl ShortcutRow {
+    /// Human-readable summary line for testing and accessibility.
+    pub(crate) fn summary_line(&self) -> String {
+        format!(
+            "[{}] {} — {} ({})",
+            self.category, self.action, self.glyph, self.keystroke
+        )
+    }
+}
+
+/// Active shortcut table for macOS (`is_mac = true`) or other platforms (`is_mac = false`).
+pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
+    if is_mac {
+        vec![
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "全局跨云搜索",
+                glyph: "⌘K",
+                keystroke: "Cmd-K",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "折叠/展开侧栏",
+                glyph: "⌘\\",
+                keystroke: "Cmd-\\",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "文件详情抽屉",
+                glyph: "⌘I",
+                keystroke: "Cmd-I",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "当前目录筛选",
+                glyph: "⌘F",
+                keystroke: "Cmd-F",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "刷新目录",
+                glyph: "⌘R",
+                keystroke: "Cmd-R",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "后退/前进",
+                glyph: "⌘[ / ⌘]",
+                keystroke: "Cmd-[ / Cmd-]",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "进入目录或打开文件",
+                glyph: "Enter",
+                keystroke: "Enter",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "返回上级目录",
+                glyph: "Backspace",
+                keystroke: "Backspace",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "全选",
+                glyph: "⌘A",
+                keystroke: "Cmd-A",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "复制到…",
+                glyph: "⇧⌘C",
+                keystroke: "Cmd-Shift-C",
+            },
+            ShortcutRow {
+                category: "传输与系统",
+                action: "取消当前传输",
+                glyph: "⌘.",
+                keystroke: "Cmd-.",
+            },
+            ShortcutRow {
+                category: "传输与系统",
+                action: "重试中断/失败传输",
+                glyph: "⇧⌘R",
+                keystroke: "Cmd-Shift-R",
+            },
+            ShortcutRow {
+                category: "传输与系统",
+                action: "打开设置",
+                glyph: "⌘,",
+                keystroke: "Cmd-,",
+            },
+            ShortcutRow {
+                category: "传输与系统",
+                action: "关闭浮层或清空选择",
+                glyph: "Esc",
+                keystroke: "Esc",
+            },
+        ]
+    } else {
+        vec![
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "全局跨云搜索",
+                glyph: "Ctrl+K",
+                keystroke: "Ctrl-K",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "折叠/展开侧栏",
+                glyph: "Ctrl+\\",
+                keystroke: "Ctrl-\\",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "文件详情抽屉",
+                glyph: "Ctrl+I",
+                keystroke: "Ctrl-I",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "当前目录筛选",
+                glyph: "Ctrl+F",
+                keystroke: "Ctrl-F",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "刷新目录",
+                glyph: "Ctrl+R",
+                keystroke: "Ctrl-R",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "后退/前进",
+                glyph: "Ctrl+[ / Ctrl+]",
+                keystroke: "Ctrl-[ / Ctrl-]",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "进入目录或打开文件",
+                glyph: "Enter",
+                keystroke: "Enter",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "返回上级目录",
+                glyph: "Backspace",
+                keystroke: "Backspace",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "全选",
+                glyph: "Ctrl+A",
+                keystroke: "Ctrl-A",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "复制到…",
+                glyph: "Ctrl+Shift+C",
+                keystroke: "Ctrl-Shift-C",
+            },
+            ShortcutRow {
+                category: "传输与系统",
+                action: "取消当前传输",
+                glyph: "Ctrl+.",
+                keystroke: "Ctrl-.",
+            },
+            ShortcutRow {
+                category: "传输与系统",
+                action: "重试中断/失败传输",
+                glyph: "Ctrl+Shift+R",
+                keystroke: "Ctrl-Shift-R",
+            },
+            ShortcutRow {
+                category: "传输与系统",
+                action: "打开设置",
+                glyph: "Ctrl+,",
+                keystroke: "Ctrl-,",
+            },
+            ShortcutRow {
+                category: "传输与系统",
+                action: "关闭浮层或清空选择",
+                glyph: "Esc",
+                keystroke: "Esc",
+            },
+        ]
+    }
+}
+
+/// Formats all active shortcut lines for unit testing and plain-text inspection.
+pub(crate) fn format_help_summary(is_mac: bool) -> Vec<String> {
+    active_shortcuts(is_mac)
+        .into_iter()
+        .map(|row| row.summary_line())
+        .collect()
+}
+
+/// Modal keyboard-shortcut reference sheet styled with `Palette::current(cx)`.
+#[derive(Default)]
+pub(crate) struct HelpSheet {
+    store: Option<Entity<SessionStore>>,
+}
+
+impl HelpSheet {
+    pub(crate) fn new(store: Entity<SessionStore>) -> Self {
+        Self { store: Some(store) }
+    }
+
+    pub(crate) fn without_store() -> Self {
+        Self { store: None }
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(store) = &self.store {
+            store.update(cx, |store, cx| store.dispatch(Command::CloseSheet, cx));
+        }
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+    }
+}
+
+impl Render for HelpSheet {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(cx);
+        let is_mac = cx.platform_info().is_mac();
+        let shortcuts = active_shortcuts(is_mac);
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .pb_3()
+            .border_b_1()
+            .border_color(palette.border)
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_semibold()
+                            .text_color(palette.text)
+                            .child("键盘快捷键"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("所有快捷键均在当前工作区即时可用"),
+                    ),
+            )
+            .child(
+                Button::new("help-sheet-close-top")
+                    .ghost()
+                    .small()
+                    .icon(IconName::X)
+                    .tooltip("关闭 (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+            );
+
+        let mut list = v_flex()
+            .id("help-sheet-scroll")
+            .w_full()
+            .max_h(px(440.))
+            .overflow_y_scroll()
+            .gap_1()
+            .py_2();
+
+        let mut last_category = "";
+        for (idx, row) in shortcuts.iter().enumerate() {
+            if row.category != last_category {
+                last_category = row.category;
+                list = list.child(
+                    div()
+                        .pt(if idx == 0 { px(2.) } else { px(10.) })
+                        .pb_1()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.accent_text)
+                        .child(row.category),
+                );
+            }
+            list = list.child(render_shortcut_row(row, &palette, cx));
+        }
+
+        let footer = h_flex()
+            .w_full()
+            .justify_end()
+            .pt_3()
+            .border_t_1()
+            .border_color(palette.border)
+            .child(
+                Button::new("help-sheet-close-footer")
+                    .small()
+                    .label("关闭")
+                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+            );
+
+        v_flex()
+            .id("help-sheet-modal")
+            .w(px(520.))
+            .p_5()
+            .gap_2()
+            .rounded(px(12.))
+            .bg(palette.card_bg)
+            .border_1()
+            .border_color(palette.border_strong)
+            .child(header)
+            .child(list)
+            .child(footer)
+    }
+}
+
+fn render_shortcut_row(row: &ShortcutRow, palette: &Palette, cx: &App) -> Div {
+    let mono = cx.theme().mono_font_family.clone();
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_2()
+        .py_1p5()
+        .rounded(px(6.))
+        .hover(|style| style.bg(palette.hover_bg))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.))
+                .text_color(palette.text)
+                .child(row.action),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .bg(palette.elevated_bg)
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(palette.text)
+                        .child(row.glyph),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.text_subtle)
+                        .child(row.keystroke),
+                ),
+        )
+}
+
+/// Opens the keyboard shortcuts reference as a GPUI Kit dialog when invoked
+/// outside an inline sheet host.
+pub(crate) fn open_help_sheet(window: &mut Window, cx: &mut App) {
+    let sheet = cx.new(|_| HelpSheet::without_store());
+    window.open_dialog(cx, move |dialog, _window, _cx| {
+        dialog.w(px(560.)).child(sheet.clone())
+    });
+}
+
+/// Alias for legacy `help::open_help` call sites.
+pub(crate) fn open_help(window: &mut Window, cx: &mut App) {
+    open_help_sheet(window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
+    use super::{active_shortcuts, format_help_summary};
+
+    #[test]
+    fn help_sheet_lists_cmd_k_as_active_not_coming_soon() {
+        let mac_rows = active_shortcuts(true);
+        let other_rows = active_shortcuts(false);
+        assert_eq!(mac_rows.len(), 14);
+        assert_eq!(other_rows.len(), 14);
+
+        let mac_cmd_k = mac_rows
+            .iter()
+            .find(|row| row.action == "全局跨云搜索")
+            .expect("mac shortcuts must include global cross-cloud search");
+        assert_eq!(mac_cmd_k.glyph, "⌘K");
+        assert_eq!(mac_cmd_k.keystroke, "Cmd-K");
+
+        let other_ctrl_k = other_rows
+            .iter()
+            .find(|row| row.action == "全局跨云搜索")
+            .expect("cross-platform shortcuts must include global cross-cloud search");
+        assert_eq!(other_ctrl_k.glyph, "Ctrl+K");
+        assert_eq!(other_ctrl_k.keystroke, "Ctrl-K");
+
+        for is_mac in [true, false] {
+            let summary = format_help_summary(is_mac).join("\n");
+            assert!(
+                !summary.contains("即将支持"),
+                "HelpSheet must never label active shortcuts as '即将支持': {summary}"
+            );
+            assert!(summary.contains("全局跨云搜索"));
+            assert!(summary.contains("折叠/展开侧栏"));
+            assert!(summary.contains("文件详情抽屉"));
+            assert!(summary.contains("当前目录筛选"));
+            assert!(summary.contains("刷新目录"));
+            assert!(summary.contains("后退/前进"));
+            assert!(summary.contains("进入目录或打开文件"));
+            assert!(summary.contains("返回上级目录"));
+            assert!(summary.contains("全选"));
+            assert!(summary.contains("复制到…"));
+            assert!(summary.contains("取消当前传输"));
+            assert!(summary.contains("重试中断/失败传输"));
+            assert!(summary.contains("打开设置"));
+            assert!(summary.contains("关闭浮层或清空选择"));
+        }
+    }
+}

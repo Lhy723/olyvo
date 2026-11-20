@@ -2,23 +2,18 @@
 //!
 //! Coordinates the translucent left `SidebarView`, the `8px`-inset floating
 //! workspace card(s) (Welcome gate, Single Browse + `WorkspaceHeaderView`,
-//! ArcMD Split-Card Dual Pane with hover pill splitter, Recent, Transfers),
-//! the optional `InspectorView`, signal-driven background service wakeups,
-//! conditional 1s elapsed ticker, window appearance observation, and clean
-//! preference persistence.
+//! ArcMD Split-Card Dual Pane with hover pill splitter, `RecentView`,
+//! `TransfersView`), the optional `InspectorView`, `TransferPillView`,
+//! `CommandSearchOverlay`, modal sheets (`AddCloudSheet`, `SettingsSheet`,
+//! `HelpSheet`, `CopySheet`, `ReceiptSheet`, `DownloadSheet`), signal-driven
+//! background service wakeups, conditional 1s elapsed ticker, window appearance
+//! observation, and clean preference persistence.
 
 use crate::async_signal::AsyncSignal;
 use crate::backend_config_model::ConfigCommand;
-use crate::copy_plan;
-use crate::destination_picker;
-use crate::download_dialog::{self, DownloadPanelHandle};
 use crate::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
 use crate::download_service::{DownloadId, DownloadService, DownloadSnapshot, DownloadState};
-use crate::help;
 use crate::rclone_backend::RcloneBackend;
-use crate::receipt;
-use crate::search::{self as search_view, HitActions, IndexActions};
-use crate::search_model::{self, SearchNotice};
 use crate::session::{
     ActiveSheet, Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
     WorkspaceView,
@@ -26,30 +21,39 @@ use crate::session::{
 use crate::settings::{self, RowDensity, TabSnapshot, ThemePreference, UiPrefs};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
-    MIN_PANE_WIDTH, Palette, SEARCH_MODAL_WIDTH, SIDEBAR_WIDTH, apply_theme_tuning, tabular_figures,
+    INSPECTOR_WIDTH, MIN_PANE_WIDTH, Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, apply_theme_tuning,
 };
 use crate::transfer_service::{
-    self, PollReport, TaskId, TaskSnapshot, TaskState, TransferRequest, TransferService,
+    self, PollReport, TaskId, TaskSnapshot, TransferCapabilities, TransferRequest, TransferService,
 };
-use crate::transfers::{self, TransferHistory};
+use crate::views::command_search::{
+    CommandSearchOverlay, SearchCopyHandler, SearchDownloadHandler,
+};
 use crate::views::file_list::{
     CopyRequestHandler, FileListView, InspectRequestHandler, OpenFileHandler,
 };
 use crate::views::header::WorkspaceHeaderView;
 use crate::views::inspector::InspectorView;
+use crate::views::recent::{RecentRetryRecordHandler, RecentView};
+use crate::views::sheets::add_cloud_sheet::AddCloudSheet;
+use crate::views::sheets::copy_sheet::{self, ApproveTransferHandler};
+use crate::views::sheets::download_sheet::{self, DownloadSheetHandle};
+use crate::views::sheets::help_sheet::HelpSheet;
+use crate::views::sheets::receipt_sheet::{self, RetryHandler};
+use crate::views::sheets::settings_sheet::SettingsSheet;
 use crate::views::sidebar::SidebarView;
+use crate::views::transfer_pill::TransferPillView;
+use crate::views::transfers::{
+    TransferHistory, TransferRetryRecordHandler, TransfersView, retry_preview_items,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::sidebar::SidebarToggleButton;
-use gpui_kit::component::{
-    Icon, Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_catalog::SearchHit;
-use olyvo_domain::CloudPath;
+use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
+use olyvo_transfer::ApprovedTransfer;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -156,16 +160,22 @@ pub(crate) struct OlyvoApp {
     header: Entity<WorkspaceHeaderView>,
     file_lists: [Entity<FileListView>; 2],
     inspector: Entity<InspectorView>,
-    legacy_add_cloud: Entity<crate::add_cloud::AddCloudView>,
-    legacy_search_input: Entity<InputState>,
+    recent_view: Entity<RecentView>,
+    transfers_view: Entity<TransfersView>,
+    transfer_pill: Entity<TransferPillView>,
+    command_search: Entity<CommandSearchOverlay>,
+    add_cloud_sheet: Entity<AddCloudSheet>,
+    settings_sheet: Entity<SettingsSheet>,
+    help_sheet: Entity<HelpSheet>,
     service: TransferService,
     downloads: DownloadService,
-    download_panel: Option<(DownloadId, DownloadPanelHandle)>,
+    download_sheet: Option<(DownloadId, DownloadSheetHandle)>,
     history: TransferHistory,
     history_generation: u64,
     theme_pref: ThemePreference,
     row_density: RowDensity,
     elapsed_ticker_running: bool,
+    pill_expanded: bool,
     split_dragging: bool,
     last_bounds: Bounds<Pixels>,
     last_persisted_route: Route,
@@ -182,7 +192,6 @@ impl OlyvoApp {
         let row_density = prefs.row_density;
         let store = cx.new(|_| SessionStore::from_prefs(&prefs));
 
-        // Restore saved folder on Browse if present.
         if let Some(first_tab) = prefs
             .tabs
             .get(prefs.active_tab)
@@ -218,8 +227,8 @@ impl OlyvoApp {
         let downloads = DownloadService::new_with_signal(download_tx);
 
         let sidebar = cx.new(|cx| SidebarView::new(store.clone(), cx));
-
         let weak_app = cx.entity().downgrade();
+
         let on_copy_to_other = {
             let this = weak_app.clone();
             Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -281,62 +290,175 @@ impl OlyvoApp {
 
         let inspector = {
             let on_dl = {
-                let this = cx.entity().downgrade();
+                let this = weak_app.clone();
                 Rc::new(move |parent, entry, window: &mut Window, cx: &mut App| {
-                    let _ = this.update(cx, |app: &mut OlyvoApp, cx| {
-                        app.browse_download(parent, entry, window, cx)
-                    });
+                    let _ =
+                        this.update(cx, |app, cx| app.browse_download(parent, entry, window, cx));
                 })
             };
             let on_cp = {
-                let this = cx.entity().downgrade();
+                let this = weak_app.clone();
                 Rc::new(move |window: &mut Window, cx: &mut App| {
-                    let _ = this.update(cx, |app: &mut OlyvoApp, cx| app.open_copy(window, cx));
+                    let _ = this.update(cx, |app, cx| app.open_copy(window, cx));
                 })
             };
             cx.new(|cx| InspectorView::new(store.clone(), on_dl, on_cp, cx))
         };
 
-        let legacy_add_cloud =
-            cx.new(|cx| crate::add_cloud::AddCloudView::new(store.clone(), window, cx));
-        let legacy_search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("搜索所有云盘的文件名…")
-                .default_value(store.read(cx).state().search().query().to_owned())
+        let search_copy: SearchCopyHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_copy_for_entry(parent, entry, window, cx)
+                });
+            })
+        };
+        let search_download: SearchDownloadHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_download(parent, entry, window, cx));
+            })
+        };
+        let retry_record_for_recent: RecentRetryRecordHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |record, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let request = TransferRequest {
+                        source: record.source.clone(),
+                        destination: record.destination.clone(),
+                        items: retry_preview_items(&record),
+                    };
+                    app.open_copy_plan(request, app.service.journal_available(), window, cx);
+                });
+            })
+        };
+        let retry_record_for_transfers: TransferRetryRecordHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |record, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let request = TransferRequest {
+                        source: record.source.clone(),
+                        destination: record.destination.clone(),
+                        items: retry_preview_items(&record),
+                    };
+                    app.open_copy_plan(request, app.service.journal_available(), window, cx);
+                });
+            })
+        };
+
+        let recent_view = cx.new(|_| {
+            RecentView::new(
+                store.clone(),
+                search_copy.clone(),
+                search_download.clone(),
+                retry_record_for_recent,
+            )
         });
 
-        let search_sub = cx.subscribe_in(
-            &legacy_search_input,
-            window,
-            |this, input, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value().to_string();
-                    if value != this.store.read(cx).state().search().query() {
-                        this.dispatch(Command::SetSearchQuery(value), cx);
+        let make_cancel = || {
+            let this = weak_app.clone();
+            Rc::new(move |id: TaskId, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| {
+                    app.service.cancel(id);
+                    app.sync_transfer_views(cx);
+                    cx.notify();
+                });
+            })
+        };
+        let make_retry_task = || {
+            let this = weak_app.clone();
+            Rc::new(move |id: TaskId, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| {
+                    let task = app.service.tasks().find(|t| t.id == id).cloned();
+                    if let Some(task) = task {
+                        app.retry_task(task, window, cx);
                     }
-                }
-            },
-        );
+                });
+            })
+        };
+        let make_open_receipt = || {
+            let this = weak_app.clone();
+            Rc::new(
+                move |task: TaskSnapshot, window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |app, cx| app.open_task_receipt(task, window, cx));
+                },
+            )
+        };
+
+        let transfers_view = cx.new(|_| {
+            TransfersView::new(
+                make_cancel(),
+                make_retry_task(),
+                make_open_receipt(),
+                retry_record_for_transfers,
+            )
+        });
+
+        let transfer_pill = cx.new(|_| {
+            let open_history = {
+                let store = store.clone();
+                Rc::new(move |_window: &mut Window, cx: &mut App| {
+                    store.update(cx, |s, cx| {
+                        s.dispatch(Command::SetWorkspaceView(WorkspaceView::Transfers), cx);
+                    });
+                })
+            };
+            TransferPillView::new(
+                make_cancel(),
+                make_retry_task(),
+                make_open_receipt(),
+                open_history,
+            )
+        });
+
+        let command_search = cx.new(|cx| {
+            CommandSearchOverlay::new(store.clone(), search_copy, search_download, window, cx)
+        });
+        let add_cloud_sheet = cx.new(|cx| AddCloudSheet::new(store.clone(), window, cx));
+        let settings_sheet = {
+            let on_density = {
+                let this = weak_app.clone();
+                Rc::new(
+                    move |density: RowDensity, _window: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.row_density = density;
+                            for list in &app.file_lists {
+                                list.update(cx, |v, cx| v.set_row_density(density, cx));
+                            }
+                            let prefs = app.snapshot_prefs(cx);
+                            settings::save_ui_prefs_async(prefs, cx.background_executor());
+                            cx.notify();
+                        });
+                    },
+                )
+            };
+            let on_theme = {
+                let this = weak_app.clone();
+                Rc::new(
+                    move |pref: ThemePreference, _window: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.theme_pref = pref;
+                            cx.notify();
+                        });
+                    },
+                )
+            };
+            cx.new(|_| {
+                SettingsSheet::new(store.clone(), row_density, theme_pref, on_density, on_theme)
+            })
+        };
+        let help_sheet = cx.new(|_| HelpSheet::new(store.clone()));
 
         let store_sub = cx.subscribe_in(
             &store,
             window,
-            |this, store, _ev: &StoreEvent, window, cx| {
+            |this, store, _ev: &StoreEvent, _window, cx| {
                 store.update(cx, |s, cx| s.auto_open_initial_remote(cx));
-                let state = store.read(cx).state();
-                let route = state.route();
-                let active_sheet = state.active_sheet();
+                let route = store.read(cx).state().route();
                 if route != this.last_persisted_route {
                     this.last_persisted_route = route;
                     let prefs = this.snapshot_prefs(cx);
                     settings::save_ui_prefs_async(prefs, cx.background_executor());
-                }
-                if active_sheet == ActiveSheet::Help {
-                    store.update(cx, |s, cx| s.dispatch(Command::CloseSheet, cx));
-                    help::open_help(window, cx);
-                } else if active_sheet == ActiveSheet::CommandSearch {
-                    let input = this.legacy_search_input.clone();
-                    input.update(cx, |state, cx| state.focus(window, cx));
                 }
                 cx.notify();
             },
@@ -373,7 +495,6 @@ impl OlyvoApp {
             async {}
         });
 
-        // Signal-driven zero-idle async tasks.
         let transfer_task = cx.spawn(async move |this, cx| {
             loop {
                 transfer_rx.notified().await;
@@ -405,20 +526,26 @@ impl OlyvoApp {
             header,
             file_lists,
             inspector,
-            legacy_add_cloud,
-            legacy_search_input,
+            recent_view,
+            transfers_view,
+            transfer_pill,
+            command_search,
+            add_cloud_sheet,
+            settings_sheet,
+            help_sheet,
             service,
             downloads,
-            download_panel: None,
+            download_sheet: None,
             history: TransferHistory::default(),
             history_generation: 0,
             theme_pref,
             row_density,
             elapsed_ticker_running: false,
+            pill_expanded: false,
             split_dragging: false,
             last_bounds: window.bounds(),
             last_persisted_route: initial_route,
-            _subscriptions: vec![store_sub, search_sub, appearance_sub, bounds_sub, quit_sub],
+            _subscriptions: vec![store_sub, appearance_sub, bounds_sub, quit_sub],
             _async_tasks: vec![transfer_task, download_task, catalog_task],
         };
         app.refresh_history(cx);
@@ -473,6 +600,17 @@ impl OlyvoApp {
         )
     }
 
+    fn sync_transfer_views(&mut self, cx: &mut Context<Self>) {
+        let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
+        let interrupted_count = self.history.interrupted_count();
+        self.transfers_view.update(cx, |view, cx| {
+            view.set_snapshots(tasks.clone(), self.history.clone(), cx);
+        });
+        self.transfer_pill.update(cx, |view, cx| {
+            view.sync(tasks, interrupted_count, cx);
+        });
+    }
+
     fn sync_active_counts_and_ticker(&mut self, cx: &mut Context<Self>) {
         let transfers_active = self.service.active_count();
         let downloads_active = self.downloads.tasks().filter(|t| t.is_running()).count();
@@ -480,6 +618,7 @@ impl OlyvoApp {
         self.sidebar.update(cx, |sb, cx| {
             sb.set_active_tasks_count(total_active, cx);
         });
+        self.sync_transfer_views(cx);
 
         if needs_elapsed_ticker(transfers_active > 0, downloads_active > 0)
             && !self.elapsed_ticker_running
@@ -532,13 +671,13 @@ impl OlyvoApp {
 
     fn poll_downloads(&mut self, cx: &mut Context<Self>) {
         let report = self.downloads.poll(Instant::now());
-        if let Some((id, panel)) = &self.download_panel {
+        if let Some((id, handle)) = &self.download_sheet {
             if let Some(snapshot) = self.downloads.tasks().find(|task| task.id == *id) {
-                download_dialog::update_panel(panel, snapshot.clone(), cx);
+                handle.update(snapshot.clone(), cx);
             }
             let finished = report.finished.iter().any(|task| task.id == *id);
             if finished && !self.downloads.tasks().any(|task| task.id == *id) {
-                self.download_panel = None;
+                self.download_sheet = None;
             }
         }
         self.sync_active_counts_and_ticker(cx);
@@ -571,7 +710,11 @@ impl OlyvoApp {
                     ignored_events: history.ignored_events,
                     journal_path: history.journal_path.clone(),
                 };
-                app.history = history;
+                app.history = history.clone();
+                app.recent_view.update(cx, |view, cx| {
+                    view.set_history(history, cx);
+                });
+                app.sync_transfer_views(cx);
                 app.dispatch(Command::SetTransferSnapshot(snapshot), cx);
             });
         })
@@ -581,7 +724,7 @@ impl OlyvoApp {
     fn browse_download(
         &mut self,
         parent: CloudPath,
-        entry: olyvo_domain::CloudEntry,
+        entry: CloudEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -615,47 +758,19 @@ impl OlyvoApp {
         cx: &mut Context<Self>,
     ) {
         let cancel_owner = cx.entity().downgrade();
-        let open_owner = cx.entity().downgrade();
-        let handle = download_dialog::open_download_dialog(
-            window,
-            cx,
+        let handle = download_sheet::open_download_sheet(
             snapshot,
-            move |download_id, cx: &mut App| {
+            Rc::new(move |download_id, cx: &mut App| {
                 let _ = cancel_owner.update(cx, |app, cx| {
                     app.downloads.cancel(download_id);
+                    app.sync_active_counts_and_ticker(cx);
                     cx.notify();
                 });
-            },
-            move |snapshot, _window, cx| {
-                let result = crate::download_model::DownloadResult {
-                    name: snapshot.name.clone(),
-                    path: snapshot.path.clone(),
-                    bytes: snapshot.bytes,
-                };
-                let download_id = snapshot.id;
-                let owner = open_owner.clone();
-                let work = cx.background_spawn(async move {
-                    crate::download_service::open_with_default_app(&result).err()
-                });
-                cx.spawn(async move |cx| {
-                    if let Some(failure) = work.await {
-                        let _ = owner.update(cx, |app, cx| {
-                            app.downloads.record_failure(download_id, failure);
-                            if let Some((panel_id, handle)) = &app.download_panel
-                                && *panel_id == download_id
-                                && let Some(snap) =
-                                    app.downloads.tasks().find(|t| t.id == download_id)
-                            {
-                                download_dialog::update_panel(handle, snap.clone(), cx);
-                            }
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            },
+            }),
+            window,
+            cx,
         );
-        self.download_panel = Some((id, handle));
+        self.download_sheet = Some((id, handle));
     }
 
     fn show_download_failure(
@@ -676,69 +791,16 @@ impl OlyvoApp {
             elapsed_secs: 0,
             started: Instant::now(),
         };
-        let _ =
-            download_dialog::open_download_dialog(window, cx, snapshot, |_, _| {}, |_, _, _| {});
+        let _ = download_sheet::open_download_sheet(snapshot, Rc::new(|_, _| {}), window, cx);
     }
 
-    fn open_copy_to_other_or_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = self.store.read(cx).state();
-        if state.pane_layout() == PaneLayout::TwoPane
-            && let Ok(selection) = state.copy_selection()
-            && let Some(destination) = state.copy_destination().cloned()
-            && destination.is_app_owned() == selection.source.is_app_owned()
-        {
-            let request = TransferRequest {
-                source: selection.source,
-                destination,
-                items: selection.items,
-            };
-            self.open_copy_plan(request, self.service.journal_available(), window, cx);
-            return;
-        }
-        self.open_copy(window, cx);
-    }
-
-    fn open_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(selection) = self.store.read(cx).state().copy_selection() else {
-            return;
-        };
-        let state = self.store.read(cx).state();
-        let remotes = state.visible_remotes();
-        let suggested = state.copy_destination().cloned();
-        let owner = cx.entity().downgrade();
-        destination_picker::open(
-            selection.source.clone(),
-            remotes,
-            suggested,
-            window,
-            cx,
-            move |destination, window, cx| {
-                let _ = owner.update(cx, |app, cx| {
-                    let request = TransferRequest {
-                        source: selection.source.clone(),
-                        destination,
-                        items: selection.items.clone(),
-                    };
-                    app.open_copy_plan(request, app.service.journal_available(), window, cx);
-                });
-            },
-        );
-    }
-
-    fn open_copy_plan(
-        &mut self,
-        request: TransferRequest,
-        journal_available: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn approve_transfer_handler(&self, cx: &Context<Self>) -> ApproveTransferHandler {
         let this = cx.entity().downgrade();
-        copy_plan::open_copy_plan(
-            window,
-            cx,
-            request,
-            journal_available,
-            move |approved, capabilities, _window, cx| {
+        Rc::new(
+            move |approved: ApprovedTransfer,
+                  capabilities: TransferCapabilities,
+                  _window: &mut Window,
+                  cx: &mut App| {
                 let Some(app) = this.upgrade() else {
                     return Err(SharedString::from("窗口正在关闭，未开始复制。"));
                 };
@@ -753,6 +815,102 @@ impl OlyvoApp {
                     result
                 })
             },
+        )
+    }
+
+    fn open_copy_to_other_or_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.store.read(cx).state();
+        let Ok(selection) = state.copy_selection() else {
+            return;
+        };
+        let prefill = if state.pane_layout() == PaneLayout::TwoPane {
+            state.copy_destination().cloned()
+        } else {
+            None
+        };
+        let remotes = state.visible_remotes();
+        let journal_available = self.service.journal_available();
+        let on_approve = self.approve_transfer_handler(cx);
+        copy_sheet::open_copy_sheet(
+            selection.source,
+            selection.items,
+            remotes,
+            prefill,
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    fn open_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.store.read(cx).state();
+        let Ok(selection) = state.copy_selection() else {
+            return;
+        };
+        let remotes = state.visible_remotes();
+        let prefill = state.copy_destination().cloned();
+        let journal_available = self.service.journal_available();
+        let on_approve = self.approve_transfer_handler(cx);
+        copy_sheet::open_copy_sheet(
+            selection.source,
+            selection.items,
+            remotes,
+            prefill,
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    fn open_copy_for_entry(
+        &mut self,
+        source: CloudPath,
+        entry: CloudEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.store.read(cx).state();
+        let remotes = state.visible_remotes();
+        let prefill = state.copy_destination().cloned();
+        let journal_available = self.service.journal_available();
+        let on_approve = self.approve_transfer_handler(cx);
+        let item = CopyPreviewItem {
+            name: entry.name,
+            is_dir: entry.is_dir,
+            bytes: entry.bytes,
+        };
+        copy_sheet::open_copy_sheet(
+            source,
+            vec![item],
+            remotes,
+            prefill,
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    fn open_copy_plan(
+        &mut self,
+        request: TransferRequest,
+        journal_available: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remotes = self.store.read(cx).state().visible_remotes();
+        let on_approve = self.approve_transfer_handler(cx);
+        copy_sheet::open_copy_sheet(
+            request.source,
+            request.items,
+            remotes,
+            Some(request.destination),
+            journal_available,
+            on_approve,
+            window,
+            cx,
         );
     }
 
@@ -777,162 +935,9 @@ impl OlyvoApp {
                 let _ = this.update(cx, |app, cx| {
                     app.open_copy_plan(request.clone(), journal_available, window, cx);
                 });
-            }) as receipt::RetryHandler
+            }) as RetryHandler
         });
-        receipt::open_receipt(window, cx, task, retry);
-    }
-
-    fn search_reveal(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch(Command::CloseSheet, cx);
-        self.dispatch(Command::SetWorkspaceView(WorkspaceView::Browse), cx);
-        self.dispatch(
-            Command::RevealHit {
-                pane: PaneId::Primary,
-                hit,
-            },
-            cx,
-        );
-        self.focus_pane(PaneId::Primary, window, cx);
-    }
-
-    fn search_copy(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(source) = search_model::hit_parent_path(&hit) else {
-            self.dispatch(
-                Command::SetSearchNotice(Some(SearchNotice::Failure(
-                    search_model::SearchActionFailure::UnsupportedAccount,
-                ))),
-                cx,
-            );
-            return;
-        };
-        let state = self.store.read(cx).state();
-        let remotes = state.visible_remotes();
-        let suggested = state.copy_destination().cloned();
-        let app = cx.entity().downgrade();
-        destination_picker::open(
-            source.clone(),
-            remotes,
-            suggested,
-            window,
-            cx,
-            move |dest, window, cx| {
-                let _ = app.update(cx, |_app, cx| {
-                    let hit = hit.clone();
-                    let source = source.clone();
-                    let source_for_list = source.clone();
-                    let work = cx.background_spawn(async move {
-                        crate::rclone_backend::list_location(&source_for_list)
-                    });
-                    let this = cx.entity().downgrade();
-                    window
-                        .spawn(cx, async move |cx| {
-                            let res = work.await;
-                            let _ = cx.update(move |window, cx| {
-                                let Some(app) = this.upgrade() else {
-                                    return;
-                                };
-                                app.update(cx, |app, cx| match res {
-                                    Ok(entries) => {
-                                        let Some(entry) =
-                                            entries.into_iter().find(|e| e.name == hit.name)
-                                        else {
-                                            app.dispatch(
-                                                Command::SetSearchNotice(Some(
-                                                    SearchNotice::Failure(
-                                                        search_model::SearchActionFailure::Missing,
-                                                    ),
-                                                )),
-                                                cx,
-                                            );
-                                            return;
-                                        };
-                                        let request = TransferRequest {
-                                            source: source.clone(),
-                                            destination: dest.clone(),
-                                            items: vec![olyvo_domain::CopyPreviewItem {
-                                                name: entry.name,
-                                                is_dir: entry.is_dir,
-                                                bytes: entry.bytes,
-                                            }],
-                                        };
-                                        app.dispatch(Command::CloseSheet, cx);
-                                        app.open_copy_plan(
-                                            request,
-                                            app.service.journal_available(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                    Err(_) => {
-                                        app.dispatch(
-                                            Command::SetSearchNotice(Some(SearchNotice::Failure(
-                                                search_model::SearchActionFailure::Missing,
-                                            ))),
-                                            cx,
-                                        );
-                                    }
-                                });
-                            });
-                        })
-                        .detach();
-                });
-            },
-        );
-    }
-
-    fn search_copy_path(&mut self, hit: SearchHit, cx: &mut Context<Self>) {
-        match search_model::hit_cloud_path(&hit) {
-            Ok(path) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
-                self.dispatch(Command::SetSearchNotice(Some(SearchNotice::PathCopied)), cx);
-            }
-            Err(_) => self.dispatch(
-                Command::SetSearchNotice(Some(SearchNotice::Failure(
-                    search_model::SearchActionFailure::UnsupportedAccount,
-                ))),
-                cx,
-            ),
-        }
-    }
-
-    fn download_hit(&mut self, hit: SearchHit, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(parent) = search_model::hit_parent_path(&hit) else {
-            self.show_download_failure(DownloadFailure::UnsupportedAccount, window, cx);
-            return;
-        };
-        if hit.is_dir {
-            self.show_download_failure(DownloadFailure::Directory, window, cx);
-            return;
-        }
-        let this = cx.entity().downgrade();
-        let parent_for_list = parent.clone();
-        let work =
-            cx.background_spawn(
-                async move { crate::rclone_backend::list_location(&parent_for_list) },
-            );
-        window
-            .spawn(cx, async move |cx| {
-                let res = work.await;
-                let _ = cx.update(move |window, cx| {
-                    let Some(app) = this.upgrade() else {
-                        return;
-                    };
-                    app.update(cx, |app, cx| match res {
-                        Ok(entries) => {
-                            let Some(entry) = entries.into_iter().find(|e| e.name == hit.name)
-                            else {
-                                app.show_download_failure(DownloadFailure::Missing, window, cx);
-                                return;
-                            };
-                            app.browse_download(parent.clone(), entry, window, cx);
-                        }
-                        Err(_) => {
-                            app.show_download_failure(DownloadFailure::ListingFailed, window, cx);
-                        }
-                    });
-                });
-            })
-            .detach();
+        receipt_sheet::open_receipt_sheet(task, retry, window, cx);
     }
 
     fn split_container_geometry(&self, sidebar_collapsed: bool) -> (f32, f32) {
@@ -944,35 +949,6 @@ impl OlyvoApp {
         let win_width = f32::from(self.last_bounds.size.width).max(760.0);
         let width = (win_width - left - CANVAS_PADDING_PX).max(1.0);
         (left, width)
-    }
-
-    fn hit_actions(&self, cx: &Context<Self>) -> HitActions {
-        HitActions {
-            reveal: {
-                let this = cx.entity().downgrade();
-                Rc::new(move |hit, window, cx| {
-                    let _ = this.update(cx, |app, cx| app.search_reveal(hit, window, cx));
-                })
-            },
-            copy: {
-                let this = cx.entity().downgrade();
-                Rc::new(move |hit, window, cx| {
-                    let _ = this.update(cx, |app, cx| app.search_copy(hit, window, cx));
-                })
-            },
-            copy_path: {
-                let this = cx.entity().downgrade();
-                Rc::new(move |hit, _window, cx| {
-                    let _ = this.update(cx, |app, cx| app.search_copy_path(hit, cx));
-                })
-            },
-            download: {
-                let this = cx.entity().downgrade();
-                Rc::new(move |hit, window, cx| {
-                    let _ = this.update(cx, |app, cx| app.download_hit(hit, window, cx));
-                })
-            },
-        }
     }
 
     fn render_welcome_card(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -991,9 +967,12 @@ impl OlyvoApp {
             .border_1()
             .border_color(palette.border)
             .overflow_hidden()
-            // Top 1px inner edge highlight
             .child(div().w_full().h(px(1.)).bg(palette.inset_highlight))
-            .child(self.header.clone())
+            .child(
+                self.header
+                    .clone()
+                    .cached(StyleRefinement::default().w_full().h(TOOLBAR_HEIGHT)),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -1009,7 +988,11 @@ impl OlyvoApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Icon::new(IconName::Cloud).large().text_color(palette.accent_text)),
+                            .child(
+                                Icon::new(IconName::Cloud)
+                                    .large()
+                                    .text_color(palette.accent_text),
+                            ),
                     )
                     .child(
                         div()
@@ -1069,11 +1052,7 @@ impl OlyvoApp {
             .into_any_element()
     }
 
-    fn render_dual_pane_cards(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_dual_pane_cards(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::current(cx);
         let state = self.store.read(cx).state();
         let active_pane = state.active_pane();
@@ -1109,7 +1088,6 @@ impl OlyvoApp {
             .min_h_0()
             .gap(px(8.))
             .when(sidebar_collapsed, |this| {
-                // Slim top window control & uncollapse bar when sidebar is hidden.
                 this.child(
                     h_flex()
                         .w_full()
@@ -1171,7 +1149,6 @@ impl OlyvoApp {
                         }),
                     )
                     .child(
-                        // Primary split card
                         v_flex()
                             .id("arcmd-left-card")
                             .w(px(left_width))
@@ -1193,10 +1170,15 @@ impl OlyvoApp {
                             })
                             .child(div().w_full().h(px(1.)).bg(palette.inset_highlight))
                             .child(left_header)
-                            .child(div().flex_1().min_h_0().child(self.file_lists[0].clone())),
+                            .child(
+                                div().flex_1().min_h_0().w_full().child(
+                                    self.file_lists[0]
+                                        .clone()
+                                        .cached(StyleRefinement::default().size_full()),
+                                ),
+                            ),
                     )
                     .child(
-                        // 10px vibrant gap with centered hover-fade drag handle pill
                         div()
                             .id("arcmd-split-handle")
                             .w(px(PANE_GAP_PX))
@@ -1228,7 +1210,6 @@ impl OlyvoApp {
                             ),
                     )
                     .child(
-                        // Secondary split card
                         v_flex()
                             .id("arcmd-right-card")
                             .flex_1()
@@ -1255,14 +1236,16 @@ impl OlyvoApp {
                                     .flex_1()
                                     .min_h_0()
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h_full()
-                                            .child(self.file_lists[1].clone()),
+                                        div().flex_1().min_w_0().h_full().child(
+                                            self.file_lists[1]
+                                                .clone()
+                                                .cached(StyleRefinement::default().size_full()),
+                                        ),
                                     )
                                     .when(inspector_open, |this| {
-                                        this.child(self.inspector.clone())
+                                        this.child(self.inspector.clone().cached(
+                                            StyleRefinement::default().w(INSPECTOR_WIDTH).h_full(),
+                                        ))
                                     }),
                             ),
                     ),
@@ -1270,551 +1253,17 @@ impl OlyvoApp {
             .into_any_element()
     }
 
-    fn render_recent_surface(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = Palette::current(cx);
-        let state = self.store.read(cx).state();
-        let recent = state.recent();
-        let actions = self.hit_actions(cx);
-
-        v_flex()
-            .id("workspace-recent-surface")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .p_5()
-            .gap_4()
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_4()
-                    .rounded(px(10.))
-                    .bg(palette.elevated_bg)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child("本地索引最近文件（独立来源）"),
-                    )
-                    .when_some(recent.results(), |this, results| {
-                        this.child(search_view::recent_flags(results, cx))
-                            .child(search_view::recent_index_list(results, &actions, false, cx))
-                    })
-                    .when(recent.results().is_none(), |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("尚未加载索引快照，或索引当前为空。"),
-                        )
-                    }),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_4()
-                    .rounded(px(10.))
-                    .bg(palette.elevated_bg)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child("本机传输流水记录（独立来源）"),
-                    )
-                    .child(search_view::recent_list(&self.history.records, 25, cx)),
-            )
-            .into_any_element()
-    }
-
-    fn render_transfers_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = Palette::current(cx);
-        let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
-        let this = cx.entity().downgrade();
-
-        v_flex()
-            .id("workspace-transfers-surface")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .p_5()
-            .gap_4()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child("当前会话任务"),
-                    )
-                    .child(
-                        Button::new("transfers-open-journal-center")
-                            .outline()
-                            .small()
-                            .label("查看历史明细")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let owner = cx.entity().downgrade();
-                                let history = this.history.clone();
-                                let journal_available = this.service.journal_available();
-                                transfers::open_transfer_center(
-                                    window,
-                                    cx,
-                                    history,
-                                    move |record, window, cx| {
-                                        window.close_all_dialogs(cx);
-                                        let request = TransferRequest {
-                                            source: record.source.clone(),
-                                            destination: record.destination.clone(),
-                                            items: transfers::retry_preview_items(&record),
-                                        };
-                                        let _ = owner.update(cx, |app, cx| {
-                                            app.open_copy_plan(
-                                                request,
-                                                journal_available,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                );
-                            })),
-                    ),
-            )
-            .when(tasks.is_empty(), |this| {
-                this.child(
-                    div()
-                        .p_4()
-                        .rounded(px(10.))
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("当前会话暂无活跃或刚结束的复制任务。"),
-                )
-            })
-            .children(tasks.into_iter().map(|task| {
-                let id = task.id;
-                let can_cancel = task.is_running() && !task.cancelling;
-                let can_retry = task.retry_affordance();
-                let is_terminal = !task.is_running();
-                let cancel_owner = this.clone();
-                let receipt_task = task.clone();
-                let receipt_owner = this.clone();
-                let retry_task_val = task.clone();
-                let retry_owner = this.clone();
-
-                h_flex()
-                    .id(SharedString::from(format!("tx-row-{id}")))
-                    .w_full()
-                    .p_3()
-                    .rounded(px(10.))
-                    .bg(palette.elevated_bg)
-                    .border_1()
-                    .border_color(palette.border)
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(palette.text)
-                                    .truncate()
-                                    .child(format!("{} → {}", task.source, task.destination)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_features(tabular_figures())
-                                    .text_color(palette.text_muted)
-                                    .child(format!(
-                                        "已复制 {} / {} · 跳过 {} · 失败 {} · {}s",
-                                        task.copied,
-                                        task.files_total,
-                                        task.skipped,
-                                        task.failed,
-                                        task.elapsed_secs
-                                    )),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .when(can_cancel, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!("tx-cancel-{id}")))
-                                        .ghost()
-                                        .small()
-                                        .label("取消")
-                                        .on_click(move |_, _, cx| {
-                                            let _ = cancel_owner.update(cx, |app, cx| {
-                                                app.service.cancel(id);
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                            })
-                            .when(is_terminal, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!("tx-receipt-{id}")))
-                                        .outline()
-                                        .small()
-                                        .label("回执")
-                                        .on_click(move |_, window, cx| {
-                                            let _ = receipt_owner.update(cx, |app, cx| {
-                                                app.open_task_receipt(
-                                                    receipt_task.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                )
-                            })
-                            .when(can_retry, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!("tx-retry-{id}")))
-                                        .primary()
-                                        .small()
-                                        .label("重试")
-                                        .on_click(move |_, window, cx| {
-                                            let _ = retry_owner.update(cx, |app, cx| {
-                                                app.retry_task(retry_task_val.clone(), window, cx);
-                                            });
-                                        }),
-                                )
-                            }),
-                    )
-            }))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_4()
-                    .rounded(px(10.))
-                    .bg(palette.elevated_bg)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child("流水账本历史"),
-                    )
-                    .child(search_view::recent_list(&self.history.records, 25, cx)),
-            )
-            .into_any_element()
-    }
-
-    fn render_transfer_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
-        let active = tasks.iter().filter(|t| t.is_running()).count();
-        let active_dl = self.downloads.tasks().filter(|t| t.is_running()).count();
-        if tasks.is_empty() && active_dl == 0 {
-            return None;
-        }
-        let palette = Palette::current(cx);
-        let store = self.store.clone();
-        let latest_terminal = tasks.iter().rev().find(|t| !t.is_running()).cloned();
-        let cancel_id = cancel_candidate(&tasks);
-        let cancel_owner = cx.entity().downgrade();
-        let receipt_owner = cx.entity().downgrade();
-
-        let summary = if active + active_dl > 0 {
-            format!("正在运行：{} 个复制 · {} 个下载", active, active_dl)
-        } else if let Some(last) = &latest_terminal {
-            let status = match last.state {
-                TaskState::Completed => "完成",
-                TaskState::Cancelled => "已取消",
-                TaskState::Failed => "失败",
-                TaskState::Running => "进行中",
-            };
-            format!(
-                "最近复制（{status}）：{} → {}",
-                last.source, last.destination
-            )
-        } else {
-            "传输状态".to_owned()
+    fn render_sheet_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let active_sheet = self.store.read(cx).state().active_sheet();
+        let content: AnyElement = match active_sheet {
+            ActiveSheet::AddCloud => self.add_cloud_sheet.clone().into_any_element(),
+            ActiveSheet::Settings => self.settings_sheet.clone().into_any_element(),
+            ActiveSheet::Help => self.help_sheet.clone().into_any_element(),
+            ActiveSheet::None | ActiveSheet::CommandSearch => return None,
         };
-
-        Some(
-            h_flex()
-                .id("arc-transfer-status-pill")
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(12.))
-                .bg(palette.elevated_bg)
-                .border_1()
-                .border_color(palette.border)
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_xs()
-                        .font_medium()
-                        .font_features(tabular_figures())
-                        .text_color(palette.text)
-                        .truncate()
-                        .child(summary),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .when_some(cancel_id, |row, id| {
-                            row.child(
-                                Button::new("pill-cancel-tx")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("取消 (⌘.)")
-                                    .on_click(move |_, _, cx| {
-                                        let _ = cancel_owner.update(cx, |app, cx| {
-                                            app.service.cancel(id);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                        })
-                        .when_some(latest_terminal, |row, task| {
-                            row.child(
-                                Button::new("pill-open-receipt")
-                                    .outline()
-                                    .xsmall()
-                                    .label("查看回执")
-                                    .on_click(move |_, window, cx| {
-                                        let _ = receipt_owner.update(cx, |app, cx| {
-                                            app.open_task_receipt(task.clone(), window, cx);
-                                        });
-                                    }),
-                            )
-                        })
-                        .child(
-                            Button::new("pill-open-transfers")
-                                .ghost()
-                                .xsmall()
-                                .label("全部")
-                                .on_click(move |_, _, cx| {
-                                    store.update(cx, |s, cx| {
-                                        s.dispatch(
-                                            Command::SetWorkspaceView(WorkspaceView::Transfers),
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_sheet_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let state = self.store.read(cx).state();
-        let active_sheet = state.active_sheet();
-        if active_sheet == ActiveSheet::None || active_sheet == ActiveSheet::Help {
-            return None;
-        }
         let palette = Palette::current(cx);
         let store_backdrop = self.store.clone();
-        let store_close = self.store.clone();
         let store_esc = self.store.clone();
-
-        let (title, width, body): (&'static str, f32, AnyElement) = match active_sheet {
-            ActiveSheet::CommandSearch => {
-                let search = state.search();
-                let snapshot = state.index_snapshot();
-                let scanning = state.scanning();
-                let last_scan = state.last_scan();
-                let phase = state.index_phase();
-                let index_actions = IndexActions {
-                    scan: {
-                        let store = self.store.clone();
-                        Rc::new(move |_, _, cx| {
-                            store.update(cx, |s, cx| s.start_index_scan(cx));
-                        })
-                    },
-                    cancel: {
-                        let store = self.store.clone();
-                        Rc::new(move |_, _, cx| {
-                            store.update(cx, |s, cx| s.cancel_index_scan(cx));
-                        })
-                    },
-                    clear: {
-                        let store = self.store.clone();
-                        Rc::new(move |_, _, cx| {
-                            store.update(cx, |s, cx| s.clear_index(cx));
-                        })
-                    },
-                    disable: {
-                        let store = self.store.clone();
-                        Rc::new(move |_, _, cx| {
-                            store.update(cx, |s, cx| s.set_indexing_enabled(false, cx));
-                        })
-                    },
-                };
-                let hit_actions = self.hit_actions(cx);
-                let mut content = v_flex()
-                    .id("sheet-search-scroll")
-                    .w_full()
-                    .max_h(px(480.))
-                    .overflow_y_scrollbar()
-                    .gap_3()
-                    .child(
-                        Input::new(&self.legacy_search_input)
-                            .cleanable(true)
-                            .prefix(
-                                Icon::new(IconName::Search)
-                                    .small()
-                                    .text_color(palette.text_muted),
-                            ),
-                    )
-                    .child(search_view::index_status_panel(
-                        snapshot,
-                        phase,
-                        scanning,
-                        last_scan,
-                        cx,
-                        &index_actions,
-                    ));
-                if let Some(notice) = search_view::render_notice(search.notice(), cx) {
-                    content = content.child(notice);
-                }
-                if let Some(results) = search.results() {
-                    content = content
-                        .child(search_view::result_flags(results, cx))
-                        .child(search_view::render_results(results, &hit_actions, cx));
-                }
-                (
-                    "全局命令与文件搜索 (⌘K)",
-                    f32::from(SEARCH_MODAL_WIDTH),
-                    content.into_any_element(),
-                )
-            }
-            ActiveSheet::AddCloud => (
-                "添加或配置云盘",
-                700.0,
-                div()
-                    .id("sheet-add-cloud-scroll")
-                    .w_full()
-                    .max_h(px(540.))
-                    .overflow_y_scrollbar()
-                    .child(self.legacy_add_cloud.clone())
-                    .into_any_element(),
-            ),
-            ActiveSheet::Settings => {
-                let current_theme = self.theme_pref;
-                let current_density = self.row_density;
-                let content = v_flex()
-                    .w_full()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(palette.text)
-                                    .child("外观主题"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .children([
-                                        (ThemePreference::System, "跟随系统"),
-                                        (ThemePreference::Dark, "深色"),
-                                        (ThemePreference::Light, "浅色"),
-                                    ].into_iter().map(|(pref, label)| {
-                                        let active = current_theme == pref;
-                                        Button::new(SharedString::from(format!("set-theme-{}", pref.key())))
-                                            .when(active, |b| b.primary())
-                                            .when(!active, |b| b.outline())
-                                            .small()
-                                            .label(label)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.theme_pref = pref;
-                                                settings::save_theme_pref_async(
-                                                    pref,
-                                                    cx.background_executor(),
-                                                );
-                                                sync_theme_for_window(pref, window, cx);
-                                                cx.notify();
-                                            }))
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(palette.text)
-                                    .child("文件列表行密度"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .children([
-                                        (RowDensity::Comfortable, "标准（36px）"),
-                                        (RowDensity::Compact, "紧凑（28px）"),
-                                    ].into_iter().map(|(density, label)| {
-                                        let active = current_density == density;
-                                        Button::new(SharedString::from(format!("set-density-{}", density.key())))
-                                            .when(active, |b| b.primary())
-                                            .when(!active, |b| b.outline())
-                                            .small()
-                                            .label(label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.row_density = density;
-                                                for list in &this.file_lists {
-                                                    list.update(cx, |v, cx| v.set_row_density(density, cx));
-                                                }
-                                                let prefs = this.snapshot_prefs(cx);
-                                                settings::save_ui_prefs_async(
-                                                    prefs,
-                                                    cx.background_executor(),
-                                                );
-                                                cx.notify();
-                                            }))
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .p_3()
-                            .rounded(px(8.))
-                            .bg(palette.card_bg)
-                            .border_1()
-                            .border_color(palette.border)
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child("安全边界：Olyvo 仅执行只读浏览与不覆盖复制（--ignore-existing），绝不修改用户的 ~/.config/rclone/rclone.conf。"),
-                    );
-                ("设置", 520.0, content.into_any_element())
-            }
-            ActiveSheet::None | ActiveSheet::Help => return None,
-        };
 
         Some(
             div()
@@ -1835,46 +1284,12 @@ impl OlyvoApp {
                     }
                 })
                 .child(
-                    v_flex()
-                        .id("arc-sheet-card")
-                        .w(px(width))
-                        .max_w_full()
-                        .rounded(px(14.))
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border_strong)
-                        .shadow_none()
-                        .p_4()
-                        .gap_3()
+                    div()
+                        .id("arc-sheet-modal-host")
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(palette.text)
-                                        .child(title),
-                                )
-                                .child(
-                                    Button::new("arc-sheet-close")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::X)
-                                        .tooltip("关闭 (Esc)")
-                                        .on_click(move |_, _, cx| {
-                                            store_close.update(cx, |s, cx| {
-                                                s.dispatch(Command::CloseSheet, cx);
-                                            });
-                                        }),
-                                ),
-                        )
-                        .child(body),
+                        .child(content),
                 )
                 .into_any_element(),
         )
@@ -1973,6 +1388,11 @@ impl OlyvoApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pill_expanded = !self.pill_expanded;
+        let expanded = self.pill_expanded;
+        self.transfer_pill.update(cx, |pill, cx| {
+            pill.set_expanded(expanded, cx);
+        });
         self.dispatch(Command::ToggleDock, cx);
     }
 
@@ -1985,6 +1405,7 @@ impl OlyvoApp {
         let tasks: Vec<_> = self.service.tasks().cloned().collect();
         if let Some(id) = cancel_candidate(&tasks) {
             self.service.cancel(id);
+            self.sync_transfer_views(cx);
             cx.notify();
         }
     }
@@ -2016,19 +1437,17 @@ impl OlyvoApp {
     fn on_action_focus_search(
         &mut self,
         _: &crate::FocusSearch,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dispatch(Command::OpenSheet(ActiveSheet::CommandSearch), cx);
-    }
-
-    fn on_action_show_help(
-        &mut self,
-        _: &crate::ShowHelp,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        help::open_help(window, cx);
+        self.dispatch(Command::OpenSheet(ActiveSheet::CommandSearch), cx);
+        self.command_search.update(cx, |overlay, cx| {
+            overlay.focus_input(window, cx);
+        });
+    }
+
+    fn on_action_show_help(&mut self, _: &crate::ShowHelp, _: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(Command::OpenSheet(ActiveSheet::Help), cx);
     }
 
     fn on_action_open_settings(
@@ -2037,6 +1456,12 @@ impl OlyvoApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let density = self.row_density;
+        let theme_pref = self.theme_pref;
+        self.settings_sheet.update(cx, |sheet, _| {
+            sheet.set_row_density(density);
+            sheet.set_theme_pref(theme_pref);
+        });
         self.dispatch(Command::OpenSheet(ActiveSheet::Settings), cx);
     }
 
@@ -2191,7 +1616,7 @@ impl OlyvoApp {
 }
 
 impl Render for OlyvoApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let state = self.store.read(cx).state();
         let sidebar_collapsed = state.sidebar_collapsed();
@@ -2200,11 +1625,12 @@ impl Render for OlyvoApp {
         let pane_layout = state.pane_layout();
         let active_pane = state.active_pane();
         let inspector_open = state.inspector_open();
+        let pill_visible = self.transfer_pill.read(cx).is_visible();
 
         let main_surface: AnyElement = if show_welcome {
             self.render_welcome_card(cx)
         } else if workspace_view == WorkspaceView::Browse && pane_layout == PaneLayout::TwoPane {
-            self.render_dual_pane_cards(window, cx)
+            self.render_dual_pane_cards(cx)
         } else {
             let body: AnyElement = match workspace_view {
                 WorkspaceView::Browse => h_flex()
@@ -2212,16 +1638,40 @@ impl Render for OlyvoApp {
                     .min_h_0()
                     .w_full()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.file_lists[active_pane.index()].clone()),
+                        div().flex_1().min_w_0().h_full().child(
+                            self.file_lists[active_pane.index()]
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
                     )
-                    .when(inspector_open, |this| this.child(self.inspector.clone()))
+                    .when(inspector_open, |this| {
+                        this.child(
+                            self.inspector
+                                .clone()
+                                .cached(StyleRefinement::default().w(INSPECTOR_WIDTH).h_full()),
+                        )
+                    })
                     .into_any_element(),
-                WorkspaceView::Recent => self.render_recent_surface(cx),
-                WorkspaceView::Transfers => self.render_transfers_surface(cx),
+                WorkspaceView::Recent => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        self.recent_view
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+                    .into_any_element(),
+                WorkspaceView::Transfers => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        self.transfers_view
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+                    .into_any_element(),
             };
 
             v_flex()
@@ -2233,12 +1683,15 @@ impl Render for OlyvoApp {
                 .border_color(palette.border)
                 .overflow_hidden()
                 .child(div().w_full().h(px(1.)).bg(palette.inset_highlight))
-                .child(self.header.clone())
+                .child(
+                    self.header
+                        .clone()
+                        .cached(StyleRefinement::default().w_full().h(TOOLBAR_HEIGHT)),
+                )
                 .child(body)
                 .into_any_element()
         };
 
-        let transfer_pill = self.render_transfer_pill(cx);
         let sheet_overlay = self.render_sheet_overlay(cx);
 
         div()
@@ -2280,6 +1733,7 @@ impl Render for OlyvoApp {
                     .child(self.sidebar.clone())
                     .child(
                         v_flex()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
@@ -2287,9 +1741,18 @@ impl Render for OlyvoApp {
                             .when(!sidebar_collapsed, |d| d.pl(px(0.)))
                             .gap(px(CANVAS_PADDING_PX))
                             .child(main_surface)
-                            .when_some(transfer_pill, |this, pill| this.child(pill)),
+                            .when(pill_visible, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(16.))
+                                        .bottom(px(16.))
+                                        .child(self.transfer_pill.clone()),
+                                )
+                            }),
                     ),
             )
+            .child(self.command_search.clone())
             .when_some(sheet_overlay, |this, overlay| this.child(overlay))
     }
 }
@@ -2312,11 +1775,8 @@ mod tests {
     #[test]
     fn split_ratio_clamps_to_safe_pane_bounds() {
         let min_pane = f32::from(MIN_PANE_WIDTH);
-        // When window is too narrow for two MIN_PANE_WIDTH cards, keep 0.5.
         assert_eq!(compute_split_ratio(100.0, 0.0, 500.0, min_pane), 0.5);
 
-        // In a 1010px container (usable = 1000px, min_pane = 320px),
-        // valid ratios sit inside [0.32, 0.68].
         let far_left = compute_split_ratio(20.0, 0.0, 1010.0, min_pane);
         assert!((far_left - 0.32).abs() < 0.001, "got {far_left}");
 

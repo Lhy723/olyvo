@@ -4,46 +4,42 @@
 #![recursion_limit = "256"]
 
 mod account_gateway;
-mod accounts_model;
-mod add_cloud;
 #[allow(dead_code)]
-mod app;
+mod accounts_model;
 mod app_owned_config;
 mod app_owned_meta;
 mod async_signal;
+#[allow(dead_code)]
 mod backend_config_model;
-#[allow(dead_code)]
-mod browse;
 mod catalog_service;
-mod copy_plan;
 #[allow(dead_code)]
-mod design;
-mod destination_picker;
-mod download_dialog;
 mod download_model;
+#[allow(dead_code)]
 mod download_service;
 mod feedback;
-mod help;
 mod index_model;
 mod motion;
 mod onboarding_service;
 mod rclone_backend;
+#[allow(dead_code)]
 mod receipt;
+#[allow(dead_code)]
 mod recent_model;
-mod search;
+#[allow(dead_code)]
 mod search_model;
+#[allow(dead_code)]
 mod session;
+#[allow(dead_code)]
 mod settings;
+#[allow(dead_code)]
 mod setup_model;
 mod shell;
+#[allow(dead_code)]
 mod store;
 mod theme;
 mod transfer_service;
-mod transfers;
 #[cfg(test)]
 mod transfers_tests;
-#[allow(dead_code)]
-mod ui;
 mod views;
 
 use gpui_kit::component::Theme;
@@ -81,9 +77,7 @@ actions!(
         ExtendSelectionFirst,
         ExtendSelectionLast,
         ExtendSelectionPageUp,
-        ExtendSelectionPageDown,
-        NewTab,
-        CloseTab
+        ExtendSelectionPageDown
     ]
 );
 
