@@ -17,30 +17,31 @@ Status: design contract for v1, reset 2026-11-15; refreshed 2026-11-17 after S7a
 
 ## Window anatomy
 
+Implemented Option A (**Arc Floating Canvas**, 2026-11-20):
+
 ```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ Sidebar 220 │ Toolbar 44: ‹ ›  breadcrumb/title        ⌕ search   dock  ⚙   │
-│             ├──────────────────────────────────────────────┬─────────────────┤
-│ Home        │ Main content                                  │ Inspector 300   │
-│ Search      │   Home: search + recent + account cards       │ (optional,      │
-│ Accounts    │   Browse: file table + breadcrumbs            │  Cmd-I)         │
-│   Drive     │   Search: grouped results + stale banner      │                 │
-│   OneDrive  ├──────────────────────────────────────────────┴─────────────────┤
-│ Recent      │ Transfer dock 36 collapsed / 200–320 expanded                   │
-│ Transfers 2 ├────────────────────────────────────────────────────────────────┤
-│ Settings    │ Status bar 24: accounts · active tasks · selection               │
-└─────────────┴────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────┐
+│ Sidebar 220 (vibrant, ⌘\) │ 8px inset canvas around 12px-rounded card(s)       │
+│  [traffic lights]  [⌘\]   │ ┌────────────────────────────────────────────────┐ │
+│  [⌘K 搜索云端文件…]       │ │ Header 44: ‹ ›  breadcrumbs  [⌘F] [⌘R] [◫] [⌘I]│ │
+│  我的云盘             [+] │ ├──────────────────────────────────┬─────────────┤ │
+│    Drive  ●               │ │ WorkspaceView (Browse / Recent / │ Inspector   │ │
+│    NAS    ●               │ │ Transfers) or ArcMD Split-Card   │ 280 px      │ │
+│  视图                     │ │ Dual Pane (10px vibrant gap +    │ (optional,  │ │
+│    最近文件               │ │ 40px per-pane headers)           │  ⌘I)        │ │
+│    传输历史  2            │ │                    ┌─────────────┴───────────┐ │ │
+│  + 添加网盘          [⚙]  │ │                    │ Floating TransferPill   │ │ │
+└───────────────────────────┴─┴────────────────────┴─────────────────────────┴─┴─┘
 ```
 
-- **Sidebar 220 px (collapsible):** Home, Search, Accounts (grouped by provider, health dot per account), Recent, Transfers with active count, Settings. No favorites in v1 (deferred).
-- **Toolbar 44 px:** back/forward for the current route, breadcrumb or route title, global search entry, transfer-dock toggle, settings. No static “My files” title.
-- **Main content:** route-dependent (Home, Search results, Browse, Transfers history, Settings). Never renders two empty panes by default.
-- **Inspector 300 px:** closed by default; opens only with a selection or Cmd-I; metadata, human-readable type, location, provider, actions. Technical details collapse behind “technical info”.
-- **Transfer dock:** collapsed height 36 px, expanded 200–320 px; survives navigation; one row per run with progress, bytes, speed/ETA when available, state, cancel/retry/details.
-- **Status bar 24 px:** global only — connected accounts, active task count, current selection summary. Per-pane counts live in the pane header, not here.
-- **Two-pane mode (advanced):** a single toolbar toggle turns Browse into two independent panes for users who want the classic layout. It reuses the same table, history and selection components. It is not the default and not the onboarding surface.
+- **Sidebar 220 px (translucent vibrant canvas, collapsible via `⌘\`):** macOS traffic-light clearance + drag region, `⌘K` search pill (`CommandSearchOverlay`), `"我的云盘"` (`[+]` suffix opens `AddCloudSheet`; each remote renders an honest `ProbeStatus` dot — green only after live probe/listing), `"视图"` (`最近文件`, `传输历史` with active badge), and single-line bottom `+ 添加网盘` / `⚙` (`SettingsSheet`).
+- **Workspace Header 44 px (unified inside floating card; or 40 px per-pane cards in Dual Pane):** traffic-light clearance & expand toggle when sidebar is collapsed, back/forward history, friendly clickable breadcrumbs (middle-elided on deep paths), collapsible `⌘F` folder filter pill, bounded-spin `⌘R` refresh, Dual-Pane toggle, and `⌘I` Inspector toggle.
+- **Main surface:** Welcome Gate (only when 0 remotes exist or `rclone` is missing/broken), `FileListView` (`uniform_list` virtualized list with `36px`/`28px` `RowDensity`, `250ms` hover dwell micro-actions, `300ms` delayed spinner, middle-truncated names, tabular figures), ArcMD Split-Card Dual Pane (`10px` vibrant gap + hover pill splitter clamping against `320px` min card width, double-click resets `0.5`), `RecentView`, or `TransfersView`.
+- **Inspector 280 px:** closed by default; opens via `⌘I` or row inspect action; human summary card, conservative M35 capability/verification note, primary actions (`下载并用默认应用打开`, `复制到…`, `复制云端路径`), and collapsible `技术信息`.
+- **Floating TransferPill (`TransferPillView`):** bottom-right `36px` capsule ↔ `380px` expanded card (never a blocking modal; hidden when idle with no unseen/interrupted runs); opens `ReceiptSheet`, `CopySheet` retry, or `TransfersView`.
+- **Modal Sheets:** `CommandSearchOverlay` (`640px` `⌘K` spotlight with IME `SearchFocusGuard`), `CopySheet` (2-step PickDestination → PlanAndApprove; dual-pane prefills opposite pane, search/recent always starts at Step 1), `ReceiptSheet`, `DownloadSheet`, `AddCloudSheet` (3 tabs: OAuth / 71-protocol Universal Rclone / Connected & Rollback), `SettingsSheet`, and `HelpSheet` (`⌘/`).
 
-Window minimum 960×600; default 1180×760 (not 1440×880). Sidebar and inspector widths persist; the window restores its last size and route.
+Window minimum 960×600; default 1180×760. Sidebar collapsed state, row density, last remote, and window size/route persist in `0600` `window.txt`.
 
 ## Routes and states
 
@@ -154,10 +155,11 @@ These counts are design targets; they must be validated by usability testing, no
 | Toggle transfer dock | Cmd-J | Global |
 | Cancel active task | Cmd-. | Transfer dock |
 | Retry interrupted/failed | Cmd-Shift-R | Transfer dock |
+| Toggle sidebar | Cmd-\ | Global |
 | Inspector | Cmd-I | Global |
 | Settings | Cmd-, | Global |
-| Help / shortcuts | ? | Global |
-| Switch route | Cmd-1 Home, Cmd-2 Browse, Cmd-3 Search | Global |
+| Help / shortcuts | Cmd-/ | Global |
+| Switch route | Cmd-1 Recent, Cmd-2 Browse, Cmd-3 Search (`⌘K` overlay) | Global |
 | Focus left/right pane (two-pane mode only) | Cmd-Option-1 / Cmd-Option-2 | Two-pane mode |
 
 Rules: every menu/context item maps to the same command as the shortcut; disabled items explain why in a tooltip and offer the fixing action; the help sheet is generated from the real command table, never a “coming soon” list. Routes keep Cmd-1/2/3 in every mode; two-pane pane focus uses Cmd-Option-1/2 so the two maps never collide.
@@ -218,3 +220,5 @@ GPUI Kit has open macOS Pinyin issues (notably #3605, candidate popup surviving 
 Every user-facing task closes only after on-screen observation on macOS (or the target platform). If screen recording is unavailable, say “window present, content not observed” and leave the task open. Never claim a UI was visually verified when it was not.
 
 **2026-11-19 UI-polish pass:** **observed on a real macOS GUI.** With the screen unlocked and the app frontmost, captures were taken through the KimiCU CodeAct service (the shell's own `screencapture` lacks Screen Recording permission; the service has it). The dark Home page showed teal primary buttons (the add-cloud and recheck buttons), layered dark surfaces, a single route title in the toolbar (the duplicate large page heading is gone), compact content-height cards and the centered bounded search field. The light Settings page showed the teal primary button with legible white text and intact card/border hierarchy. This corrects the earlier "window present, content not observed" note for this pass. Still not specifically re-checked on screen after these changes: Browse tables, dock receipt dialogs, Chinese IME and search result actions.
+
+**2026-11-20 Arc Floating Canvas refactor (Wave 0–4):** `target/debug/olyvo-desktop` was launched on macOS and observed at runtime: layer-0 window `CGWindowID 5440` appeared with zero stdout/stderr panics/errors, **`0.0%` idle CPU** across consecutive 2s samples (`0:00.36` steady cumulative CPU time, proving zero idle timer wakeups), and `126,288 KB` RSS. `screencapture -x -l 5440` failed with `could not create image from window` because Screen Recording permission is unavailable in this shell, so live pixel layout, light/dark vibrancy, `⌘K` spotlight, ArcMD split cards, sheets, and Chinese IME **remain visually unobserved (`window present, content not observed`)**.

@@ -59,6 +59,8 @@ Date: 2026-11-09. Status: accepted.
 
 Why: the first bootstrap UI hand-rolled lists, breadcrumbs, focus and keyboard handling with hardcoded hex colors. That duplicated behavior the Kit already ships (virtual scrolling, row selection, keyboard navigation, accessibility semantics) and diverged from its visual system. The desktop UI composes Sidebar, DataTable, Alert, Button, Icon, Spinner and StatusBar, reads colors from `cx.theme()`, uses `SharedString` for persistent text, and routes keyboard commands through typed Actions with key bindings. Cost: the UI is coupled to pre-1.0 Kit component APIs; upgrades require reading release notes and re-verifying the surface. The rewritten shell keeps this rule.
 
+Update 2026-11-20 (Arc Floating Canvas Wave 1–3): `apps/desktop/src/theme/{palette.rs, root_plugin.rs}` centralize `OlyvoRootPlugin`, WCAG AA `Palette` tokens, and `apply_theme_tuning(cx)`. `views/file_list.rs` replaces the Kit `DataTable`/`EchoTracker` workaround with GPUI `uniform_list` (`36px`/`28px` `RowDensity`, `250ms` hover dwell, `300ms` delayed spinner, middle-truncated filenames, tabular figures, keyboard type-ahead, and direct selection projection from `SessionState`), while keeping Kit `Sidebar`, `Button`, `Icon`, `Input`, `Spinner`, `Dialog`, `Alert`, `WindowExt`, and `cx.theme()` tokens across the shell and sheets.
+
 ## ADR-0006: Durable local transfer journal
 
 Date: 2026-11-15. Status: accepted.
@@ -113,6 +115,8 @@ Consequences and rollback:
 - If the catalog cannot meet the recall/latency/freshness gate after C3, or OAuth is blocked by signing/provider verification at O1/O2, the fallback is an **A-shaped release** (import-only rclone remotes, browse + safe copy, search behind a flag). Invoking the fallback requires a new human decision recorded here; it must not happen silently.
 - What does not change in any fallback: copy-only safety, journal-before-write, no overwrite/delete/move, no plaintext credentials.
 
+Update 2026-11-20 (Arc Floating Canvas): the single-window shell removes the multi-tab `TabBar` (`M53`), `24px` bottom `StatusBar`, and separate Home/Search/Accounts/Setup pages in favor of the Arc Floating Canvas: translucent `220px` collapsible `SidebarView`, `8px`-inset floating `12px` card(s) (`WorkspaceView::{Browse, Recent, Transfers}`, optional ArcMD Split-Card Dual Pane), `⌘K` `CommandSearchOverlay`, `280px` slide-in `InspectorView`, floating `TransferPillView`, and inline/modal sheets (`CopySheet`, `ReceiptSheet`, `DownloadSheet`, `AddCloudSheet`, `SettingsSheet`, `HelpSheet`).
+
 ## ADR-0008: Keep GPUI Kit, rewrite the shell and orchestration
 
 Date: 2026-11-15. Status: accepted.
@@ -146,7 +150,7 @@ Mitigations and exit conditions:
 - Re-evaluate the stack if any of these occur: the DnD spike fails and DnD is declared non-negotiable; two consecutive Kit upgrades require business-code changes; packaging/notarization cannot be reproduced in CI; the Kit is archived or has another 6-month release gap; cross-platform becomes a hard v1 requirement; an open IME bug blocks Chinese input in a core flow; a security advisory requires an incompatible major upgrade.
 - Accepted costs: manual packaging and no built-in updater; row DnD, Shift-range selection, Quick Look-style preview and native menus are self-built or deferred; pre-1.0 pin; weekly snapshots and a single-maintainer concentration; debug binary 111 MB (release size unmeasured).
 
-Update 2026-11-20: on 2026-11-20 the project owner approved upgrading to `gpui-kit = "=0.10.0"` (`gpui-pre 0.3.12`, default backend) and refreshing existing approved workspace dependencies (`rusqlite = "=0.43.0"`, `sha2 = "=0.11.1"`, `base64 = "=0.23.1"`, `rand = "0.10"`) as Wave 0 before the Option A ("Arc Floating Canvas") desktop shell refactor. `gpui-kit 0.10.0` provides `Root::register_plugin` (`RootPlugin`), `gpui_kit::base::motion::{transition, Presence}`, system/explicit reduced-motion preference (`#3881`), `Command::highlight_matches`, `SidebarGroup::suffix`, and `gpui-pre 0.3.12` `WindowBackgroundAppearance::Blurred`, `TitlebarOptions`, `AnimationExt::with_spring`, and `uniform_list`.
+Update 2026-11-20: on 2026-11-20 the project owner approved upgrading to `gpui-kit = "=0.10.0"` (`gpui-pre 0.3.12`, default backend) and refreshing existing approved workspace dependencies (`rusqlite = "=0.43.0"`, `sha2 = "=0.11.1"`, `base64 = "=0.23.1"`, `rand = "0.10"`) as Wave 0 before the Option A ("Arc Floating Canvas") desktop shell refactor. `gpui-kit 0.10.0` provides `Root::register_plugin` (`RootPlugin`), `gpui_kit::base::motion::{transition, Presence}`, system/explicit reduced-motion preference (`#3881`), `Command::highlight_matches`, `SidebarGroup::suffix`, and `gpui-pre 0.3.12` `WindowBackgroundAppearance::Blurred`, `TitlebarOptions`, `AnimationExt::with_spring`, and `uniform_list`. On the same day Waves 1–3 replaced the legacy `app.rs`/`browse.rs`/`search.rs`/`design.rs` monolith with `shell::OlyvoApp`, `views/*`, `views/sheets/*`, `async_signal::AsyncSignal` zero-idle wakeups (replacing fixed `500ms`/`60ms` polling loops), `0600` non-secret `remotes_meta.json` (friendly remote display labels), and `0600` private-mode writes for `settings.txt` and `window.txt` (`F4`/`G-DATA`).
 
 ## ADR-0009: In-app OAuth + Keychain + short-lived access token
 

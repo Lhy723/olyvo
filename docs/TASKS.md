@@ -4,6 +4,14 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## Current state (2026-11-20, `feat/arc-canvas-refactor` `3f0f1ad` + Wave 4 docs)
+
+- **Arc Floating Canvas refactor (2026-11-20, branch `feat/arc-canvas-refactor`, Wave 0–4):**
+  - **Wave 0 (`0e2c643`):** upgraded `gpui-kit` to `=0.10.0` (`gpui-pre 0.3.12`, default backend) and refreshed `rusqlite = "=0.43.0"`, `sha2 = "=0.11.1"`, `base64 = "=0.23.1"`, `rand = "0.10"`.
+  - **Wave 1 (`c0af43e`, `5feb763`, `0cb2074`, `900c5a3`):** added `theme/{palette.rs, root_plugin.rs}` (`OlyvoRootPlugin`, WCAG AA `Palette`, `apply_theme_tuning`), `motion.rs`, `async_signal.rs` (zero-idle notifiers wired into `TransferService`, `DownloadService`, `CatalogService`), `app_owned_meta.rs` (`0600` non-secret `remotes_meta.json`), `0600` private writes for `settings.txt`/`window.txt` (`ThemePreference`, `RowDensity`), and single-window `SessionStore` refactoring.
+  - **Wave 2–3 (`158db49`, `8218ca3`, `ce4e71b`, `3f0f1ad`):** replaced the legacy desktop monolith (`app.rs`, `browse.rs`, `search.rs`, `add_cloud.rs`, `copy_plan.rs`, `destination_picker.rs`, `download_dialog.rs`, `transfers.rs`, `design.rs`, `ui.rs`, `help.rs`) with `shell::OlyvoApp`, `views/*` (`SidebarView`, `WorkspaceHeaderView`, `FileListView` on `uniform_list`, `InspectorView`, `RecentView`, `TransfersView`, `TransferPillView`, `CommandSearchOverlay`), and `views/sheets/*` (`CopySheet`, `ReceiptSheet`, `DownloadSheet`, `AddCloudSheet`, `SettingsSheet`, `HelpSheet`).
+  - **Verification & honest GUI status:** `python3 scripts/check_scaffold.py` PASS; `cargo fmt --all -- --check` PASS; `cargo clippy --workspace --all-targets -- -D warnings` PASS; `cargo test --workspace` **791 passed, 0 failed, 1 ignored** (`olyvo-desktop`: **288 passed**). Real macOS runtime check (`target/debug/olyvo-desktop`): window `CGWindowID 5440` launched with zero stdout/stderr errors, **`0.0%` idle CPU** and `126,288 KB` RSS; pixel screenshots failed (`could not create image from window` — Screen Recording permission unavailable in shell), so visual QA remains `window present, content not observed`.
+
 ## Current state (2026-11-17, main `82482d6`)
 
 - **UI polish pass (2026-11-19, branch `feat/ui-polish`, no Task ID — owner-requested):** shared visual tokens in `apps/desktop/src/design.rs`, centered/bounded Home/Search field, de-duplicated title-bar brand and page headings, tabular figures in Browse/inspector numeric cells, one shared empty-state primitive, teal brand primary buttons in both themes with a lifted layered dark background, and content-height cards. Design-contract conformance only; no IA/dependency/security change. Workspace tests green (desktop **258**, +2 token tests); **GUI observed on a real macOS GUI**: dark Home and light Settings captured via the KimiCU CodeAct service (the shell lacks Screen Recording permission); Browse tables, dock receipts, IME remain unobserved (see DESIGN.md "Screenshot QA").
@@ -100,11 +108,9 @@ Remaining gap: the Ubuntu job does not run `olyvo-transfer`, `olyvo-catalog`, `o
 
 ### G-DATA — Data directory permissions follow the umask
 
-Status 2026-11-16: **closed for the journal and the catalog; credentials use the Keychain, not a file.** W1B added `olyvo_journal::ensure_data_dir()` (creates `0700` from the start, narrows an existing directory) and `ensure_private_file_mode()` (`0600`); the journal, rotated segments and `.lock` file are corrected on open/append. The catalog pre-creates `catalog.sqlite3` as `0600`, hardens `-wal`/`-shm` and recreates them as `0600` after clear. `crates/credentials` stores records only in the data-protection Keychain; its fake is in-memory and the production code has no file path.
+Status 2026-11-20: **closed across journal, catalog, app-owned metadata, and desktop preferences.** Journal (`0700`/`0600`), catalog (`0600`), and `app_owned_meta.rs` (`remotes_meta.json`, `0600` in `0700`) enforce private permissions, and Wave 1 (`c0af43e`) updated `apps/desktop/src/settings.rs` so `settings.txt` and `window.txt` are also written with `0600` private permissions inside a `0700` data directory. `crates/credentials` uses the data-protection Keychain only.
 
-Deviation: `crates/catalog` carries its own private-mode helpers (`crates/catalog/src/db.rs`) instead of calling the journal helper, and does not depend on `olyvo-journal`. The invariant is the same; a shared helper remains an optional cleanup, not a data-safety gap.
-
-Still open: `settings.txt` and `window.txt` are still written with `fs::write` in `apps/desktop/src/settings.rs`, so their modes follow the umask (the directory is `0700` once the journal opens). `window.txt` was added by W5A/M11 to persist window size and route. F4’s “journal/settings” scope is therefore not fully complete; F4 remains partially open until both writes use the shared `0600` helper.
+Deviation (non-blocking): `crates/catalog` (`crates/catalog/src/db.rs`) and `apps/desktop/src/{settings.rs, app_owned_meta.rs}` carry local private-mode helpers with unit tests rather than sharing one crate dependency; all enforce `0700`/`0600`.
 
 ### G-KIT — GPUI Kit 0.9.1 security upgrade (secondary)
 
@@ -140,7 +146,7 @@ Status 2026-11-16: **merged (W1B/M9).** Job names are `headless` and `mac-worksp
 
 Scope: shared `ensure_data_dir()` (journal/settings; catalog reuses it), `0700`/`0600`, chmod existing; tests under a temporary `HOME`. Acceptance as G-DATA.
 
-Status 2026-11-16: **merged for the journal (W1B/M9); partially open.** The journal directory/segments/lock are `0700`/`0600`; `settings.txt` and `window.txt` still use `fs::write` and follow the umask. Catalog enforces the same modes with crate-local helpers instead of the shared function; see G-DATA.
+Status 2026-11-20: **closed.** Journal, catalog, `remotes_meta.json`, `settings.txt`, and `window.txt` all enforce `0700`/`0600` private permissions with unit tests; see G-DATA.
 
 ### F5 — Journal hardening
 
@@ -289,6 +295,8 @@ Status 2026-11-16: **model merged (R1A/M22, `625801b`); dock receipt UI merged (
 ### R2 — Download/open
 
 Revalidate, download to a per-run temp dir with progress/cancel, open with the default app, show the temp path, bounded cleanup, actionable failures; never mirror the folder permanently. Tests + on-screen check.
+
+Status 2026-11-20: **implemented in `download_model.rs`, `download_service.rs`, and `views/sheets/download_sheet.rs` (unit-tested; GUI unverified).** `DownloadSheet` spawns `open_with_default_app` off the UI thread via `cx.background_spawn` and preserves typed open failures over stale finished snapshots. On-screen GUI check remains open.
 
 ### R3 — Packaging, signing, notarization
 
