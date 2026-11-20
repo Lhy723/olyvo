@@ -1,11 +1,11 @@
 //! Arc Floating Canvas main shell (`OlyvoApp`).
 //!
 //! Coordinates the translucent left `SidebarView`, the `8px`-inset floating
-//! workspace card(s) (Welcome gate, Single Browse + `WorkspaceHeaderView`,
-//! ArcMD Split-Card Dual Pane with hover pill splitter, `RecentView`,
-//! `TransfersView`), the optional `InspectorView`, `TransferPillView`,
-//! `CommandSearchOverlay`, modal sheets (`AddCloudSheet`, `SettingsSheet`,
-//! `HelpSheet`, `CopySheet`, `ReceiptSheet`, `DownloadSheet`), signal-driven
+//! workspace card(s) (Welcome gate, Home Overview, Single Browse +
+//! `WorkspaceHeaderView`, ArcMD Split-Card Dual Pane with hover pill splitter,
+//! `RecentView`, `TransfersView`, `AddCloudView`, `SettingsView`), the optional
+//! `InspectorView`, `TransferPillView`, `CommandSearchOverlay`, modal sheets
+//! (`HelpSheet`, `CopySheet`, `ReceiptSheet`, `DownloadSheet`), signal-driven
 //! background service wakeups, conditional 1s elapsed ticker, window appearance
 //! observation, and clean preference persistence.
 
@@ -18,7 +18,10 @@ use crate::session::{
     ActiveSheet, Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
     WorkspaceView,
 };
-use crate::settings::{self, RowDensity, TabSnapshot, ThemePreference, UiPrefs};
+use crate::settings::{
+    self, MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference, UiPrefs,
+    normalize_capability_timeout_ms,
+};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
     INSPECTOR_WIDTH, MIN_PANE_WIDTH, Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, apply_theme_tuning,
@@ -26,6 +29,7 @@ use crate::theme::{
 use crate::transfer_service::{
     self, PollReport, TaskId, TaskSnapshot, TransferCapabilities, TransferRequest, TransferService,
 };
+use crate::views::add_cloud::AddCloudView;
 use crate::views::command_search::{
     CommandSearchOverlay, SearchCopyHandler, SearchDownloadHandler,
 };
@@ -33,14 +37,14 @@ use crate::views::file_list::{
     CopyRequestHandler, FileListView, InspectRequestHandler, OpenFileHandler,
 };
 use crate::views::header::WorkspaceHeaderView;
+use crate::views::home::HomeView;
 use crate::views::inspector::InspectorView;
 use crate::views::recent::{RecentRetryRecordHandler, RecentView};
-use crate::views::sheets::add_cloud_sheet::AddCloudSheet;
+use crate::views::settings_page::{SettingsCallbacks, SettingsInitialPrefs, SettingsView};
 use crate::views::sheets::copy_sheet::{self, ApproveTransferHandler};
 use crate::views::sheets::download_sheet::{self, DownloadSheetHandle};
 use crate::views::sheets::help_sheet::HelpSheet;
 use crate::views::sheets::receipt_sheet::{self, RetryHandler};
-use crate::views::sheets::settings_sheet::SettingsSheet;
 use crate::views::sidebar::SidebarView;
 use crate::views::transfer_pill::TransferPillView;
 use crate::views::transfers::{
@@ -55,6 +59,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
 use olyvo_transfer::ApprovedTransfer;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -161,12 +167,13 @@ pub(crate) struct OlyvoApp {
     header: Entity<WorkspaceHeaderView>,
     file_lists: [Entity<FileListView>; 2],
     inspector: Entity<InspectorView>,
+    home_view: Entity<HomeView>,
     recent_view: Entity<RecentView>,
     transfers_view: Entity<TransfersView>,
+    add_cloud_view: Entity<AddCloudView>,
+    settings_view: Entity<SettingsView>,
     transfer_pill: Entity<TransferPillView>,
     command_search: Entity<CommandSearchOverlay>,
-    add_cloud_sheet: Entity<AddCloudSheet>,
-    settings_sheet: Entity<SettingsSheet>,
     help_sheet: Entity<HelpSheet>,
     service: TransferService,
     downloads: DownloadService,
@@ -175,12 +182,18 @@ pub(crate) struct OlyvoApp {
     history_generation: u64,
     theme_pref: ThemePreference,
     row_density: RowDensity,
+    motion_pref: MotionPreference,
+    startup_page: StartupPage,
+    default_layout: PaneLayout,
+    probe_capabilities: bool,
+    capability_timeout_ms: u64,
     drag: WindowDragHandle,
     elapsed_ticker_running: bool,
     pill_expanded: bool,
     split_dragging: bool,
     last_bounds: Bounds<Pixels>,
     last_persisted_route: Route,
+    last_workspace_view: WorkspaceView,
     _subscriptions: Vec<Subscription>,
     _async_tasks: Vec<Task<()>>,
 }
@@ -190,8 +203,14 @@ impl OlyvoApp {
         let theme_pref = settings::load_theme_pref();
         sync_theme_for_window(theme_pref, window, cx);
 
-        let initial_route = prefs.route;
+        let initial_route = prefs.initial_route();
+        let initial_view = initial_route.to_arc_state().0;
         let row_density = prefs.row_density;
+        let motion_pref = prefs.motion_pref;
+        let startup_page = prefs.startup_page;
+        let default_layout = prefs.default_layout;
+        let probe_capabilities = prefs.probe_capabilities;
+        let capability_timeout_ms = normalize_capability_timeout_ms(prefs.capability_timeout_ms);
         let store = cx.new(|_| SessionStore::from_prefs(&prefs));
 
         if let Some(first_tab) = prefs
@@ -415,46 +434,145 @@ impl OlyvoApp {
         });
 
         let command_search = cx.new(|cx| {
-            CommandSearchOverlay::new(store.clone(), search_copy, search_download, window, cx)
+            let mut overlay =
+                CommandSearchOverlay::new(store.clone(), search_copy, search_download, window, cx);
+            overlay.set_motion_pref(motion_pref, cx);
+            overlay
         });
-        let add_cloud_sheet = cx.new(|cx| AddCloudSheet::new(store.clone(), window, cx));
-        let settings_sheet = {
-            let on_density = {
-                let this = weak_app.clone();
-                Rc::new(
-                    move |density: RowDensity, _window: &mut Window, cx: &mut App| {
+        let home_view = cx.new(|cx| HomeView::new(store.clone(), cx));
+        let add_cloud_view = cx.new(|cx| AddCloudView::new(store.clone(), window, cx));
+        let settings_view = {
+            let save_prefs = |app: &OlyvoApp, cx: &mut App| {
+                let prefs = app.snapshot_prefs(cx);
+                settings::save_ui_prefs_async(prefs, cx.background_executor());
+            };
+            let callbacks = SettingsCallbacks {
+                on_change_theme: {
+                    let this = weak_app.clone();
+                    Rc::new(move |pref: ThemePreference, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.theme_pref = pref;
+                            settings::save_theme_pref_async(pref, cx.background_executor());
+                            match pref {
+                                ThemePreference::Dark => {
+                                    Theme::change(ThemeMode::Dark, None, cx);
+                                    apply_theme_tuning(cx);
+                                    settings::save_theme_mode(ThemeMode::Dark);
+                                }
+                                ThemePreference::Light => {
+                                    Theme::change(ThemeMode::Light, None, cx);
+                                    apply_theme_tuning(cx);
+                                    settings::save_theme_mode(ThemeMode::Light);
+                                }
+                                ThemePreference::System => {}
+                            }
+                            cx.refresh_windows();
+                            cx.notify();
+                        });
+                    })
+                },
+                on_change_motion: {
+                    let this = weak_app.clone();
+                    Rc::new(move |pref: MotionPreference, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.motion_pref = pref;
+                            app.header.update(cx, |h, cx| h.set_motion_pref(pref, cx));
+                            app.transfer_pill
+                                .update(cx, |p, cx| p.set_motion_pref(pref, cx));
+                            app.command_search
+                                .update(cx, |s, cx| s.set_motion_pref(pref, cx));
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_change_density: {
+                    let this = weak_app.clone();
+                    Rc::new(move |density: RowDensity, cx: &mut App| {
                         let _ = this.update(cx, |app, cx| {
                             app.row_density = density;
                             for list in &app.file_lists {
                                 list.update(cx, |v, cx| v.set_row_density(density, cx));
                             }
-                            let prefs = app.snapshot_prefs(cx);
-                            settings::save_ui_prefs_async(prefs, cx.background_executor());
+                            save_prefs(app, cx);
                             cx.notify();
                         });
-                    },
-                )
-            };
-            let on_theme = {
-                let this = weak_app.clone();
-                Rc::new(
-                    move |pref: ThemePreference, _window: &mut Window, cx: &mut App| {
+                    })
+                },
+                on_change_default_layout: {
+                    let this = weak_app.clone();
+                    Rc::new(move |layout: PaneLayout, cx: &mut App| {
                         let _ = this.update(cx, |app, cx| {
-                            app.theme_pref = pref;
+                            app.default_layout = layout;
+                            app.dispatch(Command::SetPaneLayout(layout), cx);
+                            save_prefs(app, cx);
                             cx.notify();
                         });
-                    },
-                )
+                    })
+                },
+                on_change_startup_page: {
+                    let this = weak_app.clone();
+                    Rc::new(move |page: StartupPage, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.startup_page = page;
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_browse_defaults_changed: {
+                    let this = weak_app.clone();
+                    Rc::new(move |cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_change_capability_probe: {
+                    let this = weak_app.clone();
+                    Rc::new(move |enabled: bool, timeout_ms: u64, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.probe_capabilities = enabled;
+                            app.capability_timeout_ms = normalize_capability_timeout_ms(timeout_ms);
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                active_download_dirs: {
+                    let this = weak_app.clone();
+                    Rc::new(move |cx: &App| -> BTreeSet<PathBuf> {
+                        this.read_with(cx, |app, _| {
+                            app.downloads
+                                .tasks()
+                                .filter(|t| t.is_running())
+                                .map(|t| t.run_dir.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                    })
+                },
             };
             cx.new(|cx| {
-                SettingsSheet::new(
+                let mut view = SettingsView::new(
                     store.clone(),
-                    row_density,
-                    theme_pref,
-                    on_density,
-                    on_theme,
+                    SettingsInitialPrefs {
+                        theme_pref,
+                        row_density,
+                        motion_pref,
+                        startup_page,
+                        default_layout,
+                        probe_capabilities,
+                        capability_timeout_ms,
+                    },
+                    callbacks,
                     cx,
-                )
+                );
+                if initial_view == WorkspaceView::Settings {
+                    view.refresh_storage_stats(cx);
+                }
+                view
             })
         };
         let help_sheet = cx.new(|_| HelpSheet::new(store.clone()));
@@ -464,7 +582,36 @@ impl OlyvoApp {
             window,
             |this, store, _ev: &StoreEvent, _window, cx| {
                 store.update(cx, |s, cx| s.auto_open_initial_remote(cx));
-                let route = store.read(cx).state().route();
+                let (route, next_view, ready_unprobed) = {
+                    let state = store.read(cx).state();
+                    (
+                        state.route(),
+                        state.workspace_view(),
+                        matches!(state.connection(), Connection::Ready)
+                            && state.has_unprobed_quotas(),
+                    )
+                };
+                if this.last_workspace_view == WorkspaceView::AddCloud
+                    && next_view != WorkspaceView::AddCloud
+                {
+                    this.add_cloud_view
+                        .update(cx, |v, _| v.clear_sensitive_transient_state());
+                }
+                if next_view != this.last_workspace_view && next_view == WorkspaceView::Settings {
+                    this.settings_view
+                        .update(cx, |v, cx| v.refresh_storage_stats(cx));
+                }
+                if next_view == WorkspaceView::Home && ready_unprobed {
+                    store.update(cx, |s, cx| {
+                        s.dispatch(
+                            Command::RefreshQuotas {
+                                only_unprobed: true,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                this.last_workspace_view = next_view;
                 if route != this.last_persisted_route {
                     this.last_persisted_route = route;
                     let prefs = this.snapshot_prefs(cx);
@@ -481,16 +628,26 @@ impl OlyvoApp {
             }
         });
 
+        let weak_close = weak_app;
         let close_store = store.clone();
         let close_density = row_density;
         window.on_window_should_close(cx, move |window, cx| {
             let bounds = window.bounds();
-            let prefs = Self::prefs_from_bounds_and_store(
-                f32::from(bounds.size.width),
-                f32::from(bounds.size.height),
-                close_density,
-                close_store.read(cx),
-            );
+            let prefs = weak_close
+                .read_with(cx, |app, cx| {
+                    let mut p = app.snapshot_prefs(cx);
+                    p.width = f32::from(bounds.size.width);
+                    p.height = f32::from(bounds.size.height);
+                    p
+                })
+                .unwrap_or_else(|_| {
+                    Self::prefs_from_bounds_and_store(
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                        close_density,
+                        close_store.read(cx),
+                    )
+                });
             settings::save_ui_prefs(&prefs);
             true
         });
@@ -530,18 +687,22 @@ impl OlyvoApp {
             }
         });
 
+        header.update(cx, |h, cx| h.set_motion_pref(motion_pref, cx));
+        transfer_pill.update(cx, |p, cx| p.set_motion_pref(motion_pref, cx));
+
         let mut app = Self {
             store,
             sidebar,
             header,
             file_lists,
             inspector,
+            home_view,
             recent_view,
             transfers_view,
+            add_cloud_view,
+            settings_view,
             transfer_pill,
             command_search,
-            add_cloud_sheet,
-            settings_sheet,
             help_sheet,
             service,
             downloads,
@@ -550,12 +711,18 @@ impl OlyvoApp {
             history_generation: 0,
             theme_pref,
             row_density,
+            motion_pref,
+            startup_page,
+            default_layout,
+            probe_capabilities,
+            capability_timeout_ms,
             drag: WindowDragHandle::new(),
             elapsed_ticker_running: false,
             pill_expanded: false,
             split_dragging: false,
             last_bounds: window.bounds(),
             last_persisted_route: initial_route,
+            last_workspace_view: initial_view,
             _subscriptions: vec![store_sub, appearance_sub, bounds_sub, quit_sub],
             _async_tasks: vec![transfer_task, download_task, catalog_task],
         };
@@ -599,26 +766,41 @@ impl OlyvoApp {
             .pane(PaneId::Primary)
             .location()
             .map(|p| p.remote().to_owned());
+        let pane_primary = state.pane(PaneId::Primary);
+        prefs.show_hidden = pane_primary.show_hidden();
+        prefs.default_sort_col = pane_primary.sort().column;
+        prefs.default_sort_dir = pane_primary.sort().direction;
         prefs
     }
 
     fn snapshot_prefs(&self, cx: &App) -> UiPrefs {
-        Self::prefs_from_bounds_and_store(
+        let mut prefs = Self::prefs_from_bounds_and_store(
             f32::from(self.last_bounds.size.width),
             f32::from(self.last_bounds.size.height),
             self.row_density,
             self.store.read(cx),
-        )
+        );
+        prefs.startup_page = self.startup_page;
+        prefs.default_layout = self.default_layout;
+        prefs.motion_pref = self.motion_pref;
+        prefs.probe_capabilities = self.probe_capabilities;
+        prefs.capability_timeout_ms = self.capability_timeout_ms;
+        prefs
     }
 
     fn sync_transfer_views(&mut self, cx: &mut Context<Self>) {
         let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
+        let active_count = tasks.iter().filter(|t| t.is_running()).count();
         let interrupted_count = self.history.interrupted_count();
+        let history_for_home = self.history.clone();
         self.transfers_view.update(cx, |view, cx| {
             view.set_snapshots(tasks.clone(), self.history.clone(), cx);
         });
         self.transfer_pill.update(cx, |view, cx| {
             view.sync(tasks, interrupted_count, cx);
+        });
+        self.home_view.update(cx, |view, cx| {
+            view.set_transfer_summary(active_count, history_for_home, cx);
         });
     }
 
@@ -1055,7 +1237,7 @@ impl OlyvoApp {
                                     .on_click(move |_, _, cx| {
                                         store_add.update(cx, |s, cx| {
                                             s.dispatch(
-                                                Command::OpenSheet(ActiveSheet::AddCloud),
+                                                Command::SetWorkspaceView(WorkspaceView::AddCloud),
                                                 cx,
                                             );
                                         });
@@ -1272,8 +1454,6 @@ impl OlyvoApp {
     fn render_sheet_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let active_sheet = self.store.read(cx).state().active_sheet();
         let content: AnyElement = match active_sheet {
-            ActiveSheet::AddCloud => self.add_cloud_sheet.clone().into_any_element(),
-            ActiveSheet::Settings => self.settings_sheet.clone().into_any_element(),
             ActiveSheet::Help => self.help_sheet.clone().into_any_element(),
             ActiveSheet::None | ActiveSheet::CommandSearch => return None,
         };
@@ -1439,7 +1619,7 @@ impl OlyvoApp {
     }
 
     fn on_action_go_home(&mut self, _: &crate::GoHome, _: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch(Command::SetWorkspaceView(WorkspaceView::Recent), cx);
+        self.dispatch(Command::SetWorkspaceView(WorkspaceView::Home), cx);
     }
 
     fn on_action_go_browse(&mut self, _: &crate::GoBrowse, _: &mut Window, cx: &mut Context<Self>) {
@@ -1472,13 +1652,20 @@ impl OlyvoApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let density = self.row_density;
-        let theme_pref = self.theme_pref;
-        self.settings_sheet.update(cx, |sheet, _| {
-            sheet.set_row_density(density);
-            sheet.set_theme_pref(theme_pref);
+        let prefs = SettingsInitialPrefs {
+            theme_pref: self.theme_pref,
+            row_density: self.row_density,
+            motion_pref: self.motion_pref,
+            startup_page: self.startup_page,
+            default_layout: self.default_layout,
+            probe_capabilities: self.probe_capabilities,
+            capability_timeout_ms: self.capability_timeout_ms,
+        };
+        self.settings_view.update(cx, |view, cx| {
+            view.sync_prefs(prefs, cx);
+            view.refresh_storage_stats(cx);
         });
-        self.dispatch(Command::OpenSheet(ActiveSheet::Settings), cx);
+        self.dispatch(Command::SetWorkspaceView(WorkspaceView::Settings), cx);
     }
 
     fn on_action_focus_filter(
@@ -1632,7 +1819,8 @@ impl OlyvoApp {
 }
 
 impl Render for OlyvoApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_theme_for_window(self.theme_pref, window, cx);
         let palette = Palette::current(cx);
         let state = self.store.read(cx).state();
         let sidebar_collapsed = state.sidebar_collapsed();
@@ -1643,12 +1831,22 @@ impl Render for OlyvoApp {
         let inspector_open = state.inspector_open();
         let pill_visible = self.transfer_pill.read(cx).is_visible();
 
-        let main_surface: AnyElement = if show_welcome {
+        let main_surface: AnyElement = if show_welcome && workspace_view == WorkspaceView::Browse {
             self.render_welcome_card(cx)
         } else if workspace_view == WorkspaceView::Browse && pane_layout == PaneLayout::TwoPane {
             self.render_dual_pane_cards(cx)
         } else {
             let body: AnyElement = match workspace_view {
+                WorkspaceView::Home => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        self.home_view
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+                    .into_any_element(),
                 WorkspaceView::Browse => h_flex()
                     .flex_1()
                     .min_h_0()
@@ -1688,9 +1886,26 @@ impl Render for OlyvoApp {
                             .cached(StyleRefinement::default().size_full()),
                     )
                     .into_any_element(),
-                WorkspaceView::Home | WorkspaceView::AddCloud | WorkspaceView::Settings => {
-                    div().flex_1().min_h_0().w_full().into_any_element()
-                }
+                WorkspaceView::AddCloud => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        self.add_cloud_view
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+                    .into_any_element(),
+                WorkspaceView::Settings => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        self.settings_view
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+                    .into_any_element(),
             };
 
             v_flex()

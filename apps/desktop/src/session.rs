@@ -202,8 +202,6 @@ pub enum ActiveSheet {
     #[default]
     None,
     CommandSearch,
-    AddCloud,
-    Settings,
     Help,
 }
 

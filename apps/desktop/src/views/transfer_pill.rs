@@ -15,7 +15,8 @@
 
 #![allow(dead_code)]
 
-use crate::motion::effective_spring;
+use crate::motion::{effective_reduce_motion, effective_spring};
+use crate::settings::MotionPreference;
 use crate::theme::palette::{DOCK_MAX_HEIGHT, Palette, tabular_figures};
 use crate::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use gpui_kit::assets::IconName;
@@ -129,6 +130,7 @@ pub(crate) struct TransferPillView {
     interrupted_journal_count: usize,
     expanded: bool,
     dismissed: bool,
+    motion_pref: MotionPreference,
     on_cancel: PillCancelHandler,
     on_retry_task: PillRetryTaskHandler,
     on_open_receipt: PillOpenReceiptHandler,
@@ -147,11 +149,17 @@ impl TransferPillView {
             interrupted_journal_count: 0,
             expanded: false,
             dismissed: false,
+            motion_pref: MotionPreference::System,
             on_cancel,
             on_retry_task,
             on_open_receipt,
             on_open_history,
         }
+    }
+
+    pub(crate) fn set_motion_pref(&mut self, pref: MotionPreference, cx: &mut Context<Self>) {
+        self.motion_pref = pref;
+        cx.notify();
     }
 
     /// Synchronizes latest task snapshots and startup interrupted journal count.
@@ -456,7 +464,10 @@ impl TransferPillView {
     fn render_expanded_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let has_running = self.tasks.iter().any(TaskSnapshot::is_running);
-        let spring_opt = effective_spring(cx.reduce_motion());
+        let spring_opt = effective_spring(effective_reduce_motion(
+            self.motion_pref,
+            cx.reduce_motion(),
+        ));
 
         let mut card = v_flex()
             .id("transfer-pill-expanded")

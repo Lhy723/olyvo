@@ -15,7 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
 };
-use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -81,6 +81,8 @@ impl Render for SidebarView {
         let store_for_search = self.store.clone();
         let store_for_add_group = self.store.clone();
         let store_for_empty_add = self.store.clone();
+        let store_for_home = self.store.clone();
+        let store_for_browse = self.store.clone();
         let store_for_recent = self.store.clone();
         let store_for_transfers = self.store.clone();
         let store_for_footer_add = self.store.clone();
@@ -183,9 +185,10 @@ impl Render for SidebarView {
             remotes_menu = remotes_menu.child(
                 SidebarMenuItem::new("暂无已配置网盘")
                     .icon(IconName::Plus)
+                    .active(workspace_view == WorkspaceView::AddCloud)
                     .on_click(move |_, _, cx| {
                         store_for_empty_add.update(cx, |s, cx| {
-                            s.dispatch(Command::OpenSheet(ActiveSheet::AddCloud), cx);
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);
                         });
                     }),
             );
@@ -232,7 +235,7 @@ impl Render for SidebarView {
                     .tooltip("添加网盘")
                     .on_click(move |_, _, cx| {
                         store.update(cx, |s, cx| {
-                            s.dispatch(Command::OpenSheet(ActiveSheet::AddCloud), cx);
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);
                         });
                     })
                     .into_any_element()
@@ -240,6 +243,26 @@ impl Render for SidebarView {
             .child(remotes_menu);
 
         let mut views_menu = SidebarMenu::new()
+            .child(
+                SidebarMenuItem::new("首页概览")
+                    .icon(IconName::LayoutDashboard)
+                    .active(workspace_view == WorkspaceView::Home)
+                    .on_click(move |_, _, cx| {
+                        store_for_home.update(cx, |s, cx| {
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::Home), cx);
+                        });
+                    }),
+            )
+            .child(
+                SidebarMenuItem::new("文件浏览")
+                    .icon(IconName::FolderOpen)
+                    .active(workspace_view == WorkspaceView::Browse)
+                    .on_click(move |_, _, cx| {
+                        store_for_browse.update(cx, |s, cx| {
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::Browse), cx);
+                        });
+                    }),
+            )
             .child(
                 SidebarMenuItem::new("最近文件")
                     .icon(IconName::Clock)
@@ -290,11 +313,12 @@ impl Render for SidebarView {
                 Button::new("sidebar-footer-add-cloud")
                     .ghost()
                     .small()
+                    .selected(workspace_view == WorkspaceView::AddCloud)
                     .icon(IconName::Plus)
                     .label("添加网盘")
                     .on_click(move |_, _, cx| {
                         store_for_footer_add.update(cx, |s, cx| {
-                            s.dispatch(Command::OpenSheet(ActiveSheet::AddCloud), cx);
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);
                         });
                     }),
             )
@@ -323,11 +347,15 @@ impl Render for SidebarView {
                         Button::new("sidebar-footer-settings")
                             .ghost()
                             .small()
+                            .selected(workspace_view == WorkspaceView::Settings)
                             .icon(IconName::Settings)
                             .tooltip("设置")
                             .on_click(move |_, _, cx| {
                                 store_for_settings.update(cx, |s, cx| {
-                                    s.dispatch(Command::OpenSheet(ActiveSheet::Settings), cx);
+                                    s.dispatch(
+                                        Command::SetWorkspaceView(WorkspaceView::Settings),
+                                        cx,
+                                    );
                                 });
                             }),
                     ),

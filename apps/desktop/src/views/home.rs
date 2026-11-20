@@ -6,8 +6,6 @@
 //! unprobed or unsupported remotes, and never claims a remote is connected
 //! without a live probe.
 
-#![allow(dead_code)] // Removed when wired into shell/mod.rs in Task 7.
-
 use crate::index_model::index_phase;
 use crate::session::{
     Command, Connection, ProbeStatus, RemoteQuotaState, RemoteSource, SessionState, SidebarRemote,

@@ -84,6 +84,7 @@ actions!(
 fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
+        gpui_kit::component::set_locale("zh-CN");
         theme::register_root_plugin(cx);
         Theme::change(load_theme_mode(), None, cx);
         theme::apply_theme_tuning(cx);

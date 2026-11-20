@@ -16,12 +16,13 @@
 
 use crate::feedback::{render_failure_panel, search_failure};
 use crate::index_model::{IndexFailure, IndexPhase, IndexScan, IndexSnapshot};
-use crate::motion::OVERLAY_MS;
+use crate::motion::{OVERLAY_MS, effective_reduce_motion};
 use crate::search_model::{
     LiveEntry, SEARCH_GROUP_CAP, SearchActionFailure, SearchGroup, SearchNotice, SearchResults,
     SearchStatus, find_live_entry, hit_cloud_path, hit_parent_path,
 };
 use crate::session::{ActiveSheet, Command, SidebarRemote, WorkspaceView};
+use crate::settings::MotionPreference;
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, SEARCH_MODAL_WIDTH, tabular_figures};
 use gpui_kit::assets::IconName;
@@ -270,6 +271,7 @@ pub(crate) struct CommandSearchOverlay {
     on_download: SearchDownloadHandler,
     revalidating_key: Option<String>,
     was_open: bool,
+    motion_pref: MotionPreference,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -342,8 +344,14 @@ impl CommandSearchOverlay {
             on_download,
             revalidating_key: None,
             was_open,
+            motion_pref: MotionPreference::System,
             _subscriptions: vec![input_sub, store_sub],
         }
+    }
+
+    pub(crate) fn set_motion_pref(&mut self, pref: MotionPreference, cx: &mut Context<Self>) {
+        self.motion_pref = pref;
+        cx.notify();
     }
 
     /// Focuses the search input and marks the IME focus guard active.
@@ -1476,7 +1484,7 @@ impl Render for CommandSearchOverlay {
                 "cmd-search-modal-entrance",
                 gpui_kit::Animation::new(crate::motion::effective_duration_ms(
                     OVERLAY_MS,
-                    cx.reduce_motion(),
+                    effective_reduce_motion(self.motion_pref, cx.reduce_motion()),
                 ))
                 .with_easing(gpui_kit::ease_out_quint()),
                 |el, delta| {

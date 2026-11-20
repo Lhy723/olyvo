@@ -5,8 +5,9 @@
 //! collapsible `⌘F` folder filter pill, bounded-spin `⌘R` refresh button,
 //! single/dual-pane switcher, and `⌘I` inspector toggle.
 
-use crate::motion::effective_duration_ms;
+use crate::motion::{effective_duration_ms, effective_reduce_motion};
 use crate::session::{Command, PaneId, PaneLayout, SessionState, SidebarRemote, WorkspaceView};
+use crate::settings::MotionPreference;
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, TOOLBAR_HEIGHT};
 use crate::views::window_drag::WindowDragHandle;
@@ -70,6 +71,7 @@ pub(crate) struct WorkspaceHeaderView {
     filters: [Entity<InputState>; 2],
     filter_values: [String; 2],
     refresh_spin_until: Option<Instant>,
+    motion_pref: MotionPreference,
     on_copy_to_other: Option<CopyToOtherHandler>,
     _subscriptions: Vec<Subscription>,
 }
@@ -130,9 +132,15 @@ impl WorkspaceHeaderView {
             filters: [primary_filter, secondary_filter],
             filter_values: [String::new(), String::new()],
             refresh_spin_until: None,
+            motion_pref: MotionPreference::System,
             on_copy_to_other,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn set_motion_pref(&mut self, pref: MotionPreference, cx: &mut Context<Self>) {
+        self.motion_pref = pref;
+        cx.notify();
     }
 
     pub(crate) fn focus_filter(
@@ -177,7 +185,8 @@ impl WorkspaceHeaderView {
         self.store.update(cx, |s, cx| {
             s.dispatch(Command::Refresh { pane }, cx);
         });
-        if effective_duration_ms(REFRESH_SPIN_MS, cx.reduce_motion()) > Duration::ZERO {
+        let reduce = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        if effective_duration_ms(REFRESH_SPIN_MS, reduce) > Duration::ZERO {
             let until = Instant::now() + Duration::from_millis(REFRESH_SPIN_MS);
             self.refresh_spin_until = Some(until);
             cx.spawn(async move |this, cx| {
@@ -352,7 +361,7 @@ impl WorkspaceHeaderView {
             .refresh_spin_until
             .is_some_and(|until| Instant::now() < until);
         let copy_possible = is_active && state.copy_selection().is_ok();
-        let reduce_motion = cx.reduce_motion();
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
 
         let store_back = self.store.clone();
         let store_forward = self.store.clone();
@@ -523,7 +532,7 @@ impl Render for WorkspaceHeaderView {
         let state = self.store.read(cx).state();
         let collapsed = state.sidebar_collapsed();
         let workspace_view = state.workspace_view();
-        let welcome = state.should_show_welcome();
+        let welcome = state.should_show_welcome() && workspace_view == WorkspaceView::Browse;
         let active_pane = state.active_pane();
         let pane_state = state.pane(active_pane);
         let can_back = pane_state.can_go_back();
@@ -534,7 +543,7 @@ impl Render for WorkspaceHeaderView {
         let is_spinning = self
             .refresh_spin_until
             .is_some_and(|until| Instant::now() < until);
-        let reduce_motion = cx.reduce_motion();
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
         let header_for_refresh = cx.entity();
 
         let store_sidebar = self.store.clone();
@@ -542,6 +551,8 @@ impl Render for WorkspaceHeaderView {
         let store_forward = self.store.clone();
         let store_layout = self.store.clone();
         let store_inspector = self.store.clone();
+        let store_home_refresh = self.store.clone();
+        let store_home_add = self.store.clone();
 
         let left_area: AnyElement = if welcome {
             div()
@@ -605,6 +616,16 @@ impl Render for WorkspaceHeaderView {
                     .items_center()
                     .gap_2()
                     .child(
+                        Icon::new(match workspace_view {
+                            WorkspaceView::Home => IconName::LayoutDashboard,
+                            WorkspaceView::AddCloud => IconName::Plus,
+                            WorkspaceView::Settings => IconName::Settings,
+                            _ => IconName::Info,
+                        })
+                        .small()
+                        .text_color(palette.text_muted),
+                    )
+                    .child(
                         div()
                             .text_sm()
                             .font_semibold()
@@ -612,7 +633,7 @@ impl Render for WorkspaceHeaderView {
                             .child(match workspace_view {
                                 WorkspaceView::Home => "首页概览",
                                 WorkspaceView::AddCloud => "添加与管理云盘",
-                                WorkspaceView::Settings => "设置",
+                                WorkspaceView::Settings => "应用设置",
                                 _ => "",
                             }),
                     )
@@ -678,6 +699,39 @@ impl Render for WorkspaceHeaderView {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
+            .when(workspace_view == WorkspaceView::Home, |this| {
+                this.child(
+                    Button::new("hdr-home-refresh")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("刷新容量与连接")
+                        .on_click(move |_, _, cx| {
+                            store_home_refresh.update(cx, |s, cx| {
+                                s.dispatch(Command::Probe, cx);
+                                s.dispatch(Command::ProbeAllRemotes, cx);
+                                s.dispatch(
+                                    Command::RefreshQuotas {
+                                        only_unprobed: false,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("hdr-home-add-cloud")
+                        .primary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("添加网盘")
+                        .on_click(move |_, _, cx| {
+                            store_home_add.update(cx, |s, cx| {
+                                s.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);
+                            });
+                        }),
+                )
+            })
             .when(
                 !welcome && workspace_view == WorkspaceView::Browse,
                 |this| {

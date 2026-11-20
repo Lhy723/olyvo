@@ -7,8 +7,6 @@
 //! 3. `本地索引与隐私` — opt-in SQLite FTS5 filename index, per-account toggles, scan/cancel/physical clear
 //! 4. `存储配置与诊断` — reclaimable download cache scan/confirm-delete, data dir breakdown, rclone & rollback diagnostics
 
-#![allow(dead_code)] // Removed when wired into shell/mod.rs in Task 7.
-
 use crate::accounts_model::AccountsCommand;
 use crate::backend_config_model::ConfigCommand;
 use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};

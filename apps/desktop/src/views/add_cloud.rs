@@ -11,8 +11,6 @@
 //!    with honest `ProbeStatus` badges, OAuth re-auth/disconnect, app-owned remote
 //!    deletion, and user-confirmed `0600` config rollback (`RollbackState`).
 
-#![allow(dead_code)] // Removed when wired into shell/mod.rs in Task 7.
-
 use crate::account_gateway::PLACEHOLDER_NOTICE;
 use crate::accounts_model::{
     AccountProvider, AccountsCommand, CONSENT_NOTICE, NO_DELETE_NOTICE, OnboardingPhase,
@@ -184,6 +182,7 @@ impl ConfirmationViewModel {
 
     /// Plain-text summary lines corresponding to every non-command text rendered
     /// in the confirmation view. Never contains secret values.
+    #[cfg(test)]
     pub(crate) fn summary_lines(&self) -> Vec<String> {
         let mut lines = vec![
             format!("后端：{} · remote：{}", self.backend, self.remote),
