@@ -15,12 +15,114 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use olyvo_domain::CloudPath;
-use std::{fs, path::PathBuf};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 960.;
 pub(crate) const MIN_WINDOW_HEIGHT: f32 = 600.;
 pub(crate) const DEFAULT_WINDOW_WIDTH: f32 = 1180.;
 pub(crate) const DEFAULT_WINDOW_HEIGHT: f32 = 760.;
+
+/// User preference for appearance mode stored in `settings.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Option<Self> {
+        let token = raw
+            .trim()
+            .strip_prefix("theme=")
+            .unwrap_or(raw.trim())
+            .trim();
+        match token {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn resolve(self, system_dark: bool) -> ThemeMode {
+        match self {
+            Self::System => {
+                if system_dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                }
+            }
+            Self::Light => ThemeMode::Light,
+            Self::Dark => ThemeMode::Dark,
+        }
+    }
+}
+
+/// File-list row height density preference stored in `window.txt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RowDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl RowDensity {
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "comfortable" => Some(Self::Comfortable),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Comfortable => "舒适",
+            Self::Compact => "紧凑",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn row_height_px(self) -> f32 {
+        match self {
+            Self::Comfortable => 36.,
+            Self::Compact => 28.,
+        }
+    }
+}
 
 /// The persisted shape of one tab: its route and, for a tab left on Browse,
 /// the primary pane's location. Only these two facts survive a restart; the
@@ -59,6 +161,9 @@ pub(crate) struct UiPrefs {
     pub route: Route,
     pub tabs: Vec<TabSnapshot>,
     pub active_tab: usize,
+    pub sidebar_collapsed: bool,
+    pub row_density: RowDensity,
+    pub last_remote: Option<String>,
 }
 
 impl Default for UiPrefs {
@@ -69,6 +174,9 @@ impl Default for UiPrefs {
             route: Route::Browse,
             tabs: vec![TabSnapshot::from_route(Route::Browse)],
             active_tab: 0,
+            sidebar_collapsed: false,
+            row_density: RowDensity::Comfortable,
+            last_remote: None,
         }
     }
 }
@@ -86,6 +194,9 @@ impl UiPrefs {
             route,
             tabs: vec![TabSnapshot::from_route(route)],
             active_tab: 0,
+            sidebar_collapsed: false,
+            row_density: RowDensity::Comfortable,
+            last_remote: None,
         }
         .sanitized()
     }
@@ -101,6 +212,9 @@ impl UiPrefs {
                 .unwrap_or(Route::Browse),
             tabs: tabs.to_vec(),
             active_tab: active,
+            sidebar_collapsed: false,
+            row_density: RowDensity::Comfortable,
+            last_remote: None,
         }
         .sanitized()
     }
@@ -122,8 +236,26 @@ impl UiPrefs {
             self.active_tab = self.tabs.len() - 1;
         }
         self.route = self.tabs[self.active_tab].route;
+        self.last_remote = self
+            .last_remote
+            .take()
+            .and_then(|remote| sanitize_remote_token(&remote));
         self
     }
+}
+
+fn sanitize_remote_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | ':'))
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn settings_dir() -> Option<PathBuf> {
@@ -139,44 +271,87 @@ fn prefs_path() -> Option<PathBuf> {
     settings_dir().map(|dir| dir.join("window.txt"))
 }
 
-pub(crate) fn load_theme_mode() -> ThemeMode {
-    settings_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(|raw| {
-            if raw.trim() == "dark" {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            }
-        })
-        .unwrap_or(ThemeMode::Light)
+fn write_private_text_file(path: &Path, contents: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if let Some(parent) = path.parent() {
+        olyvo_journal::ensure_data_dir(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path)?;
+    olyvo_journal::ensure_private_file_mode(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.flush()?;
+    Ok(())
 }
 
-pub(crate) fn save_theme_mode(mode: ThemeMode) {
+pub(crate) fn load_theme_pref() -> ThemePreference {
+    let Some(path) = settings_path() else {
+        return ThemePreference::System;
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return ThemePreference::System;
+    };
+    let _ = olyvo_journal::ensure_private_file_mode(&path);
+    ThemePreference::from_key(&raw).unwrap_or(ThemePreference::System)
+}
+
+pub(crate) fn save_theme_pref(pref: ThemePreference) {
     if let Some(path) = settings_path() {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, mode.name());
+        let _ = write_private_text_file(&path, pref.key());
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn save_theme_pref_async(pref: ThemePreference, executor: &BackgroundExecutor) {
+    executor
+        .spawn(async move { save_theme_pref(pref) })
+        .detach();
+}
+
+pub(crate) fn load_theme_mode() -> ThemeMode {
+    match load_theme_pref() {
+        ThemePreference::Dark => ThemeMode::Dark,
+        ThemePreference::Light | ThemePreference::System => ThemeMode::Light,
+    }
+}
+
+pub(crate) fn save_theme_mode(mode: ThemeMode) {
+    let pref = if mode.is_dark() {
+        ThemePreference::Dark
+    } else {
+        ThemePreference::Light
+    };
+    save_theme_pref(pref);
+}
+
 pub(crate) fn load_ui_prefs() -> UiPrefs {
-    prefs_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(|raw| parse_prefs(&raw))
-        .unwrap_or_default()
-        .sanitized()
+    let Some(path) = prefs_path() else {
+        return UiPrefs::default();
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return UiPrefs::default();
+    };
+    let _ = olyvo_journal::ensure_private_file_mode(&path);
+    parse_prefs(&raw).sanitized()
 }
 
 pub(crate) fn save_ui_prefs(prefs: &UiPrefs) {
     let Some(path) = prefs_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, format_prefs(prefs));
+    let _ = write_private_text_file(&path, &format_prefs(prefs));
+}
+
+#[allow(dead_code)]
+pub(crate) fn save_ui_prefs_async(prefs: UiPrefs, executor: &BackgroundExecutor) {
+    executor
+        .spawn(async move { save_ui_prefs(&prefs) })
+        .detach();
 }
 
 pub(crate) fn save_route(route: Route) {
@@ -223,6 +398,21 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                     active_tab = Some(index);
                 }
             }
+            "sidebar_collapsed" => {
+                prefs.sidebar_collapsed = match value.trim() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => prefs.sidebar_collapsed,
+                };
+            }
+            "row_density" => {
+                if let Some(density) = RowDensity::from_key(value.trim()) {
+                    prefs.row_density = density;
+                }
+            }
+            "last_remote" => {
+                prefs.last_remote = sanitize_remote_token(value);
+            }
             // One persisted tab per line: `tabs.<index>.route=<route>` and,
             // only for a tab left on Browse, `tabs.<index>.path=<remote:path>`.
             key if key.trim().starts_with("tabs.") => {
@@ -267,12 +457,17 @@ fn parse_prefs(raw: &str) -> UiPrefs {
 
 fn format_prefs(prefs: &UiPrefs) -> String {
     let mut raw = format!(
-        "width={}\nheight={}\nroute={}\nactive_tab={}\n",
+        "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nrow_density={}\n",
         prefs.width.round() as i64,
         prefs.height.round() as i64,
         prefs.route.key(),
         prefs.active_tab,
+        prefs.sidebar_collapsed,
+        prefs.row_density.key(),
     );
+    if let Some(last_remote) = &prefs.last_remote {
+        raw.push_str(&format!("last_remote={last_remote}\n"));
+    }
     for (index, tab) in prefs.tabs.iter().enumerate() {
         raw.push_str(&format!("tabs.{}.route={}\n", index, tab.route.key()));
         if let Some(path) = &tab.browse_path {
@@ -356,11 +551,14 @@ mod tests {
     // Explicit imports only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
     use super::{
-        DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_TABS, TabSnapshot, UiPrefs, format_prefs,
-        parse_prefs,
+        DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_TABS, RowDensity, TabSnapshot,
+        ThemePreference, UiPrefs, format_prefs, parse_prefs, write_private_text_file,
     };
     use crate::session::Route;
     use olyvo_domain::CloudPath;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
 
     fn prefs_with_tabs(tabs: &[TabSnapshot], active: usize) -> UiPrefs {
         UiPrefs {
@@ -372,6 +570,9 @@ mod tests {
                 .unwrap_or(Route::Browse),
             tabs: tabs.to_vec(),
             active_tab: active,
+            sidebar_collapsed: false,
+            row_density: RowDensity::Comfortable,
+            last_remote: None,
         }
     }
 
@@ -406,6 +607,9 @@ mod tests {
                 route: Route::Settings,
                 tabs: vec![TabSnapshot::from_route(Route::Settings)],
                 active_tab: 0,
+                sidebar_collapsed: false,
+                row_density: RowDensity::Comfortable,
+                last_remote: None,
             }
         );
         let raw = format_prefs(&prefs);
@@ -415,6 +619,65 @@ mod tests {
         assert_eq!(small.width, DEFAULT_WINDOW_WIDTH);
         assert_eq!(small.height, DEFAULT_WINDOW_HEIGHT);
         assert_eq!(small.route, Route::Browse);
+    }
+
+    #[test]
+    fn legacy_window_txt_without_new_keys_loads_with_defaults() {
+        let prefs = parse_prefs("width=1280\nheight=800\nroute=home\n");
+        assert_eq!(prefs.width, 1280.);
+        assert_eq!(prefs.height, 800.);
+        assert_eq!(prefs.route, Route::Home);
+        assert!(!prefs.sidebar_collapsed);
+        assert_eq!(prefs.row_density, RowDensity::Comfortable);
+        assert_eq!(prefs.row_density.row_height_px(), 36.);
+        assert_eq!(RowDensity::Compact.row_height_px(), 28.);
+        assert_eq!(prefs.last_remote, None);
+
+        let mut updated = prefs;
+        updated.sidebar_collapsed = true;
+        updated.row_density = RowDensity::Compact;
+        updated.last_remote = Some("app/home_nas".to_owned());
+        let raw = format_prefs(&updated);
+        assert_eq!(parse_prefs(&raw), updated);
+    }
+
+    #[test]
+    fn saved_settings_and_window_files_enforce_0600_mode() {
+        let dir = std::env::temp_dir().join(format!("olyvo-settings-0600-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let settings_file = dir.join("settings.txt");
+        let window_file = dir.join("window.txt");
+
+        write_private_text_file(&settings_file, ThemePreference::Dark.key()).unwrap();
+        let prefs = UiPrefs::default();
+        write_private_text_file(&window_file, &format_prefs(&prefs)).unwrap();
+
+        assert_eq!(
+            ThemePreference::from_key(&fs::read_to_string(&settings_file).unwrap()),
+            Some(ThemePreference::Dark)
+        );
+        assert_eq!(
+            ThemePreference::from_key("theme=system"),
+            Some(ThemePreference::System)
+        );
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&settings_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&window_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

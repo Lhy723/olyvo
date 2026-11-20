@@ -238,6 +238,14 @@ impl ConfigSink {
         client
             .probe(&request.confirmation.remote, &self.cancel)
             .map_err(|_| fail(ConfigSinkError::ProbeFailed))?;
+        let _ = crate::app_owned_meta::upsert_remote_meta(
+            &self.directory,
+            &request.confirmation.remote,
+            crate::app_owned_meta::RemoteMeta {
+                backend: request.confirmation.backend.clone(),
+                label: None,
+            },
+        );
         Ok(WriteOutcome::Applied {
             backup: backup.clone(),
         })
@@ -274,6 +282,7 @@ impl ConfigSink {
         if after.as_deref() == before.as_deref() {
             return Err(fail(ConfigSinkError::UnexpectedChange));
         }
+        let _ = crate::app_owned_meta::remove_remote_meta(&self.directory, remote);
         Ok(WriteOutcome::Applied {
             backup: backup.clone(),
         })
@@ -292,16 +301,27 @@ impl ConfigSink {
 
     /// List remote names for the management UI without exposing any values.
     pub fn list_remotes(&self) -> Result<Vec<String>, ConfigSinkError> {
-        self.client()?
+        let remotes = self
+            .client()?
             .list_remotes(&self.cancel)
-            .map_err(map_adapter_error)
+            .map_err(map_adapter_error)?;
+        let _ = crate::app_owned_meta::sync_with_active_remotes(&self.directory, &remotes);
+        Ok(remotes)
     }
 
     /// User-confirmed rollback to the newest immutable `0600` backup. Never
     /// automatic; the caller must ask for confirmation first.
     pub fn rollback(&self) -> Result<(), ConfigSinkError> {
         match self.rollback_state() {
-            RollbackState::Available { path } => self.restore_from(&path),
+            RollbackState::Available { path } => {
+                self.restore_from(&path)?;
+                if let Ok(snapshot) = read_snapshot(&self.config_path()) {
+                    let active = section_headers(snapshot.as_deref());
+                    let _ =
+                        crate::app_owned_meta::sync_with_active_remotes(&self.directory, &active);
+                }
+                Ok(())
+            }
             RollbackState::NoBackup => Err(ConfigSinkError::BackupFailed),
             RollbackState::Unavailable { .. } => Err(ConfigSinkError::RollbackFailed),
         }
@@ -449,14 +469,22 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), ConfigSinkError> 
 
 /// Read only section headers (`[remote]`) from the app-owned file. Config
 /// values (including secrets) are deliberately never parsed or retained.
-fn contains_remote(bytes: Option<&[u8]>, remote: &str) -> bool {
+fn section_headers(bytes: Option<&[u8]>) -> Vec<String> {
     let Some(bytes) = bytes else {
-        return false;
+        return Vec::new();
     };
-    let target = format!("[{remote}]");
     String::from_utf8_lossy(bytes)
         .lines()
-        .any(|line| line.trim() == target)
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let name = trimmed.strip_prefix('[')?.strip_suffix(']')?.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+fn contains_remote(bytes: Option<&[u8]>, remote: &str) -> bool {
+    section_headers(bytes).iter().any(|item| item == remote)
 }
 
 #[cfg(test)]
