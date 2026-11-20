@@ -9,6 +9,7 @@ use crate::session::{
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, SIDEBAR_WIDTH, tabular_figures};
+use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::sidebar::{
@@ -39,6 +40,7 @@ pub(crate) fn remote_icon(remote: &SidebarRemote) -> IconName {
 
 pub(crate) struct SidebarView {
     store: Entity<SessionStore>,
+    drag: WindowDragHandle,
     active_tasks_count: usize,
     _subscriptions: Vec<Subscription>,
 }
@@ -50,6 +52,7 @@ impl SidebarView {
         });
         Self {
             store,
+            drag: WindowDragHandle::new(),
             active_tasks_count: 0,
             _subscriptions: vec![sub],
         }
@@ -96,11 +99,13 @@ impl Render for SidebarView {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .id("sidebar-traffic-light-drag")
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
+                        self.drag.attach(
+                            div()
+                                .id("sidebar-top-drag-row")
+                                .flex_1()
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
+                        ),
                     )
                     .child(
                         SidebarToggleButton::new()
@@ -325,7 +330,7 @@ impl Render for SidebarView {
                     ),
             );
 
-        Sidebar::new("arc-sidebar")
+        let sidebar = Sidebar::new("arc-sidebar")
             .w(SIDEBAR_WIDTH)
             .border_r_0()
             .bg(palette.sidebar_bg)
@@ -334,7 +339,28 @@ impl Render for SidebarView {
             .header(header)
             .child(remotes_group)
             .child(views_group)
-            .footer(footer)
+            .footer(footer);
+
+        div()
+            .relative()
+            .h_full()
+            .flex_shrink_0()
+            .when(collapsed, |d| d.w_0().overflow_hidden())
+            .child(sidebar)
+            .when(!collapsed, |this| {
+                this.child(
+                    self.drag.attach(
+                        div()
+                            .id("sidebar-top-edge-drag")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right(px(44.))
+                            .h(px(40.))
+                            .window_control_area(WindowControlArea::Drag),
+                    ),
+                )
+            })
     }
 }
 

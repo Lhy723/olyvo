@@ -8,3 +8,4 @@ pub(crate) mod sheets;
 pub(crate) mod sidebar;
 pub(crate) mod transfer_pill;
 pub(crate) mod transfers;
+pub(crate) mod window_drag;

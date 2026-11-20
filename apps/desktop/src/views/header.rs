@@ -9,6 +9,7 @@ use crate::motion::effective_duration_ms;
 use crate::session::{Command, PaneId, PaneLayout, SessionState, SidebarRemote, WorkspaceView};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, TOOLBAR_HEIGHT};
+use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -65,6 +66,7 @@ pub(crate) fn compact_segments(path: &CloudPath, max_segments: usize) -> Vec<(bo
 
 pub(crate) struct WorkspaceHeaderView {
     store: Entity<SessionStore>,
+    drag: WindowDragHandle,
     filters: [Entity<InputState>; 2],
     filter_values: [String; 2],
     refresh_spin_until: Option<Instant>,
@@ -124,6 +126,7 @@ impl WorkspaceHeaderView {
 
         Self {
             store,
+            drag: WindowDragHandle::new(),
             filters: [primary_filter, secondary_filter],
             filter_values: [String::new(), String::new()],
             refresh_spin_until: None,
@@ -274,6 +277,7 @@ impl WorkspaceHeaderView {
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(move |_, _, cx| {
                         let target = path.clone();
                         store.update(cx, |s, cx| {
@@ -368,6 +372,7 @@ impl WorkspaceHeaderView {
 
         h_flex()
             .id(SharedString::from(format!("{id_prefix}-bar")))
+            .map(|bar| self.drag.attach(bar))
             .w_full()
             .h(px(PANE_HEADER_HEIGHT))
             .px_3()
@@ -617,6 +622,7 @@ impl Render for WorkspaceHeaderView {
 
         h_flex()
             .id("workspace-header-44px")
+            .map(|bar| self.drag.attach(bar))
             .w_full()
             .h(TOOLBAR_HEIGHT)
             .px_3()

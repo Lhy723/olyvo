@@ -46,6 +46,7 @@ use crate::views::transfer_pill::TransferPillView;
 use crate::views::transfers::{
     TransferHistory, TransferRetryRecordHandler, TransfersView, retry_preview_items,
 };
+use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::sidebar::SidebarToggleButton;
@@ -174,6 +175,7 @@ pub(crate) struct OlyvoApp {
     history_generation: u64,
     theme_pref: ThemePreference,
     row_density: RowDensity,
+    drag: WindowDragHandle,
     elapsed_ticker_running: bool,
     pill_expanded: bool,
     split_dragging: bool,
@@ -548,6 +550,7 @@ impl OlyvoApp {
             history_generation: 0,
             theme_pref,
             row_density,
+            drag: WindowDragHandle::new(),
             elapsed_ticker_running: false,
             pill_expanded: false,
             split_dragging: false,
@@ -1101,6 +1104,8 @@ impl OlyvoApp {
             .when(sidebar_collapsed, |this| {
                 this.child(
                     h_flex()
+                        .id("dual-top-drag-bar")
+                        .map(|bar| self.drag.attach(bar))
                         .w_full()
                         .h(px(34.))
                         .px_2()
@@ -1748,9 +1753,19 @@ impl Render for OlyvoApp {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .p(px(CANVAS_PADDING_PX))
+                            .px(px(CANVAS_PADDING_PX))
+                            .pb(px(CANVAS_PADDING_PX))
                             .when(!sidebar_collapsed, |d| d.pl(px(0.)))
-                            .gap(px(CANVAS_PADDING_PX))
+                            .child(
+                                self.drag.attach(
+                                    div()
+                                        .id("workspace-top-edge-drag")
+                                        .w_full()
+                                        .h(px(CANVAS_PADDING_PX))
+                                        .flex_shrink_0()
+                                        .window_control_area(WindowControlArea::Drag),
+                                ),
+                            )
                             .child(main_surface)
                             .when(pill_visible, |this| {
                                 this.child(
