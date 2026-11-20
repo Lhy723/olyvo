@@ -131,8 +131,11 @@ impl Render for SidebarView {
                     } else {
                         palette.border
                     })
-                    .bg(palette.elevated_bg)
-                    .hover(|s| s.border_color(palette.border_strong).bg(palette.hover_bg))
+                    .bg(palette.hover_bg)
+                    .hover(|s| {
+                        s.border_color(palette.border_strong)
+                            .bg(palette.sidebar_selected)
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -166,11 +169,11 @@ impl Render for SidebarView {
                             .px_1p5()
                             .py_0p5()
                             .rounded(px(4.))
-                            .bg(palette.card_bg)
+                            .bg(palette.hover_bg)
                             .border_1()
                             .border_color(palette.border)
                             .text_xs()
-                            .text_color(palette.text_subtle)
+                            .text_color(palette.text_muted)
                             .child("⌘K"),
                     ),
             );
