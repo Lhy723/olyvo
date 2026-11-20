@@ -6,6 +6,7 @@ pub(crate) mod header;
 pub(crate) mod home;
 pub(crate) mod inspector;
 pub(crate) mod recent;
+pub(crate) mod settings_page;
 pub(crate) mod sheets;
 pub(crate) mod sidebar;
 pub(crate) mod transfer_pill;
