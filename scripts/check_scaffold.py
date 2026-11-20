@@ -237,8 +237,8 @@ json.loads((ROOT / 'fixtures/rclone-lsjson.sample.json').read_text())
 version = tomllib.loads(
     (ROOT / 'apps/desktop/Cargo.toml').read_text()
 )['dependencies']['gpui-kit']
-if version != '=0.9.0':
-    errors.append('GPUI Kit expected =0.9.0')
+if version != '=0.10.0':
+    errors.append('GPUI Kit expected =0.10.0')
 
 print('Scaffold checks:', 'FAILED' if errors else 'PASS')
 for err in errors:

@@ -2,7 +2,7 @@ use olyvo_credentials::{
     Accessible, CredentialError, CredentialKey, CredentialRecord, CredentialStore, KeychainStore,
     Provider, SecretString,
 };
-use rand::RngCore;
+use rand::Rng;
 
 use crate::report::StepReport;
 

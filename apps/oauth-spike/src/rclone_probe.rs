@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rand::RngCore;
+use rand::Rng;
 
 use crate::{report::StepReport, timefmt::format_rfc3339};
 

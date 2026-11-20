@@ -29,6 +29,8 @@ Update 2026-11-09: pin moved to `=0.9.0` (GPUI snapshot 0.3.10 → 0.3.11) after
 
 Update 2026-11-15: GPUI Kit 0.9.1 was released on 2026-11-09 and includes a dependency security upgrade (`rustls-webpki` / `webpki-root-certs`, CVE-2026-111943; the advisory detail was unavailable and severity is unconfirmed). The repository stays pinned to `=0.9.0` until a human approves a separate upgrade task. The stack choice and its **exit conditions** are now recorded in ADR-0008; the 2026-11-15 stack evaluation found GPUI Kit competitive only after migration cost and DnD scope are discounted.
 
+Update 2026-11-20: owner-approved Wave 0 stack upgrade moved the pin to `gpui-kit = "=0.10.0"` (`gpui-pre 0.3.12`, default renderer backend — `gpui-fast` is not enabled; `rustls-webpki 0.103.17`, superseding the pending 0.9.1 security upgrade) and refreshed approved workspace dependencies to latest stable releases (`rusqlite = "=0.43.0"` / `libsqlite3-sys 0.40.0`, `sha2 = "=0.11.1"`, `base64 = "=0.23.1"`, `rand = "0.10"` / `0.10.4`, `zeroize 1.9.2`, `serde_json` shared with `apps/desktop` from root `[workspace.dependencies]`). Only `rand 0.10` trait imports (`rand::Rng` in `apps/oauth-spike` and `rand::{TryRng, rngs::SysRng}` in `crates/oauth/src/entropy.rs`) required minor source adaptation; no new dependency categories were added.
+
 ## ADR-0002: Read-only rclone subprocess
 
 Date: 2026-11-08. Status: accepted.
@@ -143,6 +145,8 @@ Mitigations and exit conditions:
 - Run a **1–2 week DnD spike** before promising row dragging: 3 selected rows to the other pane, folder row and empty-space hit testing, cancel/escape, multi-select preserved. The keyboard/“Copy to…” path remains the baseline if it fails.
 - Re-evaluate the stack if any of these occur: the DnD spike fails and DnD is declared non-negotiable; two consecutive Kit upgrades require business-code changes; packaging/notarization cannot be reproduced in CI; the Kit is archived or has another 6-month release gap; cross-platform becomes a hard v1 requirement; an open IME bug blocks Chinese input in a core flow; a security advisory requires an incompatible major upgrade.
 - Accepted costs: manual packaging and no built-in updater; row DnD, Shift-range selection, Quick Look-style preview and native menus are self-built or deferred; pre-1.0 pin; weekly snapshots and a single-maintainer concentration; debug binary 111 MB (release size unmeasured).
+
+Update 2026-11-20: on 2026-11-20 the project owner approved upgrading to `gpui-kit = "=0.10.0"` (`gpui-pre 0.3.12`, default backend) and refreshing existing approved workspace dependencies (`rusqlite = "=0.43.0"`, `sha2 = "=0.11.1"`, `base64 = "=0.23.1"`, `rand = "0.10"`) as Wave 0 before the Option A ("Arc Floating Canvas") desktop shell refactor. `gpui-kit 0.10.0` provides `Root::register_plugin` (`RootPlugin`), `gpui_kit::base::motion::{transition, Presence}`, system/explicit reduced-motion preference (`#3881`), `Command::highlight_matches`, `SidebarGroup::suffix`, and `gpui-pre 0.3.12` `WindowBackgroundAppearance::Blurred`, `TitlebarOptions`, `AnimationExt::with_spring`, and `uniform_list`.
 
 ## ADR-0009: In-app OAuth + Keychain + short-lived access token
 
