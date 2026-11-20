@@ -62,7 +62,7 @@ impl AddCloudTab {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::QuickOAuth => "快捷连接 OAuth",
-            Self::UniversalRclone => "全部 71 种协议 (rclone)",
+            Self::UniversalRclone => "全部 71 种协议",
             Self::ConnectedAndRollback => "已连接与回滚",
         }
     }
@@ -229,6 +229,10 @@ pub(crate) fn next_expanded_scope_provider(
     } else {
         Some(target)
     }
+}
+
+pub(crate) fn effective_oauth_provider(selected: Option<AccountProvider>) -> AccountProvider {
+    selected.unwrap_or(AccountProvider::Google)
 }
 
 pub(crate) struct AddCloudSheet {
@@ -598,6 +602,13 @@ impl AddCloudSheet {
         self.dispatch_config(ConfigCommand::ExposeCommand, cx);
     }
 
+    fn select_oauth_provider(&mut self, provider: AccountProvider, cx: &mut Context<Self>) {
+        if self.expanded_scope_provider.is_some() {
+            self.expanded_scope_provider = Some(provider);
+        }
+        self.dispatch_accounts(AccountsCommand::SelectProvider(provider), cx);
+    }
+
     fn toggle_scope_preview(&mut self, provider: AccountProvider, cx: &mut Context<Self>) {
         let next = next_expanded_scope_provider(self.expanded_scope_provider, provider);
         self.expanded_scope_provider = next;
@@ -615,158 +626,268 @@ impl AddCloudSheet {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let accounts = state.accounts();
-        let selected_provider = accounts.selected_provider;
+        let active_provider = effective_oauth_provider(accounts.selected_provider);
         let mono = cx.theme().mono_font_family.clone();
 
-        let mut body = v_flex()
+        let provider_meta = |provider: AccountProvider| match provider {
+            AccountProvider::Google => (
+                "只读范围",
+                palette.success_soft,
+                palette.success,
+                "仅浏览与读取文件",
+            ),
+            AccountProvider::OneDrive => (
+                "读写复制目标",
+                palette.accent_soft,
+                palette.accent_text,
+                "读取 / 复制写入目标",
+            ),
+            AccountProvider::Dropbox => (
+                "读写复制目标",
+                palette.accent_soft,
+                palette.accent_text,
+                "读取 / 复制写入目标",
+            ),
+        };
+
+        let mock_banner = h_flex()
             .w_full()
-            .gap(px(10.))
+            .items_start()
+            .gap_2p5()
+            .px_3()
+            .py_2()
+            .rounded(px(8.))
+            .bg(palette.accent_soft)
+            .border_1()
+            .border_color(palette.border)
             .child(
-                Alert::info("add-cloud-oauth-notice", PLACEHOLDER_NOTICE)
-                    .title("OAuth 客户端与 Keychain 说明"),
+                div().mt_0p5().flex_shrink_0().child(
+                    Icon::new(IconName::Info)
+                        .small()
+                        .text_color(palette.accent_text),
+                ),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(CONSENT_NOTICE),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(NO_DELETE_NOTICE),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text)
+                            .child("OAuth 客户端占位模式（未配置 Client ID）"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(PLACEHOLDER_NOTICE),
+                    ),
             );
 
-        let mut cards = v_flex().w_full().gap_2();
+        let mut selector_row = h_flex().w_full().gap_2p5();
         for provider in AccountProvider::ALL {
-            let is_selected = selected_provider == Some(provider);
-            let is_expanded = self.expanded_scope_provider == Some(provider);
-            let card_highlighted = is_expanded || is_selected;
-            let scope_badge = match provider {
-                AccountProvider::Google => "只读范围",
-                AccountProvider::OneDrive | AccountProvider::Dropbox => "读写复制目标",
-            };
-            let badge_bg = match provider {
-                AccountProvider::Google => palette.success_soft,
-                AccountProvider::OneDrive | AccountProvider::Dropbox => palette.accent_soft,
-            };
-            let badge_fg = match provider {
-                AccountProvider::Google => palette.success,
-                AccountProvider::OneDrive | AccountProvider::Dropbox => palette.accent_text,
-            };
+            let is_active = provider == active_provider;
+            let (badge_label, badge_bg, badge_fg, role_desc) = provider_meta(provider);
+            selector_row = selector_row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "oauth-card-{}",
+                        provider.as_str()
+                    )))
+                    .flex_1()
+                    .min_w_0()
+                    .p_3()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .bg(if is_active {
+                        palette.selected_bg
+                    } else {
+                        palette.elevated_bg
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
+                    .when(!is_active, |d| {
+                        d.hover(|s| s.border_color(palette.border_strong).bg(palette.hover_bg))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_oauth_provider(provider, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(Icon::new(IconName::Cloud).small().text_color(
+                                        if is_active {
+                                            palette.accent_text
+                                        } else {
+                                            palette.text_muted
+                                        },
+                                    ))
+                                    .child(badge_chip(badge_label, badge_bg, badge_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_semibold()
+                                    .text_color(palette.text)
+                                    .child(provider.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(role_desc),
+                            ),
+                    ),
+            );
+        }
 
-            cards =
-                cards.child(
-                    v_flex()
+        let (active_badge, active_badge_bg, active_badge_fg, _) = provider_meta(active_provider);
+        let is_expanded = self.expanded_scope_provider == Some(active_provider);
+
+        let focused_panel =
+            v_flex()
+                .w_full()
+                .gap_3()
+                .p_3p5()
+                .rounded(px(10.))
+                .bg(palette.elevated_bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
                         .w_full()
-                        .gap_1p5()
-                        .px_3()
-                        .py(px(10.))
-                        .rounded(px(10.))
-                        .bg(if card_highlighted {
-                            palette.selected_bg
-                        } else {
-                            palette.elevated_bg
-                        })
-                        .border_1()
-                        .border_color(if card_highlighted {
-                            palette.accent
-                        } else {
-                            palette.border
-                        })
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             h_flex()
-                                .w_full()
                                 .items_center()
-                                .justify_between()
                                 .gap_2()
                                 .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::Cloud)
-                                                .small()
-                                                .text_color(palette.accent_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_semibold()
-                                                .text_color(palette.text)
-                                                .child(provider.label()),
-                                        )
-                                        .child(badge_chip(scope_badge, badge_bg, badge_fg)),
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(palette.text)
+                                        .child(format!("连接 {}", active_provider.label())),
+                                )
+                                .child(badge_chip(active_badge, active_badge_bg, active_badge_fg)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "oauth-select-{}",
+                                        active_provider.as_str()
+                                    )))
+                                    .ghost()
+                                    .small()
+                                    .selected(is_expanded)
+                                    .icon(if is_expanded {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .label(if is_expanded {
+                                        "收起范围"
+                                    } else {
+                                        "查看范围"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_scope_preview(active_provider, cx);
+                                    })),
                                 )
                                 .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "oauth-select-{}",
-                                                provider.as_str()
-                                            )))
-                                            .ghost()
-                                            .small()
-                                            .selected(is_expanded)
-                                            .icon(if is_expanded {
-                                                IconName::ChevronUp
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .label(if is_expanded {
-                                                "收起范围"
-                                            } else {
-                                                "查看范围"
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_scope_preview(provider, cx);
-                                            })),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "oauth-connect-{}",
-                                                provider.as_str()
-                                            )))
-                                            .primary()
-                                            .small()
-                                            .label(format!("连接 {}", provider.label()))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let email_hint =
-                                                    this.email_hint_value.trim().to_owned();
-                                                this.dispatch_accounts(
-                                                    AccountsCommand::StartOnboarding {
-                                                        provider,
-                                                        email_hint,
-                                                    },
-                                                    cx,
-                                                );
-                                            })),
-                                        ),
+                                    Button::new(SharedString::from(format!(
+                                        "oauth-connect-{}",
+                                        active_provider.as_str()
+                                    )))
+                                    .primary()
+                                    .small()
+                                    .label(format!("连接 {}", active_provider.label()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let email_hint = this.email_hint_value.trim().to_owned();
+                                        this.dispatch_accounts(
+                                            AccountsCommand::StartOnboarding {
+                                                provider: active_provider,
+                                                email_hint,
+                                            },
+                                            cx,
+                                        );
+                                    })),
                                 ),
-                        )
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
                         .child(
                             div()
+                                .w(px(110.))
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child(provider.scope_summary()),
+                                .child("邮箱提示（可选）"),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(palette.text_subtle)
-                                .child(provider.consent_detail()),
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.email_hint_input).small().cleanable(true)),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(palette.card_bg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(palette.text)
+                                        .child(active_provider.scope_summary()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(active_provider.consent_detail()),
+                                ),
                         )
                         .when(is_expanded, |card| {
                             let mut chips = h_flex().w_full().flex_wrap().gap_1p5();
-                            for scope in approved_scopes(provider) {
+                            for scope in approved_scopes(active_provider) {
                                 chips = chips.child(
                                     div()
                                         .px_2()
                                         .py_0p5()
                                         .rounded(px(6.))
-                                        .bg(palette.card_bg)
+                                        .bg(palette.elevated_bg)
                                         .border_1()
                                         .border_color(palette.border)
                                         .text_xs()
@@ -778,10 +899,9 @@ impl AddCloudSheet {
                             card.child(
                                 v_flex()
                                     .w_full()
-                                    .mt_1()
-                                    .p_2()
+                                    .p_2p5()
                                     .gap_1p5()
-                                    .rounded(px(8.))
+                                    .rounded(px(6.))
                                     .bg(palette.sidebar_bg)
                                     .border_1()
                                     .border_color(palette.border)
@@ -790,33 +910,65 @@ impl AddCloudSheet {
                                             .text_xs()
                                             .font_semibold()
                                             .text_color(palette.text)
-                                            .child("授权时将向提供方请求的 OAuth Scope 列表："),
+                                            .child("授权时将请求的 OAuth Scope 列表："),
                                     )
                                     .child(chips),
                             )
-                        }),
+                        })
+                        .child(div().w_full().h(px(1.)).bg(palette.border))
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .child(
+                                            div().mt_0p5().flex_shrink_0().child(
+                                                Icon::new(IconName::CircleCheck)
+                                                    .xsmall()
+                                                    .text_color(palette.success),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(CONSENT_NOTICE),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .child(
+                                            div().mt_0p5().flex_shrink_0().child(
+                                                Icon::new(IconName::CircleCheck)
+                                                    .xsmall()
+                                                    .text_color(palette.accent_text),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(NO_DELETE_NOTICE),
+                                        ),
+                                ),
+                        ),
                 );
-        }
 
-        body = body.child(cards).child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(120.))
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("邮箱提示（可选）"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.email_hint_input).small().cleanable(true)),
-                ),
-        );
+        let mut body = v_flex()
+            .w_full()
+            .gap_3()
+            .child(mock_banner)
+            .child(selector_row)
+            .child(focused_panel);
 
         match &accounts.onboarding {
             OnboardingPhase::Idle => {}
@@ -2396,9 +2548,12 @@ impl Render for AddCloudSheet {
                             .text_color(palette.text)
                             .child("添加与管理云盘"),
                     )
-                    .child(div().text_xs().text_color(palette.text_muted).child(
-                        "OAuth 刷新令牌仅存 Keychain · 通用协议写入应用独占 0600 rclone.conf",
-                    )),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("快速连接常用 OAuth 云盘，或配置 rclone 支持的全部存储协议"),
+                    ),
             )
             .child(
                 Button::new("add-cloud-sheet-close-top")
@@ -2411,19 +2566,37 @@ impl Render for AddCloudSheet {
 
         let mut tabs_bar = h_flex()
             .w_full()
-            .gap_1p5()
-            .p_1()
-            .rounded(px(8.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border);
+            .gap_1()
+            .p(px(3.))
+            .rounded(px(9.))
+            .bg(palette.elevated_bg);
         for tab in AddCloudTab::ALL {
             let active = self.active_tab == tab;
             tabs_bar = tabs_bar.child(
-                Button::new(SharedString::from(format!("add-cloud-tab-{}", tab.label())))
-                    .small()
-                    .selected(active)
-                    .label(tab.label())
+                div()
+                    .id(SharedString::from(format!("add-cloud-tab-{}", tab.label())))
+                    .flex_1()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |d| {
+                        d.bg(palette.card_bg)
+                            .border_1()
+                            .border_color(palette.border_strong)
+                            .font_semibold()
+                            .text_color(palette.text)
+                    })
+                    .when(!active, |d| {
+                        d.font_medium()
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.bg(palette.hover_bg).text_color(palette.text))
+                    })
+                    .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_tab(tab, cx);
                     })),
@@ -2443,7 +2616,6 @@ impl Render for AddCloudSheet {
             .w_full()
             .max_h(px(520.))
             .overflow_y_scroll()
-            .py_1()
             .child(content);
 
         let footer = h_flex()
@@ -2528,8 +2700,8 @@ fn badge_chip(label: &str, bg: Hsla, fg: Hsla) -> Div {
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
-        ConfirmationViewModel, next_expanded_scope_provider, valid_app_owned_remote_input,
-        validate_friendly_label,
+        ConfirmationViewModel, effective_oauth_provider, next_expanded_scope_provider,
+        valid_app_owned_remote_input, validate_friendly_label,
     };
     use crate::accounts_model::AccountProvider;
     use crate::backend_config_model::{CatalogView, ConfigDraft, OptionId};
@@ -2674,5 +2846,18 @@ mod tests {
 
         let switched = next_expanded_scope_provider(opened, AccountProvider::OneDrive);
         assert_eq!(switched, Some(AccountProvider::OneDrive));
+    }
+
+    #[test]
+    fn effective_oauth_provider_defaults_to_google_and_respects_selection() {
+        assert_eq!(effective_oauth_provider(None), AccountProvider::Google);
+        assert_eq!(
+            effective_oauth_provider(Some(AccountProvider::OneDrive)),
+            AccountProvider::OneDrive
+        );
+        assert_eq!(
+            effective_oauth_provider(Some(AccountProvider::Dropbox)),
+            AccountProvider::Dropbox
+        );
     }
 }
