@@ -9,15 +9,18 @@
 //! Cancellation is a request, not a claim: the worker reports `Cancelled`
 //! only after the `copyto` child has been killed and reaped.
 
-use crate::download_model::{
-    DownloadFailure, DownloadPlan, DownloadResult, create_run_dir, destination_in,
+use crate::{
+    async_signal::{NotifySender, SignalSender},
+    download_model::{
+        DownloadFailure, DownloadPlan, DownloadResult, create_run_dir, destination_in,
+    },
 };
 use olyvo_transfer::CancelToken;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 
@@ -173,7 +176,7 @@ enum CopyStatus {
 pub(crate) struct DownloadService {
     records: Vec<DownloadRecord>,
     events: Receiver<DownloadEvent>,
-    sender: Sender<DownloadEvent>,
+    sender: NotifySender<DownloadEvent>,
     next_id: DownloadId,
     base_dir: PathBuf,
     executable: PathBuf,
@@ -184,12 +187,31 @@ impl DownloadService {
         Self::with_base(std::env::temp_dir(), PathBuf::from("rclone"))
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn new_with_signal(signal: SignalSender) -> Self {
+        Self::new().with_notifier(signal)
+    }
+
+    /// Attaches an async wakeup notifier fired whenever a download worker
+    /// emits a [`DownloadEvent`].
+    #[allow(dead_code)]
+    pub(crate) fn set_notifier(&self, signal: SignalSender) {
+        self.sender.set_notifier(signal);
+    }
+
+    /// Builder helper attaching an async wakeup notifier.
+    #[allow(dead_code)]
+    pub(crate) fn with_notifier(self, signal: SignalSender) -> Self {
+        self.set_notifier(signal);
+        self
+    }
+
     fn with_base(base_dir: PathBuf, executable: PathBuf) -> Self {
         let (sender, events) = mpsc::channel();
         Self {
             records: Vec::new(),
             events,
-            sender,
+            sender: NotifySender::new(sender),
             next_id: 1,
             base_dir,
             executable,
@@ -676,6 +698,55 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shim_dir);
+    }
+
+    #[test]
+    fn notifier_signal_wakes_on_download_worker_events() {
+        use crate::async_signal::AsyncSignal;
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+        };
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(data: *const ()) -> RawWaker {
+                RawWaker::new(data, &VTABLE)
+            }
+            unsafe fn wake(_data: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, wake);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let (script, shim_dir) = shim("notify-finish", "printf 'data' > \"$3\"\nexit 0");
+        let (mut service, base) = service(script.to_string_lossy().as_ref());
+        let (sig_tx, mut sig_rx) = AsyncSignal::pair();
+        service.set_notifier(sig_tx);
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut fut = sig_rx.notified();
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+        }
+
+        let _id = service.start(plan("report.pdf")).unwrap();
+        let mut finished = false;
+        for _ in 0..120 {
+            let report = service.poll(std::time::Instant::now());
+            if !report.finished.is_empty() {
+                finished = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(finished);
+
+        let mut fut = sig_rx.notified();
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(()));
         drop(service);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&shim_dir);

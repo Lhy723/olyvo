@@ -19,7 +19,10 @@
 //! - A failed journal write before the first remote write ends the task as
 //!   failed with zero backend calls; nothing is copied without a local record.
 
-use crate::rclone_backend::{RcloneBackend, location_client, probe_location_capabilities};
+use crate::{
+    async_signal::{NotifySender, SignalSender},
+    rclone_backend::{RcloneBackend, location_client, probe_location_capabilities},
+};
 use olyvo_domain::{
     CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, FailureCause,
     HashCapability, ReceiptState, TransferManifest, TransferReceipt, TransferState,
@@ -36,7 +39,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc,
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
@@ -797,7 +800,7 @@ struct ServiceEvent {
 
 struct ServiceObserver {
     task: TaskId,
-    sender: Sender<ServiceEvent>,
+    sender: NotifySender<ServiceEvent>,
 }
 
 impl TransferObserver for ServiceObserver {
@@ -838,13 +841,18 @@ pub(crate) struct TransferService {
     journal: Option<Arc<TransferJournal>>,
     tasks: Vec<TaskRecord>,
     events: Receiver<ServiceEvent>,
-    sender: Sender<ServiceEvent>,
+    sender: NotifySender<ServiceEvent>,
     next_task: TaskId,
 }
 
 impl TransferService {
     pub(crate) fn open_default() -> Self {
         Self::with_journal(TransferJournal::open_default().map(Arc::new))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_default_with_signal(signal: SignalSender) -> Self {
+        Self::open_default().with_notifier(signal)
     }
 
     /// Journal-backed service. `None` makes `start` refuse to run: no copy is
@@ -855,9 +863,23 @@ impl TransferService {
             journal,
             tasks: Vec::new(),
             events,
-            sender,
+            sender: NotifySender::new(sender),
             next_task: 1,
         }
+    }
+
+    /// Attaches an async wakeup notifier fired whenever a transfer worker
+    /// emits a [`ServiceEvent`].
+    #[allow(dead_code)]
+    pub(crate) fn set_notifier(&self, signal: SignalSender) {
+        self.sender.set_notifier(signal);
+    }
+
+    /// Builder helper attaching an async wakeup notifier.
+    #[allow(dead_code)]
+    pub(crate) fn with_notifier(self, signal: SignalSender) -> Self {
+        self.set_notifier(signal);
+        self
     }
 
     pub(crate) fn journal_available(&self) -> bool {
@@ -2486,5 +2508,58 @@ esac
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&probed_script_dir);
         let _ = fs::remove_dir_all(&fallback_script_dir);
+    }
+
+    #[test]
+    fn notifier_signal_wakes_on_transfer_worker_events() {
+        use crate::async_signal::AsyncSignal;
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+        };
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(data: *const ()) -> RawWaker {
+                RawWaker::new(data, &VTABLE)
+            }
+            unsafe fn wake(_data: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, wake);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let dir = temp_dir("notifier-signal");
+        let journal = Arc::new(TransferJournal::new(dir.join("transfers.jsonl")));
+        let mut service = TransferService::with_journal(Some(journal));
+        let (sig_tx, mut sig_rx) = AsyncSignal::pair();
+        service.set_notifier(sig_tx);
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut fut = sig_rx.notified();
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+        }
+
+        let backend = FakeBackend::default();
+        backend.file("drive:a.txt", 4);
+        let plan = plan_with_backend(
+            &backend,
+            &TransferRequest {
+                source: cloud("drive:"),
+                destination: cloud("backup:"),
+                items: vec![file_root("a.txt", Some(4))],
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        service.start(plan.approve(), backend).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+        assert_eq!(finished.state, TaskState::Completed);
+
+        let mut fut = sig_rx.notified();
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

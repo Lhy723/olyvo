@@ -9,6 +9,7 @@ mod add_cloud;
 mod app;
 mod app_owned_config;
 mod app_owned_meta;
+mod async_signal;
 mod backend_config_model;
 mod browse;
 mod catalog_service;

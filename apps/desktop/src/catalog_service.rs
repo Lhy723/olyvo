@@ -28,8 +28,11 @@
 //! to return. The UI shows that state honestly ("正在索引") and offers cancel
 //! instead of pretending the index can answer during the first build.
 
-use crate::index_model::{
-    IndexAccount, IndexAction, IndexFailure, IndexSnapshot, ScanOutcome, scan_error_from_token,
+use crate::{
+    async_signal::{NotifierSlot, NotifySender, SignalSender},
+    index_model::{
+        IndexAccount, IndexAction, IndexFailure, IndexSnapshot, ScanOutcome, scan_error_from_token,
+    },
 };
 use olyvo_catalog::{
     AccountStatus, CancelToken, Catalog, CatalogError, CatalogErrorKind, EntryFlow, ListedEntry,
@@ -205,6 +208,7 @@ pub(crate) struct CatalogService {
     queries: Sender<Query>,
     reader: Option<JoinHandle<()>>,
     events: Receiver<CatalogEvent>,
+    notifier: NotifierSlot,
     scan: Arc<ScanControl>,
     worker: Option<JoinHandle<()>>,
 }
@@ -217,7 +221,33 @@ impl CatalogService {
             Box::new(RcloneListingSource::with_client(
                 crate::rclone_backend::location_client(olyvo_rclone::RcloneClient::new()),
             )),
+            NotifierSlot::new(),
         )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new_with_signal(data_dir: Option<PathBuf>, signal: SignalSender) -> Self {
+        Self::spawn(
+            data_dir,
+            Box::new(RcloneListingSource::with_client(
+                crate::rclone_backend::location_client(olyvo_rclone::RcloneClient::new()),
+            )),
+            NotifierSlot::with_signal(signal),
+        )
+    }
+
+    /// Attaches an async wakeup notifier fired whenever the catalog worker or
+    /// query reader emits a [`CatalogEvent`].
+    #[allow(dead_code)]
+    pub(crate) fn set_notifier(&self, signal: SignalSender) {
+        self.notifier.set(signal);
+    }
+
+    /// Builder helper attaching an async wakeup notifier.
+    #[allow(dead_code)]
+    pub(crate) fn with_notifier(self, signal: SignalSender) -> Self {
+        self.set_notifier(signal);
+        self
     }
 
     /// Test/service-injection constructor: any listing source can be used, so
@@ -227,12 +257,17 @@ impl CatalogService {
         data_dir: Option<PathBuf>,
         source: Box<dyn ListingSource + Send>,
     ) -> Self {
-        Self::spawn(data_dir, source)
+        Self::spawn(data_dir, source, NotifierSlot::new())
     }
 
-    fn spawn(data_dir: Option<PathBuf>, source: Box<dyn ListingSource + Send>) -> Self {
+    fn spawn(
+        data_dir: Option<PathBuf>,
+        source: Box<dyn ListingSource + Send>,
+        notifier: NotifierSlot,
+    ) -> Self {
         let (commands, command_rx) = mpsc::channel();
-        let (event_tx, events) = mpsc::channel();
+        let (raw_event_tx, events) = mpsc::channel();
+        let event_tx = NotifySender::with_slot(raw_event_tx, notifier.clone());
         let scan = Arc::new(ScanControl::default());
         let worker_scan = scan.clone();
         let (queries, query_rx) = mpsc::channel();
@@ -306,6 +341,7 @@ impl CatalogService {
             queries,
             reader: Some(reader),
             events,
+            notifier,
             scan,
             worker: Some(worker),
         };
@@ -413,7 +449,7 @@ struct Worker {
     source: Box<dyn ListingSource + Send>,
     catalog: Option<Catalog>,
     known_remotes: Vec<String>,
-    events: Sender<CatalogEvent>,
+    events: NotifySender<CatalogEvent>,
     scan: Arc<ScanControl>,
 }
 
@@ -781,7 +817,7 @@ impl Worker {
 /// catalog's own scan report remains the authority on entries seen/indexed.
 struct ProgressSource<'a> {
     inner: &'a mut dyn ListingSource,
-    events: Sender<CatalogEvent>,
+    events: NotifySender<CatalogEvent>,
     seen: Arc<AtomicU64>,
     last_sent: Instant,
 }
@@ -1610,5 +1646,58 @@ mod tests {
     fn an_unsupported_remote_name_still_builds_a_path_error() {
         // Guards the documented gap: CloudPath rejects some legal rclone names.
         assert!(CloudPath::root("my drive").is_err());
+    }
+
+    #[test]
+    fn notifier_signal_wakes_on_catalog_worker_and_query_events() {
+        use crate::async_signal::AsyncSignal;
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+        };
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(data: *const ()) -> RawWaker {
+                RawWaker::new(data, &VTABLE)
+            }
+            unsafe fn wake(_data: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, wake);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let dir = TempDir::new("notifier-signal");
+        let source = FakeSource::new(vec![file("docs/report.pdf")]);
+        let mut service = CatalogService::with_source(Some(dir.path()), Box::new(source));
+        let (sig_tx, mut sig_rx) = AsyncSignal::pair();
+        service.set_notifier(sig_tx);
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Initial status refresh from `spawn` wakes the signal (either live or
+        // via pre-attach latching).
+        wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::Snapshot(_))
+        });
+        {
+            let mut fut = sig_rx.notified();
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(()));
+        }
+        {
+            let mut fut = sig_rx.notified();
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+        }
+
+        // Query worker also fires the same notifier.
+        service.search(42, "report".to_owned(), CancelToken::new());
+        wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::SearchFinished { request: 42, .. })
+        });
+        {
+            let mut fut = sig_rx.notified();
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(()));
+        }
+        service.shutdown();
     }
 }
