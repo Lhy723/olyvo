@@ -1,9 +1,11 @@
 //! Full-page 3-tab workspace view (`WorkspaceView::AddCloud`) for connecting
 //! and managing cloud spaces:
 //!
-//! 1. `快捷连接 OAuth` — Google Drive (read-only), OneDrive, Dropbox with Keychain
-//!    `probe_write` gating and honest `-34018` unsigned-build diagnostics.
-//! 2. `全部 71 种协议` — schema-driven backend catalog search, templates,
+//! 1. `快捷连接 OAuth` — cross-platform (macOS / Windows) app-owned OAuth for
+//!    Google Drive (`drive.readonly`), OneDrive and Dropbox via controlled
+//!    `rclone --config= authorize`, `0600` pre-write backup/rollback, and live
+//!    root listing probe gating (ADR-0013).
+//! 2. `全部协议` — schema-driven backend catalog search, templates,
 //!    required/advanced fields, remote-name validation, optional friendly display
 //!    label (persisted to `0600` `remotes_meta.json`), masked secret inputs, and
 //!    ADR-0012 pre-write exposure confirmation with opt-in full-command reveal/copy.
@@ -11,19 +13,18 @@
 //!    with honest `ProbeStatus` badges, OAuth re-auth/disconnect, app-owned remote
 //!    deletion, and user-confirmed `0600` config rollback (`RollbackState`).
 
-use crate::account_gateway::PLACEHOLDER_NOTICE;
-use crate::accounts_model::{
-    AccountProvider, AccountsCommand, CONSENT_NOTICE, NO_DELETE_NOTICE, OnboardingPhase,
-    approved_scopes,
-};
+use crate::accounts_model::{AccountProvider, AccountsCommand, NO_DELETE_NOTICE, approved_scopes};
+use crate::app_owned_config::suggest_oauth_remote_name;
 use crate::app_owned_meta::{RemoteMeta, load_remotes_meta, upsert_remote_meta};
 use crate::backend_config_model::{
     COMMON_TEMPLATES, CONFIG_PATH_NOTICE, CatalogView, ConfigCommand, ConfigDraft, ConfigStatus,
-    EXPOSURE_STORAGE_NOTICE, EXPOSURE_WARNING, FieldSection, OptionId, WRITE_ACTION_NOTICE,
-    common_template_prefill, form_fields, retained_secret_values, valid_remote_name,
+    EXPOSURE_STORAGE_NOTICE, EXPOSURE_WARNING, FieldSection, OAUTH_APP_OWNED_NOTICE,
+    OAUTH_DISK_ENCRYPTION_NOTICE, OptionId, QuickOAuthPhase, WRITE_ACTION_NOTICE,
+    common_template_prefill, form_fields, provider_for_oauth_backend, retained_secret_values,
+    valid_remote_name,
 };
 use crate::session::{
-    Command, ProbeStatus, RemoteSource, SessionState, SidebarRemote, WorkspaceView,
+    Command, PaneId, ProbeStatus, RemoteSource, SessionState, SidebarRemote, WorkspaceView,
 };
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, tabular_figures};
@@ -232,16 +233,20 @@ pub(crate) fn next_expanded_scope_provider(
     }
 }
 
-pub(crate) fn effective_oauth_provider(selected: Option<AccountProvider>) -> AccountProvider {
-    selected.unwrap_or(AccountProvider::Google)
-}
-
 pub(crate) struct AddCloudView {
     store: Entity<SessionStore>,
     active_tab: AddCloudTab,
     expanded_scope_provider: Option<AccountProvider>,
-    email_hint_input: Entity<InputState>,
-    email_hint_value: String,
+    show_oauth_advanced: bool,
+    show_custom_oauth_client: bool,
+    quick_remote_input: Entity<InputState>,
+    quick_remote_value: String,
+    quick_label_input: Entity<InputState>,
+    quick_label_value: String,
+    quick_client_id_input: Entity<InputState>,
+    quick_client_id_value: String,
+    quick_client_secret_input: Entity<InputState>,
+    quick_client_secret_value: String,
     search_input: Entity<InputState>,
     remote_input: Entity<InputState>,
     label_input: Entity<InputState>,
@@ -257,6 +262,9 @@ pub(crate) struct AddCloudView {
     exposed_command: Option<String>,
     pending_write_meta: Option<(String, String, Option<String>)>,
     copied_command_feedback: bool,
+    editing_label_remote: Option<(String, String)>,
+    editing_label_input: Entity<InputState>,
+    editing_label_value: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -266,11 +274,25 @@ impl AddCloudView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let email_hint_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("可选邮箱提示（仅传给浏览器登录页）")
+        let quick_remote_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选远端名（留空自动生成，如 google_drive）")
+        });
+        let quick_label_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选友好名称，例如：个人 Google Drive（仅存于 0600 元数据）")
+        });
+        let quick_client_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空默认使用 rclone 内置客户端；可填自定义桌面 Client ID")
+        });
+        let quick_client_secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("可选自定义 Client Secret（绝不写入日志或会话历史）")
         });
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("按名称、描述、prefix、别名搜索（71 种协议）…")
+            InputState::new(window, cx)
+                .placeholder("按名称、描述、prefix、别名搜索（全部 rclone 协议）…")
         });
         let remote_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -280,13 +302,59 @@ impl AddCloudView {
             InputState::new(window, cx)
                 .placeholder("可选友好名称，例如：家用 NAS（仅存于本机 0600 元数据）")
         });
+        let editing_label_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入新的显示名称（留空则恢复默认标识）")
+        });
 
-        let email_sub = cx.subscribe_in(
-            &email_hint_input,
+        let quick_remote_sub = cx.subscribe_in(
+            &quick_remote_input,
             window,
             |this, input, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.email_hint_value = input.read(cx).value().to_string();
+                    let value = input.read(cx).value().to_string();
+                    if value != this.quick_remote_value {
+                        this.quick_remote_value = value;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let quick_label_sub = cx.subscribe_in(
+            &quick_label_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    if value != this.quick_label_value {
+                        this.quick_label_value = value;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let quick_client_id_sub = cx.subscribe_in(
+            &quick_client_id_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    if value != this.quick_client_id_value {
+                        this.quick_client_id_value = value;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let quick_client_secret_sub = cx.subscribe_in(
+            &quick_client_secret_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    if value != this.quick_client_secret_value {
+                        this.quick_client_secret_value = value;
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -335,11 +403,24 @@ impl AddCloudView {
                 }
             },
         );
+        let editing_label_sub = cx.subscribe_in(
+            &editing_label_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    if value != this.editing_label_value {
+                        this.editing_label_value = value;
+                        cx.notify();
+                    }
+                }
+            },
+        );
         let store_sub = cx.observe(&store, |this, store, cx| {
             this.handle_store_update(&store, cx);
         });
 
-        // Keep app-owned remote list and rollback status fresh when opening the sheet.
+        // Keep app-owned remote list and rollback status fresh when opening the page.
         store.update(cx, |store, cx| {
             store.dispatch(Command::Config(ConfigCommand::RefreshManagedRemotes), cx);
         });
@@ -348,8 +429,16 @@ impl AddCloudView {
             store,
             active_tab: AddCloudTab::QuickOAuth,
             expanded_scope_provider: None,
-            email_hint_input,
-            email_hint_value: String::new(),
+            show_oauth_advanced: false,
+            show_custom_oauth_client: false,
+            quick_remote_input,
+            quick_remote_value: String::new(),
+            quick_label_input,
+            quick_label_value: String::new(),
+            quick_client_id_input,
+            quick_client_id_value: String::new(),
+            quick_client_secret_input,
+            quick_client_secret_value: String::new(),
             search_input,
             remote_input,
             label_input,
@@ -363,7 +452,20 @@ impl AddCloudView {
             exposed_command: None,
             pending_write_meta: None,
             copied_command_feedback: false,
-            _subscriptions: vec![email_sub, search_sub, remote_sub, label_sub, store_sub],
+            editing_label_remote: None,
+            editing_label_input,
+            editing_label_value: String::new(),
+            _subscriptions: vec![
+                quick_remote_sub,
+                quick_label_sub,
+                quick_client_id_sub,
+                quick_client_secret_sub,
+                search_sub,
+                remote_sub,
+                label_sub,
+                editing_label_sub,
+                store_sub,
+            ],
         }
     }
 
@@ -397,6 +499,12 @@ impl AddCloudView {
                     self.pending_write_meta = None;
                 }
             }
+        }
+        if matches!(
+            store.read(cx).state().config().quick_oauth.phase,
+            QuickOAuthPhase::Connected { .. }
+        ) {
+            self.quick_client_secret_value.clear();
         }
         cx.notify();
     }
@@ -440,6 +548,8 @@ impl AddCloudView {
 
     pub(crate) fn clear_sensitive_transient_state(&mut self) {
         self.expanded_scope_provider = None;
+        self.show_custom_oauth_client = false;
+        self.quick_client_secret_value.clear();
         self.exposed_command = None;
         self.copied_command_feedback = false;
         self.secret_values.clear();
@@ -492,6 +602,12 @@ impl AddCloudView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.quick_client_secret_value.is_empty()
+            && !self.quick_client_secret_input.read(cx).value().is_empty()
+        {
+            self.quick_client_secret_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         let config = state.config();
         let Some(draft) = &config.draft else {
             self.fields.clear();
@@ -609,17 +725,75 @@ impl AddCloudView {
         if self.expanded_scope_provider.is_some() {
             self.expanded_scope_provider = Some(provider);
         }
-        self.dispatch_accounts(AccountsCommand::SelectProvider(provider), cx);
+        self.dispatch_config(ConfigCommand::SelectQuickOAuthProvider(provider), cx);
     }
 
     fn toggle_scope_preview(&mut self, provider: AccountProvider, cx: &mut Context<Self>) {
         let next = next_expanded_scope_provider(self.expanded_scope_provider, provider);
         self.expanded_scope_provider = next;
         if next.is_some() {
-            self.dispatch_accounts(AccountsCommand::SelectProvider(provider), cx);
+            self.dispatch_config(ConfigCommand::SelectQuickOAuthProvider(provider), cx);
         } else {
             cx.notify();
         }
+    }
+
+    fn start_quick_oauth(&mut self, provider: AccountProvider, cx: &mut Context<Self>) {
+        let reauth_remote = self
+            .store
+            .read(cx)
+            .state()
+            .config()
+            .quick_oauth
+            .reauth_remote
+            .clone();
+        let reauth = reauth_remote.is_some();
+        let remote = match reauth_remote {
+            Some(target) => Some(target),
+            None => {
+                let trimmed = self.quick_remote_value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+        };
+        let label = validate_friendly_label(&self.quick_label_value)
+            .ok()
+            .flatten();
+        let client_id = {
+            let trimmed = self.quick_client_id_value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let client_secret = {
+            let trimmed = self.quick_client_secret_value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        self.dispatch_config(
+            ConfigCommand::StartQuickOAuth {
+                provider,
+                remote,
+                label,
+                client_id,
+                client_secret,
+                reauth,
+            },
+            cx,
+        );
+    }
+
+    fn open_app_owned_browse(&mut self, remote: &str, cx: &mut Context<Self>) {
+        let Ok(path) = olyvo_domain::CloudPath::root(remote) else {
+            return;
+        };
+        self.clear_sensitive_transient_state();
+        self.store.update(cx, |store, cx| {
+            store.dispatch(
+                Command::OpenAppOwned {
+                    pane: PaneId::Primary,
+                    path,
+                },
+                cx,
+            );
+            store.dispatch(Command::SetWorkspaceView(WorkspaceView::Browse), cx);
+        });
     }
 
     fn render_quick_oauth_tab(
@@ -628,67 +802,116 @@ impl AddCloudView {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let accounts = state.accounts();
-        let active_provider = effective_oauth_provider(accounts.selected_provider);
+        let config = state.config();
+        let quick = &config.quick_oauth;
+        let active_provider = quick.provider;
+        let authorizing = quick.is_authorizing();
         let mono = cx.theme().mono_font_family.clone();
 
         let provider_meta = |provider: AccountProvider| match provider {
             AccountProvider::Google => (
-                "只读范围",
+                "只读浏览",
                 palette.success_soft,
                 palette.success,
-                "仅浏览与读取文件",
+                "安全浏览与跨云复制读取",
             ),
             AccountProvider::OneDrive => (
-                "读写复制目标",
+                "可读写",
                 palette.accent_soft,
                 palette.accent_text,
-                "读取 / 复制写入目标",
+                "支持读取与跨云复制写入",
             ),
             AccountProvider::Dropbox => (
-                "读写复制目标",
+                "可读写",
                 palette.accent_soft,
                 palette.accent_text,
-                "读取 / 复制写入目标",
+                "支持读取与跨云复制写入",
             ),
         };
 
-        let mock_banner = h_flex()
+        let active_step: u8 = match &quick.phase {
+            QuickOAuthPhase::Authorizing { .. }
+            | QuickOAuthPhase::Connected { .. }
+            | QuickOAuthPhase::Failed { .. } => 3,
+            QuickOAuthPhase::Idle => 2,
+        };
+
+        let step_pill = |step_num: u8, title: &'static str| {
+            let is_current = active_step == step_num;
+            let is_done = active_step > step_num;
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .rounded(px(999.))
+                .border_1()
+                .border_color(if is_current {
+                    palette.accent
+                } else {
+                    palette.border
+                })
+                .bg(if is_current {
+                    palette.accent_soft
+                } else {
+                    palette.elevated_bg
+                })
+                .child(
+                    div()
+                        .size(px(18.))
+                        .rounded(px(999.))
+                        .bg(if is_current || is_done {
+                            palette.accent
+                        } else {
+                            palette.hover_bg
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .font_semibold()
+                        .text_color(if is_current || is_done {
+                            palette.accent_fg
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(if is_done {
+                            "✓".to_owned()
+                        } else {
+                            step_num.to_string()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(if is_current {
+                            palette.text
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(title),
+                )
+        };
+
+        let step_bar = h_flex()
             .w_full()
-            .items_start()
-            .gap_2p5()
-            .px_3()
-            .py_2()
-            .rounded(px(8.))
-            .bg(palette.accent_soft)
-            .border_1()
-            .border_color(palette.border)
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(step_pill(1, "选择云盘"))
             .child(
-                div().mt_0p5().flex_shrink_0().child(
-                    Icon::new(IconName::Info)
-                        .small()
-                        .text_color(palette.accent_text),
-                ),
+                Icon::new(IconName::ChevronRight)
+                    .xsmall()
+                    .text_color(palette.text_subtle),
             )
+            .child(step_pill(2, "命名与授权"))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child("OAuth 客户端占位模式（未配置 Client ID）"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(PLACEHOLDER_NOTICE),
-                    ),
-            );
+                Icon::new(IconName::ChevronRight)
+                    .xsmall()
+                    .text_color(palette.text_subtle),
+            )
+            .child(step_pill(3, "验证并开始浏览"));
 
         let mut selector_row = h_flex().w_full().gap_2p5();
         for provider in AccountProvider::ALL {
@@ -758,251 +981,450 @@ impl AddCloudView {
             );
         }
 
-        let (active_badge, active_badge_bg, active_badge_fg, _) = provider_meta(active_provider);
         let is_expanded = self.expanded_scope_provider == Some(active_provider);
+        let active_backend =
+            crate::backend_config_model::oauth_backend_for_provider(active_provider);
+        let suggested_remote = suggest_oauth_remote_name(active_backend, config.sink.remotes());
+        let remote_trimmed = self.quick_remote_value.trim();
+        let remote_invalid = !remote_trimmed.is_empty()
+            && !valid_app_owned_remote_input(remote_trimmed)
+            && quick.reauth_remote.is_none();
+        let label_error = validate_friendly_label(&self.quick_label_value).err();
+        let cid_trimmed = self.quick_client_id_value.trim();
+        let csec_trimmed = self.quick_client_secret_value.trim();
+        let missing_client_id_for_secret = !csec_trimmed.is_empty() && cid_trimmed.is_empty();
+        let can_start = !authorizing
+            && !remote_invalid
+            && label_error.is_none()
+            && !missing_client_id_for_secret;
 
-        let focused_panel =
-            v_flex()
-                .w_full()
-                .gap_3()
-                .p_3p5()
-                .rounded(px(10.))
-                .bg(palette.elevated_bg)
-                .border_1()
-                .border_color(palette.border)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(palette.text)
-                                        .child(format!("连接 {}", active_provider.label())),
+        let step1_card = v_flex()
+            .w_full()
+            .gap_2p5()
+            .p_3p5()
+            .rounded(px(10.))
+            .bg(palette.card_bg)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(palette.text)
+                    .child("第 1 步 · 选择要连接的云盘服务"),
+            )
+            .child(selector_row);
+
+        let mut step2_card = v_flex()
+            .w_full()
+            .gap_3()
+            .p_3p5()
+            .rounded(px(10.))
+            .bg(palette.elevated_bg)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text)
+                            .child(if quick.reauth_remote.is_some() {
+                                format!("第 2 步 · 重新授权 {}", active_provider.label())
+                            } else {
+                                format!(
+                                    "第 2 步 · 为 {} 起个名字并授权登录",
+                                    active_provider.label()
                                 )
-                                .child(badge_chip(active_badge, active_badge_bg, active_badge_fg)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "oauth-select-{}",
-                                        active_provider.as_str()
-                                    )))
-                                    .ghost()
-                                    .small()
-                                    .selected(is_expanded)
-                                    .icon(if is_expanded {
-                                        IconName::ChevronUp
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .label(if is_expanded {
-                                        "收起范围"
-                                    } else {
-                                        "查看范围"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_scope_preview(active_provider, cx);
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "oauth-connect-{}",
-                                        active_provider.as_str()
-                                    )))
-                                    .primary()
-                                    .small()
-                                    .label(format!("连接 {}", active_provider.label()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let email_hint = this.email_hint_value.trim().to_owned();
-                                        this.dispatch_accounts(
-                                            AccountsCommand::StartOnboarding {
-                                                provider: active_provider,
-                                                email_hint,
-                                            },
-                                            cx,
-                                        );
-                                    })),
-                                ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(
+                            }),
+                    )
+                    .child(
+                        Button::new("oauth-toggle-advanced")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.show_oauth_advanced)
+                            .icon(if self.show_oauth_advanced {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .label(if self.show_oauth_advanced {
+                                "收起高级与安全选项"
+                            } else {
+                                "高级与安全说明"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_oauth_advanced = !this.show_oauth_advanced;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if let Some(target_remote) = &quick.reauth_remote {
+            step2_card = step2_card.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(palette.accent_soft)
+                    .border_1()
+                    .border_color(palette.accent)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text)
+                            .child(format!("重授权目标：{target_remote}（先备份再更新凭证）")),
+                    )
+                    .child(
+                        Button::new("oauth-cancel-reauth-target")
+                            .ghost()
+                            .small()
+                            .label("改为新增连接")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch_config(
+                                    ConfigCommand::CancelQuickOAuthReauthTarget,
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
+        } else {
+            step2_card = step2_card.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(108.))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("显示名称（可选）"),
+                            )
+                            .child(div().flex_1().min_w_0().child(
+                                Input::new(&self.quick_label_input).small().cleanable(true),
+                            )),
+                    )
+                    .when_some(label_error, |col, msg| {
+                        col.child(
                             div()
-                                .w(px(110.))
-                                .flex_shrink_0()
+                                .pl(px(116.))
                                 .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("邮箱提示（可选）"),
+                                .text_color(palette.danger)
+                                .child(msg),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.email_hint_input).small().cleanable(true)),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(palette.card_bg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
+                    }),
+            );
+        }
+
+        if active_provider == AccountProvider::Google {
+            let mut scope_row = h_flex().w_full().flex_wrap().gap_1p5();
+            for choice in crate::backend_config_model::GoogleDriveScope::ALL {
+                let selected = quick.google_scope == choice;
+                scope_row = scope_row.child(
+                    Button::new(SharedString::from(format!(
+                        "gdrive-scope-{}",
+                        choice.scope_tag()
+                    )))
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.ghost())
+                    .xsmall()
+                    .disabled(authorizing)
+                    .label(choice.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dispatch_config(ConfigCommand::SetGoogleDriveScope(choice), cx);
+                    })),
+                );
+            }
+            step2_card = step2_card.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(108.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("Google 权限"),
+                    )
+                    .child(div().flex_1().min_w_0().child(scope_row)),
+            );
+        }
+
+        if self.show_oauth_advanced {
+            step2_card = step2_card.child(
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(palette.card_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .when(quick.reauth_remote.is_none(), |col| {
+                        col.child(
                             v_flex()
                                 .w_full()
                                 .gap_1()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(palette.text)
-                                        .child(active_provider.scope_summary()),
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(108.))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child("内部标识"),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&self.quick_remote_input)
+                                                    .small()
+                                                    .cleanable(true),
+                                            ),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(active_provider.consent_detail()),
-                                ),
-                        )
-                        .when(is_expanded, |card| {
-                            let mut chips = h_flex().w_full().flex_wrap().gap_1p5();
-                            for scope in approved_scopes(active_provider) {
-                                chips = chips.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(6.))
-                                        .bg(palette.elevated_bg)
-                                        .border_1()
-                                        .border_color(palette.border)
+                                        .pl(px(116.))
                                         .text_xs()
                                         .font_family(mono.clone())
-                                        .text_color(palette.accent_text)
-                                        .child(*scope),
-                                );
-                            }
-                            card.child(
-                                v_flex()
-                                    .w_full()
-                                    .p_2p5()
-                                    .gap_1p5()
-                                    .rounded(px(6.))
-                                    .bg(palette.sidebar_bg)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(palette.text)
-                                            .child("授权时将请求的 OAuth Scope 列表："),
-                                    )
-                                    .child(chips),
+                                        .text_color(if remote_invalid {
+                                            palette.danger
+                                        } else {
+                                            palette.text_subtle
+                                        })
+                                        .child(if remote_invalid {
+                                            "仅允许小写字母、数字和下划线（a-z0-9_），且不能以 olyvo_ 开头".to_owned()
+                                        } else {
+                                            format!("留空将自动使用：{suggested_remote}")
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("oauth-toggle-custom-client")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.show_custom_oauth_client)
+                                    .label(if self.show_custom_oauth_client {
+                                        "收起自定义 Client ID / Secret"
+                                    } else {
+                                        "填写自定义 Client ID / Secret"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_custom_oauth_client =
+                                            !this.show_custom_oauth_client;
+                                        cx.notify();
+                                    })),
                             )
-                        })
-                        .child(div().w_full().h(px(1.)).bg(palette.border))
-                        .child(
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "oauth-select-{}",
+                                    active_provider.as_str()
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .selected(is_expanded)
+                                .label(if is_expanded {
+                                    "收起 OAuth Scope"
+                                } else {
+                                    "查看 OAuth Scope"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_scope_preview(active_provider, cx);
+                                })),
+                            ),
+                    )
+                    .when(self.show_custom_oauth_client, |col| {
+                        col.child(
                             v_flex()
                                 .w_full()
-                                .gap_1p5()
+                                .gap_2()
                                 .child(
                                     h_flex()
-                                        .items_start()
+                                        .w_full()
+                                        .items_center()
                                         .gap_2()
                                         .child(
-                                            div().mt_0p5().flex_shrink_0().child(
-                                                Icon::new(IconName::CircleCheck)
-                                                    .xsmall()
-                                                    .text_color(palette.success),
-                                            ),
-                                        )
-                                        .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
+                                                .w(px(108.))
+                                                .flex_shrink_0()
                                                 .text_xs()
                                                 .text_color(palette.text_muted)
-                                                .child(CONSENT_NOTICE),
+                                                .child("Client ID"),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&self.quick_client_id_input)
+                                                    .small()
+                                                    .cleanable(true),
+                                            ),
                                         ),
                                 )
                                 .child(
                                     h_flex()
-                                        .items_start()
+                                        .w_full()
+                                        .items_center()
                                         .gap_2()
                                         .child(
-                                            div().mt_0p5().flex_shrink_0().child(
-                                                Icon::new(IconName::CircleCheck)
-                                                    .xsmall()
-                                                    .text_color(palette.accent_text),
-                                            ),
-                                        )
-                                        .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
+                                                .w(px(108.))
+                                                .flex_shrink_0()
                                                 .text_xs()
                                                 .text_color(palette.text_muted)
-                                                .child(NO_DELETE_NOTICE),
+                                                .child("Client Secret"),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&self.quick_client_secret_input)
+                                                    .small()
+                                                    .mask_toggle(),
+                                            ),
                                         ),
-                                ),
-                        ),
-                );
+                                )
+                                .when(missing_client_id_for_secret, |inner| {
+                                    inner.child(
+                                        div()
+                                            .pl(px(116.))
+                                            .text_xs()
+                                            .text_color(palette.danger)
+                                            .child("填写 Client Secret 时必须同时填写对应的 Client ID。"),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(is_expanded, |card| {
+                        let scopes_to_show: Vec<&'static str> =
+                            if active_provider == AccountProvider::Google {
+                                vec![quick.google_scope.as_scope_str()]
+                            } else {
+                                approved_scopes(active_provider).to_vec()
+                            };
+                        let mut chips = h_flex().w_full().flex_wrap().gap_1p5();
+                        for scope in scopes_to_show {
+                            chips = chips.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(palette.elevated_bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(palette.accent_text)
+                                    .child(scope),
+                            );
+                        }
+                        card.child(chips)
+                    })
+                    .child(div().w_full().h(px(1.)).bg(palette.border))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(palette.text)
+                                    .child(active_provider.scope_summary()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(OAUTH_APP_OWNED_NOTICE),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(OAUTH_DISK_ENCRYPTION_NOTICE),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(NO_DELETE_NOTICE),
+                            ),
+                    ),
+            );
+        }
+
+        step2_card = step2_card.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_subtle)
+                        .child("凭证仅保存于应用隔离的 0600 配置，绝不触碰你自己的 rclone.conf。"),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "oauth-connect-{}",
+                        active_provider.as_str()
+                    )))
+                    .primary()
+                    .disabled(!can_start)
+                    .label(if quick.reauth_remote.is_some() {
+                        format!("去浏览器重新授权 {}", active_provider.label())
+                    } else {
+                        format!("去浏览器授权并连接 {}", active_provider.label())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_quick_oauth(active_provider, cx);
+                    })),
+                ),
+        );
 
         let mut body = v_flex()
             .w_full()
             .gap_3()
-            .child(mock_banner)
-            .child(selector_row)
-            .child(focused_panel);
+            .child(step_bar)
+            .child(step1_card)
+            .child(step2_card);
 
-        match &accounts.onboarding {
-            OnboardingPhase::Idle => {}
-            OnboardingPhase::CheckingCredentialStore => {
-                body = body.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(Spinner::new().small())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text)
-                                .child("正在执行受保护 Keychain 写入探测（probe_write）；通过前绝不打开浏览器…"),
-                        ),
-                );
-            }
-            OnboardingPhase::WaitingForBrowser {
+        match &quick.phase {
+            QuickOAuthPhase::Idle => {}
+            QuickOAuthPhase::Authorizing {
                 provider,
-                email_hint,
+                remote,
+                reauth,
             } => {
-                let hint_suffix = if email_hint.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("（{email_hint}）")
+                let target_note = match remote.as_deref() {
+                    Some(name) if *reauth => format!("（重授权 {name}）"),
+                    Some(name) => format!("（标识：{name}）"),
+                    None => String::new(),
                 };
                 body = body.child(
                     h_flex()
@@ -1010,9 +1432,9 @@ impl AddCloudView {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(palette.elevated_bg)
+                        .p_3p5()
+                        .rounded(px(10.))
+                        .bg(palette.card_bg)
                         .border_1()
                         .border_color(palette.accent)
                         .child(
@@ -1022,90 +1444,61 @@ impl AddCloudView {
                                 .items_center()
                                 .gap_2()
                                 .child(Spinner::new().small())
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(palette.text)
-                                        .child(format!(
-                                            "等待系统浏览器完成 {} 授权{hint_suffix}；刷新令牌仅存 Keychain，访问令牌仅驻留内存。",
-                                            provider.label(),
-                                        )),
-                                ),
+                                .child(div().min_w_0().text_xs().text_color(palette.text).child(
+                                    format!(
+                                        "第 3 步 · 请在系统浏览器中完成 {} 授权{target_note}…",
+                                        provider.label(),
+                                    ),
+                                )),
                         )
                         .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("oauth-waiting-retry")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::RefreshCw)
-                                        .label("重试")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dispatch_accounts(
-                                                AccountsCommand::RetryOnboarding,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new("oauth-waiting-cancel")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::X)
-                                        .label("取消")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dispatch_accounts(
-                                                AccountsCommand::CancelOnboarding,
-                                                cx,
-                                            );
-                                        })),
-                                ),
+                            Button::new("oauth-waiting-cancel")
+                                .ghost()
+                                .small()
+                                .icon(IconName::X)
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch_config(ConfigCommand::CancelQuickOAuth, cx);
+                                })),
                         ),
                 );
             }
-            OnboardingPhase::Failed(failure) => {
+            QuickOAuthPhase::Failed { provider, failure } => {
+                let retry_provider = *provider;
                 body = body.child(
                     v_flex()
                         .w_full()
-                        .gap_1p5()
+                        .gap_2()
+                        .p_3p5()
+                        .rounded(px(10.))
+                        .bg(palette.card_bg)
+                        .border_1()
+                        .border_color(palette.danger)
                         .child(
-                            Alert::error("add-cloud-oauth-error", failure.happened())
-                                .title(failure.title()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(failure.next_step()),
+                            Alert::error("add-cloud-oauth-error", failure.message())
+                                .title(format!("{} 授权未完成", provider.label())),
                         )
                         .child(
                             h_flex()
                                 .gap_2()
-                                .when(failure.retryable(), |row| {
-                                    row.child(
-                                        Button::new("oauth-error-retry")
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label("重试")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.dispatch_accounts(
-                                                    AccountsCommand::RetryOnboarding,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
+                                .child(
+                                    Button::new("oauth-error-retry")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label("重试授权")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_quick_oauth(retry_provider, cx);
+                                        })),
+                                )
                                 .child(
                                     Button::new("oauth-error-dismiss")
                                         .ghost()
                                         .small()
-                                        .label("知道了")
+                                        .label("关闭提示")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dispatch_accounts(
-                                                AccountsCommand::DismissFailure,
+                                            this.dispatch_config(
+                                                ConfigCommand::DismissQuickOAuthNotice,
                                                 cx,
                                             );
                                         })),
@@ -1113,15 +1506,59 @@ impl AddCloudView {
                         ),
                 );
             }
-            OnboardingPhase::Connected { email, .. } => {
+            QuickOAuthPhase::Connected { provider, remote } => {
+                let browse_remote = remote.clone();
                 body = body.child(
-                    Alert::info(
-                        "add-cloud-oauth-connected",
-                        format!(
-                            "{email} 已完成浏览器授权，但必须等待 live probe 成功后才会标记为「已连接」。可在「已连接与回滚」页签查看探测状态。"
+                    v_flex()
+                        .w_full()
+                        .gap_2p5()
+                        .p_4()
+                        .rounded(px(10.))
+                        .bg(palette.card_bg)
+                        .border_1()
+                        .border_color(palette.success)
+                        .child(
+                            Alert::info(
+                                "add-cloud-oauth-connected",
+                                format!(
+                                    "{}（标识：{remote}）已通过在线探测，随时可在文件浏览或跨云粘贴中使用。",
+                                    provider.label(),
+                                ),
+                            )
+                            .title("添加成功 · 云盘已就绪"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("oauth-connected-browse")
+                                        .primary()
+                                        .icon(IconName::FolderOpen)
+                                        .label("立即浏览文件")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_app_owned_browse(&browse_remote, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("oauth-connected-list")
+                                        .ghost()
+                                        .label("去管理已连接云盘")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_tab(AddCloudTab::ConnectedAndRollback, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("oauth-connected-dismiss")
+                                        .ghost()
+                                        .label("继续添加其他")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dispatch_config(
+                                                ConfigCommand::DismissQuickOAuthNotice,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                         ),
-                    )
-                    .title("等待 live probe 验证"),
                 );
             }
         }
@@ -1543,7 +1980,42 @@ impl AddCloudView {
                             .text_color(palette.text_muted)
                             .child(guidance),
                     ),
-            );
+            )
+            .when_some(provider_for_oauth_backend(&draft.backend), |panel, oauth_provider| {
+                panel.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .bg(palette.accent_soft)
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(format!(
+                                    "{} 支持通过「快捷连接 OAuth」直接打开浏览器获取并保存令牌，无需手动填写高级 token JSON。",
+                                    oauth_provider.label()
+                                )),
+                        )
+                        .child(
+                            Button::new("universal-jump-quick-oauth")
+                                .small()
+                                .label("切换到快捷连接")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.back_to_backend_list(window, cx);
+                                    this.select_oauth_provider(oauth_provider, cx);
+                                    this.set_tab(AddCloudTab::QuickOAuth, cx);
+                                })),
+                        ),
+                )
+            });
 
         // Remote name + validation
         let remote_valid = valid_app_owned_remote_input(&draft.remote);
@@ -2461,6 +2933,59 @@ impl AddCloudView {
                     .strip_prefix("app/")
                     .unwrap_or(&remote.raw_name)
                     .to_owned();
+                let backend_for_label = state
+                    .app_owned_meta()
+                    .get(&short_name)
+                    .map(|m| m.backend.clone())
+                    .or_else(|| remote.backend.clone())
+                    .unwrap_or_else(|| "custom".to_owned());
+                let current_label = state
+                    .app_owned_meta()
+                    .get(&short_name)
+                    .and_then(|m| m.label.clone())
+                    .unwrap_or_default();
+                let rename_remote = short_name.clone();
+                let rename_backend = backend_for_label.clone();
+                let rename_prefill = current_label.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("connected-rename-{row_id}")))
+                        .ghost()
+                        .small()
+                        .label("改名")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.editing_label_remote =
+                                Some((rename_remote.clone(), rename_backend.clone()));
+                            this.editing_label_value = rename_prefill.clone();
+                            this.editing_label_input.update(cx, |input, cx| {
+                                input.set_value(&rename_prefill, window, cx);
+                            });
+                            cx.notify();
+                        })),
+                );
+                if let Some(backend) = remote
+                    .backend
+                    .as_deref()
+                    .filter(|b| provider_for_oauth_backend(b).is_some())
+                {
+                    let reauth_backend = backend.to_owned();
+                    let reauth_remote = short_name.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("connected-reauth-{row_id}")))
+                            .ghost()
+                            .small()
+                            .label("重新授权")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dispatch_config(
+                                    ConfigCommand::BeginQuickOAuthReauth {
+                                        backend: reauth_backend.clone(),
+                                        remote: reauth_remote.clone(),
+                                    },
+                                    cx,
+                                );
+                                this.set_tab(AddCloudTab::QuickOAuth, cx);
+                            })),
+                    );
+                }
                 actions = actions.child(
                     Button::new(SharedString::from(format!("connected-delete-{row_id}")))
                         .ghost()
@@ -2478,16 +3003,27 @@ impl AddCloudView {
             RemoteSource::Imported => {}
         }
 
+        let editing_target = if remote.is_app_owned {
+            let short_name = remote
+                .raw_name
+                .strip_prefix("app/")
+                .unwrap_or(&remote.raw_name);
+            self.editing_label_remote
+                .as_ref()
+                .filter(|(r, _)| r == short_name)
+                .cloned()
+        } else {
+            None
+        };
+
         let subtitle = match &remote.backend {
             Some(backend) => format!("{source_label} · {backend} · {}", remote.raw_name),
             None => format!("{source_label} · {}", remote.raw_name),
         };
 
-        h_flex()
+        let mut card = v_flex()
             .w_full()
-            .items_center()
-            .justify_between()
-            .gap_3()
+            .gap_2()
             .px_3()
             .py_2()
             .rounded(px(8.))
@@ -2495,35 +3031,110 @@ impl AddCloudView {
             .border_1()
             .border_color(palette.border)
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_semibold()
+                                            .text_color(palette.text)
+                                            .child(SharedString::from(remote.display_name.clone())),
+                                    )
+                                    .child(badge_chip(probe_label, probe_bg, probe_fg)),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(13.))
-                                    .font_semibold()
-                                    .text_color(palette.text)
-                                    .child(SharedString::from(remote.display_name.clone())),
-                            )
-                            .child(badge_chip(probe_label, probe_bg, probe_fg)),
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(subtitle),
+                            ),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(subtitle),
-                    ),
-            )
-            .child(actions)
+                    .child(actions),
+            );
+
+        if let Some((edit_remote, edit_backend)) = editing_target {
+            let parsed_label = validate_friendly_label(&self.editing_label_value);
+            let error_msg = parsed_label.as_ref().err().cloned();
+            let valid_label = parsed_label.ok();
+            let save_disabled = valid_label.is_none();
+            card =
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.editing_label_input)
+                                            .small()
+                                            .cleanable(true),
+                                    ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "connected-rename-save-{row_id}"
+                                    )))
+                                    .primary()
+                                    .small()
+                                    .disabled(save_disabled)
+                                    .label("保存")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(label) = valid_label.clone() {
+                                            this.editing_label_remote = None;
+                                            this.dispatch_config(
+                                                ConfigCommand::UpdateRemoteLabel {
+                                                    remote: edit_remote.clone(),
+                                                    backend: edit_backend.clone(),
+                                                    label,
+                                                },
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "connected-rename-cancel-{row_id}"
+                                    )))
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editing_label_remote = None;
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .when_some(error_msg, |col, msg| {
+                            col.child(div().text_xs().text_color(palette.danger).child(msg))
+                        }),
+                );
+        }
+
+        card
     }
 }
 
@@ -2687,8 +3298,8 @@ fn badge_chip(label: &str, bg: Hsla, fg: Hsla) -> Div {
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
-        ConfirmationViewModel, effective_oauth_provider, next_expanded_scope_provider,
-        valid_app_owned_remote_input, validate_friendly_label,
+        ConfirmationViewModel, next_expanded_scope_provider, valid_app_owned_remote_input,
+        validate_friendly_label,
     };
     use crate::accounts_model::AccountProvider;
     use crate::backend_config_model::{CatalogView, ConfigDraft, OptionId};
@@ -2833,18 +3444,5 @@ mod tests {
 
         let switched = next_expanded_scope_provider(opened, AccountProvider::OneDrive);
         assert_eq!(switched, Some(AccountProvider::OneDrive));
-    }
-
-    #[test]
-    fn effective_oauth_provider_defaults_to_google_and_respects_selection() {
-        assert_eq!(effective_oauth_provider(None), AccountProvider::Google);
-        assert_eq!(
-            effective_oauth_provider(Some(AccountProvider::OneDrive)),
-            AccountProvider::OneDrive
-        );
-        assert_eq!(
-            effective_oauth_provider(Some(AccountProvider::Dropbox)),
-            AccountProvider::Dropbox
-        );
     }
 }

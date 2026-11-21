@@ -31,8 +31,8 @@ const REDIRECT_URI_ENV: &str = "OLYVO_OAUTH_{PROVIDER}_REDIRECT_URI";
 const FIXED_PORT_ENV: &str = "OLYVO_OAUTH_{PROVIDER}_PORT";
 const GOOGLE_PUBLIC_SECRET_ENV: &str = "OLYVO_OAUTH_GOOGLE_CLIENT_SECRET";
 
-/// Placeholder notice shown before any browser flow. A real client id is
-/// required before authorization can start.
+/// Placeholder notice shown for legacy env-based managed OAuth mode.
+#[allow(dead_code)]
 pub const PLACEHOLDER_NOTICE: &str = "OAuth 客户端配置占位：尚未配置 OAuth client ID；请提供 provider 应用注册信息。当前不会打开浏览器，也不会保存凭据。";
 pub const MISSING_CLIENT_ID_MESSAGE: &str =
     "尚未配置 OAuth client ID；请提供 provider 应用注册信息。没有打开浏览器，也没有保存凭据。";

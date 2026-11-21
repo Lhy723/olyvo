@@ -446,6 +446,32 @@ pub(crate) fn open_with_default_app(result: &DownloadResult) -> Result<(), Downl
     }
 }
 
+/// Opens a downloaded local file in macOS Quick Look (`qlmanage -p`), falling
+/// back to the system default opener if Quick Look fails or on non-macOS hosts.
+pub(crate) fn open_quick_look(result: &DownloadResult) -> Result<(), DownloadFailure> {
+    #[cfg(target_os = "macos")]
+    {
+        if !result.path.is_file() {
+            return Err(DownloadFailure::OpenFailed);
+        }
+        let spawned = Command::new("qlmanage")
+            .arg("-p")
+            .arg(&result.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if spawned.is_ok() {
+            return Ok(());
+        }
+        open_with_default_app(result)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        open_with_default_app(result)
+    }
+}
+
 fn open_with_command(result: &DownloadResult, command: &str) -> Result<(), DownloadFailure> {
     if !result.path.is_file() {
         return Err(DownloadFailure::OpenFailed);

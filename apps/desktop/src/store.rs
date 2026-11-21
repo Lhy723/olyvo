@@ -31,10 +31,17 @@ pub(crate) enum StoreEvent {
     Changed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CopyClipboard {
+    pub source: olyvo_domain::CloudPath,
+    pub items: Vec<olyvo_domain::CopyPreviewItem>,
+}
+
 pub(crate) struct SessionStore {
-    /// Single-window Arc session state (wrapped in `TabState` for legacy
-    /// caller compatibility while `app.rs` is retired).
-    tab: TabState,
+    /// Open workbench tabs (`1..=MAX_TABS`).
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    next_tab_id: u64,
     last_remote: Option<String>,
     initial_remote_opened: bool,
     catalog: CatalogService,
@@ -47,17 +54,37 @@ pub(crate) struct SessionStore {
     accounts: Arc<dyn crate::account_gateway::AccountGateway>,
     /// The one debounce timer alive for the current query generation.
     scheduled_search: Option<SearchRequestId>,
+    /// Active cancellation flag for the running `rclone authorize` Quick OAuth
+    /// task, if any. Flipped on cancel or `SessionStore` drop so no child stays
+    /// bound to `127.0.0.1:53682`.
+    quick_oauth_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Short-lived in-memory SWR cache for folder listings, always reconciled
+    /// by background `--no-mimetype` listings.
+    listing_cache: crate::listing_cache::DirListingCache,
+    /// Cross-tab / cross-pane session copy clipboard for `⌘C` / `⌘V` workflows.
+    clipboard: Option<CopyClipboard>,
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.quick_oauth_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl EventEmitter<StoreEvent> for SessionStore {}
 
 impl SessionStore {
+    #[allow(dead_code)]
     pub(crate) fn new(initial_route: Route) -> Self {
         let prefs = crate::settings::load_ui_prefs();
-        let mut tab = TabState::new(initial_route);
+        let mut tab = TabState::with_id(crate::session::TabId(0), initial_route);
         tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
         Self {
-            tab,
+            tabs: vec![tab],
+            active_tab: 0,
+            next_tab_id: 1,
             last_remote: prefs.last_remote,
             initial_remote_opened: false,
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
@@ -65,22 +92,30 @@ impl SessionStore {
             recent_tokens: BTreeMap::new(),
             accounts: Arc::new(crate::account_gateway::production_gateway()),
             scheduled_search: None,
+            quick_oauth_cancel: None,
+            listing_cache: crate::listing_cache::DirListingCache::default(),
+            clipboard: None,
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn from_prefs(prefs: &crate::settings::UiPrefs) -> Self {
-        let mut tab = TabState::new(prefs.initial_route());
-        tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
-        let _ = tab
-            .state
-            .apply(Command::SetPaneLayout(prefs.default_layout));
-        let _ = tab
-            .state
-            .apply(Command::SetDefaultSort(prefs.default_sort()));
-        let _ = tab.state.apply(Command::SetShowHidden(prefs.show_hidden));
+        let mut tabs = Vec::new();
+        for (ix, snap) in prefs.tabs.iter().take(crate::session::MAX_TABS).enumerate() {
+            let mut tab = TabState::with_id(crate::session::TabId(ix as u64), snap.route);
+            Self::configure_tab_from_prefs(&mut tab, prefs);
+            tabs.push(tab);
+        }
+        if tabs.is_empty() {
+            let mut tab = TabState::with_id(crate::session::TabId(0), prefs.initial_route());
+            Self::configure_tab_from_prefs(&mut tab, prefs);
+            tabs.push(tab);
+        }
+        let active_tab = prefs.active_tab.min(tabs.len().saturating_sub(1));
+        let next_tab_id = tabs.len() as u64;
         Self {
-            tab,
+            tabs,
+            active_tab,
+            next_tab_id,
             last_remote: prefs.last_remote.clone(),
             initial_remote_opened: false,
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
@@ -88,21 +123,227 @@ impl SessionStore {
             recent_tokens: BTreeMap::new(),
             accounts: Arc::new(crate::account_gateway::production_gateway()),
             scheduled_search: None,
+            quick_oauth_cancel: None,
+            listing_cache: crate::listing_cache::DirListingCache::default(),
+            clipboard: None,
         }
     }
 
+    fn configure_tab_from_prefs(tab: &mut TabState, prefs: &crate::settings::UiPrefs) {
+        tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
+        let _ = tab.apply(Command::SetPaneLayout(prefs.default_layout));
+        let _ = tab.apply(Command::SetDefaultSort(prefs.default_sort()));
+        let _ = tab.apply(Command::SetShowHidden(prefs.show_hidden));
+        let _ = tab.apply(Command::SetBrowseViewMode(prefs.browse_view_mode));
+    }
+
+    fn active_tab(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
     pub(crate) fn state(&self) -> &SessionState {
-        self.tab.state()
+        self.active_tab().state()
     }
 
-    /// Single-element slice for legacy callers until `app.rs` is removed.
     pub(crate) fn tabs(&self) -> &[crate::session::TabState] {
-        std::slice::from_ref(&self.tab)
+        &self.tabs
     }
 
-    /// Single-window identity (`TabId(0)`).
+    pub(crate) fn active_tab_index(&self) -> usize {
+        self.active_tab
+    }
+
     pub(crate) fn active_tab_id(&self) -> crate::session::TabId {
-        self.tab.id()
+        self.active_tab().id()
+    }
+
+    pub(crate) fn clipboard(&self) -> Option<&CopyClipboard> {
+        self.clipboard.as_ref()
+    }
+
+    pub(crate) fn copy_active_selection(&mut self) -> bool {
+        let Ok(selection) = self.state().copy_selection() else {
+            return false;
+        };
+        self.clipboard = Some(CopyClipboard {
+            source: selection.source,
+            items: selection.items,
+        });
+        true
+    }
+
+    pub(crate) fn copy_active_selection_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let copied = self.copy_active_selection();
+        if copied {
+            self.changed(cx);
+        }
+        copied
+    }
+
+    pub(crate) fn clear_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.clipboard.take().is_some() {
+            self.changed(cx);
+        }
+    }
+
+    pub(crate) fn paste_target_for_pane(
+        &self,
+        pane: PaneId,
+    ) -> Option<(CopyClipboard, olyvo_domain::CloudPath)> {
+        let clip = self.clipboard.clone()?;
+        let dest = self.state().pane(pane).location()?.clone();
+        Some((clip, dest))
+    }
+
+    fn tab_index_by_id(&self, id: crate::session::TabId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id() == id)
+    }
+
+    fn sync_shared_from_index(&mut self, source_idx: usize) {
+        let Some(snapshot) = self.tabs.get(source_idx).map(|tab| tab.state.clone()) else {
+            return;
+        };
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx != source_idx {
+                tab.state.sync_shared_from(&snapshot);
+            }
+        }
+    }
+
+    fn apply_command_in_tab(&mut self, tab_idx: usize, command: Command) -> Vec<Effect> {
+        let effects = self.tabs[tab_idx].apply(command);
+        self.sync_shared_from_index(tab_idx);
+        effects
+    }
+
+    fn apply_event_in_tab(&mut self, tab_idx: usize, event: Event) -> Vec<Effect> {
+        let effects = self.tabs[tab_idx].apply_event(event);
+        self.sync_shared_from_index(tab_idx);
+        effects
+    }
+
+    fn apply_command_global(&mut self, command: Command) -> Vec<Effect> {
+        let active = self.active_tab;
+        let mut out = Vec::new();
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let effects = tab.apply(command.clone());
+            if idx == active {
+                out = effects;
+            }
+        }
+        self.sync_shared_from_index(active);
+        out
+    }
+
+    fn apply_event_global(&mut self, event: Event) -> Vec<Effect> {
+        let active = self.active_tab;
+        let mut out = Vec::new();
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let effects = tab.apply_event(event.clone());
+            if idx == active {
+                out = effects;
+            }
+        }
+        self.sync_shared_from_index(active);
+        out
+    }
+
+    fn open_new_tab(&mut self, target_path: Option<olyvo_domain::CloudPath>) -> Vec<Effect> {
+        if self.tabs.len() >= crate::session::MAX_TABS {
+            if let Some(path) = target_path
+                && let Some(existing_idx) = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.state.active().location() == Some(&path))
+            {
+                self.active_tab = existing_idx;
+            }
+            return Vec::new();
+        }
+        let id = crate::session::TabId(self.next_tab_id);
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let source_state = self.state().clone();
+        let inherit_location = target_path.or_else(|| source_state.active().location().cloned());
+
+        let mut tab = TabState::with_id(id, Route::Browse);
+        tab.state.sync_shared_from(&source_state);
+        let pane_sort = source_state.active().sort();
+        let show_hidden = source_state.active().show_hidden();
+        let layout = source_state.pane_layout();
+        let _ = tab.apply(Command::SetPaneLayout(layout));
+        let _ = tab.apply(Command::SetDefaultSort(pane_sort));
+        let _ = tab.apply(Command::SetShowHidden(show_hidden));
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+
+        if let Some(path) = inherit_location {
+            self.apply_command_in_tab(
+                self.active_tab,
+                Command::Navigate {
+                    pane: PaneId::Primary,
+                    path,
+                },
+            )
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn apply_store_command(&mut self, command: Command) -> Vec<Effect> {
+        match command {
+            Command::NewTab => self.open_new_tab(None),
+            Command::NewTabAt(path) => self.open_new_tab(Some(path)),
+            Command::CloseTab { id } => {
+                if self.tabs.len() > 1
+                    && let Some(idx) = self.tab_index_by_id(id)
+                {
+                    self.tabs.remove(idx);
+                    if idx < self.active_tab {
+                        self.active_tab -= 1;
+                    } else if self.active_tab >= self.tabs.len() {
+                        self.active_tab = self.tabs.len() - 1;
+                    }
+                }
+                Vec::new()
+            }
+            Command::SelectTab { id } => {
+                if let Some(idx) = self.tab_index_by_id(id) {
+                    self.active_tab = idx;
+                }
+                Vec::new()
+            }
+            Command::SetupResult { owner, command } => {
+                let idx = self.tab_index_by_id(owner).unwrap_or(self.active_tab);
+                self.apply_command_in_tab(idx, Command::SetupResult { owner, command })
+            }
+            Command::ConfigResult { owner, command } => {
+                let idx = self.tab_index_by_id(owner).unwrap_or(self.active_tab);
+                self.apply_command_in_tab(idx, Command::ConfigResult { owner, command })
+            }
+            Command::ToggleSidebar
+            | Command::SetShowHidden(_)
+            | Command::SetDefaultSort(_)
+            | Command::SetBrowseViewMode(_)
+            | Command::AppOwnedRemotesLoaded(_)
+            | Command::AppOwnedMetaLoaded(_)
+            | Command::AppOwnedVerified(_)
+            | Command::AppOwnedRemoved(_)
+            | Command::AppOwnedProbeFailed(_)
+            | Command::DismissIndexFailure
+            | Command::DismissInterruptedBanner
+            | Command::SetTransferSnapshot(_)
+            | Command::Probe
+            | Command::RefreshQuotas { .. }
+            | Command::RefreshRemoteQuota(_)
+            | Command::ProbeAllRemotes
+            | Command::ProbeSingleRemote(_) => self.apply_command_global(command),
+            Command::SelectAccount(remote) => {
+                self.last_remote = Some(remote.clone());
+                self.initial_remote_opened = true;
+                self.apply_command_in_tab(self.active_tab, Command::SelectAccount(remote))
+            }
+            other => self.apply_command_in_tab(self.active_tab, other),
+        }
     }
 
     /// Attaches an async wakeup notifier fired whenever the background catalog
@@ -112,11 +353,22 @@ impl SessionStore {
     }
 
     pub(crate) fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
-        if let Command::SelectAccount(remote) = &command {
-            self.last_remote = Some(remote.clone());
-            self.initial_remote_opened = true;
-        }
-        let effects = self.tab.state.apply(command);
+        let effects = self.apply_store_command(command);
+        self.run_effects(effects, cx);
+        self.schedule_search(cx);
+        self.changed(cx);
+    }
+
+    pub(crate) fn dispatch_in_tab(
+        &mut self,
+        tab_id: crate::session::TabId,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let effects = self.apply_command_in_tab(idx, command);
         self.run_effects(effects, cx);
         self.schedule_search(cx);
         self.changed(cx);
@@ -141,7 +393,7 @@ impl SessionStore {
         };
         self.initial_remote_opened = true;
         self.last_remote = Some(target.clone());
-        let effects = self.tab.state.apply(Command::SelectAccount(target));
+        let effects = self.apply_command_in_tab(self.active_tab, Command::SelectAccount(target));
         self.run_effects(effects, cx);
     }
 
@@ -167,7 +419,7 @@ impl SessionStore {
             }
             self.release_finished_search(&event);
             self.release_finished_recent(&event);
-            let effects = self.tab.state.apply_event(event);
+            let effects = self.apply_event_global(event);
             self.run_effects(effects, cx);
         }
         // Rare edge: two failing index actions in one batch. Their snapshots
@@ -175,10 +427,7 @@ impl SessionStore {
         // the last failure wins. A later action re-clears it via
         // `begin_index_action`, and the banner can always be dismissed.
         for (action, failure) in failures {
-            let effects = self
-                .tab
-                .state
-                .apply_event(Event::IndexFailure { action, failure });
+            let effects = self.apply_event_global(Event::IndexFailure { action, failure });
             self.run_effects(effects, cx);
         }
         self.schedule_search(cx);
@@ -249,7 +498,7 @@ impl SessionStore {
     /// visible until the user retries or dismisses it, never disappears merely
     /// because a snapshot arrived.
     fn begin_index_action(&mut self) {
-        let _ = self.tab.state.apply(Command::DismissIndexFailure);
+        let _ = self.apply_command_global(Command::DismissIndexFailure);
     }
 
     fn run_effects(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
@@ -266,14 +515,63 @@ impl SessionStore {
                     .detach();
                 }
                 Effect::List {
+                    owner,
                     request,
                     path,
                     scope,
+                    allow_cache,
                 } => {
+                    if !allow_cache {
+                        self.listing_cache.invalidate_path(&path);
+                    } else if let Some(cached) =
+                        self.listing_cache.get(&path, std::time::Instant::now())
+                        && let Some(tab_idx) = self.tab_index_by_id(owner)
+                    {
+                        let _ = self.tabs[tab_idx].apply_event(Event::DirectoryPrefilled {
+                            request,
+                            entries: cached,
+                            source: crate::session::PrefillSource::MemoryCache,
+                        });
+                    } else if let Some(data_dir) = olyvo_journal::default_data_dir() {
+                        let catalog_remote = path.remote().to_owned();
+                        let catalog_dir = path.relative_path().to_owned();
+                        let prefill_work = cx.background_spawn(async move {
+                            let items = olyvo_catalog::Catalog::read_directory_snapshot(
+                                &data_dir,
+                                &catalog_remote,
+                                &catalog_dir,
+                            )
+                            .ok()
+                            .flatten()?;
+                            Some(crate::listing_cache::snapshot_entries_to_cloud_entries(
+                                items,
+                            ))
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Some(entries) = prefill_work.await {
+                                let _ = this.update(cx, |store, cx| {
+                                    store.finish_listing_prefill(
+                                        owner,
+                                        request,
+                                        entries,
+                                        crate::session::PrefillSource::CatalogIndex,
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    let list_path = path.clone();
                     let work = cx.background_spawn(async move {
                         match scope {
                             crate::session::ConfigScope::Default => RcloneClient::new()
-                                .list_directory(&path)
+                                .list_directory_fast(
+                                    &list_path,
+                                    std::time::Duration::from_secs(30),
+                                    &std::sync::atomic::AtomicBool::new(false),
+                                )
+                                .map_err(olyvo_rclone::RcloneError::from)
                                 .map_err(list_error_from_rclone),
                             crate::session::ConfigScope::AppOwned => {
                                 let Some(dir) = olyvo_journal::default_data_dir() else {
@@ -285,7 +583,7 @@ impl SessionStore {
                                     dir,
                                     RcloneClient::new(),
                                 );
-                                sink.list_directory(&path).map_err(|error| {
+                                sink.list_directory_fast(&list_path).map_err(|error| {
                                     crate::session::ListError::AppOwnedConfig(error.message())
                                 })
                             }
@@ -294,7 +592,7 @@ impl SessionStore {
                     cx.spawn(async move |this, cx| {
                         let result = work.await;
                         let _ = this.update(cx, |store, cx| {
-                            store.finish_listing(request, result, cx);
+                            store.finish_listing(owner, request, path, result, cx);
                         });
                     })
                     .detach();
@@ -344,7 +642,7 @@ impl SessionStore {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
                         let command = crate::onboarding_service::credential_gate_command(result);
-                        let effects = store.tab.state.apply(Command::Accounts(command));
+                        let effects = store.apply_command_global(Command::Accounts(command));
                         store.run_effects(effects, cx);
                         store.changed(cx);
                     });
@@ -356,7 +654,7 @@ impl SessionStore {
                 email_hint,
             } => {
                 if !self.state().accounts().browser_permitted() {
-                    let effects = self.tab.state.apply(Command::Accounts(
+                    let effects = self.apply_command_global(Command::Accounts(
                         AccountsCommand::CredentialGateFailed(
                             crate::accounts_model::OnboardingFailure::CredentialUnavailable,
                         ),
@@ -377,7 +675,7 @@ impl SessionStore {
                         let commands =
                             crate::onboarding_service::authorize_commands(outcome, is_reauth);
                         for command in commands {
-                            let effects = store.tab.state.apply(Command::Accounts(command));
+                            let effects = store.apply_command_global(Command::Accounts(command));
                             store.run_effects(effects, cx);
                         }
                         store.update_catalog_accounts();
@@ -390,11 +688,10 @@ impl SessionStore {
                 // Remember which identity the fresh authorization must reuse.
                 // No old-credential probe runs here: the new authorization's
                 // own live probe is the only state-changing evidence.
-                self.tab
-                    .state
-                    .set_reauth_identity(crate::account_gateway::AccountIdentity::new(
-                        account_id, remote,
-                    ));
+                let identity = crate::account_gateway::AccountIdentity::new(account_id, remote);
+                for tab in &mut self.tabs {
+                    tab.state.set_reauth_identity(identity.clone());
+                }
                 self.changed(cx);
             }
             AccountsEffect::ProbeLive { remote } => {
@@ -411,7 +708,7 @@ impl SessionStore {
                     let _ = this.update(cx, |store, cx| {
                         let commands = crate::onboarding_service::disconnect_commands(outcome);
                         for command in commands {
-                            let effects = store.tab.state.apply(Command::Accounts(command));
+                            let effects = store.apply_command_global(Command::Accounts(command));
                             store.run_effects(effects, cx);
                         }
                         store.changed(cx);
@@ -457,10 +754,7 @@ impl SessionStore {
                         failure: map_catalog_failure(failure),
                     },
                 };
-                let effects = store
-                    .tab
-                    .state
-                    .apply(Command::ConfigResult { owner, command });
+                let effects = store.apply_store_command(Command::ConfigResult { owner, command });
                 store.run_effects(effects, cx);
                 store.changed(cx);
             });
@@ -479,15 +773,28 @@ impl SessionStore {
     ) {
         use crate::backend_config_model::{ConfigSinkEffect, ConfigSinkFailure};
 
+        if matches!(effect, ConfigSinkEffect::CancelQuickOAuth) {
+            if let Some(cancel) = self.quick_oauth_cancel.take() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
+
         let dir = olyvo_journal::default_data_dir();
         let Some(directory) = dir else {
-            let effects = self.tab.state.apply(Command::ConfigResult {
-                owner,
-                command: crate::backend_config_model::ConfigCommand::SinkFinished {
+            let command = match effect {
+                ConfigSinkEffect::AuthorizeQuickOAuth { provider, .. } => {
+                    crate::backend_config_model::ConfigCommand::QuickOAuthFinished {
+                        provider,
+                        result: Err(ConfigSinkFailure::PermissionDenied),
+                    }
+                }
+                _ => crate::backend_config_model::ConfigCommand::SinkFinished {
                     remote: String::new(),
                     result: Err(ConfigSinkFailure::PermissionDenied),
                 },
-            });
+            };
+            let effects = self.apply_store_command(Command::ConfigResult { owner, command });
             self.run_effects(effects, cx);
             return;
         };
@@ -505,6 +812,7 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
+                        store.listing_cache = crate::listing_cache::DirListingCache::default();
                         let command = Command::ConfigResult {
                             owner,
                             command: crate::backend_config_model::ConfigCommand::SinkFinished {
@@ -512,11 +820,15 @@ impl SessionStore {
                                 result,
                             },
                         };
-                        let effects = store.tab.state.apply(command);
+                        let effects = store.apply_store_command(command);
                         store.run_effects(effects, cx);
-                        let refresh = store.tab.state.apply(crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
-                        ));
+                        let owner_idx = store.tab_index_by_id(owner).unwrap_or(store.active_tab);
+                        let refresh = store.apply_command_in_tab(
+                            owner_idx,
+                            crate::session::Command::Config(
+                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                            ),
+                        );
                         store.run_effects(refresh, cx);
                         store.changed(cx);
                     });
@@ -538,7 +850,8 @@ impl SessionStore {
                     let (remotes, rollback, meta) = work.await;
                     let _ = this.update(cx, |store, cx| {
                         let (rollback_available, rollback_reason) = rollback_availability(rollback);
-                        let _ = store.tab.state.apply(Command::AppOwnedMetaLoaded(meta));
+                        let _ = store.apply_command_global(Command::AppOwnedMetaLoaded(meta));
+                        let owner_idx = store.tab_index_by_id(owner).unwrap_or(store.active_tab);
                         let command = crate::session::Command::Config(
                             crate::backend_config_model::ConfigCommand::SinkRemotesLoaded {
                                 remotes: remotes.clone(),
@@ -546,12 +859,11 @@ impl SessionStore {
                                 rollback_reason,
                             },
                         );
-                        let effects = store.tab.state.apply(command);
+                        let effects = store.apply_command_in_tab(owner_idx, command);
                         store.run_effects(effects, cx);
-                        let effects = store
-                            .tab
-                            .state
-                            .apply(crate::session::Command::AppOwnedRemotesLoaded(remotes));
+                        let effects = store.apply_command_global(
+                            crate::session::Command::AppOwnedRemotesLoaded(remotes),
+                        );
                         store.run_effects(effects, cx);
                         store.auto_open_initial_remote(cx);
                         store.update_catalog_accounts();
@@ -592,6 +904,7 @@ impl SessionStore {
                     let _ = this.update(cx, |store, cx| {
                         let succeeded = result.is_ok();
                         let verified_remote = remote.clone();
+                        store.invalidate_listing_cache_remote(&verified_remote);
                         let command = Command::ConfigResult {
                             owner,
                             command: crate::backend_config_model::ConfigCommand::SinkFinished {
@@ -599,28 +912,24 @@ impl SessionStore {
                                 result,
                             },
                         };
-                        let effects = store.tab.state.apply(command);
+                        let effects = store.apply_store_command(command);
                         store.run_effects(effects, cx);
-                        let refresh = store.tab.state.apply(crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
-                        ));
+                        let owner_idx = store.tab_index_by_id(owner).unwrap_or(store.active_tab);
+                        let refresh = store.apply_command_in_tab(
+                            owner_idx,
+                            crate::session::Command::Config(
+                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                            ),
+                        );
                         store.run_effects(refresh, cx);
-                        // Do NOT run the default-config probe: it never sees
-                        // app-only remotes and would reset their connection.
-                        // write_and_probe already did a live lsjson through the
-                        // app-owned config; only that evidence verifies state.
                         if succeeded {
-                            let effects = store
-                                .tab
-                                .state
-                                .apply(crate::session::Command::AppOwnedVerified(verified_remote));
+                            let effects = store.apply_command_global(
+                                crate::session::Command::AppOwnedVerified(verified_remote),
+                            );
                             store.run_effects(effects, cx);
                             store.update_catalog_accounts();
                         } else {
-                            // Any failed write (including a failed live probe
-                            // whose config was rolled back) must drop stale
-                            // connected evidence for this remote.
-                            let effects = store.tab.state.apply(
+                            let effects = store.apply_command_global(
                                 crate::session::Command::AppOwnedProbeFailed(verified_remote),
                             );
                             store.run_effects(effects, cx);
@@ -645,6 +954,9 @@ impl SessionStore {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
                         let removed_remote = remote.clone();
+                        if result.is_ok() {
+                            store.invalidate_listing_cache_remote(&removed_remote);
+                        }
                         let command = Command::ConfigResult {
                             owner,
                             command: crate::backend_config_model::ConfigCommand::SinkFinished {
@@ -652,16 +964,19 @@ impl SessionStore {
                                 result,
                             },
                         };
-                        let effects = store.tab.state.apply(command);
+                        let effects = store.apply_store_command(command);
                         store.run_effects(effects, cx);
-                        let refresh = store.tab.state.apply(crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
-                        ));
+                        let owner_idx = store.tab_index_by_id(owner).unwrap_or(store.active_tab);
+                        let refresh = store.apply_command_in_tab(
+                            owner_idx,
+                            crate::session::Command::Config(
+                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                            ),
+                        );
                         store.run_effects(refresh, cx);
-                        let effects = store
-                            .tab
-                            .state
-                            .apply(crate::session::Command::AppOwnedRemoved(removed_remote));
+                        let effects = store.apply_command_global(
+                            crate::session::Command::AppOwnedRemoved(removed_remote),
+                        );
                         store.run_effects(effects, cx);
                         store.update_catalog_accounts();
                         store.changed(cx);
@@ -669,6 +984,145 @@ impl SessionStore {
                 })
                 .detach();
             }
+            ConfigSinkEffect::UpdateLabel {
+                remote,
+                backend,
+                label,
+            } => {
+                let work_remote = remote.clone();
+                let work = cx.background_spawn(async move {
+                    let meta = crate::app_owned_meta::RemoteMeta { backend, label };
+                    crate::app_owned_meta::upsert_remote_meta(&directory, &work_remote, meta)
+                        .map_err(|err| match err.kind() {
+                            std::io::ErrorKind::InvalidInput => ConfigSinkFailure::InvalidDraft,
+                            std::io::ErrorKind::PermissionDenied => {
+                                ConfigSinkFailure::PermissionDenied
+                            }
+                            _ => ConfigSinkFailure::WriteFailed,
+                        })?;
+                    Ok::<_, ConfigSinkFailure>(crate::app_owned_meta::load_remotes_meta(&directory))
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let finish_result = match result {
+                            Ok(meta) => {
+                                let _ =
+                                    store.apply_command_global(Command::AppOwnedMetaLoaded(meta));
+                                Ok(())
+                            }
+                            Err(failure) => Err(failure),
+                        };
+                        let command = Command::ConfigResult {
+                            owner,
+                            command: crate::backend_config_model::ConfigCommand::SinkFinished {
+                                remote,
+                                result: finish_result,
+                            },
+                        };
+                        let effects = store.apply_store_command(command);
+                        store.run_effects(effects, cx);
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+            ConfigSinkEffect::AuthorizeQuickOAuth {
+                provider,
+                remote,
+                scope,
+                label,
+                client_id,
+                client_secret,
+                reauth,
+            } => {
+                if let Some(prev) = self.quick_oauth_cancel.take() {
+                    prev.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.quick_oauth_cancel = Some(cancel.clone());
+                let task_cancel = cancel.clone();
+                let backend =
+                    crate::backend_config_model::oauth_backend_for_provider(provider).to_owned();
+                let scope = scope.or_else(|| {
+                    crate::backend_config_model::oauth_scope_for_provider(provider)
+                        .map(str::to_owned)
+                });
+                let reauth_target = if reauth { remote.clone() } else { None };
+                let work = cx.background_spawn(async move {
+                    let sink = crate::app_owned_config::ConfigSink::new(
+                        directory,
+                        olyvo_rclone::RcloneClient::new(),
+                    );
+                    let request = crate::app_owned_config::QuickOAuthWriteRequest {
+                        backend,
+                        remote,
+                        scope,
+                        label,
+                        client_id,
+                        client_secret,
+                        reauth,
+                    };
+                    sink.authorize_and_probe_oauth(&request, &task_cancel)
+                        .map(|(resolved_remote, _)| resolved_remote)
+                        .map_err(ConfigSinkFailure::from)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update(cx, |store, cx| {
+                        let is_current = store
+                            .quick_oauth_cancel
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &cancel));
+                        if !is_current {
+                            return;
+                        }
+                        store.quick_oauth_cancel = None;
+                        let verified_remote = result.as_ref().ok().cloned();
+                        if let Some(name) = &verified_remote {
+                            store.invalidate_listing_cache_remote(name);
+                        }
+                        let command = Command::ConfigResult {
+                            owner,
+                            command:
+                                crate::backend_config_model::ConfigCommand::QuickOAuthFinished {
+                                    provider,
+                                    result,
+                                },
+                        };
+                        let effects = store.apply_store_command(command);
+                        store.run_effects(effects, cx);
+                        let owner_idx = store.tab_index_by_id(owner).unwrap_or(store.active_tab);
+                        let refresh = store.apply_command_in_tab(
+                            owner_idx,
+                            crate::session::Command::Config(
+                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                            ),
+                        );
+                        store.run_effects(refresh, cx);
+                        if let Some(verified_remote) = verified_remote {
+                            let app_remote = format!("app/{verified_remote}");
+                            let effects = store.apply_command_global(
+                                crate::session::Command::AppOwnedVerified(verified_remote),
+                            );
+                            store.run_effects(effects, cx);
+                            let quota_effects = store.apply_command_global(
+                                crate::session::Command::RefreshRemoteQuota(app_remote),
+                            );
+                            store.run_effects(quota_effects, cx);
+                            store.update_catalog_accounts();
+                        } else if let Some(target) = reauth_target {
+                            let effects = store.apply_command_global(
+                                crate::session::Command::AppOwnedProbeFailed(target),
+                            );
+                            store.run_effects(effects, cx);
+                        }
+                        store.changed(cx);
+                    });
+                })
+                .detach();
+            }
+            ConfigSinkEffect::CancelQuickOAuth => {}
         }
     }
 
@@ -693,7 +1147,7 @@ impl SessionStore {
                 for fut in futures {
                     let (raw_name, state) = fut.await;
                     let alive = this.update(cx, |store, cx| {
-                        let effects = store.tab.state.apply_event(Event::QuotaFinished {
+                        let effects = store.apply_event_global(Event::QuotaFinished {
                             generation,
                             raw_name,
                             state,
@@ -726,16 +1180,12 @@ impl SessionStore {
                 for fut in futures {
                     let (raw_name, is_app_owned, ok, missing_rclone) = fut.await;
                     let alive = this.update(cx, |store, cx| {
-                        let effects =
-                            store
-                                .tab
-                                .state
-                                .apply_event(Event::RemoteReachabilityFinished {
-                                    raw_name,
-                                    is_app_owned,
-                                    ok,
-                                    missing_rclone,
-                                });
+                        let effects = store.apply_event_global(Event::RemoteReachabilityFinished {
+                            raw_name,
+                            is_app_owned,
+                            ok,
+                            missing_rclone,
+                        });
                         store.run_effects(effects, cx);
                         store.changed(cx);
                     });
@@ -757,12 +1207,9 @@ impl SessionStore {
             .find(|account| account.remote == remote)
             .map(|account| account.account_id.clone())
             .unwrap_or_default();
-        let started = self
-            .tab
-            .state
-            .apply(Command::Accounts(AccountsCommand::ProbeStarted {
-                remote: remote.clone(),
-            }));
+        let started = self.apply_command_global(Command::Accounts(AccountsCommand::ProbeStarted {
+            remote: remote.clone(),
+        }));
         self.run_effects(started, cx);
         let accounts = self.accounts.clone();
         let work = cx.background_spawn(async move { accounts.probe_live(&remote, &account_id) });
@@ -770,7 +1217,7 @@ impl SessionStore {
             let outcome = work.await;
             let _ = this.update(cx, |store, cx| {
                 let command = crate::onboarding_service::probe_command(outcome);
-                let effects = store.tab.state.apply(Command::Accounts(command));
+                let effects = store.apply_command_global(Command::Accounts(command));
                 store.run_effects(effects, cx);
                 store.changed(cx);
             });
@@ -800,7 +1247,7 @@ impl SessionStore {
                 let path = match olyvo_domain::CloudPath::root(&remote) {
                     Ok(path) => path,
                     Err(_) => {
-                        let effects = self.tab.state.apply(Command::SetupResult {
+                        let effects = self.apply_store_command(Command::SetupResult {
                             owner,
                             command: SetupCommand::ProbeFailed {
                                 failure: ProbeFailure::Unknown,
@@ -835,10 +1282,8 @@ impl SessionStore {
                                 generation,
                             },
                         };
-                        let effects = store
-                            .tab
-                            .state
-                            .apply(Command::SetupResult { owner, command });
+                        let effects =
+                            store.apply_store_command(Command::SetupResult { owner, command });
                         store.run_effects(effects, cx);
                         store.changed(cx);
                     });
@@ -851,7 +1296,7 @@ impl SessionStore {
     /// Starts the one debounce timer for the current query generation. The
     /// reducer drops the request if the query changes before it fires.
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
-        let Some(request) = self.tab.state.pending_search() else {
+        let Some(request) = self.state().pending_search() else {
             return;
         };
         if self.scheduled_search == Some(request) {
@@ -869,7 +1314,7 @@ impl SessionStore {
         if self.scheduled_search == Some(request) {
             self.scheduled_search = None;
         }
-        let effects = self.tab.state.apply(Command::BeginSearch { request });
+        let effects = self.apply_command_global(Command::BeginSearch { request });
         self.run_effects(effects, cx);
         self.changed(cx);
     }
@@ -895,10 +1340,12 @@ impl SessionStore {
         // Seed managed remotes as unverified account shells without launching
         // concurrent live probes across all accounts at startup; lazy
         // `auto_open_initial_remote()` lists only the active initial remote.
-        for remote in &remotes {
-            let _ = self.tab.state.seed_account_shell(remote);
+        for tab in &mut self.tabs {
+            for remote in &remotes {
+                let _ = tab.state.seed_account_shell(remote);
+            }
         }
-        let effects = self.tab.state.apply_event(Event::ProbeFinished {
+        let effects = self.apply_event_global(Event::ProbeFinished {
             request,
             connection,
             version: probe.version,
@@ -918,16 +1365,61 @@ impl SessionStore {
         self.catalog.refresh_status(remotes);
     }
 
+    pub(crate) fn cached_directory(
+        &self,
+        path: &olyvo_domain::CloudPath,
+    ) -> Option<Vec<CloudEntry>> {
+        self.listing_cache.peek(path, std::time::Instant::now())
+    }
+
+    pub(crate) fn invalidate_listing_cache_path(&mut self, path: &olyvo_domain::CloudPath) {
+        self.listing_cache.invalidate_path(path);
+    }
+
+    pub(crate) fn invalidate_listing_cache_remote(&mut self, remote_key: &str) {
+        self.listing_cache.invalidate_remote(remote_key);
+    }
+
+    fn finish_listing_prefill(
+        &mut self,
+        owner: crate::session::TabId,
+        request: crate::session::RequestId,
+        entries: Vec<CloudEntry>,
+        source: crate::session::PrefillSource,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_idx) = self.tab_index_by_id(owner) else {
+            return;
+        };
+        let _ = self.apply_event_in_tab(
+            tab_idx,
+            Event::DirectoryPrefilled {
+                request,
+                entries,
+                source,
+            },
+        );
+        self.changed(cx);
+    }
+
     fn finish_listing(
         &mut self,
+        owner: crate::session::TabId,
         request: crate::session::RequestId,
+        path: olyvo_domain::CloudPath,
         result: Result<Vec<CloudEntry>, ListError>,
         cx: &mut Context<Self>,
     ) {
-        let effects = self
-            .tab
-            .state
-            .apply_event(Event::ListingFinished { request, result });
+        if let Ok(entries) = &result {
+            self.listing_cache
+                .insert(path, entries.clone(), std::time::Instant::now());
+        } else {
+            self.listing_cache.invalidate_path(&path);
+        }
+        let Some(tab_idx) = self.tab_index_by_id(owner) else {
+            return;
+        };
+        let effects = self.apply_event_in_tab(tab_idx, Event::ListingFinished { request, result });
         self.update_catalog_accounts();
         self.run_effects(effects, cx);
         self.changed(cx);
@@ -1171,5 +1663,131 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn multi_tab_lifecycle_caps_at_max_preserves_last_tab_and_isolates_owner_lists() {
+        use crate::session::Route;
+        let prefs = crate::settings::UiPrefs {
+            tabs: vec![
+                crate::settings::TabSnapshot::from_route(Route::Browse),
+                crate::settings::TabSnapshot::from_route(Route::Transfers),
+            ],
+            active_tab: 1,
+            ..Default::default()
+        };
+        let mut store = super::SessionStore::from_prefs(&prefs);
+        assert_eq!(store.tabs().len(), 2);
+        assert_eq!(store.active_tab_index(), 1);
+        assert_eq!(store.state().route(), Route::Transfers);
+
+        // Selecting a tab updates active state.
+        let first_id = store.tabs()[0].id();
+        store.apply_store_command(crate::session::Command::SelectTab { id: first_id });
+        assert_eq!(store.active_tab_index(), 0);
+        assert_eq!(store.state().route(), Route::Browse);
+
+        // Open new tabs up to MAX_TABS.
+        let docs = olyvo_domain::CloudPath::parse("drive:docs").expect("path");
+        for _ in 0..10 {
+            store.apply_store_command(crate::session::Command::NewTabAt(docs.clone()));
+        }
+        assert_eq!(store.tabs().len(), crate::session::MAX_TABS);
+
+        // Closing down to 1 tab never removes the last remaining tab.
+        while store.tabs().len() > 1 {
+            let id = store.tabs()[0].id();
+            store.apply_store_command(crate::session::Command::CloseTab { id });
+        }
+        assert_eq!(store.tabs().len(), 1);
+        let remaining = store.tabs()[0].id();
+        store.apply_store_command(crate::session::Command::CloseTab { id: remaining });
+        assert_eq!(store.tabs().len(), 1);
+
+        // Opening another tab gives independent listing ownership.
+        let pics = olyvo_domain::CloudPath::parse("drive:pics").expect("path");
+        let effects = store.apply_store_command(crate::session::Command::NewTabAt(pics));
+        assert_eq!(store.tabs().len(), 2);
+        assert_eq!(store.active_tab_index(), 1);
+        let crate::session::Effect::List { owner, request, .. } = effects[0].clone() else {
+            panic!("NewTabAt must emit List");
+        };
+        assert_eq!(owner, store.tabs()[1].id());
+        let owner_idx = store.tab_index_by_id(owner).expect("owner tab");
+        store.apply_event_in_tab(
+            owner_idx,
+            crate::session::Event::ListingFinished {
+                request,
+                result: Ok(vec![olyvo_domain::CloudEntry {
+                    name: "photo.jpg".into(),
+                    is_dir: false,
+                    bytes: Some(128),
+                    mime_type: None,
+                    modified_at: None,
+                }]),
+            },
+        );
+        assert_eq!(
+            store.tabs()[1]
+                .state()
+                .pane(crate::session::PaneId::Primary)
+                .visible_names(),
+            vec!["photo.jpg".to_owned()]
+        );
+        assert!(
+            store.tabs()[0]
+                .state()
+                .pane(crate::session::PaneId::Primary)
+                .visible_names()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn copy_clipboard_captures_selection_and_resolves_cross_tab_paste_target() {
+        use crate::session::{ClickModifiers, Command, PaneId, Route};
+
+        let mut store = super::SessionStore::new(Route::Browse);
+        let src_dir = olyvo_domain::CloudPath::parse("drive_a:photos").expect("src");
+        let effects = store.apply_store_command(Command::Navigate {
+            pane: PaneId::Primary,
+            path: src_dir.clone(),
+        });
+        let crate::session::Effect::List { request, .. } = effects[0].clone() else {
+            panic!("list expected");
+        };
+        store.apply_event_in_tab(
+            0,
+            crate::session::Event::ListingFinished {
+                request,
+                result: Ok(vec![olyvo_domain::CloudEntry {
+                    name: "img.jpg".into(),
+                    is_dir: false,
+                    bytes: Some(512),
+                    mime_type: None,
+                    modified_at: None,
+                }]),
+            },
+        );
+        store.apply_store_command(Command::ClickRow {
+            pane: PaneId::Primary,
+            row: 0,
+            modifiers: ClickModifiers {
+                command: false,
+                shift: false,
+            },
+        });
+
+        assert!(store.copy_active_selection());
+        let dst_dir = olyvo_domain::CloudPath::parse("onedrive_b:archive").expect("dst");
+        store.apply_store_command(Command::NewTabAt(dst_dir.clone()));
+
+        let (clip, target) = store
+            .paste_target_for_pane(PaneId::Primary)
+            .expect("paste target available in destination tab");
+        assert_eq!(clip.source, src_dir);
+        assert_eq!(clip.items.len(), 1);
+        assert_eq!(clip.items[0].name, "img.jpg");
+        assert_eq!(target, dst_dir);
     }
 }

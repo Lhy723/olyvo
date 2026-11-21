@@ -13,6 +13,7 @@ use crate::async_signal::AsyncSignal;
 use crate::backend_config_model::ConfigCommand;
 use crate::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
 use crate::download_service::{DownloadId, DownloadService, DownloadSnapshot, DownloadState};
+use crate::motion::{MICRO_MS, OVERLAY_MS, effective_duration_ms, effective_reduce_motion};
 use crate::rclone_backend::RcloneBackend;
 use crate::session::{
     ActiveSheet, Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
@@ -26,6 +27,7 @@ use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
     INSPECTOR_WIDTH, MIN_PANE_WIDTH, Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, apply_theme_tuning,
 };
+use crate::thumbnail_service::ThumbnailStore;
 use crate::transfer_service::{
     self, PollReport, TaskId, TaskSnapshot, TransferCapabilities, TransferRequest, TransferService,
 };
@@ -34,7 +36,7 @@ use crate::views::command_search::{
     CommandSearchOverlay, SearchCopyHandler, SearchDownloadHandler,
 };
 use crate::views::file_list::{
-    CopyRequestHandler, FileListView, InspectRequestHandler, OpenFileHandler,
+    CopyRequestHandler, FileListView, InspectRequestHandler, OpenFileHandler, PasteRequestHandler,
 };
 use crate::views::header::WorkspaceHeaderView;
 use crate::views::home::HomeView;
@@ -44,7 +46,9 @@ use crate::views::settings_page::{SettingsCallbacks, SettingsInitialPrefs, Setti
 use crate::views::sheets::copy_sheet::{self, ApproveTransferHandler};
 use crate::views::sheets::download_sheet::{self, DownloadSheetHandle};
 use crate::views::sheets::help_sheet::HelpSheet;
+use crate::views::sheets::preview_sheet;
 use crate::views::sheets::receipt_sheet::{self, RetryHandler};
+use crate::views::sheets::rename_sheet;
 use crate::views::sidebar::SidebarView;
 use crate::views::transfer_pill::TransferPillView;
 use crate::views::transfers::{
@@ -54,7 +58,9 @@ use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::sidebar::SidebarToggleButton;
-use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
@@ -168,6 +174,7 @@ pub(crate) struct OlyvoApp {
     header: Entity<WorkspaceHeaderView>,
     file_lists: [Entity<FileListView>; 2],
     inspector: Entity<InspectorView>,
+    thumbnails: Entity<ThumbnailStore>,
     home_view: Entity<HomeView>,
     recent_view: Entity<RecentView>,
     transfers_view: Entity<TransfersView>,
@@ -195,6 +202,12 @@ pub(crate) struct OlyvoApp {
     split_dragging: bool,
     last_bounds: Bounds<Pixels>,
     last_persisted_route: Route,
+    last_persisted_tabs_sig: (
+        usize,
+        usize,
+        Option<String>,
+        crate::settings::BrowseViewMode,
+    ),
     last_workspace_view: WorkspaceView,
     _subscriptions: Vec<Subscription>,
     _async_tasks: Vec<Task<()>>,
@@ -215,25 +228,25 @@ impl OlyvoApp {
         let capability_timeout_ms = normalize_capability_timeout_ms(prefs.capability_timeout_ms);
         let store = cx.new(|_| SessionStore::from_prefs(&prefs));
 
-        if let Some(first_tab) = prefs
-            .tabs
-            .get(prefs.active_tab)
-            .or_else(|| prefs.tabs.first())
-            && first_tab.route == Route::Browse
-            && let Some(path) = first_tab
-                .browse_path
-                .as_deref()
-                .and_then(|raw| CloudPath::parse(raw).ok())
-        {
-            store.update(cx, |s, cx| {
-                s.dispatch(
-                    Command::Navigate {
-                        pane: PaneId::Primary,
-                        path,
-                    },
-                    cx,
-                );
-            });
+        for (ix, tab_snap) in prefs.tabs.iter().take(crate::session::MAX_TABS).enumerate() {
+            if tab_snap.route == Route::Browse
+                && let Some(path) = tab_snap
+                    .browse_path
+                    .as_deref()
+                    .and_then(|raw| CloudPath::parse(raw).ok())
+            {
+                let tab_id = crate::session::TabId(ix as u64);
+                store.update(cx, |s, cx| {
+                    s.dispatch_in_tab(
+                        tab_id,
+                        Command::Navigate {
+                            pane: PaneId::Primary,
+                            path,
+                        },
+                        cx,
+                    );
+                });
+            }
         }
 
         store.update(cx, |s, cx| {
@@ -267,6 +280,18 @@ impl OlyvoApp {
                 let _ = this.update(cx, |app, cx| app.browse_download(parent, entry, window, cx));
             })
         };
+        let make_preview_file = || -> OpenFileHandler {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_preview(parent, entry, window, cx));
+            })
+        };
+        let make_rename_file = || -> OpenFileHandler {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_rename(parent, entry, window, cx));
+            })
+        };
         let make_copy_selected = || -> CopyRequestHandler {
             let this = weak_app.clone();
             Rc::new(move |pane, window, cx| {
@@ -285,16 +310,31 @@ impl OlyvoApp {
                 });
             })
         };
+        let make_paste_here = || -> PasteRequestHandler {
+            let this = weak_app.clone();
+            Rc::new(move |pane, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.dispatch(Command::SetActivePane(pane), cx);
+                    app.paste_clipboard_into_pane(pane, window, cx);
+                });
+            })
+        };
+
+        let thumbnails = cx.new(|_| ThumbnailStore::new());
 
         let file_lists = [
             cx.new(|cx| {
                 FileListView::new(
                     PaneId::Primary,
                     store.clone(),
+                    thumbnails.clone(),
                     row_density,
                     make_open_file(),
+                    make_preview_file(),
+                    make_rename_file(),
                     make_copy_selected(),
                     make_inspect_selected(),
+                    make_paste_here(),
                     cx,
                 )
             }),
@@ -302,30 +342,41 @@ impl OlyvoApp {
                 FileListView::new(
                     PaneId::Secondary,
                     store.clone(),
+                    thumbnails.clone(),
                     row_density,
                     make_open_file(),
+                    make_preview_file(),
+                    make_rename_file(),
                     make_copy_selected(),
                     make_inspect_selected(),
+                    make_paste_here(),
                     cx,
                 )
             }),
         ];
 
         let inspector = {
-            let on_dl = {
-                let this = weak_app.clone();
-                Rc::new(move |parent, entry, window: &mut Window, cx: &mut App| {
-                    let _ =
-                        this.update(cx, |app, cx| app.browse_download(parent, entry, window, cx));
-                })
-            };
+            let on_preview = make_preview_file();
+            let on_dl = make_open_file();
+            let on_rename = make_rename_file();
             let on_cp = {
                 let this = weak_app.clone();
                 Rc::new(move |window: &mut Window, cx: &mut App| {
                     let _ = this.update(cx, |app, cx| app.open_copy(window, cx));
                 })
             };
-            cx.new(|cx| InspectorView::new(store.clone(), on_dl, on_cp, cx))
+            let thumbs = thumbnails.clone();
+            cx.new(|cx| {
+                InspectorView::new(
+                    store.clone(),
+                    thumbs,
+                    on_preview,
+                    on_dl,
+                    on_rename,
+                    on_cp,
+                    cx,
+                )
+            })
         };
 
         let search_copy: SearchCopyHandler = {
@@ -609,8 +660,21 @@ impl OlyvoApp {
                     });
                 }
                 this.last_workspace_view = next_view;
-                if route != this.last_persisted_route {
+                let tabs_sig = {
+                    let s = store.read(cx);
+                    (
+                        s.active_tab_index(),
+                        s.tabs().len(),
+                        s.state()
+                            .pane(PaneId::Primary)
+                            .location()
+                            .map(ToString::to_string),
+                        s.state().browse_view_mode(),
+                    )
+                };
+                if route != this.last_persisted_route || tabs_sig != this.last_persisted_tabs_sig {
                     this.last_persisted_route = route;
+                    this.last_persisted_tabs_sig = tabs_sig;
                     let prefs = this.snapshot_prefs(cx);
                     settings::save_ui_prefs_async(prefs, cx.background_executor());
                 }
@@ -693,6 +757,7 @@ impl OlyvoApp {
             header,
             file_lists,
             inspector,
+            thumbnails,
             home_view,
             recent_view,
             transfers_view,
@@ -720,6 +785,7 @@ impl OlyvoApp {
             split_dragging: false,
             last_bounds: window.bounds(),
             last_persisted_route: initial_route,
+            last_persisted_tabs_sig: (0, 1, None, prefs.browse_view_mode),
             last_workspace_view: initial_view,
             _subscriptions: vec![store_sub, appearance_sub, bounds_sub, quit_sub],
             _async_tasks: vec![transfer_task, download_task, catalog_task],
@@ -729,6 +795,11 @@ impl OlyvoApp {
     }
 
     fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
+        if matches!(&command, Command::Refresh { .. }) {
+            self.thumbnails.update(cx, |thumbs, _| {
+                thumbs.clear_failures();
+            });
+        }
         self.store
             .update(cx, |store, cx| store.dispatch(command, cx));
     }
@@ -749,15 +820,20 @@ impl OlyvoApp {
         store: &SessionStore,
     ) -> UiPrefs {
         let state = store.state();
-        let tab_snap = match state.route() {
-            Route::Browse => state
-                .pane(PaneId::Primary)
-                .location()
-                .map(TabSnapshot::from_browse)
-                .unwrap_or_else(|| TabSnapshot::from_route(Route::Browse)),
-            route => TabSnapshot::from_route(route),
-        };
-        let mut prefs = UiPrefs::with_tabs(width, height, &[tab_snap], 0);
+        let tab_snaps: Vec<TabSnapshot> = store
+            .tabs()
+            .iter()
+            .map(|tab| match tab.state().route() {
+                Route::Browse => tab
+                    .state()
+                    .pane(PaneId::Primary)
+                    .location()
+                    .map(TabSnapshot::from_browse)
+                    .unwrap_or_else(|| TabSnapshot::from_route(Route::Browse)),
+                route => TabSnapshot::from_route(route),
+            })
+            .collect();
+        let mut prefs = UiPrefs::with_tabs(width, height, &tab_snaps, store.active_tab_index());
         prefs.sidebar_collapsed = state.sidebar_collapsed();
         prefs.row_density = row_density;
         prefs.last_remote = state
@@ -768,6 +844,7 @@ impl OlyvoApp {
         prefs.show_hidden = pane_primary.show_hidden();
         prefs.default_sort_col = pane_primary.sort().column;
         prefs.default_sort_dir = pane_primary.sort().direction;
+        prefs.browse_view_mode = state.browse_view_mode();
         prefs
     }
 
@@ -852,6 +929,11 @@ impl OlyvoApp {
         let actions = poll_actions(self.service.poll(Instant::now()));
         if actions.refresh_history {
             self.refresh_history(cx);
+            self.store.update(cx, |store, _| {
+                for destination in &actions.refresh_destinations {
+                    store.invalidate_listing_cache_path(destination);
+                }
+            });
             for destination in &actions.refresh_destinations {
                 for pane in PaneId::ALL {
                     let shows_destination =
@@ -931,6 +1013,89 @@ impl OlyvoApp {
             Ok(plan) => self.start_download(plan, window, cx),
             Err(failure) => self.show_download_failure(failure, window, cx),
         }
+    }
+
+    fn refresh_after_remote_mutation(&mut self, parent: &CloudPath, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.invalidate_listing_cache_path(parent);
+            let active_pane = store.state().active_pane();
+            let refresh_primary = store.state().pane(PaneId::Primary).location() == Some(parent);
+            let refresh_secondary =
+                store.state().pane(PaneId::Secondary).location() == Some(parent);
+            if refresh_primary {
+                store.dispatch(
+                    Command::Refresh {
+                        pane: PaneId::Primary,
+                    },
+                    cx,
+                );
+            }
+            if refresh_secondary {
+                store.dispatch(
+                    Command::Refresh {
+                        pane: PaneId::Secondary,
+                    },
+                    cx,
+                );
+            }
+            if !refresh_primary && !refresh_secondary {
+                store.dispatch(Command::Refresh { pane: active_pane }, cx);
+            }
+        });
+        self.refresh_history(cx);
+    }
+
+    fn browse_rename(
+        &mut self,
+        parent: CloudPath,
+        entry: CloudEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let on_renamed: rename_sheet::RenameCompletedHandler =
+            Rc::new(move |mut_parent, _updated, _window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_after_remote_mutation(&mut_parent, cx);
+                });
+            });
+        rename_sheet::open_rename_sheet(parent, entry, on_renamed, window, cx);
+    }
+
+    fn browse_preview(
+        &mut self,
+        parent: CloudPath,
+        entry: CloudEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.is_dir {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let on_download: preview_sheet::PreviewDownloadHandler = {
+            let this = this.clone();
+            Rc::new(move |dl_parent, dl_entry, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.browse_download(dl_parent, dl_entry, window, cx);
+                });
+            })
+        };
+        let on_written: preview_sheet::PreviewWrittenHandler =
+            Rc::new(move |mut_parent, _updated, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_after_remote_mutation(&mut_parent, cx);
+                });
+            });
+        preview_sheet::open_preview_sheet(
+            parent,
+            entry,
+            self.thumbnails.clone(),
+            on_download,
+            Some(on_written),
+            window,
+            cx,
+        );
     }
 
     fn start_download(&mut self, plan: DownloadPlan, window: &mut Window, cx: &mut Context<Self>) {
@@ -1088,6 +1253,33 @@ impl OlyvoApp {
             vec![item],
             remotes,
             None,
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    fn paste_clipboard_into_pane(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (clip, destination, remotes) = {
+            let store = self.store.read(cx);
+            let Some((clip, destination)) = store.paste_target_for_pane(pane) else {
+                return;
+            };
+            (clip, destination, store.state().configured_remote_names())
+        };
+        let journal_available = self.service.journal_available();
+        let on_approve = self.approve_transfer_handler(cx);
+        copy_sheet::open_copy_sheet(
+            clip.source,
+            clip.items,
+            remotes,
+            Some(destination),
             journal_available,
             on_approve,
             window,
@@ -1283,52 +1475,11 @@ impl OlyvoApp {
         let right_active = active_pane == PaneId::Secondary;
         let store_left = self.store.clone();
         let store_right = self.store.clone();
-        let store_sidebar = self.store.clone();
 
         v_flex()
             .flex_1()
             .min_h_0()
             .gap(px(8.))
-            .when(sidebar_collapsed, |this| {
-                this.child(
-                    h_flex()
-                        .id("dual-top-drag-bar")
-                        .map(|bar| self.drag.attach(bar))
-                        .w_full()
-                        .h(px(34.))
-                        .px_2()
-                        .items_center()
-                        .gap_2()
-                        .rounded(px(10.))
-                        .bg(palette.card_bg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .id("dual-traffic-light-clearance")
-                                .w(px(64.))
-                                .h_full()
-                                .window_control_area(WindowControlArea::Drag),
-                        )
-                        .child(
-                            SidebarToggleButton::new()
-                                .collapsed(true)
-                                .accessibility_label("展开侧边栏")
-                                .on_click(move |_, _, cx| {
-                                    store_sidebar.update(cx, |s, cx| {
-                                        s.dispatch(Command::ToggleSidebar, cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("dual-drag-strip")
-                                .flex_1()
-                                .h_full()
-                                .window_control_area(WindowControlArea::Drag),
-                        ),
-                )
-            })
             .child(
                 h_flex()
                     .id("arcmd-split-container")
@@ -1457,6 +1608,178 @@ impl OlyvoApp {
             .into_any_element()
     }
 
+    fn render_tab_bar(&self, sidebar_collapsed: bool, cx: &mut Context<Self>) -> AnyElement {
+        let palette = Palette::current(cx);
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        let tab_anim_dur = effective_duration_ms(MICRO_MS, reduce_motion);
+        let (tabs, active_id): (Vec<(crate::session::TabId, SharedString, IconName)>, _) = {
+            let store = self.store.read(cx);
+            let active_id = store.active_tab_id();
+            let list = store
+                .tabs()
+                .iter()
+                .map(|tab| {
+                    let state = tab.state();
+                    let icon = match state.workspace_view() {
+                        WorkspaceView::Home => IconName::LayoutDashboard,
+                        WorkspaceView::Browse => {
+                            if state.active().location().is_some_and(|p| !p.is_root()) {
+                                IconName::FolderOpen
+                            } else {
+                                IconName::Cloud
+                            }
+                        }
+                        WorkspaceView::Recent => IconName::Clock,
+                        WorkspaceView::Transfers => IconName::ListChecks,
+                        WorkspaceView::AddCloud => IconName::Plus,
+                        WorkspaceView::Settings => IconName::Settings,
+                    };
+                    (tab.id(), SharedString::from(tab.title()), icon)
+                })
+                .collect();
+            (list, active_id)
+        };
+        let can_close = tabs.len() > 1;
+        let can_add = tabs.len() < crate::session::MAX_TABS;
+        let store_sidebar = self.store.clone();
+        let store_new = self.store.clone();
+
+        h_flex()
+            .id("workspace-tab-bar")
+            .w_full()
+            .h(px(36.))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1p5()
+            .when(sidebar_collapsed, |this| {
+                this.child(
+                    div()
+                        .id("tabbar-traffic-light-clearance")
+                        .w(px(68.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(
+                    SidebarToggleButton::new()
+                        .collapsed(true)
+                        .accessibility_label("展开侧边栏")
+                        .on_click(move |_, _, cx| {
+                            store_sidebar.update(cx, |s, cx| {
+                                s.dispatch(Command::ToggleSidebar, cx);
+                            });
+                        }),
+                )
+            })
+            .children(tabs.into_iter().map(|(tab_id, title, icon)| {
+                let selected = tab_id == active_id;
+                let store_select = self.store.clone();
+                let store_close = self.store.clone();
+                let store_mid = self.store.clone();
+                let pill = h_flex()
+                    .id(("workspace-tab", tab_id.0))
+                    .h(px(28.))
+                    .max_w(px(184.))
+                    .min_w(px(84.))
+                    .pl_2p5()
+                    .pr_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if selected {
+                        palette.border_strong
+                    } else {
+                        palette.border
+                    })
+                    .bg(if selected {
+                        palette.card_bg
+                    } else {
+                        palette.hover_bg
+                    })
+                    .when(!selected, |pill| pill.hover(|s| s.bg(palette.selected_bg)))
+                    .on_click(move |_, _, cx| {
+                        store_select.update(cx, |s, cx| {
+                            s.dispatch(Command::SelectTab { id: tab_id }, cx);
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                        if can_close {
+                            store_mid.update(cx, |s, cx| {
+                                s.dispatch(Command::CloseTab { id: tab_id }, cx);
+                            });
+                        }
+                    })
+                    .child(Icon::new(icon).xsmall().text_color(if selected {
+                        palette.accent_text
+                    } else {
+                        palette.text_muted
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_medium()
+                            .truncate()
+                            .text_color(if selected {
+                                palette.text
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(title),
+                    )
+                    .when(can_close, |pill| {
+                        pill.child(
+                            Button::new(("workspace-tab-close", tab_id.0))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    store_close.update(cx, |s, cx| {
+                                        s.dispatch(Command::CloseTab { id: tab_id }, cx);
+                                    });
+                                }),
+                        )
+                    });
+                if tab_anim_dur > Duration::ZERO {
+                    pill.with_animation(
+                        SharedString::from(format!("tab-enter-{}", tab_id.0)),
+                        gpui_kit::Animation::new(tab_anim_dur)
+                            .with_easing(gpui_kit::ease_out_quint()),
+                        |el, d| el.opacity(d.clamp(0.0, 1.0)),
+                    )
+                    .into_any_element()
+                } else {
+                    pill.into_any_element()
+                }
+            }))
+            .child(
+                Button::new("workspace-new-tab-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .disabled(!can_add)
+                    .on_click(move |_, _, cx| {
+                        store_new.update(cx, |s, cx| {
+                            s.dispatch(Command::NewTab, cx);
+                        });
+                    }),
+            )
+            .child(
+                self.drag.attach(
+                    div()
+                        .id("workspace-tabbar-drag-spacer")
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn render_sheet_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let active_sheet = self.store.read(cx).state().active_sheet();
         let content: AnyElement = match active_sheet {
@@ -1464,8 +1787,29 @@ impl OlyvoApp {
             ActiveSheet::None | ActiveSheet::CommandSearch => return None,
         };
         let palette = Palette::current(cx);
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        let modal_dur = effective_duration_ms(OVERLAY_MS, reduce_motion);
         let store_backdrop = self.store.clone();
         let store_esc = self.store.clone();
+        let host = div()
+            .id("arc-sheet-modal-host")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(content);
+        let modal_el: AnyElement = if modal_dur > Duration::ZERO {
+            host.with_animation(
+                "arc-sheet-modal-enter",
+                gpui_kit::Animation::new(modal_dur).with_easing(gpui_kit::ease_out_quint()),
+                |el, delta| {
+                    let d = delta.clamp(0.0, 1.0);
+                    el.opacity(d).mt(px((1.0 - d) * 10.0))
+                },
+            )
+            .into_any_element()
+        } else {
+            host.into_any_element()
+        };
 
         Some(
             div()
@@ -1485,14 +1829,7 @@ impl OlyvoApp {
                         store_esc.update(cx, |s, cx| s.dispatch(Command::CloseSheet, cx));
                     }
                 })
-                .child(
-                    div()
-                        .id("arc-sheet-modal-host")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(content),
-                )
+                .child(modal_el)
                 .into_any_element(),
         )
     }
@@ -1559,6 +1896,8 @@ impl OlyvoApp {
         if self.store.read(cx).state().workspace_view() != WorkspaceView::Browse {
             return;
         }
+        self.thumbnails
+            .update(cx, |thumbs, _| thumbs.clear_failures());
         let pane = self.active_pane(cx);
         self.header
             .update(cx, |hdr, cx| hdr.trigger_refresh(pane, cx));
@@ -1582,6 +1921,15 @@ impl OlyvoApp {
         self.dispatch(Command::ToggleSidebar, cx);
         let prefs = self.snapshot_prefs(cx);
         settings::save_ui_prefs_async(prefs, cx.background_executor());
+    }
+
+    fn on_action_new_tab(&mut self, _: &crate::NewTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(Command::NewTab, cx);
+    }
+
+    fn on_action_close_tab(&mut self, _: &crate::CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.store.read(cx).active_tab_id();
+        self.dispatch(Command::CloseTab { id: active_id }, cx);
     }
 
     fn on_action_toggle_dock(
@@ -1721,6 +2069,71 @@ impl OlyvoApp {
         self.dispatch(Command::SelectAll { pane }, cx);
     }
 
+    fn on_action_preview_selected(
+        &mut self,
+        _: &crate::PreviewSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = {
+            let state = self.store.read(cx).state();
+            let pane = state.active();
+            let loc = pane.location().cloned();
+            let sel = pane.selected_entries();
+            loc.and_then(|path| {
+                sel.into_iter()
+                    .find(|e| !e.is_dir)
+                    .map(|entry| (path, entry))
+            })
+        };
+        if let Some((parent, entry)) = target {
+            self.browse_preview(parent, entry, window, cx);
+        }
+    }
+
+    fn on_action_rename_selected(
+        &mut self,
+        _: &crate::RenameSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = {
+            let state = self.store.read(cx).state();
+            let pane = state.active();
+            let loc = pane.location().cloned();
+            let mut sel = pane.selected_entries();
+            if sel.len() == 1 {
+                loc.map(|path| (path, sel.remove(0)))
+            } else {
+                None
+            }
+        };
+        if let Some((parent, entry)) = target {
+            self.browse_rename(parent, entry, window, cx);
+        }
+    }
+
+    fn on_action_copy_selection(
+        &mut self,
+        _: &crate::CopySelection,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update(cx, |store, cx| {
+            let _ = store.copy_active_selection_to_clipboard(cx);
+        });
+    }
+
+    fn on_action_paste_items(
+        &mut self,
+        _: &crate::PasteItems,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane(cx);
+        self.paste_clipboard_into_pane(pane, window, cx);
+    }
+
     fn on_action_extend_up(
         &mut self,
         _: &crate::ExtendSelectionUp,
@@ -1828,6 +2241,7 @@ impl Render for OlyvoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_theme_for_window(self.theme_pref, window, cx);
         let palette = Palette::current(cx);
+        let active_tab_id = self.store.read(cx).active_tab_id();
         let state = self.store.read(cx).state();
         let sidebar_collapsed = state.sidebar_collapsed();
         let show_welcome = state.should_show_welcome();
@@ -1836,13 +2250,16 @@ impl Render for OlyvoApp {
         let active_pane = state.active_pane();
         let inspector_open = state.inspector_open();
         let pill_visible = self.transfer_pill.read(cx).is_visible();
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        let route_dur = effective_duration_ms(OVERLAY_MS, reduce_motion);
+        let micro_dur = effective_duration_ms(MICRO_MS, reduce_motion);
 
         let main_surface: AnyElement = if show_welcome && workspace_view == WorkspaceView::Browse {
             self.render_welcome_card(cx)
         } else if workspace_view == WorkspaceView::Browse && pane_layout == PaneLayout::TwoPane {
             self.render_dual_pane_cards(cx)
         } else {
-            let body: AnyElement = match workspace_view {
+            let raw_body: AnyElement = match workspace_view {
                 WorkspaceView::Home => v_flex()
                     .flex_1()
                     .min_h_0()
@@ -1865,11 +2282,37 @@ impl Render for OlyvoApp {
                         ),
                     )
                     .when(inspector_open, |this| {
-                        this.child(
-                            self.inspector
-                                .clone()
-                                .cached(StyleRefinement::default().w(INSPECTOR_WIDTH).h_full()),
-                        )
+                        let inspector_el = self
+                            .inspector
+                            .clone()
+                            .cached(StyleRefinement::default().w(INSPECTOR_WIDTH).h_full());
+                        let panel = div()
+                            .id(SharedString::from(format!(
+                                "inspector-drawer-shell-{}",
+                                active_pane.key()
+                            )))
+                            .w(INSPECTOR_WIDTH)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(inspector_el);
+                        if micro_dur > Duration::ZERO {
+                            this.child(
+                                panel.with_animation(
+                                    SharedString::from(format!(
+                                        "inspector-slide-{}",
+                                        active_pane.key()
+                                    )),
+                                    gpui_kit::Animation::new(micro_dur)
+                                        .with_easing(gpui_kit::ease_out_quint()),
+                                    |el, delta| {
+                                        let d = delta.clamp(0.0, 1.0);
+                                        el.opacity(d).ml(px((1.0 - d) * 12.0))
+                                    },
+                                ),
+                            )
+                        } else {
+                            this.child(panel)
+                        }
                     })
                     .into_any_element(),
                 WorkspaceView::Recent => v_flex()
@@ -1913,6 +2356,33 @@ impl Render for OlyvoApp {
                     )
                     .into_any_element(),
             };
+            let animated_body: AnyElement = if route_dur > Duration::ZERO {
+                div()
+                    .id(SharedString::from(format!(
+                        "ws-stage-{workspace_view:?}-{}",
+                        active_tab_id.0
+                    )))
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(raw_body)
+                    .with_animation(
+                        SharedString::from(format!(
+                            "ws-anim-{workspace_view:?}-{}",
+                            active_tab_id.0
+                        )),
+                        gpui_kit::Animation::new(route_dur).with_easing(gpui_kit::ease_out_quint()),
+                        |el, delta| {
+                            let d = delta.clamp(0.0, 1.0);
+                            el.opacity(0.45 + 0.55 * d).pt(px((1.0 - d) * 4.0))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                raw_body
+            };
 
             v_flex()
                 .flex_1()
@@ -1928,7 +2398,7 @@ impl Render for OlyvoApp {
                         .clone()
                         .cached(StyleRefinement::default().w_full().h(TOOLBAR_HEIGHT)),
                 )
-                .child(body)
+                .child(animated_body)
                 .into_any_element()
         };
 
@@ -1947,6 +2417,8 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_refresh))
             .on_action(cx.listener(Self::on_action_toggle_inspector))
             .on_action(cx.listener(Self::on_action_toggle_sidebar))
+            .on_action(cx.listener(Self::on_action_new_tab))
+            .on_action(cx.listener(Self::on_action_close_tab))
             .on_action(cx.listener(Self::on_action_toggle_dock))
             .on_action(cx.listener(Self::on_action_cancel_transfer))
             .on_action(cx.listener(Self::on_action_retry_transfer))
@@ -1960,6 +2432,10 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_focus_primary))
             .on_action(cx.listener(Self::on_action_focus_secondary))
             .on_action(cx.listener(Self::on_action_select_all))
+            .on_action(cx.listener(Self::on_action_preview_selected))
+            .on_action(cx.listener(Self::on_action_rename_selected))
+            .on_action(cx.listener(Self::on_action_copy_selection))
+            .on_action(cx.listener(Self::on_action_paste_items))
             .on_action(cx.listener(Self::on_action_extend_up))
             .on_action(cx.listener(Self::on_action_extend_down))
             .on_action(cx.listener(Self::on_action_extend_first))
@@ -1980,16 +2456,7 @@ impl Render for OlyvoApp {
                             .px(px(CANVAS_PADDING_PX))
                             .pb(px(CANVAS_PADDING_PX))
                             .when(!sidebar_collapsed, |d| d.pl(px(0.)))
-                            .child(
-                                self.drag.attach(
-                                    div()
-                                        .id("workspace-top-edge-drag")
-                                        .w_full()
-                                        .h(px(CANVAS_PADDING_PX))
-                                        .flex_shrink_0()
-                                        .window_control_area(WindowControlArea::Drag),
-                                ),
-                            )
+                            .child(self.render_tab_bar(sidebar_collapsed, cx))
                             .child(main_surface)
                             .when(pill_visible, |this| {
                                 this.child(

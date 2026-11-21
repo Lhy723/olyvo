@@ -98,8 +98,8 @@ On 2026-11-17 the owner approved the A route for a generic rclone-config UI, wit
 
 1. **S7a/M44 (`d036278`)** — adapter-only read-only `rclone config providers` parser into typed schema metadata plus sensitivity flags; bounded timeout/typed error; no config writes, no UI, no new dependency.
 2. **S7b/M45 (`28ce8cc`)** — desktop universal “add cloud” surface (search/grouping/details, common templates, advanced fields, pre-write confirmation and “set/unset” masking); consumes S7a; writes nothing itself; GUI evidence recorded above.
-3. **S7c/M46 (`82482d6`)** — approved generic config sink for non-OAuth backends: app-owned path, `0600`/`0700`, explicit confirmation, `0600` immutable generation backup/rollback, sentinel/permission/argv tests proving no secret in logs/Debug/journal/export and no touch of the user config.
-4. **S7d** — generic OAuth/provider registration, signing/provisioning and scopes: **not approved**, blocked pending separate human decisions; do not reuse `rclone authorize`.
+3. **S7c/M46 (`82482d6`)** — approved generic config sink: app-owned path, `0600`/`0700`, explicit confirmation, `0600` immutable generation backup/rollback, sentinel/permission/argv tests proving no secret in logs/Debug/journal/export and no touch of the user config.
+4. **S7d (ADR-0013, 2026-11-20)** — owner-approved cross-platform app-owned OAuth via controlled `rclone --config= authorize` (`--` before positional backend/client args, stripped parent `RCLONE_*`, null stdin/stderr, bounded stdout/timeout, kill+reap on cancel) writing/re-authorizing `[remote]` in app-owned `0600` `rclone.conf` via non-interactive `rclone config create/update` (`config_refresh_token=false`, bounded `--continue` steps) + live `lsjson` probe. Works across macOS (`~/Library/Application Support/Olyvo/rclone.conf`) and Windows (`%APPDATA%\Olyvo\rclone.conf`) without Keychain `-34018` entitlements or per-launch password prompts.
 
 ## Desktop state ownership
 

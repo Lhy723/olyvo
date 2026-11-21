@@ -106,11 +106,80 @@ pub(crate) fn task_state_presentation(
     }
 }
 
-/// Cached workspace view for current-session transfer tasks and durable
-/// `transfers.jsonl` history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferFilter {
+    All,
+    Active,
+    FailedOrInterrupted,
+}
+
+impl TransferFilter {
+    const ALL: [Self; 3] = [Self::All, Self::Active, Self::FailedOrInterrupted];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Active => "进行中",
+            Self::FailedOrInterrupted => "失败 / 中断",
+        }
+    }
+}
+
+pub(crate) enum UnifiedTransferItem<'a> {
+    Session(&'a TaskSnapshot),
+    Journal(&'a CopyRecord),
+}
+
+pub(crate) fn merge_transfer_timeline<'a>(
+    tasks: &'a [TaskSnapshot],
+    records: &'a [CopyRecord],
+    filter: TransferFilter,
+) -> Vec<UnifiedTransferItem<'a>> {
+    let mut seen_run_ids = std::collections::HashSet::with_capacity(tasks.len());
+    let mut out = Vec::new();
+    for task in tasks.iter().rev() {
+        seen_run_ids.insert(task.run_id.as_str());
+        let include = match filter {
+            TransferFilter::All => true,
+            TransferFilter::Active => task.is_running(),
+            TransferFilter::FailedOrInterrupted => {
+                matches!(task.state, TaskState::Failed | TaskState::Cancelled)
+            }
+        };
+        if include {
+            out.push(UnifiedTransferItem::Session(task));
+        }
+    }
+    let mut journal_added = 0;
+    for record in records.iter().rev() {
+        if seen_run_ids.contains(record.id.as_str()) {
+            continue;
+        }
+        let include = match filter {
+            TransferFilter::All => true,
+            TransferFilter::Active => false,
+            TransferFilter::FailedOrInterrupted => matches!(
+                record.state,
+                CopyRecordState::Failed | CopyRecordState::Interrupted | CopyRecordState::Cancelled
+            ),
+        };
+        if include {
+            out.push(UnifiedTransferItem::Journal(record));
+            journal_added += 1;
+            if journal_added >= MAX_VISIBLE_RECORDS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Cached workspace view combining live session transfer runs and durable
+/// `transfers.jsonl` history into one chronological timeline.
 pub(crate) struct TransfersView {
     tasks: Vec<TaskSnapshot>,
     history: TransferHistory,
+    filter: TransferFilter,
     on_cancel: TransferCancelHandler,
     on_retry_task: TransferRetryTaskHandler,
     on_open_receipt: TransferOpenReceiptHandler,
@@ -127,6 +196,7 @@ impl TransfersView {
         Self {
             tasks: Vec::new(),
             history: TransferHistory::default(),
+            filter: TransferFilter::All,
             on_cancel,
             on_retry_task,
             on_open_receipt,
@@ -375,83 +445,87 @@ impl TransfersView {
         let (icon, color, state_label) = record_state_presentation(record.state, &palette);
         let retry_record = record.clone();
 
-        let mut row = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_1p5()
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.elevated_bg)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(Icon::new(icon).small().text_color(color))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(color)
-                            .child(state_label),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono_font_family.clone())
-                            .text_xs()
-                            .text_color(palette.text)
-                            .child(paths_label(record)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_features(tabular_figures())
-                            .text_color(palette.text_muted)
-                            .child(SharedString::from(record_age_label(record))),
-                    )
-                    .when(record.is_resumable(), |this| {
-                        this.child(
-                            Button::new(SharedString::from(format!(
-                                "transfers-record-retry-{}",
-                                record.id
-                            )))
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label("重试")
-                            .tooltip("重新打开复制确认弹窗，只复制未完成项目")
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    (this.on_retry_record)(retry_record.clone(), window, cx);
-                                },
-                            )),
+        let mut row =
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.elevated_bg)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(icon).small().text_color(color))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(color)
+                                .child(state_label),
                         )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .text_xs()
-                    .font_features(tabular_figures())
-                    .text_color(palette.text_muted)
-                    .child(SharedString::from(counts_label(record)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_subtle)
-                            .child("来自 transfers.jsonl 摘要（历史会话不含逐文件内存回执）"),
-                    ),
-            );
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono_font_family.clone())
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(paths_label(record)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_features(tabular_figures())
+                                .text_color(palette.text_muted)
+                                .child(SharedString::from(record_age_label(record))),
+                        )
+                        .when(
+                            record.is_resumable()
+                                && !record.id.starts_with("rename-")
+                                && !record.id.starts_with("edit-"),
+                            |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "transfers-record-retry-{}",
+                                        record.id
+                                    )))
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("重试")
+                                    .tooltip("重新打开复制确认弹窗，只复制未完成项目")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        (this.on_retry_record)(retry_record.clone(), window, cx);
+                                    })),
+                                )
+                            },
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .font_features(tabular_figures())
+                        .text_color(palette.text_muted)
+                        .child(SharedString::from(counts_label(record)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_subtle)
+                                .child("来自 transfers.jsonl 摘要（历史会话不含逐文件内存回执）"),
+                        ),
+                );
 
         if !record.verification_issues.is_empty() {
             row = row.child(
@@ -476,8 +550,26 @@ impl Render for TransfersView {
         let active_count = self.tasks.iter().filter(|t| t.is_running()).count();
         let interrupted_count = self.history.interrupted_count();
         let resumable_count = self.history.resumable_count();
+        let timeline = merge_transfer_timeline(&self.tasks, &self.history.records, self.filter);
 
-        let mut session_card = v_flex()
+        let filter_pills =
+            h_flex()
+                .items_center()
+                .gap_1()
+                .children(TransferFilter::ALL.into_iter().map(|mode| {
+                    let selected = self.filter == mode;
+                    Button::new(("transfers-filter", mode as usize))
+                        .xsmall()
+                        .when(selected, |b| b.primary())
+                        .when(!selected, |b| b.ghost())
+                        .label(mode.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.filter = mode;
+                            cx.notify();
+                        }))
+                }));
+
+        let mut unified_card = v_flex()
             .w_full()
             .gap_3()
             .p_4()
@@ -491,6 +583,7 @@ impl Render for TransfersView {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .flex_wrap()
                     .child(
                         h_flex()
                             .items_center()
@@ -505,7 +598,7 @@ impl Render for TransfersView {
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(palette.text)
-                                    .child("本次会话任务队列"),
+                                    .child("全部传输记录"),
                             )
                             .when(active_count > 0, |this| {
                                 this.child(self.render_badge(
@@ -513,67 +606,7 @@ impl Render for TransfersView {
                                     palette.accent_text,
                                     palette.accent_soft,
                                 ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_features(tabular_figures())
-                            .text_color(palette.text_muted)
-                            .child(SharedString::from(format!(
-                                "{} 条内存任务",
-                                self.tasks.len()
-                            ))),
-                    ),
-            );
-
-        if self.tasks.is_empty() {
-            session_card = session_card.child(empty_state(
-                IconName::ListChecks,
-                "本次会话暂无后台复制任务",
-                Some(SharedString::from(
-                    "批准复制后，任务由后台 TransferService 持有；切换视图或关闭弹窗都不会取消。",
-                )),
-                cx,
-            ));
-        } else {
-            let mut task_list = v_flex().w_full().gap_2();
-            for task in self.tasks.iter().rev() {
-                task_list = task_list.child(self.render_session_task(task, cx));
-            }
-            session_card = session_card.child(task_list);
-        }
-
-        let mut history_card = v_flex()
-            .w_full()
-            .gap_3()
-            .p_4()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.card_bg)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::Clock)
-                                    .small()
-                                    .text_color(palette.accent_text),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text)
-                                    .child("持久化传输历史 · transfers.jsonl"),
-                            )
+                            })
                             .when(interrupted_count > 0, |this| {
                                 this.child(self.render_badge(
                                     format!("{interrupted_count} 条中断"),
@@ -583,24 +616,26 @@ impl Render for TransfersView {
                             }),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .font_features(tabular_figures())
-                            .text_color(palette.text_muted)
-                            .child(SharedString::from(if resumable_count > 0 {
-                                format!(
-                                    "共 {} 条 · {} 条可重试",
-                                    self.history.records.len(),
-                                    resumable_count
-                                )
-                            } else {
-                                format!("共 {} 条记录", self.history.records.len())
-                            })),
+                        h_flex().items_center().gap_3().child(filter_pills).child(
+                            div()
+                                .text_xs()
+                                .font_features(tabular_figures())
+                                .text_color(palette.text_muted)
+                                .child(SharedString::from(if resumable_count > 0 {
+                                    format!(
+                                        "共 {} 条 · {} 条可重试",
+                                        timeline.len(),
+                                        resumable_count
+                                    )
+                                } else {
+                                    format!("共 {} 条", timeline.len())
+                                })),
+                        ),
                     ),
             );
 
         if let Some(error) = &self.history.load_error {
-            history_card = history_card.child(
+            unified_card = unified_card.child(
                 Alert::error(
                     "transfers-history-load-error",
                     SharedString::from(error.clone()),
@@ -616,7 +651,7 @@ impl Render for TransfersView {
             if self.history.ignored_events > 0 {
                 details.push(format!("{} 条事件校验未通过", self.history.ignored_events));
             }
-            history_card = history_card.child(
+            unified_card = unified_card.child(
                 Alert::warning(
                     "transfers-history-corrupt-lines",
                     format!("{}；其余记录仍可安全查看或重试。", details.join("，")),
@@ -625,36 +660,46 @@ impl Render for TransfersView {
             );
         }
 
-        if self.history.records.is_empty() {
-            history_card = history_card.child(empty_state(
-                IconName::Clock,
-                "还没有历史复制记录",
-                Some(SharedString::from(
-                    "每次复制在写入云端前都会先落盘 started 记录并 fsync，确保中断可追踪。",
-                )),
+        if timeline.is_empty() {
+            let (empty_title, empty_body) = match self.filter {
+                TransferFilter::All => (
+                    "暂无传输任务或历史记录",
+                    "批准复制后，后台任务实时进度与持久化日志（transfers.jsonl）都会汇总在这里。",
+                ),
+                TransferFilter::Active => (
+                    "当前没有进行中的传输",
+                    "所有已完成或历史传输可通过切换到「全部」查看。",
+                ),
+                TransferFilter::FailedOrInterrupted => (
+                    "没有失败或中断的任务",
+                    "当前会话与本地日志中没有任何未完成的异常记录。",
+                ),
+            };
+            unified_card = unified_card.child(empty_state(
+                IconName::ListChecks,
+                empty_title,
+                Some(SharedString::from(empty_body)),
                 cx,
             ));
         } else {
-            let visible: Vec<&CopyRecord> = self
-                .history
-                .records
-                .iter()
-                .rev()
-                .take(MAX_VISIBLE_RECORDS)
-                .collect();
-            let mut records_list = v_flex().w_full().gap_2();
-            for record in &visible {
-                records_list = records_list.child(self.render_journal_record(record, cx));
+            let mut rows = v_flex().w_full().gap_2();
+            for item in &timeline {
+                rows = rows.child(match item {
+                    UnifiedTransferItem::Session(task) => self.render_session_task(task, cx),
+                    UnifiedTransferItem::Journal(record) => self.render_journal_record(record, cx),
+                });
             }
-            history_card = history_card.child(records_list);
-            if self.history.records.len() > visible.len() {
-                history_card = history_card.child(
+            unified_card = unified_card.child(rows);
+            if self.filter == TransferFilter::All
+                && self.history.records.len() > MAX_VISIBLE_RECORDS
+            {
+                unified_card = unified_card.child(
                     div()
                         .text_xs()
                         .font_features(tabular_figures())
                         .text_color(palette.text_subtle)
                         .child(SharedString::from(format!(
-                            "仅显示最近 {} 条，共 {} 条历史记录。",
+                            "历史记录最多展示最近 {} 条，日志共 {} 条。",
                             MAX_VISIBLE_RECORDS,
                             self.history.records.len()
                         ))),
@@ -663,7 +708,7 @@ impl Render for TransfersView {
         }
 
         if let Some(path) = &self.history.journal_path {
-            history_card = history_card.child(
+            unified_card = unified_card.child(
                 div()
                     .w_full()
                     .min_w_0()
@@ -677,7 +722,7 @@ impl Render for TransfersView {
                     .font_family(mono_font_family.clone())
                     .text_xs()
                     .text_color(palette.text_muted)
-                    .child(SharedString::from(format!("日志位置：{path}"))),
+                    .child(SharedString::from(format!("持久化日志：{path}"))),
             );
         }
 
@@ -699,17 +744,16 @@ impl Render for TransfersView {
                                     .text_base()
                                     .font_semibold()
                                     .text_color(palette.text)
-                                    .child("传输历史与后台任务"),
+                                    .child("传输与历史"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_muted)
-                                    .child("只复制不覆盖、不删除；重试始终重新打开复制确认弹窗。"),
+                                    .child("只复制不覆盖、不删除；跨重启记录按任务编号自动去重合并展示，重试始终需重新确认。"),
                             ),
                     )
-                    .child(session_card)
-                    .child(history_card),
+                    .child(unified_card),
             )
     }
 }
@@ -718,8 +762,10 @@ impl Render for TransfersView {
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
     use super::{
-        TransferHistory, counts_label, paths_label, record_age_label, retry_preview_items,
+        TransferFilter, TransferHistory, UnifiedTransferItem, counts_label,
+        merge_transfer_timeline, paths_label, record_age_label, retry_preview_items,
     };
+    use crate::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
     use gpui_kit::SharedString;
     use olyvo_domain::{
         CloudPath, CopyItemStatus, CopyRecord, JournalEvent, TransferState, fold_journal,
@@ -838,5 +884,59 @@ mod tests {
             SharedString::from("drive:Projects → backup:Projects")
         );
         assert!(!record_age_label(&record).is_empty());
+    }
+
+    #[test]
+    fn merge_transfer_timeline_deduplicates_session_runs_from_journal_history() {
+        let mut r1 = record_with(
+            TransferState::Completed,
+            &[CopyItemStatus::Copied],
+            Vec::new(),
+        );
+        r1.id = "run-live".to_owned();
+        let mut r2 = record_with(TransferState::Failed, &[CopyItemStatus::Failed], Vec::new());
+        r2.id = "run-old-failed".to_owned();
+
+        let live_task = TaskSnapshot {
+            id: 1,
+            run_id: "run-live".to_owned(),
+            source: CloudPath::parse("drive:Projects").unwrap(),
+            destination: CloudPath::parse("backup:Projects").unwrap(),
+            state: TaskState::Completed,
+            phase: None,
+            files_total: 1,
+            dirs_total: 0,
+            copied: 1,
+            skipped: 0,
+            failed: 0,
+            pending: 0,
+            bytes_total: Some(128),
+            bytes_copied: Some(128),
+            current_item: None,
+            cancelling: false,
+            elapsed_secs: 1,
+            issues: Vec::new(),
+            journal_error: None,
+            checkpoint_failures: 0,
+            verification: olyvo_domain::VerificationLevel::None,
+            capabilities: TransferCapabilities::default(),
+            roots: Vec::new(),
+            receipt: None,
+        };
+
+        let tasks = [live_task];
+        let records = [r1, r2];
+        let all = merge_transfer_timeline(&tasks, &records, TransferFilter::All);
+        assert_eq!(all.len(), 2);
+        assert!(matches!(all[0], UnifiedTransferItem::Session(_)));
+        assert!(matches!(all[1], UnifiedTransferItem::Journal(rec) if rec.id == "run-old-failed"));
+
+        let failed_only =
+            merge_transfer_timeline(&tasks, &records, TransferFilter::FailedOrInterrupted);
+        assert_eq!(failed_only.len(), 1);
+        assert!(matches!(
+            failed_only[0],
+            UnifiedTransferItem::Journal(rec) if rec.id == "run-old-failed"
+        ));
     }
 }

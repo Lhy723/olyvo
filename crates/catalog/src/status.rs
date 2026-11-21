@@ -18,7 +18,7 @@ use crate::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -105,6 +105,195 @@ impl Catalog {
         validate_schema(&connection)?;
         read_status(&connection, metadata.len())
     }
+
+    /// Reads direct-child entries for one directory from the existing local
+    /// catalog without creating, migrating, writing, or contacting any remote.
+    ///
+    /// Returns `Ok(None)` when indexing is disabled, the database/account does
+    /// not exist, or neither a scan nor a prior listing populated `directory`.
+    pub fn read_directory_snapshot(
+        data_dir: impl AsRef<Path>,
+        remote: &str,
+        directory: &str,
+    ) -> Result<Option<Vec<DirectorySnapshotEntry>>, CatalogError> {
+        let database = data_dir.as_ref().join(DATABASE_FILE_NAME);
+        let Ok(metadata) = fs::metadata(&database) else {
+            return Ok(None);
+        };
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let connection = match open_read_only(&database) {
+            Ok(conn) => conn,
+            Err(_) => return Ok(None),
+        };
+        if validate_schema(&connection).is_err() {
+            return Ok(None);
+        }
+        read_directory_children(&connection, remote, directory)
+    }
+}
+
+/// One direct child returned from the read-only local catalog snapshot.
+/// Redacted in `Debug` so filenames never leak through diagnostic formatting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DirectorySnapshotEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+    pub modified_at: Option<i64>,
+}
+
+impl fmt::Debug for DirectorySnapshotEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectorySnapshotEntry")
+            .field("is_dir", &self.is_dir)
+            .field("size_bytes", &self.size_bytes)
+            .field("modified_at", &self.modified_at)
+            .finish_non_exhaustive()
+    }
+}
+
+fn read_directory_children(
+    connection: &Connection,
+    remote: &str,
+    directory: &str,
+) -> Result<Option<Vec<DirectorySnapshotEntry>>, CatalogError> {
+    let indexing_enabled = connection
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'indexing_enabled'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|value| value == "1");
+    if !indexing_enabled {
+        return Ok(None);
+    }
+
+    let account = connection
+        .query_row(
+            "SELECT id, enabled, scan_status, entry_count FROM accounts WHERE rclone_name = ?1",
+            params![remote],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((account_id, enabled, scan_status, entry_count)) = account else {
+        return Ok(None);
+    };
+    if !enabled {
+        return Ok(None);
+    }
+
+    let dir_clean = directory.trim_matches('/');
+    let dir_listed_ok = connection
+        .query_row(
+            "SELECT last_status FROM dirs WHERE account_id = ?1 AND path = ?2",
+            params![account_id, dir_clean],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|status| status == "ok");
+    let has_usable_scan = matches!(scan_status.as_str(), "complete" | "partial") && entry_count > 0;
+    if !dir_listed_ok && !has_usable_scan {
+        return Ok(None);
+    }
+
+    let mut items = Vec::new();
+    let mut seen_dirs = std::collections::HashSet::new();
+
+    if dir_clean.is_empty() {
+        let mut dir_stmt = connection.prepare(
+            "SELECT path FROM dirs
+             WHERE account_id = ?1 AND path <> '' AND instr(path, '/') = 0",
+        )?;
+        let dir_rows = dir_stmt.query_map(params![account_id], |row| row.get::<_, String>(0))?;
+        for path in dir_rows {
+            let name = path?;
+            if seen_dirs.insert(name.clone()) {
+                items.push(DirectorySnapshotEntry {
+                    name,
+                    is_dir: true,
+                    size_bytes: None,
+                    modified_at: None,
+                });
+            }
+        }
+        let mut file_stmt = connection.prepare(
+            "SELECT path, size_bytes, modified_at FROM entries
+             WHERE account_id = ?1 AND instr(path, '/') = 0",
+        )?;
+        let file_rows = file_stmt.query_map(params![account_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        for row in file_rows {
+            let (name, size, modified_at) = row?;
+            items.push(DirectorySnapshotEntry {
+                name,
+                is_dir: false,
+                size_bytes: size.and_then(|v| u64::try_from(v).ok()),
+                modified_at,
+            });
+        }
+    } else {
+        let lower = format!("{dir_clean}/");
+        let upper = format!("{lower}\u{10FFFF}");
+        let mut dir_stmt = connection.prepare(
+            "SELECT path FROM dirs
+             WHERE account_id = ?1 AND path >= ?2 AND path < ?3 AND path <> ?4",
+        )?;
+        let dir_rows = dir_stmt.query_map(params![account_id, lower, upper, dir_clean], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for path in dir_rows {
+            let path = path?;
+            if let Some(child) = crate::listing::direct_child_name(&path, dir_clean)
+                && seen_dirs.insert(child.to_owned())
+            {
+                items.push(DirectorySnapshotEntry {
+                    name: child.to_owned(),
+                    is_dir: true,
+                    size_bytes: None,
+                    modified_at: None,
+                });
+            }
+        }
+        let mut file_stmt = connection.prepare(
+            "SELECT path, size_bytes, modified_at FROM entries
+             WHERE account_id = ?1 AND path >= ?2 AND path < ?3",
+        )?;
+        let file_rows = file_stmt.query_map(params![account_id, lower, upper], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?;
+        for row in file_rows {
+            let (path, size, modified_at) = row?;
+            if let Some(child) = crate::listing::direct_child_name(&path, dir_clean) {
+                items.push(DirectorySnapshotEntry {
+                    name: child.to_owned(),
+                    is_dir: false,
+                    size_bytes: size.and_then(|v| u64::try_from(v).ok()),
+                    modified_at,
+                });
+            }
+        }
+    }
+
+    Ok(Some(items))
 }
 
 fn open_read_only(database: &Path) -> Result<Connection, CatalogError> {
@@ -301,5 +490,54 @@ mod tests {
         assert!(!debug.contains("会议纪要"));
         assert!(!debug.contains("PRIVATE-SENTINEL"));
         assert_eq!(status.status_counts.total(), 1);
+    }
+
+    #[test]
+    fn read_directory_snapshot_returns_direct_children_when_indexed_and_redacts_debug() {
+        let dir =
+            std::env::temp_dir().join(format!("olyvo-catalog-dir-snap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing DB returns None cleanly without creating any file.
+        assert_eq!(
+            Catalog::read_directory_snapshot(&dir, "drive", "").unwrap(),
+            None
+        );
+        assert!(!dir.join(DATABASE_FILE_NAME).exists());
+
+        let mut catalog = Catalog::open(&dir).unwrap();
+        catalog.set_indexing_enabled(true).unwrap();
+        catalog.register_account("drive").unwrap();
+        catalog.set_account_enabled("drive", true).unwrap();
+        let _ = catalog
+            .record_directory(
+                "drive",
+                "Photos",
+                &[
+                    crate::ListedEntry::file("Photos/PRIVATE-SENTINEL.jpg", Some(42), Some(100)),
+                    crate::ListedEntry::directory("Photos/2026"),
+                ],
+            )
+            .unwrap();
+        drop(catalog);
+
+        let rows = Catalog::read_directory_snapshot(&dir, "drive", "Photos")
+            .unwrap()
+            .expect("recorded directory must yield snapshot");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.name == "2026" && r.is_dir));
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "PRIVATE-SENTINEL.jpg" && !r.is_dir && r.size_bytes == Some(42))
+        );
+        let debug = format!("{rows:?}");
+        assert!(!debug.contains("PRIVATE-SENTINEL"));
+        assert!(
+            Catalog::read_directory_snapshot(&dir, "drive", "UnlistedDir")
+                .unwrap()
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

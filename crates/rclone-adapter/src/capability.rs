@@ -53,6 +53,8 @@ pub struct BackendCapabilities {
     pub mod_time: Availability,
     pub versioning: Availability,
     pub about: Availability,
+    pub move_item: Availability,
+    pub dir_move: Availability,
 }
 
 /// Typed failure for an unmanaged capability probe. No variant carries stderr,
@@ -139,6 +141,8 @@ pub(crate) fn parse_features_output(raw: &str) -> Result<BackendCapabilities, Rc
         },
         versioning: Availability::from_bool(flags.versioning),
         about: Availability::from_bool(flags.about),
+        move_item: Availability::from_bool(flags.move_item),
+        dir_move: Availability::from_bool(flags.dir_move),
     })
 }
 
@@ -172,6 +176,10 @@ struct FeatureFlags {
     versioning: Option<bool>,
     #[serde(rename = "About")]
     about: Option<bool>,
+    #[serde(rename = "Move")]
+    move_item: Option<bool>,
+    #[serde(rename = "DirMove")]
+    dir_move: Option<bool>,
 }
 
 #[cfg(test)]
@@ -184,7 +192,7 @@ mod tests {
             r#"{
                 "Hashes":["md5","sha256"],
                 "Precision":1,
-                "Features":{"Copy":true,"CaseInsensitive":true,"Versioning":true,"About":true}
+                "Features":{"Copy":true,"CaseInsensitive":true,"Versioning":true,"About":true,"Move":true,"DirMove":false}
             }"#,
         )
         .unwrap();
@@ -197,6 +205,8 @@ mod tests {
                 mod_time: Availability::Supported,
                 versioning: Availability::Supported,
                 about: Availability::Supported,
+                move_item: Availability::Supported,
+                dir_move: Availability::Unsupported,
             }
         );
     }
@@ -216,6 +226,8 @@ mod tests {
                 mod_time: Availability::Unsupported,
                 versioning: Availability::Unknown,
                 about: Availability::Unsupported,
+                move_item: Availability::Unknown,
+                dir_move: Availability::Unknown,
             }
         );
         assert_eq!(

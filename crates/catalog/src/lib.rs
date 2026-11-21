@@ -53,7 +53,7 @@ pub use scan::{
 pub use search::{
     MAX_RESULTS, RankTier, STALE_ACCOUNT_AGE_SECS, SearchHit, SearchOptions, SearchResponse,
 };
-pub use status::{AccountStatusCounts, CatalogStatus};
+pub use status::{AccountStatusCounts, CatalogStatus, DirectorySnapshotEntry};
 
 /// Canonical file name of the catalog database inside the data directory.
 pub const DATABASE_FILE_NAME: &str = "catalog.sqlite3";

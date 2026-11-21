@@ -11,7 +11,8 @@
 
 use crate::backend_config_model::ConfigConfirmResult;
 use olyvo_rclone::{
-    AppOwnedConfigError, AppOwnedConfigPath, AppOwnedConfigRequest, AppOwnedRclone, RcloneClient,
+    AUTHORIZE_TIMEOUT, AppOwnedConfigError, AppOwnedConfigPath, AppOwnedConfigRequest,
+    AppOwnedOAuthCreateRequest, AppOwnedRclone, OAuthAuthorizeRequest, RcloneClient, RcloneFailure,
 };
 use std::{
     collections::BTreeMap,
@@ -20,7 +21,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub const CONFIG_FILE_NAME: &str = "rclone.conf";
@@ -34,6 +35,10 @@ pub enum ConfigSinkError {
     RemoteConflict,
     MissingSecret,
     RcloneMissing,
+    OldRcloneVersion,
+    AuthorizeFailed,
+    AuthorizeTimedOut,
+    AuthorizeCancelled,
     BackupFailed,
     WriteFailed,
     RollbackFailed,
@@ -57,23 +62,33 @@ impl ConfigSinkError {
             Self::RcloneMissing => {
                 "没有找到 rclone。请先安装 rclone 1.76.0 或更高版本再重试；配置未改动。"
             }
+            Self::OldRcloneVersion => {
+                "当前本机 rclone 版本低于 1.76.0，请升级后重试；没有打开浏览器，原配置保持不变。"
+            }
+            Self::AuthorizeFailed => {
+                "浏览器 OAuth 授权失败或未返回有效令牌，已取消写入；原配置保持不变。请检查网络、账号权限或自定义 Client ID 后重试。"
+            }
+            Self::AuthorizeTimedOut => {
+                "等待系统浏览器完成授权超时，本地回调已停止；没有写入任何文件，请重试。"
+            }
+            Self::AuthorizeCancelled => "已取消本次浏览器授权并终止回调进程；原配置保持不变。",
             Self::BackupFailed => {
                 "写前备份失败，已停止写入。原配置保持不变；请检查应用数据目录权限和磁盘空间后重试。"
             }
             Self::WriteFailed => {
-                "rclone 拒绝写入配置。原配置已从备份恢复；请检查字段和后端要求后重试。"
+                "rclone 拒绝写入配置。原配置已从备份恢复（若是新建配置已清理未完成项）；请检查字段和后端要求后重试。"
             }
             Self::RollbackFailed => {
                 "写入失败，且自动恢复备份也失败了。请保留应用数据目录并联系支持；不要手动删除备份文件。"
             }
             Self::PermissionDenied => {
-                "没有权限访问应用独占配置目录。请检查 ~/Library/Application Support/Olyvo 的权限后重试；原配置保持不变。"
+                "没有权限访问应用独占配置目录（macOS 为 ~/Library/Application Support/Olyvo，Windows 为 %APPDATA%\\Olyvo）。请检查权限后重试；原配置保持不变。"
             }
             Self::UnexpectedChange => {
                 "配置在写入期间发生变化，已停止操作。请重试；如果连续出现，请检查是否有其他程序同时在修改该文件。"
             }
             Self::ProbeFailed => {
-                "配置已写入，但 live probe 没有通过，因此不会显示为已连接。请检查网络和后端凭据后重试连接。"
+                "配置写入后 live probe 未通过，已回滚原配置，因此不会显示为已连接。请检查网络和账号权限后重试。"
             }
         }
     }
@@ -119,6 +134,61 @@ pub enum RollbackState {
     NoBackup,
     /// A backup operation or automatic restore failed; do not claim success.
     Unavailable { reason: &'static str },
+}
+
+/// Input for controlled Quick OAuth authorization + app-owned persistence.
+/// Optional `client_id` / `client_secret` are redacted in `Debug` and zeroized
+/// on drop.
+pub struct QuickOAuthWriteRequest {
+    pub backend: String,
+    pub remote: Option<String>,
+    pub scope: Option<String>,
+    pub label: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub reauth: bool,
+}
+
+impl Drop for QuickOAuthWriteRequest {
+    fn drop(&mut self) {
+        zeroize_opt_string(&mut self.client_id);
+        zeroize_opt_string(&mut self.client_secret);
+    }
+}
+
+impl fmt::Debug for QuickOAuthWriteRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuickOAuthWriteRequest")
+            .field("backend", &self.backend)
+            .field("remote", &self.remote)
+            .field("scope", &self.scope)
+            .field("has_label", &self.label.is_some())
+            .field("has_client_id", &self.client_id.is_some())
+            .field("has_client_secret", &self.client_secret.is_some())
+            .field("reauth", &self.reauth)
+            .finish()
+    }
+}
+
+/// Derive a clean, non-conflicting remote name for Quick OAuth when the user
+/// leaves the field blank. Never begins with `olyvo_`.
+pub fn suggest_oauth_remote_name(backend: &str, existing: &[String]) -> String {
+    let base = match backend {
+        "drive" => "google_drive",
+        "onedrive" => "onedrive",
+        "dropbox" => "dropbox",
+        _ => "cloud_remote",
+    };
+    if !existing.iter().any(|item| item == base) {
+        return base.to_owned();
+    }
+    for idx in 2_u32..=999 {
+        let candidate = format!("{base}_{idx}");
+        if !existing.iter().any(|item| item == &candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}_alt")
 }
 
 /// I/O result of a config change. No secret or config content is carried.
@@ -193,19 +263,47 @@ impl ConfigSink {
         write_private_file(&self.config_path(), &bytes).map_err(|_| ConfigSinkError::RollbackFailed)
     }
 
+    /// Restore `backup` after an interrupted/failed mutation, or remove a
+    /// freshly created config file if none existed before the attempt.
+    fn rollback_or_cleanup(
+        &self,
+        backup: Option<&Path>,
+        before_existed: bool,
+        config_path: &Path,
+        error: ConfigSinkError,
+    ) -> ConfigSinkError {
+        match backup {
+            Some(path) => match self.restore_from(path) {
+                Ok(()) => error,
+                Err(_) => ConfigSinkError::RollbackFailed,
+            },
+            None => {
+                if !before_existed {
+                    let _ = fs::remove_file(config_path);
+                }
+                error
+            }
+        }
+    }
+
     /// Write one confirmed remote. Sequence: validate → private dir → conflict
     /// check → immutable `0600` snapshot → rclone config create → verify file
     /// changed → live probe. Any failure after a snapshot restores THAT
     /// snapshot; a failed restore is reported distinctly and never as success.
     pub fn write_and_probe(&self, request: &WriteRequest) -> Result<WriteOutcome, ConfigSinkError> {
-        self.cancel
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.cancel.store(false, Ordering::Relaxed);
         let client = self.client()?;
-        let options = options_from(request)?;
+        let mut options = options_from(request)?;
+        if options.iter().any(|(key, _)| key == "token")
+            && !options.iter().any(|(key, _)| key == "config_refresh_token")
+        {
+            options.push(("config_refresh_token".to_owned(), "false".to_owned()));
+        }
         let config_path = self.config_path();
 
         ensure_private_dir(&self.directory)?;
         let before = read_snapshot(&config_path)?;
+        let before_existed = before.is_some();
         if contains_remote(before.as_deref(), &request.confirmation.remote) {
             return Err(ConfigSinkError::RemoteConflict);
         }
@@ -220,12 +318,8 @@ impl ConfigSink {
             remote: request.confirmation.remote.clone(),
             options,
         };
-        let fail = |error| match &backup {
-            Some(path) => match self.restore_from(path) {
-                Ok(()) => error,
-                Err(_) => ConfigSinkError::RollbackFailed,
-            },
-            None => error,
+        let fail = |error| {
+            self.rollback_or_cleanup(backup.as_deref(), before_existed, &config_path, error)
         };
         if let Err(error) = client.create_remote(&adapter_request, &self.cancel) {
             return Err(fail(map_adapter_error(error)));
@@ -251,16 +345,164 @@ impl ConfigSink {
         })
     }
 
+    /// Controlled Quick OAuth onboarding / re-authorization (ADR-0013):
+    /// version check & conflict check -> `rclone --config= authorize` (respecting
+    /// `cancel`) -> immutable `0600` backup -> non-interactive OAuth `config
+    /// create/update` -> mode `0600` check -> live `lsjson` probe.
+    pub fn authorize_and_probe_oauth(
+        &self,
+        request: &QuickOAuthWriteRequest,
+        cancel: &AtomicBool,
+    ) -> Result<(String, WriteOutcome), ConfigSinkError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ConfigSinkError::AuthorizeCancelled);
+        }
+        let client = self.client()?;
+        if !matches!(request.backend.as_str(), "drive" | "onedrive" | "dropbox") {
+            return Err(ConfigSinkError::InvalidDraft);
+        }
+        ensure_private_dir(&self.directory)?;
+        let config_path = self.config_path();
+        let before = read_snapshot(&config_path)?;
+        let before_existed = before.is_some();
+
+        let requested_remote = request
+            .remote
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let remote = match (request.reauth, requested_remote) {
+            (true, Some(name)) => {
+                if !crate::views::add_cloud::valid_app_owned_remote_input(name)
+                    || !contains_remote(before.as_deref(), name)
+                {
+                    return Err(ConfigSinkError::InvalidDraft);
+                }
+                name.to_owned()
+            }
+            (true, None) => return Err(ConfigSinkError::InvalidDraft),
+            (false, Some(name)) => {
+                if !crate::views::add_cloud::valid_app_owned_remote_input(name) {
+                    return Err(ConfigSinkError::InvalidDraft);
+                }
+                if contains_remote(before.as_deref(), name) {
+                    return Err(ConfigSinkError::RemoteConflict);
+                }
+                name.to_owned()
+            }
+            (false, None) => {
+                suggest_oauth_remote_name(&request.backend, &section_headers(before.as_deref()))
+            }
+        };
+
+        // Pre-check rclone >= 1.76.0 before opening a browser window.
+        if let Err(err) = self.client.require_supported_version() {
+            return Err(match err {
+                RcloneFailure::NotFound => ConfigSinkError::RcloneMissing,
+                RcloneFailure::UnsupportedVersion { .. } => ConfigSinkError::OldRcloneVersion,
+                RcloneFailure::Cancelled => ConfigSinkError::AuthorizeCancelled,
+                RcloneFailure::TimedOut { .. } => ConfigSinkError::AuthorizeTimedOut,
+                _ => ConfigSinkError::AuthorizeFailed,
+            });
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ConfigSinkError::AuthorizeCancelled);
+        }
+
+        let token = client
+            .authorize_oauth(
+                &OAuthAuthorizeRequest {
+                    backend: request.backend.clone(),
+                    scope: request.scope.clone(),
+                    client_id: request.client_id.clone(),
+                    client_secret: request.client_secret.clone(),
+                },
+                AUTHORIZE_TIMEOUT,
+                cancel,
+            )
+            .map_err(|error| match error {
+                AppOwnedConfigError::Cancelled => ConfigSinkError::AuthorizeCancelled,
+                AppOwnedConfigError::TimedOut => ConfigSinkError::AuthorizeTimedOut,
+                AppOwnedConfigError::RcloneUnavailable => ConfigSinkError::RcloneMissing,
+                AppOwnedConfigError::InvalidOption
+                | AppOwnedConfigError::InvalidBackendName
+                | AppOwnedConfigError::InvalidRemoteName => ConfigSinkError::InvalidDraft,
+                _ => ConfigSinkError::AuthorizeFailed,
+            })?;
+
+        let current_before = read_snapshot(&config_path)?;
+        if current_before.as_deref() != before.as_deref() {
+            return Err(ConfigSinkError::UnexpectedChange);
+        }
+        let backup = match &current_before {
+            Some(bytes) => Some(self.snapshot_backup(bytes)?),
+            None => None,
+        };
+        let fail = |error| {
+            self.rollback_or_cleanup(backup.as_deref(), before_existed, &config_path, error)
+        };
+
+        let oauth_request = AppOwnedOAuthCreateRequest {
+            backend: request.backend.clone(),
+            remote: remote.clone(),
+            scope: request.scope.clone(),
+            client_id: request.client_id.clone(),
+            client_secret: request.client_secret.clone(),
+            token,
+            reauth: request.reauth,
+        };
+        if let Err(error) = client.write_oauth_remote(&oauth_request, cancel) {
+            let mapped = match error {
+                AppOwnedConfigError::Cancelled => ConfigSinkError::AuthorizeCancelled,
+                AppOwnedConfigError::TimedOut => ConfigSinkError::AuthorizeTimedOut,
+                other => map_adapter_error(other),
+            };
+            return Err(fail(mapped));
+        }
+
+        let after = read_snapshot(&config_path).map_err(fail)?;
+        if after.is_none() || (!request.reauth && after.as_deref() == before.as_deref()) {
+            return Err(fail(ConfigSinkError::UnexpectedChange));
+        }
+
+        client
+            .probe(&remote, cancel)
+            .map_err(|_| fail(ConfigSinkError::ProbeFailed))?;
+
+        let existing_label = if request.reauth {
+            crate::app_owned_meta::load_remotes_meta(&self.directory)
+                .get(&remote)
+                .and_then(|meta| meta.label.clone())
+        } else {
+            None
+        };
+        let label = request.label.clone().or(existing_label);
+        let _ = crate::app_owned_meta::upsert_remote_meta(
+            &self.directory,
+            &remote,
+            crate::app_owned_meta::RemoteMeta {
+                backend: request.backend.clone(),
+                label,
+            },
+        );
+        Ok((
+            remote,
+            WriteOutcome::Applied {
+                backup: backup.clone(),
+            },
+        ))
+    }
+
     /// Approved removal of one app-owned remote. The same immutable-backup and
     /// rollback rules apply; `rclone config delete` can never address a
     /// managed `olyvo_*` remote name.
     pub fn delete_remote(&self, remote: &str) -> Result<WriteOutcome, ConfigSinkError> {
-        self.cancel
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.cancel.store(false, Ordering::Relaxed);
         let client = self.client()?;
         let config_path = self.config_path();
         ensure_private_dir(&self.directory)?;
         let before = read_snapshot(&config_path)?;
+        let before_existed = before.is_some();
         if !contains_remote(before.as_deref(), remote) {
             return Err(ConfigSinkError::InvalidDraft);
         }
@@ -268,12 +510,8 @@ impl ConfigSink {
             Some(bytes) => Some(self.snapshot_backup(bytes)?),
             None => None,
         };
-        let fail = |error| match &backup {
-            Some(path) => match self.restore_from(path) {
-                Ok(()) => error,
-                Err(_) => ConfigSinkError::RollbackFailed,
-            },
-            None => error,
+        let fail = |error| {
+            self.rollback_or_cleanup(backup.as_deref(), before_existed, &config_path, error)
         };
         if let Err(error) = client.delete_remote(remote, &self.cancel) {
             return Err(fail(map_adapter_error(error)));
@@ -296,6 +534,17 @@ impl ConfigSink {
     ) -> Result<Vec<olyvo_domain::CloudEntry>, ConfigSinkError> {
         self.client()?
             .list_directory(path, &self.cancel)
+            .map_err(map_adapter_error)
+    }
+
+    /// Fast single-level directory listing with `--no-mimetype` for interactive
+    /// Browse latency; falls back cleanly to exact filenames and extensions.
+    pub fn list_directory_fast(
+        &self,
+        path: &olyvo_domain::CloudPath,
+    ) -> Result<Vec<olyvo_domain::CloudEntry>, ConfigSinkError> {
+        self.client()?
+            .list_directory_fast(path, &self.cancel)
             .map_err(map_adapter_error)
     }
 
@@ -408,13 +657,24 @@ fn options_from(request: &WriteRequest) -> Result<Vec<(String, String)>, ConfigS
     Ok(options)
 }
 
+fn zeroize_opt_string(secret: &mut Option<String>) {
+    if let Some(value) = secret.as_mut() {
+        let mut bytes = std::mem::take(value).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
+
 fn map_adapter_error(error: AppOwnedConfigError) -> ConfigSinkError {
     use AppOwnedConfigError as E;
     match error {
         E::InvalidPath(_) | E::InvalidRemoteName | E::InvalidBackendName | E::InvalidOption => {
             ConfigSinkError::InvalidDraft
         }
+        E::InvalidToken => ConfigSinkError::AuthorizeFailed,
         E::RcloneUnavailable => ConfigSinkError::RcloneMissing,
+        E::Cancelled => ConfigSinkError::AuthorizeCancelled,
+        E::TimedOut => ConfigSinkError::AuthorizeTimedOut,
         E::Io("permission denied") => ConfigSinkError::PermissionDenied,
         E::CommandFailed(_) | E::Io(_) | E::ConcurrentModification => ConfigSinkError::WriteFailed,
     }
@@ -789,6 +1049,249 @@ mod tests {
             sink.rollback_state(),
             RollbackState::Available { .. }
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggest_oauth_remote_name_picks_unique_non_managed_slug() {
+        assert_eq!(suggest_oauth_remote_name("drive", &[]), "google_drive");
+        assert_eq!(
+            suggest_oauth_remote_name("drive", &["google_drive".to_owned()]),
+            "google_drive_2"
+        );
+        assert_eq!(
+            suggest_oauth_remote_name(
+                "onedrive",
+                &["onedrive".to_owned(), "onedrive_2".to_owned()]
+            ),
+            "onedrive_3"
+        );
+        assert_eq!(suggest_oauth_remote_name("dropbox", &[]), "dropbox");
+    }
+
+    #[test]
+    fn quick_oauth_request_debug_redacts_client_secrets_and_labels() {
+        let req = QuickOAuthWriteRequest {
+            backend: "drive".to_owned(),
+            remote: Some("work_drive".to_owned()),
+            scope: Some("drive.readonly".to_owned()),
+            label: Some("SENTINEL_LABEL".to_owned()),
+            client_id: Some("SENTINEL_CID".to_owned()),
+            client_secret: Some("SENTINEL_CSEC".to_owned()),
+            reauth: false,
+        };
+        let debug = format!("{req:?}");
+        assert!(!debug.contains("SENTINEL"));
+        assert!(debug.contains("has_client_id: true"));
+        assert!(debug.contains("has_client_secret: true"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_oauth_authorizes_creates_0600_config_and_live_probes() {
+        let dir = temp_dir("quick-oauth-ok");
+        fs::create_dir_all(&dir).unwrap();
+        let script = shim(
+            &dir,
+            "for a in \"$@\"; do case \"$a\" in --config=*) cfg=${a#--config=};; esac; done\n\
+             if [ \"$1\" = version ]; then printf 'rclone v1.76.0\\n'; exit 0; fi\n\
+             if [ \"$2\" = authorize ]; then\n\
+               printf 'Paste the following into your remote machine --->\\n{\"access_token\":\"tok_sentinel_1\",\"token_type\":\"Bearer\"}\\n<---End paste\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = config ] && [ \"$2\" = create ]; then\n\
+               printf '[%s]\\ntype = %s\\n' \"$3\" \"$4\" >> \"$cfg\"\n\
+               printf '{\"State\":\"\",\"Option\":null,\"Error\":\"\"}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = lsjson ]; then printf '[]\\n'; exit 0; fi\n\
+             exit 9",
+        );
+        let olyvo_dir = dir.join("Olyvo");
+        let sink = ConfigSink::new(olyvo_dir.clone(), RcloneClient::with_executable(script));
+        let (remote, outcome) = sink
+            .authorize_and_probe_oauth(
+                &QuickOAuthWriteRequest {
+                    backend: "drive".to_owned(),
+                    remote: None,
+                    scope: Some("drive.readonly".to_owned()),
+                    label: Some("个人网盘".to_owned()),
+                    client_id: None,
+                    client_secret: None,
+                    reauth: false,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(remote, "google_drive");
+        assert!(matches!(outcome, WriteOutcome::Applied { backup: None }));
+        assert_eq!(
+            fs::metadata(sink.config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let meta = crate::app_owned_meta::load_remotes_meta(&olyvo_dir);
+        assert_eq!(meta.get("google_drive").unwrap().backend, "drive");
+        assert_eq!(
+            meta.get("google_drive").unwrap().label.as_deref(),
+            Some("个人网盘")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_oauth_refuses_conflict_before_opening_browser_and_rolls_back_probe_failure() {
+        let dir = temp_dir("quick-oauth-rollback");
+        fs::create_dir_all(&dir).unwrap();
+        let auth_marker = dir.join("authorized");
+        let probe_fail = dir.join("fail_probe");
+        let script = shim(
+            &dir,
+            &format!(
+                "for a in \"$@\"; do case \"$a\" in --config=*) cfg=${{a#--config=}};; esac; done\n\
+                 if [ \"$1\" = version ]; then printf 'rclone v1.76.0\\n'; exit 0; fi\n\
+                 if [ \"$2\" = authorize ]; then\n\
+                   touch '{marker}'\n\
+                   printf 'Paste the following into your remote machine --->\\n{{\"access_token\":\"tok_2\"}}\\n<---End paste\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = config ]; then\n\
+                   printf '[existing]\\ntype = local\\n[%s]\\ntype = dropbox\\n' \"$3\" > \"$cfg\"\n\
+                   printf '{{\"State\":\"\",\"Option\":null,\"Error\":\"\"}}\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = lsjson ]; then\n\
+                   if [ -f '{fail_probe}' ]; then exit 4; fi\n\
+                   printf '[]\\n'; exit 0\n\
+                 fi\n\
+                 exit 9",
+                marker = auth_marker.display(),
+                fail_probe = probe_fail.display(),
+            ),
+        );
+        let olyvo_dir = dir.join("Olyvo");
+        fs::create_dir_all(&olyvo_dir).unwrap();
+        let sink = ConfigSink::new(olyvo_dir.clone(), RcloneClient::with_executable(script));
+        fs::write(sink.config_path(), b"[existing]\ntype = local\n").unwrap();
+
+        // Explicit duplicate remote name fails conflict check WITHOUT launching authorize.
+        let err = sink
+            .authorize_and_probe_oauth(
+                &QuickOAuthWriteRequest {
+                    backend: "dropbox".to_owned(),
+                    remote: Some("existing".to_owned()),
+                    scope: None,
+                    label: None,
+                    client_id: None,
+                    client_secret: None,
+                    reauth: false,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err, ConfigSinkError::RemoteConflict);
+        assert!(!auth_marker.exists());
+
+        // Probe failure after authorize restores exact 0600 backup without leaving unverified remote.
+        fs::write(&probe_fail, b"1").unwrap();
+        let err = sink
+            .authorize_and_probe_oauth(
+                &QuickOAuthWriteRequest {
+                    backend: "dropbox".to_owned(),
+                    remote: Some("work_box".to_owned()),
+                    scope: None,
+                    label: None,
+                    client_id: None,
+                    client_secret: None,
+                    reauth: false,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err, ConfigSinkError::ProbeFailed);
+        assert_eq!(
+            fs::read(sink.config_path()).unwrap(),
+            b"[existing]\ntype = local\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_oauth_reauth_backs_up_updates_section_and_preserves_label() {
+        let dir = temp_dir("quick-oauth-reauth");
+        fs::create_dir_all(&dir).unwrap();
+        let args_log = dir.join("args.log");
+        let script = shim(
+            &dir,
+            &format!(
+                "for a in \"$@\"; do case \"$a\" in --config=*) cfg=${{a#--config=}};; esac; done\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 if [ \"$1\" = version ]; then printf 'rclone v1.76.0\\n'; exit 0; fi\n\
+                 if [ \"$2\" = authorize ]; then\n\
+                   printf 'Paste the following into your remote machine --->\\n{{\"access_token\":\"tok_rotated\"}}\\n<---End paste\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = config ] && [ \"$2\" = update ]; then\n\
+                   printf '[google_drive]\\ntype = drive\\ntoken = rotated\\n' > \"$cfg\"\n\
+                   printf '{{\"State\":\"\",\"Option\":null,\"Error\":\"\"}}\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = lsjson ]; then printf '[]\\n'; exit 0; fi\n\
+                 exit 9",
+                log = args_log.display(),
+            ),
+        );
+        let olyvo_dir = dir.join("Olyvo");
+        fs::create_dir_all(&olyvo_dir).unwrap();
+        let sink = ConfigSink::new(olyvo_dir.clone(), RcloneClient::with_executable(script));
+        fs::write(
+            sink.config_path(),
+            b"[google_drive]\ntype = drive\ntoken = old\n",
+        )
+        .unwrap();
+        crate::app_owned_meta::upsert_remote_meta(
+            &olyvo_dir,
+            "google_drive",
+            crate::app_owned_meta::RemoteMeta {
+                backend: "drive".to_owned(),
+                label: Some("保留的友好名".to_owned()),
+            },
+        )
+        .unwrap();
+
+        let (remote, outcome) = sink
+            .authorize_and_probe_oauth(
+                &QuickOAuthWriteRequest {
+                    backend: "drive".to_owned(),
+                    remote: Some("google_drive".to_owned()),
+                    scope: Some("drive.readonly".to_owned()),
+                    label: None,
+                    client_id: Some("cid_custom".to_owned()),
+                    client_secret: Some("csec_custom".to_owned()),
+                    reauth: true,
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(remote, "google_drive");
+        let WriteOutcome::Applied { backup } = outcome;
+        let backup = backup.expect("reauth must create immutable 0600 backup");
+        assert_eq!(
+            fs::read(&backup).unwrap(),
+            b"[google_drive]\ntype = drive\ntoken = old\n"
+        );
+        let meta = crate::app_owned_meta::load_remotes_meta(&olyvo_dir);
+        assert_eq!(
+            meta.get("google_drive").unwrap().label.as_deref(),
+            Some("保留的友好名")
+        );
+        let log = fs::read_to_string(&args_log).unwrap();
+        assert!(log.contains("--drive-scope=drive.readonly -- drive cid_custom csec_custom"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

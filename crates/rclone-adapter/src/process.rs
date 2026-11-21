@@ -45,12 +45,9 @@ enum CaptureRead {
 }
 
 fn isolate_config_environment(command: &mut Command, args: &[&str]) {
-    if args
-        .iter()
-        .any(|arg| arg.starts_with("--config=") && *arg != "--config=")
-    {
-        // A remote set in the parent environment would otherwise override
-        // a same-named section even with an explicit config file.
+    if args.iter().any(|arg| arg.starts_with("--config=")) {
+        // A remote or backend env var set in the parent environment would
+        // otherwise override a same-named section or memory-only `--config=`.
         for (key, _) in std::env::vars_os() {
             if key
                 .to_string_lossy()

@@ -221,6 +221,57 @@ impl ThemePreference {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BrowseViewMode {
+    #[default]
+    List,
+    CompactGrid,
+    LargeGrid,
+    MillerColumns,
+    Gallery,
+}
+
+impl BrowseViewMode {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::List,
+        Self::CompactGrid,
+        Self::LargeGrid,
+        Self::MillerColumns,
+        Self::Gallery,
+    ];
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::CompactGrid => "compact_grid",
+            Self::LargeGrid => "large_grid",
+            Self::MillerColumns => "miller",
+            Self::Gallery => "gallery",
+        }
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "list" => Some(Self::List),
+            "compact_grid" => Some(Self::CompactGrid),
+            "large_grid" => Some(Self::LargeGrid),
+            "miller" => Some(Self::MillerColumns),
+            "gallery" => Some(Self::Gallery),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::List => "列表",
+            Self::CompactGrid => "小图标",
+            Self::LargeGrid => "大图标",
+            Self::MillerColumns => "分栏",
+            Self::Gallery => "画廊",
+        }
+    }
+}
+
 /// File-list row height density preference stored in `window.txt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum RowDensity {
@@ -310,6 +361,7 @@ pub(crate) struct UiPrefs {
     pub motion_pref: MotionPreference,
     pub probe_capabilities: bool,
     pub capability_timeout_ms: u64,
+    pub browse_view_mode: BrowseViewMode,
 }
 
 impl Default for UiPrefs {
@@ -331,6 +383,7 @@ impl Default for UiPrefs {
             motion_pref: MotionPreference::System,
             probe_capabilities: true,
             capability_timeout_ms: DEFAULT_CAPABILITY_TIMEOUT_MS,
+            browse_view_mode: BrowseViewMode::List,
         }
     }
 }
@@ -619,6 +672,11 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                     prefs.capability_timeout_ms = normalize_capability_timeout_ms(ms);
                 }
             }
+            "browse_view_mode" => {
+                if let Some(mode) = BrowseViewMode::from_key(value) {
+                    prefs.browse_view_mode = mode;
+                }
+            }
             // One persisted tab per line: `tabs.<index>.route=<route>` and,
             // only for a tab left on Browse, `tabs.<index>.path=<remote:path>`.
             key if key.trim().starts_with("tabs.") => {
@@ -665,7 +723,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
     let mut raw = format!(
         "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nrow_density={}\n\
          startup_page={}\ndefault_layout={}\ndefault_sort_col={}\ndefault_sort_dir={}\n\
-         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\n",
+         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\n",
         prefs.width.round() as i64,
         prefs.height.round() as i64,
         prefs.route.key(),
@@ -680,6 +738,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
         prefs.motion_pref.key(),
         prefs.probe_capabilities,
         normalize_capability_timeout_ms(prefs.capability_timeout_ms),
+        prefs.browse_view_mode.key(),
     );
     if let Some(last_remote) = &prefs.last_remote {
         raw.push_str(&format!("last_remote={last_remote}\n"));
@@ -1045,5 +1104,15 @@ mod tests {
         let bad = parse_prefs("capability_timeout_ms=99999\nstartup_page=bogus\n");
         assert_eq!(bad.startup_page, StartupPage::Home);
         assert_eq!(bad.capability_timeout_ms, DEFAULT_CAPABILITY_TIMEOUT_MS);
+        assert_eq!(bad.browse_view_mode, super::BrowseViewMode::List);
+
+        for mode in super::BrowseViewMode::ALL {
+            let p = UiPrefs {
+                browse_view_mode: mode,
+                ..UiPrefs::default()
+            };
+            let loaded = parse_prefs(&format_prefs(&p));
+            assert_eq!(loaded.browse_view_mode, mode);
+        }
     }
 }

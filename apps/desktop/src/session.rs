@@ -16,6 +16,7 @@ use crate::recent_model::{RECENT_UI_LIMIT, RecentResults, group_recent_files};
 use crate::search_model::{
     SearchNotice, SearchRequestId, SearchResults, SearchStatus, hit_parent_path,
 };
+use crate::settings::BrowseViewMode;
 use crate::setup_model::{RcloneState, SetupCommand, SetupEffect, SetupState};
 use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
@@ -437,6 +438,21 @@ impl Selection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillSource {
+    MemoryCache,
+    CatalogIndex,
+}
+
+impl PrefillSource {
+    pub const fn status_suffix(self) -> &'static str {
+        match self {
+            Self::MemoryCache => "来自缓存，正在后台刷新…",
+            Self::CatalogIndex => "来自本地索引缓存，正在校准…",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Listing {
     Idle,
@@ -453,6 +469,7 @@ pub struct PaneState {
     back: Vec<CloudPath>,
     forward: Vec<CloudPath>,
     listing: Listing,
+    prefilled_from: Option<PrefillSource>,
     entries: Vec<CloudEntry>,
     visible: Vec<usize>,
     filter: String,
@@ -471,6 +488,7 @@ impl PaneState {
             back: Vec::new(),
             forward: Vec::new(),
             listing: Listing::Idle,
+            prefilled_from: None,
             entries: Vec::new(),
             visible: Vec::new(),
             filter: String::new(),
@@ -630,13 +648,25 @@ impl PaneState {
     }
 
     fn load(&mut self, path: CloudPath, request: RequestId) -> Effect {
+        self.load_with_cache_policy(path, request, true)
+    }
+
+    fn load_with_cache_policy(
+        &mut self,
+        path: CloudPath,
+        request: RequestId,
+        allow_cache: bool,
+    ) -> Effect {
         let effect = Effect::List {
+            owner: TabId(0),
             request,
             path: path.clone(),
             scope: ConfigScope::default(),
+            allow_cache,
         };
         self.location = Some(path.clone());
         self.listing = Listing::Loading;
+        self.prefilled_from = None;
         self.request = Some(request);
         self.entries.clear();
         self.visible.clear();
@@ -648,7 +678,9 @@ impl PaneState {
     }
 
     fn refresh(&mut self, request: RequestId) -> Option<Effect> {
-        self.location.clone().map(|path| self.load(path, request))
+        self.location
+            .clone()
+            .map(|path| self.load_with_cache_policy(path, request, false))
     }
 
     fn go_back(&mut self, request: RequestId) -> Option<Effect> {
@@ -674,17 +706,50 @@ impl PaneState {
             .map(CloudPath::parent)
     }
 
+    fn apply_prefill(
+        &mut self,
+        request: RequestId,
+        entries: Vec<CloudEntry>,
+        source: PrefillSource,
+    ) {
+        // Stale or already-resolved listings must never be overwritten by a slower cache/index prefill.
+        if self.request != Some(request) || self.listing != Listing::Loading {
+            return;
+        }
+        if source == PrefillSource::CatalogIndex
+            && self.prefilled_from == Some(PrefillSource::MemoryCache)
+        {
+            return;
+        }
+        self.prefilled_from = Some(source);
+        self.entries = entries;
+        sort_entries(&mut self.entries, self.sort);
+        self.recompute_visible();
+        self.selection.clear();
+        self.status = format!(
+            "{} · {}",
+            counts_status(self.rows_count(), self.base_visible_count(), &self.filter),
+            source.status_suffix()
+        );
+    }
+
     fn apply_listing(&mut self, request: RequestId, entries: Vec<CloudEntry>) {
         if self.request != Some(request) {
             return;
         }
+        let was_prefilled = self.prefilled_from.take().is_some();
         self.request = None;
         self.listing = Listing::Loaded;
         self.error = None;
         self.entries = entries;
         sort_entries(&mut self.entries, self.sort);
         self.recompute_visible();
-        self.selection.clear();
+        if !was_prefilled || self.selection.rows.is_empty() {
+            self.selection.clear();
+        } else {
+            let names: Vec<String> = self.visible_names();
+            self.selection.retain_visible(&names);
+        }
         self.status = counts_status(self.rows_count(), self.base_visible_count(), &self.filter);
     }
 
@@ -693,6 +758,7 @@ impl PaneState {
             return false;
         }
         self.request = None;
+        self.prefilled_from = None;
         self.listing = Listing::Failed;
         self.entries.clear();
         self.visible.clear();
@@ -713,6 +779,7 @@ impl PaneState {
         self.back.clear();
         self.forward.clear();
         self.listing = Listing::Idle;
+        self.prefilled_from = None;
         self.entries.clear();
         self.visible.clear();
         self.filter.clear();
@@ -1136,6 +1203,7 @@ pub struct SessionState {
     /// Live `rclone about` storage quotas keyed by `SidebarRemote::raw_name`.
     quotas: BTreeMap<String, RemoteQuotaState>,
     quota_generation: u64,
+    browse_view_mode: BrowseViewMode,
 }
 
 impl SessionState {
@@ -1183,6 +1251,7 @@ impl SessionState {
             failed_imported: BTreeSet::new(),
             quotas: BTreeMap::new(),
             quota_generation: 0,
+            browse_view_mode: BrowseViewMode::List,
         }
     }
 
@@ -1266,6 +1335,46 @@ impl SessionState {
     #[allow(dead_code)]
     pub fn app_owned_meta(&self) -> &BTreeMap<String, RemoteMeta> {
         &self.app_owned_meta
+    }
+
+    /// Synchronizes app-global connection, remote, quota, index, and sidebar
+    /// state from another tab's [`SessionState`]. Used when creating a new tab
+    /// or broadcasting global updates across open tabs.
+    pub fn sync_shared_from(&mut self, other: &Self) {
+        self.sidebar_collapsed = other.sidebar_collapsed;
+        self.connection = other.connection.clone();
+        self.remotes = other.remotes.clone();
+        self.rclone_version = other.rclone_version.clone();
+        self.transfer_snapshot = other.transfer_snapshot.clone();
+        self.interrupted_dismissed = other.interrupted_dismissed;
+        self.index = other.index.clone();
+        self.index_failure = other.index_failure;
+        self.scanning = other.scanning.clone();
+        self.last_scan = other.last_scan.clone();
+        self.recent = other.recent.clone();
+        self.accounts = other.accounts.clone();
+        self.setup = other.setup.clone();
+        self.config = other.config.clone();
+        self.app_owned_remotes = other.app_owned_remotes.clone();
+        self.verified_app_owned = other.verified_app_owned.clone();
+        self.failed_app_owned = other.failed_app_owned.clone();
+        self.app_owned_meta = other.app_owned_meta.clone();
+        self.verified_imported = other.verified_imported.clone();
+        self.failed_imported = other.failed_imported.clone();
+        self.quotas = other.quotas.clone();
+        self.quota_generation = other.quota_generation;
+        self.browse_view_mode = other.browse_view_mode;
+    }
+
+    pub fn remote_display_name(&self, raw_remote: &str) -> String {
+        if let Some(name) = raw_remote.strip_prefix("app/") {
+            return self
+                .app_owned_meta
+                .get(name)
+                .and_then(|meta| meta.label.clone())
+                .unwrap_or_else(|| name.to_owned());
+        }
+        raw_remote.to_owned()
     }
 
     pub fn set_app_owned_meta(&mut self, meta: BTreeMap<String, RemoteMeta>) {
@@ -1580,6 +1689,10 @@ impl SessionState {
         self.dock_expanded
     }
 
+    pub(crate) fn browse_view_mode(&self) -> BrowseViewMode {
+        self.browse_view_mode
+    }
+
     pub fn transfer_snapshot(&self) -> &TransferSnapshot {
         &self.transfer_snapshot
     }
@@ -1616,7 +1729,10 @@ impl SessionState {
 
     pub fn apply(&mut self, command: Command) -> Vec<Effect> {
         let mut effects = match command {
-            Command::NewTab | Command::CloseTab { .. } | Command::SelectTab { .. } => Vec::new(),
+            Command::NewTab
+            | Command::NewTabAt(_)
+            | Command::CloseTab { .. }
+            | Command::SelectTab { .. } => Vec::new(),
             Command::SetupResult { command, .. } => self.apply_setup_command(command),
             Command::ConfigResult { command, .. } => self
                 .config
@@ -1633,6 +1749,10 @@ impl SessionState {
             }
             Command::ToggleSidebar => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
+                Vec::new()
+            }
+            Command::SetBrowseViewMode(mode) => {
+                self.browse_view_mode = mode;
                 Vec::new()
             }
             Command::SetFolderFilterOpen(open) => {
@@ -1942,6 +2062,15 @@ impl SessionState {
                 );
                 let effects = self.setup.apply_probe(setup_state);
                 effects.into_iter().map(Effect::from).collect()
+            }
+            Event::DirectoryPrefilled {
+                request,
+                entries,
+                source,
+            } => {
+                let index = request.pane.index();
+                self.panes[index].apply_prefill(request, entries, source);
+                Vec::new()
             }
             Event::ListingFinished { request, result } => {
                 let index = request.pane.index();
@@ -2488,13 +2617,14 @@ pub struct TabId(pub u64);
 pub fn tab_title(state: &SessionState) -> String {
     if state.route == Route::Browse {
         match state.active().location() {
-            Some(path) if path.is_root() => path.remote().to_owned(),
+            Some(path) if path.is_root() => state.remote_display_name(path.remote()),
             Some(path) => path
                 .relative_path()
                 .rsplit('/')
                 .next()
-                .unwrap_or_default()
-                .to_owned(),
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| state.remote_display_name(path.remote())),
             None => Route::Browse.label().to_owned(),
         }
     } else {
@@ -2502,7 +2632,7 @@ pub fn tab_title(state: &SessionState) -> String {
     }
 }
 
-/// Single-window session holder compatibility wrapper.
+/// One workbench tab holding an independent browse/route session.
 #[derive(Debug)]
 pub struct TabState {
     id: TabId,
@@ -2511,8 +2641,12 @@ pub struct TabState {
 
 impl TabState {
     pub fn new(initial_route: Route) -> Self {
+        Self::with_id(TabId(0), initial_route)
+    }
+
+    pub fn with_id(id: TabId, initial_route: Route) -> Self {
         Self {
-            id: TabId(0),
+            id,
             state: SessionState::new(initial_route),
         }
     }
@@ -2527,6 +2661,29 @@ impl TabState {
 
     pub fn title(&self) -> String {
         tab_title(&self.state)
+    }
+
+    pub fn apply(&mut self, command: Command) -> Vec<Effect> {
+        let mut effects = self.state.apply(command);
+        self.stamp_effects(&mut effects);
+        effects
+    }
+
+    pub fn apply_event(&mut self, event: Event) -> Vec<Effect> {
+        let mut effects = self.state.apply_event(event);
+        self.stamp_effects(&mut effects);
+        effects
+    }
+
+    fn stamp_effects(&self, effects: &mut [Effect]) {
+        for effect in effects {
+            match effect {
+                Effect::List { owner, .. }
+                | Effect::Setup { owner, .. }
+                | Effect::Config { owner, .. } => *owner = self.id,
+                _ => {}
+            }
+        }
     }
 }
 
@@ -2543,6 +2700,7 @@ pub enum Command {
     SelectAccount(String),
     AppOwnedMetaLoaded(BTreeMap<String, RemoteMeta>),
     NewTab,
+    NewTabAt(CloudPath),
     CloseTab {
         id: TabId,
     },
@@ -2650,6 +2808,7 @@ pub enum Command {
     },
     SetShowHidden(bool),
     SetDefaultSort(Sort),
+    SetBrowseViewMode(BrowseViewMode),
     RefreshQuotas {
         only_unprobed: bool,
     },
@@ -2664,9 +2823,11 @@ pub enum Effect {
         request: ProbeId,
     },
     List {
+        owner: TabId,
         request: RequestId,
         path: CloudPath,
         scope: ConfigScope,
+        allow_cache: bool,
     },
     Search {
         request: SearchRequestId,
@@ -2719,6 +2880,11 @@ pub enum Event {
         connection: Connection,
         version: Option<String>,
         remotes: Vec<String>,
+    },
+    DirectoryPrefilled {
+        request: RequestId,
+        entries: Vec<CloudEntry>,
+        source: PrefillSource,
     },
     ListingFinished {
         request: RequestId,
@@ -4063,12 +4229,7 @@ mod tests {
             pane: PaneId::Primary,
             path: CloudPath::parse("my_drive:docs").unwrap(),
         });
-        let Effect::List {
-            path,
-            scope,
-            request: _,
-        } = effects[0].clone()
-        else {
+        let Effect::List { path, scope, .. } = effects[0].clone() else {
             panic!("expected a list effect");
         };
         assert_eq!(path.remote(), "app/my_drive");
@@ -4551,6 +4712,96 @@ mod tests {
                 "app/nas_b".to_owned(),
                 "dropbox_work".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn prefill_applies_only_while_loading_and_memory_cache_beats_catalog_index() {
+        let mut session = SessionState::new(Route::Browse);
+        let root = CloudPath::root("drive").expect("root path");
+        let effects = session.apply(Command::Navigate {
+            pane: PaneId::Primary,
+            path: root,
+        });
+        let Effect::List {
+            request,
+            allow_cache,
+            ..
+        } = effects[0].clone()
+        else {
+            panic!("navigate must emit List");
+        };
+        assert!(allow_cache);
+        assert!(session.pane(PaneId::Primary).is_loading());
+
+        let mem_entries = vec![CloudEntry {
+            name: "from_memory.txt".into(),
+            is_dir: false,
+            bytes: Some(10),
+            mime_type: None,
+            modified_at: None,
+        }];
+        session.apply_event(Event::DirectoryPrefilled {
+            request,
+            entries: mem_entries,
+            source: PrefillSource::MemoryCache,
+        });
+        assert_eq!(
+            session.pane(PaneId::Primary).visible_names(),
+            vec!["from_memory.txt".to_owned()]
+        );
+        // Still loading until the live listing reconciles it.
+        assert!(session.pane(PaneId::Primary).is_loading());
+
+        // Slower catalog prefill must not overwrite memory cache for the same request.
+        session.apply_event(Event::DirectoryPrefilled {
+            request,
+            entries: vec![CloudEntry {
+                name: "from_catalog.txt".into(),
+                is_dir: false,
+                bytes: Some(5),
+                mime_type: None,
+                modified_at: None,
+            }],
+            source: PrefillSource::CatalogIndex,
+        });
+        assert_eq!(
+            session.pane(PaneId::Primary).visible_names(),
+            vec!["from_memory.txt".to_owned()]
+        );
+
+        // Live listing finishes and wins cleanly.
+        session.apply_event(Event::ListingFinished {
+            request,
+            result: Ok(vec![CloudEntry {
+                name: "live.txt".into(),
+                is_dir: false,
+                bytes: Some(20),
+                mime_type: None,
+                modified_at: None,
+            }]),
+        });
+        assert!(!session.pane(PaneId::Primary).is_loading());
+        assert_eq!(
+            session.pane(PaneId::Primary).visible_names(),
+            vec!["live.txt".to_owned()]
+        );
+
+        // Stale prefill arriving after live completion must be ignored.
+        session.apply_event(Event::DirectoryPrefilled {
+            request,
+            entries: vec![CloudEntry {
+                name: "stale.txt".into(),
+                is_dir: false,
+                bytes: Some(1),
+                mime_type: None,
+                modified_at: None,
+            }],
+            source: PrefillSource::CatalogIndex,
+        });
+        assert_eq!(
+            session.pane(PaneId::Primary).visible_names(),
+            vec!["live.txt".to_owned()]
         );
     }
 }

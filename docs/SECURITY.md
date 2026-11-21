@@ -27,7 +27,25 @@ Implemented controls (S7a/M44 `d036278`, S7b/M45 `28ce8cc`, S7c/M46 `82482d6`):
 - Schema metadata comes from `rclone config providers` as typed, masked data; `Required` is not treated as an authentication requirement. No secret is accepted through a schema form for OAuth: no token receipt, no `rclone authorize`, no provider registration, new client ID/secret or new scope under this approval.
 - The managed OAuth path is unchanged and remains the default: cleared child environment, `RCLONE_CONFIG_OLYVO_*`, short-lived access token and `--config=` memory-only config. A config-file remote is never presented as an Olyvo-managed account, and “connected” still requires a live probe.
 
-**Still forbidden under this exception:** rclone RC (equivalent to shell access; `config/dump` exposes credentials); `sync`, `delete`, `purge`, `move` and overwrite; automatic rclone install/upgrade; any read/write of the user’s config; provider registration/signing and new OAuth scopes; and telemetry. Copy stays `copy`/`copyto` with `--ignore-existing` and the existing approval/journal rules.
+**Still forbidden under ADR-0012 / ADR-0013 / ADR-0014:** rclone RC (equivalent to shell access; `config/dump` exposes credentials); `sync`, `delete`, `purge`, cross-remote `move`, and unguarded overwrite; automatic rclone install/upgrade; any read/write of the user’s config; telemetry; and collecting provider secrets/stderr into logs, `Debug` output, the journal, catalog, settings or diagnostic exports. Cross-cloud copy stays `copy`/`copyto` with `--ignore-existing` and the existing approval/journal rules.
+
+## ADR-0014 exception — Safe same-directory rename & optimistic-locking edit write-back (2026-11-21)
+
+By explicit owner decision (Option A) on 2026-11-21:
+
+- **Controlled `rclone moveto` (`SafeRename`):** Restricted strictly to single-level same-remote, same-parent path renames (`--no-traverse`). Before spawning `moveto`, the desktop performs a fresh live `lsjson` collision check (blocking existing exact or case-insensitive collisions on case-insensitive backends) and probes `Features.DirMove` so directory renames on non-atomic backends require explicit risk acknowledgement.
+- **Controlled `copyto` write-back (`SafeEditWriteBack`):** Allowed only inside `PreviewSheet`'s in-app editor for loaded text/code (`<= 512 KiB`) after saving a local `0600` `.olyvo-edit-backup` snapshot in a `0700` directory and confirming via a fresh live `lsjson` check that `(size, modified_at)` match the baseline captured when the file was loaded. Any external modification aborts write-back with zero overwrite and guides the user to save under a non-conflicting new name or discard while preserving the local backup.
+- **Durable audit trail:** Both `SafeRename` and `SafeEditWriteBack` flush `Started` to `transfers.jsonl` before mutating remote state and append `Finished` on completion/failure.
+- **Optional Google Drive writable scopes:** Quick OAuth continues to default to `drive.readonly`, while permitting users to explicitly choose `drive` or `drive.file` when enabling cloud rename/edit on Google Drive.
+
+## ADR-0013 exception — cross-platform app-owned `rclone authorize` OAuth (2026-11-20)
+
+By explicit owner decision on 2026-11-20, interactive desktop Quick OAuth (`Google Drive` with `drive.readonly`, `OneDrive`, `Dropbox`) routes through `AppOwnedRclone` and `ConfigSink` into the app-owned `0600` `rclone.conf` (`~/Library/Application Support/Olyvo/rclone.conf` on macOS, `%APPDATA%\Olyvo\rclone.conf` on Windows) across both platforms without per-launch password prompts or Apple provisioning entitlements (`-34018`):
+
+- **Authorization hardening:** `rclone --config= authorize` strips all inherited `RCLONE_*` environment variables (`isolate_config_environment`), uses `stdin=null`/`stderr=null`, inserts `--` before positional `<backend> [client_id client_secret]` arguments, bounds stdout (`128 KiB`) and time (`180s`), and kills/reaps the child immediately on UI cancel or `SessionStore` drop.
+- **Token hygiene and atomic rollback:** stdout is validated to a compact single-line JSON `AuthorizedToken` (`Debug`/`Display` `<redacted>`, non-`Clone`, zeroized on drop). Remote creation and re-authorization run `rclone config create/update --non-interactive` with `config_refresh_token=false` (bounded `--continue` loop refusing interactive auth loops), snapshot an immutable `0600` backup (`rclone.conf.olyvo-backup.<n>`) beforehand, restore or remove partial files on error, enforce `0600` file mode, and gate "connected" on a live `lsjson --max-depth 1` probe.
+- **Preserved crate boundary:** `crates/credentials` continues to enforce `no plaintext fallback` (verified by `scripts/check_scaffold.py` and its Keychain unit tests); the app-owned config sink operates purely in `crates/rclone-adapter` (`app_owned.rs`) + `apps/desktop` (`app_owned_config.rs`), which never store OAuth secrets inside `Settings`, `Journal`, `Catalog`, or `SessionState`.
+- **Pre-auth user disclosure:** Quick OAuth surfaces plaintext `0600` storage notices and recommends enabling OS full-disk encryption (FileVault on macOS, BitLocker on Windows) alongside the copy-only (`--ignore-existing`) boundary before launching the browser.
 
 **Residual risk and user responsibility:** a same-user process can inspect argv via `ps` and read the plaintext file while it exists; clipboard managers, screen sharing and backups can retain a revealed/copied command; a `0600` backup or a filesystem snapshot can preserve an older secret after rotation. The UI states this before the write. FileVault guidance applies, but no encryption claim is made. Any encrypted/keychain-backed secret store or non-macOS store needs a separate ADR/approval.
 
@@ -145,10 +163,10 @@ Implemented: `olyvo_journal::ensure_data_dir()` creates the directory with `0700
 
 **Still pending / must not be implemented without a new decision:**
 
-- Google write scopes (`drive`/`drive.file`); copying *to* Google uses an imported rclone remote.
 - Distribution channel / MAS vs Developer ID; decide after O1.
-- ADR-0012 S7d generic OAuth/provider registration, new scopes/client IDs and rclone auto-install/upgrade: **not approved** by the config-file exception.
+- ADR-0012 S7d generic OAuth/provider registration, unmanaged client IDs and rclone auto-install/upgrade: **not approved** by the config-file exception.
 - SQLCipher (separate ADR + benchmark; no encryption claim until implemented and verified).
+- **Approved 2026-11-21 (ADR-0014):** Optional Google write scopes (`drive` / `drive.file`) explicitly selected in Quick OAuth alongside default `drive.readonly`, and guarded `SafeRename` / `SafeEditWriteBack`.
 - Changing the biometrics or cross-platform OAuth defaults.
 - Brand/privacy policy/domain, rclone bundling/signing, telemetry, “keep both”, local-disk location.
 

@@ -18,6 +18,10 @@ mod download_model;
 mod download_service;
 mod feedback;
 mod index_model;
+#[allow(dead_code)]
+mod listing_cache;
+#[allow(dead_code)]
+mod media_meta;
 mod motion;
 mod onboarding_service;
 mod rclone_backend;
@@ -25,6 +29,7 @@ mod rclone_backend;
 mod receipt;
 #[allow(dead_code)]
 mod recent_model;
+mod safe_write;
 #[allow(dead_code)]
 mod search_model;
 #[allow(dead_code)]
@@ -37,6 +42,8 @@ mod shell;
 #[allow(dead_code)]
 mod store;
 mod theme;
+#[allow(dead_code)]
+mod thumbnail_service;
 mod transfer_service;
 #[cfg(test)]
 mod transfers_tests;
@@ -59,6 +66,8 @@ actions!(
         RefreshRemotes,
         ToggleInspector,
         ToggleSidebar,
+        NewTab,
+        CloseTab,
         ToggleDock,
         CancelActiveTransfer,
         RetryTransfer,
@@ -72,6 +81,10 @@ actions!(
         FocusPrimaryPane,
         FocusSecondaryPane,
         SelectAllRows,
+        PreviewSelected,
+        RenameSelected,
+        CopySelection,
+        PasteItems,
         ExtendSelectionUp,
         ExtendSelectionDown,
         ExtendSelectionFirst,
@@ -96,6 +109,8 @@ fn main() {
         let (focus_primary, focus_secondary) = pane_focus_keystrokes(is_mac);
         cx.bind_keys([
             KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("space", PreviewSelected, Some(EXPLORER_CONTEXT)),
+            KeyBinding::new("f2", RenameSelected, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("backspace", NavigateUp, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("alt-left", NavigateBack, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("alt-right", NavigateForward, Some(EXPLORER_CONTEXT)),
@@ -104,6 +119,8 @@ fn main() {
             KeyBinding::new(refresh, RefreshRemotes, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(inspector, ToggleInspector, None),
             KeyBinding::new(toggle_sidebar_keystroke(is_mac), ToggleSidebar, None),
+            KeyBinding::new(new_tab_keystroke(is_mac), NewTab, None),
+            KeyBinding::new(close_tab_keystroke(is_mac), CloseTab, None),
             KeyBinding::new(dock, ToggleDock, None),
             KeyBinding::new(
                 cancel_transfer_keystroke(is_mac),
@@ -123,6 +140,16 @@ fn main() {
             KeyBinding::new(
                 select_all_keystroke(is_mac),
                 SelectAllRows,
+                Some(EXPLORER_CONTEXT),
+            ),
+            KeyBinding::new(
+                copy_selection_keystroke(is_mac),
+                CopySelection,
+                Some(EXPLORER_CONTEXT),
+            ),
+            KeyBinding::new(
+                paste_items_keystroke(is_mac),
+                PasteItems,
                 Some(EXPLORER_CONTEXT),
             ),
             KeyBinding::new("shift-up", ExtendSelectionUp, Some(EXPLORER_CONTEXT)),
@@ -214,8 +241,24 @@ fn select_all_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-a" } else { "ctrl-a" }
 }
 
+fn copy_selection_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-c" } else { "ctrl-c" }
+}
+
+fn paste_items_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-v" } else { "ctrl-v" }
+}
+
 fn toggle_sidebar_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-\\" } else { "ctrl-\\" }
+}
+
+fn new_tab_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-t" } else { "ctrl-t" }
+}
+
+fn close_tab_keystroke(is_mac: bool) -> &'static str {
+    if is_mac { "cmd-w" } else { "ctrl-w" }
 }
 
 fn show_help_keystroke(is_mac: bool) -> &'static str {
@@ -243,7 +286,8 @@ mod tests {
     // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
     use super::{
-        cancel_transfer_keystroke, pane_focus_keystrokes, retry_transfer_keystroke,
+        cancel_transfer_keystroke, close_tab_keystroke, copy_selection_keystroke,
+        new_tab_keystroke, pane_focus_keystrokes, paste_items_keystroke, retry_transfer_keystroke,
         route_keystrokes, search_keystroke, select_all_keystroke, shell_keystrokes,
         show_help_keystroke, toggle_sidebar_keystroke,
     };
@@ -275,6 +319,10 @@ mod tests {
                 cancel_transfer_keystroke(is_mac),
                 retry_transfer_keystroke(is_mac),
                 toggle_sidebar_keystroke(is_mac),
+                new_tab_keystroke(is_mac),
+                close_tab_keystroke(is_mac),
+                copy_selection_keystroke(is_mac),
+                paste_items_keystroke(is_mac),
                 show_help_keystroke(is_mac),
             ] {
                 assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
@@ -282,6 +330,8 @@ mod tests {
         }
         for raw in [
             "enter",
+            "space",
+            "f2",
             "backspace",
             "alt-left",
             "alt-right",

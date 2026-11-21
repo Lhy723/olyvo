@@ -7,14 +7,13 @@
 //! A full command is assembled on demand by [`ConfigDraft::full_command`] from
 //! values held by the view's masked inputs, after an explicit exposure warning.
 //!
-//! M46 consumption interface: [`ConfigPageState::confirmed`] is produced only
-//! after `BeginReview` + `Confirm`. The view passes the confirmed value and its
-//! masked-input secret values directly to the background sink on an explicit
-//! "写入并连接" action; neither raw secrets nor config values enter this pure
-//! state machine. [`ConfigSinkState`] carries only safe result categories.
-//! Approval for provider registration/OAuth scopes, automatic rclone
-//! install/upgrade and S7d generic OAuth is still pending.
+//! M46 / ADR-0013 consumption interface: [`ConfigPageState::confirmed`] is
+//! produced only after `BeginReview` + `Confirm`, and `QuickOAuthState`
+//! orchestrates controlled `rclone --config= authorize` onboarding/reauth
+//! targeting the same app-owned `0600` config sink (`ConfigSink`). Neither raw
+//! secrets nor tokens enter persistent session state.
 
+use crate::accounts_model::AccountProvider;
 use olyvo_rclone::{BackendCatalog, BackendOption, BackendSpec};
 use std::{collections::BTreeMap, fmt};
 
@@ -76,12 +75,78 @@ pub const COMMON_TEMPLATES: [CommonTemplate; 7] = [
 ];
 
 pub const EXPOSURE_WARNING: &str = "完整命令包含明文密钥，可能留在屏幕、剪贴板历史或其他进程的 ps 输出中。只有在确认周围无人观看、且之后会清空剪贴板时再显示或复制。";
-pub const CONFIG_PATH_NOTICE: &str = "写入目标：应用独占的 ~/Library/Application Support/Olyvo/rclone.conf（目录 0700、文件 0600，写前备份 0600）。不会读取或修改你自己的 rclone 配置。";
-pub const EXPOSURE_STORAGE_NOTICE: &str = "此操作会把密钥以明文存入应用独占配置，rclone 参数也可能被同用户进程通过 ps 看到；旧密钥可能留在备份中。确认周围无人观看后继续。";
+pub const CONFIG_PATH_NOTICE: &str = "写入目标：应用独占的 ~/Library/Application Support/Olyvo/rclone.conf（Windows 为 %APPDATA%\\Olyvo\\rclone.conf；目录 0700、文件 0600，写前备份 0600）。不会读取或修改你自己的 rclone 配置。";
+pub const EXPOSURE_STORAGE_NOTICE: &str = "此操作会把密钥以明文存入应用独占配置，启动后无需再输密码，也建议开启系统全盘加密（FileVault / BitLocker）。rclone 参数可能被同用户进程通过 ps 看到；旧密钥可能留在备份中。";
 pub const WRITE_ACTION_NOTICE: &str =
     "写入后只有 live probe 成功才会显示已连接并进入浏览；失败会分类说明已保留的状态和下一步。";
-pub const CONFIG_SAFETY_NOTICE: &str =
-    "不会读取或修改你自己的 rclone 配置；不会启用 RC、authorize、sync、delete、move 或覆盖。";
+pub const CONFIG_SAFETY_NOTICE: &str = "不会读取或修改你自己的 rclone 配置；不会启用 RC、sync、delete、move 或覆盖。OAuth 仅通过受控的 --config= rclone authorize 写入应用独占 0600 配置。";
+pub const OAUTH_APP_OWNED_NOTICE: &str = "与 rclone 一致的跨平台免密方案：OAuth 令牌以受限权限（0600）保存在 Olyvo 应用独占配置（macOS Application Support / Windows AppData）中，之后启动无需再输入密码，也绝不修改你自己的 ~/.config/rclone/rclone.conf。";
+pub const OAUTH_DISK_ENCRYPTION_NOTICE: &str = "安全建议：建议开启系统全盘加密（macOS FileVault / Windows BitLocker）；令牌与 client_secret 绝不写入日志、索引或诊断导出。";
+
+pub fn oauth_backend_for_provider(provider: AccountProvider) -> &'static str {
+    match provider {
+        AccountProvider::Google => "drive",
+        AccountProvider::OneDrive => "onedrive",
+        AccountProvider::Dropbox => "dropbox",
+    }
+}
+
+/// User-selected Google Drive OAuth scope tier in Quick OAuth (ADR-0014).
+/// Defaults strictly to [`Self::ReadOnly`] so write scopes require opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GoogleDriveScope {
+    #[default]
+    ReadOnly,
+    DriveFile,
+    FullDrive,
+}
+
+impl GoogleDriveScope {
+    pub const ALL: [Self; 3] = [Self::ReadOnly, Self::DriveFile, Self::FullDrive];
+
+    pub const fn as_scope_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "drive.readonly",
+            Self::DriveFile => "drive.file",
+            Self::FullDrive => "drive",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "仅只读浏览 (推荐)",
+            Self::DriveFile => "仅本应用新建/编辑文件",
+            Self::FullDrive => "完全读写与重命名",
+        }
+    }
+
+    pub const fn scope_tag(self) -> &'static str {
+        self.as_scope_str()
+    }
+}
+
+pub fn oauth_scope_for_provider(provider: AccountProvider) -> Option<&'static str> {
+    oauth_scope_for_provider_choice(provider, GoogleDriveScope::default())
+}
+
+pub fn oauth_scope_for_provider_choice(
+    provider: AccountProvider,
+    google_scope: GoogleDriveScope,
+) -> Option<&'static str> {
+    match provider {
+        AccountProvider::Google => Some(google_scope.as_scope_str()),
+        AccountProvider::OneDrive | AccountProvider::Dropbox => None,
+    }
+}
+
+pub fn provider_for_oauth_backend(backend: &str) -> Option<AccountProvider> {
+    match backend {
+        "drive" => Some(AccountProvider::Google),
+        "onedrive" => Some(AccountProvider::OneDrive),
+        "dropbox" => Some(AccountProvider::Dropbox),
+        _ => None,
+    }
+}
 
 /// Desktop-owned view over the adapter's typed catalog. Keeping a local view
 /// makes the model testable from plain `BackendSpec` values while the real data
@@ -721,8 +786,51 @@ impl BackendCatalogState {
     }
 }
 
-/// Page-level state: catalog, one draft, and whether the confirmation page is
-/// showing the explicitly exposed command.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum QuickOAuthPhase {
+    #[default]
+    Idle,
+    Authorizing {
+        provider: AccountProvider,
+        remote: Option<String>,
+        reauth: bool,
+    },
+    Connected {
+        provider: AccountProvider,
+        remote: String,
+    },
+    Failed {
+        provider: AccountProvider,
+        failure: ConfigSinkFailure,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickOAuthState {
+    pub provider: AccountProvider,
+    pub google_scope: GoogleDriveScope,
+    pub reauth_remote: Option<String>,
+    pub phase: QuickOAuthPhase,
+}
+
+impl Default for QuickOAuthState {
+    fn default() -> Self {
+        Self {
+            provider: AccountProvider::Google,
+            google_scope: GoogleDriveScope::default(),
+            reauth_remote: None,
+            phase: QuickOAuthPhase::Idle,
+        }
+    }
+}
+
+impl QuickOAuthState {
+    pub fn is_authorizing(&self) -> bool {
+        matches!(self.phase, QuickOAuthPhase::Authorizing { .. })
+    }
+}
+
+/// Page-level state: catalog, one draft, Quick OAuth status, and sink state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigPageState {
     pub catalog: BackendCatalogState,
@@ -731,9 +839,10 @@ pub struct ConfigPageState {
     pub command_exposed: bool,
     pub confirmed: Option<ConfigConfirmResult>,
     pub sink: ConfigSinkState,
+    pub quick_oauth: QuickOAuthState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConfigCommand {
     Open,
     Reload,
@@ -772,10 +881,36 @@ pub enum ConfigCommand {
     WriteAndConnect {
         secrets: Vec<(OptionId, String)>,
     },
+    SelectQuickOAuthProvider(AccountProvider),
+    SetGoogleDriveScope(GoogleDriveScope),
+    BeginQuickOAuthReauth {
+        backend: String,
+        remote: String,
+    },
+    CancelQuickOAuthReauthTarget,
+    StartQuickOAuth {
+        provider: AccountProvider,
+        remote: Option<String>,
+        label: Option<String>,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        reauth: bool,
+    },
+    CancelQuickOAuth,
+    DismissQuickOAuthNotice,
+    QuickOAuthFinished {
+        provider: AccountProvider,
+        result: Result<String, ConfigSinkFailure>,
+    },
     RefreshManagedRemotes,
     AskDeleteRemote(String),
     CancelDeleteRemote,
     DeleteRemote,
+    UpdateRemoteLabel {
+        remote: String,
+        backend: String,
+        label: Option<String>,
+    },
     DismissSinkNotice,
     AskRollback,
     ConfirmRollback,
@@ -790,6 +925,123 @@ pub enum ConfigCommand {
         rollback_reason: Option<&'static str>,
     },
     Reset,
+}
+
+impl fmt::Debug for ConfigCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open => f.write_str("Open"),
+            Self::Reload => f.write_str("Reload"),
+            Self::LoadSucceeded { generation, .. } => f
+                .debug_struct("LoadSucceeded")
+                .field("generation", generation)
+                .finish_non_exhaustive(),
+            Self::LoadFailed {
+                generation,
+                failure,
+            } => f
+                .debug_struct("LoadFailed")
+                .field("generation", generation)
+                .field("failure", failure)
+                .finish(),
+            Self::SetQuery(query) => f.debug_tuple("SetQuery").field(query).finish(),
+            Self::SelectBackend(backend) => f.debug_tuple("SelectBackend").field(backend).finish(),
+            Self::DeselectBackend => f.write_str("DeselectBackend"),
+            Self::ApplyTemplate { backend, values } => f
+                .debug_struct("ApplyTemplate")
+                .field("backend", backend)
+                .field("values", &values.len())
+                .finish(),
+            Self::SetRemote(remote) => f.debug_tuple("SetRemote").field(remote).finish(),
+            Self::SetValue { id, .. } => f
+                .debug_struct("SetValue")
+                .field("id", id)
+                .finish_non_exhaustive(),
+            Self::SetSecret { id, set } => f
+                .debug_struct("SetSecret")
+                .field("id", id)
+                .field("set", set)
+                .finish(),
+            Self::ToggleAdvanced => f.write_str("ToggleAdvanced"),
+            Self::BeginReview => f.write_str("BeginReview"),
+            Self::BackToForm => f.write_str("BackToForm"),
+            Self::ExposeCommand => f.write_str("ExposeCommand"),
+            Self::Confirm => f.write_str("Confirm"),
+            Self::WriteAndConnect { secrets } => f
+                .debug_struct("WriteAndConnect")
+                .field("secrets", &secrets.len())
+                .finish(),
+            Self::SelectQuickOAuthProvider(provider) => f
+                .debug_tuple("SelectQuickOAuthProvider")
+                .field(provider)
+                .finish(),
+            Self::SetGoogleDriveScope(scope) => {
+                f.debug_tuple("SetGoogleDriveScope").field(scope).finish()
+            }
+            Self::BeginQuickOAuthReauth { backend, remote } => f
+                .debug_struct("BeginQuickOAuthReauth")
+                .field("backend", backend)
+                .field("remote", remote)
+                .finish(),
+            Self::CancelQuickOAuthReauthTarget => f.write_str("CancelQuickOAuthReauthTarget"),
+            Self::StartQuickOAuth {
+                provider,
+                remote,
+                label,
+                client_id,
+                client_secret,
+                reauth,
+            } => f
+                .debug_struct("StartQuickOAuth")
+                .field("provider", provider)
+                .field("remote", remote)
+                .field("has_label", &label.is_some())
+                .field("has_client_id", &client_id.is_some())
+                .field("has_client_secret", &client_secret.is_some())
+                .field("reauth", reauth)
+                .finish(),
+            Self::CancelQuickOAuth => f.write_str("CancelQuickOAuth"),
+            Self::DismissQuickOAuthNotice => f.write_str("DismissQuickOAuthNotice"),
+            Self::QuickOAuthFinished { provider, result } => f
+                .debug_struct("QuickOAuthFinished")
+                .field("provider", provider)
+                .field("result", result)
+                .finish(),
+            Self::RefreshManagedRemotes => f.write_str("RefreshManagedRemotes"),
+            Self::AskDeleteRemote(remote) => {
+                f.debug_tuple("AskDeleteRemote").field(remote).finish()
+            }
+            Self::CancelDeleteRemote => f.write_str("CancelDeleteRemote"),
+            Self::DeleteRemote => f.write_str("DeleteRemote"),
+            Self::UpdateRemoteLabel {
+                remote, backend, ..
+            } => f
+                .debug_struct("UpdateRemoteLabel")
+                .field("remote", remote)
+                .field("backend", backend)
+                .finish_non_exhaustive(),
+            Self::DismissSinkNotice => f.write_str("DismissSinkNotice"),
+            Self::AskRollback => f.write_str("AskRollback"),
+            Self::ConfirmRollback => f.write_str("ConfirmRollback"),
+            Self::CancelRollback => f.write_str("CancelRollback"),
+            Self::SinkFinished { remote, result } => f
+                .debug_struct("SinkFinished")
+                .field("remote", remote)
+                .field("result", result)
+                .finish(),
+            Self::SinkRemotesLoaded {
+                remotes,
+                rollback_available,
+                rollback_reason,
+            } => f
+                .debug_struct("SinkRemotesLoaded")
+                .field("remotes", remotes)
+                .field("rollback_available", rollback_available)
+                .field("rollback_reason", rollback_reason)
+                .finish(),
+            Self::Reset => f.write_str("Reset"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -950,6 +1202,96 @@ impl ConfigPageState {
                     Vec::new()
                 }
             }
+            ConfigCommand::SelectQuickOAuthProvider(provider) => {
+                if !self.quick_oauth.is_authorizing() {
+                    self.quick_oauth.provider = provider;
+                    self.quick_oauth.reauth_remote = None;
+                    if !matches!(self.quick_oauth.phase, QuickOAuthPhase::Idle) {
+                        self.quick_oauth.phase = QuickOAuthPhase::Idle;
+                    }
+                }
+                Vec::new()
+            }
+            ConfigCommand::SetGoogleDriveScope(scope) => {
+                if !self.quick_oauth.is_authorizing() {
+                    self.quick_oauth.google_scope = scope;
+                }
+                Vec::new()
+            }
+            ConfigCommand::BeginQuickOAuthReauth { backend, remote } => {
+                if !self.quick_oauth.is_authorizing()
+                    && let Some(provider) = provider_for_oauth_backend(&backend)
+                {
+                    self.quick_oauth.provider = provider;
+                    self.quick_oauth.reauth_remote = Some(remote);
+                    self.quick_oauth.phase = QuickOAuthPhase::Idle;
+                }
+                Vec::new()
+            }
+            ConfigCommand::CancelQuickOAuthReauthTarget => {
+                if !self.quick_oauth.is_authorizing() {
+                    self.quick_oauth.reauth_remote = None;
+                }
+                Vec::new()
+            }
+            ConfigCommand::StartQuickOAuth {
+                provider,
+                remote,
+                label,
+                client_id,
+                client_secret,
+                reauth,
+            } => {
+                if self.quick_oauth.is_authorizing() {
+                    return Vec::new();
+                }
+                self.quick_oauth.provider = provider;
+                let scope =
+                    oauth_scope_for_provider_choice(provider, self.quick_oauth.google_scope)
+                        .map(str::to_owned);
+                self.quick_oauth.phase = QuickOAuthPhase::Authorizing {
+                    provider,
+                    remote: remote.clone(),
+                    reauth,
+                };
+                vec![ConfigEffect::Sink(ConfigSinkEffect::AuthorizeQuickOAuth {
+                    provider,
+                    remote,
+                    scope,
+                    label,
+                    client_id,
+                    client_secret,
+                    reauth,
+                })]
+            }
+            ConfigCommand::CancelQuickOAuth => {
+                self.quick_oauth.phase = QuickOAuthPhase::Idle;
+                vec![ConfigEffect::Sink(ConfigSinkEffect::CancelQuickOAuth)]
+            }
+            ConfigCommand::DismissQuickOAuthNotice => {
+                if !self.quick_oauth.is_authorizing() {
+                    self.quick_oauth.phase = QuickOAuthPhase::Idle;
+                }
+                Vec::new()
+            }
+            ConfigCommand::QuickOAuthFinished { provider, result } => {
+                if self.quick_oauth.is_authorizing() {
+                    match result {
+                        Ok(remote) => {
+                            self.quick_oauth.reauth_remote = None;
+                            self.quick_oauth.phase = QuickOAuthPhase::Connected {
+                                provider,
+                                remote: remote.clone(),
+                            };
+                            self.sink.finish_write(remote, Ok(()));
+                        }
+                        Err(failure) => {
+                            self.quick_oauth.phase = QuickOAuthPhase::Failed { provider, failure };
+                        }
+                    }
+                }
+                Vec::new()
+            }
             ConfigCommand::RefreshManagedRemotes => {
                 vec![ConfigEffect::Sink(ConfigSinkEffect::RefreshRemotes)]
             }
@@ -969,6 +1311,18 @@ impl ConfigPageState {
                 } else {
                     Vec::new()
                 }
+            }
+            ConfigCommand::UpdateRemoteLabel {
+                remote,
+                backend,
+                label,
+            } => {
+                self.sink.begin_write();
+                vec![ConfigEffect::Sink(ConfigSinkEffect::UpdateLabel {
+                    remote,
+                    backend,
+                    label,
+                })]
             }
             ConfigCommand::DismissSinkNotice => {
                 self.sink.clear_notice();
@@ -1553,6 +1907,10 @@ pub enum ConfigSinkFailure {
     RemoteConflict,
     MissingSecret,
     RcloneMissing,
+    OldRcloneVersion,
+    AuthorizeFailed,
+    AuthorizeTimedOut,
+    AuthorizeCancelled,
     BackupFailed,
     WriteFailed,
     RollbackFailed,
@@ -1576,6 +1934,16 @@ impl ConfigSinkFailure {
             Self::RcloneMissing => {
                 "没有找到 rclone。请先安装 rclone 1.76.0 或更高版本；配置未改动。"
             }
+            Self::OldRcloneVersion => {
+                "本机 rclone 版本低于 1.76.0，请先升级；没有打开浏览器，配置未改动。"
+            }
+            Self::AuthorizeFailed => {
+                "浏览器 OAuth 授权失败或未返回有效令牌，已取消写入；原配置保持不变。请检查网络、账号权限或自定义 Client ID 后重试。"
+            }
+            Self::AuthorizeTimedOut => {
+                "等待浏览器完成授权超时，已停止回调监听；没有写入任何文件，可点击重试。"
+            }
+            Self::AuthorizeCancelled => "已取消浏览器授权并停止本地回调监听；原配置未改动。",
             Self::BackupFailed => {
                 "写前备份失败，已停止写入。原配置保持不变；请检查目录权限与磁盘空间。"
             }
@@ -1584,13 +1952,13 @@ impl ConfigSinkFailure {
                 "写入失败且自动恢复也失败了。请保留应用数据目录并联系支持，不要删除备份文件。"
             }
             Self::PermissionDenied => {
-                "没有权限访问应用独占配置目录。请检查 ~/Library/Application Support/Olyvo 权限；原配置保持不变。"
+                "没有权限访问应用独占配置目录（macOS ~/Library/Application Support/Olyvo 或 Windows %APPDATA%\\Olyvo）；原配置保持不变。"
             }
             Self::UnexpectedChange => {
                 "配置在写入期间发生变化，已停止操作。请重试；如反复出现请检查其他程序是否同时修改文件。"
             }
             Self::ProbeFailed => {
-                "配置已写入，但 live probe 未通过，因此不会显示为已连接。请检查网络与凭据后重试。"
+                "配置写入后 live probe 未通过，已回滚原配置，因此不会显示为已连接。请检查网络与凭据后重试。"
             }
         }
     }
@@ -1604,6 +1972,10 @@ impl From<crate::app_owned_config::ConfigSinkError> for ConfigSinkFailure {
             E::RemoteConflict => Self::RemoteConflict,
             E::MissingSecret => Self::MissingSecret,
             E::RcloneMissing => Self::RcloneMissing,
+            E::OldRcloneVersion => Self::OldRcloneVersion,
+            E::AuthorizeFailed => Self::AuthorizeFailed,
+            E::AuthorizeTimedOut => Self::AuthorizeTimedOut,
+            E::AuthorizeCancelled => Self::AuthorizeCancelled,
             E::BackupFailed => Self::BackupFailed,
             E::WriteFailed => Self::WriteFailed,
             E::RollbackFailed => Self::RollbackFailed,
@@ -1731,8 +2103,23 @@ pub enum ConfigSinkEffect {
         values: Vec<ConfirmationValue>,
         secrets: Vec<(OptionId, String)>,
     },
+    AuthorizeQuickOAuth {
+        provider: AccountProvider,
+        remote: Option<String>,
+        scope: Option<String>,
+        label: Option<String>,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        reauth: bool,
+    },
+    CancelQuickOAuth,
     Delete {
         remote: String,
+    },
+    UpdateLabel {
+        remote: String,
+        backend: String,
+        label: Option<String>,
     },
     RefreshRemotes,
 }
@@ -1753,7 +2140,36 @@ impl fmt::Debug for ConfigSinkEffect {
                 .field("values", &values.len())
                 .field("secrets", &secrets.len())
                 .finish_non_exhaustive(),
+            Self::AuthorizeQuickOAuth {
+                provider,
+                remote,
+                scope,
+                label,
+                client_id,
+                client_secret,
+                reauth,
+            } => f
+                .debug_struct("AuthorizeQuickOAuth")
+                .field("provider", provider)
+                .field("remote", remote)
+                .field("scope", scope)
+                .field("has_label", &label.is_some())
+                .field("has_client_id", &client_id.is_some())
+                .field("has_client_secret", &client_secret.is_some())
+                .field("reauth", reauth)
+                .finish(),
+            Self::CancelQuickOAuth => f.write_str("CancelQuickOAuth"),
             Self::Delete { remote } => f.debug_tuple("Delete").field(remote).finish(),
+            Self::UpdateLabel {
+                remote,
+                backend,
+                label,
+            } => f
+                .debug_struct("UpdateLabel")
+                .field("remote", remote)
+                .field("backend", backend)
+                .field("has_label", &label.is_some())
+                .finish(),
             Self::RefreshRemotes => f.write_str("RefreshRemotes"),
         }
     }
@@ -1761,7 +2177,11 @@ impl fmt::Debug for ConfigSinkEffect {
 
 #[cfg(test)]
 mod rollback_availability_tests {
-    use super::{ConfigCommand, ConfigPageState};
+    use super::{
+        ConfigCommand, ConfigEffect, ConfigPageState, ConfigSinkEffect, ConfigSinkFailure,
+        GoogleDriveScope, QuickOAuthPhase,
+    };
+    use crate::accounts_model::AccountProvider;
 
     #[test]
     fn rollback_is_offered_only_for_available_state_with_a_reason_token() {
@@ -1804,5 +2224,158 @@ mod rollback_availability_tests {
         );
         state.apply(ConfigCommand::AskRollback);
         assert!(!state.sink.pending_rollback());
+    }
+
+    #[test]
+    fn quick_oauth_commands_redact_secrets_and_track_cancel_reauth_lifecycle() {
+        let mut state = ConfigPageState::default();
+        let cmd = ConfigCommand::StartQuickOAuth {
+            provider: AccountProvider::OneDrive,
+            remote: Some("work_od".to_owned()),
+            label: Some("SENTINEL_LABEL".to_owned()),
+            client_id: Some("SENTINEL_CID".to_owned()),
+            client_secret: Some("SENTINEL_SEC".to_owned()),
+            reauth: false,
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert!(!cmd_dbg.contains("SENTINEL"));
+
+        let effects = state.apply(cmd);
+        assert_eq!(effects.len(), 1);
+        let eff_dbg = format!("{effects:?}");
+        assert!(!eff_dbg.contains("SENTINEL"));
+        assert!(state.quick_oauth.is_authorizing());
+
+        // Duplicate start while authorizing is ignored.
+        assert!(
+            state
+                .apply(ConfigCommand::StartQuickOAuth {
+                    provider: AccountProvider::Dropbox,
+                    remote: None,
+                    label: None,
+                    client_id: None,
+                    client_secret: None,
+                    reauth: false,
+                })
+                .is_empty()
+        );
+
+        // Cancelling resets phase and emits CancelQuickOAuth effect.
+        let cancel_effects = state.apply(ConfigCommand::CancelQuickOAuth);
+        assert_eq!(
+            cancel_effects,
+            vec![ConfigEffect::Sink(ConfigSinkEffect::CancelQuickOAuth)]
+        );
+        assert!(!state.quick_oauth.is_authorizing());
+
+        // Reauth targets existing remote and clears on success.
+        state.apply(ConfigCommand::BeginQuickOAuthReauth {
+            backend: "dropbox".to_owned(),
+            remote: "team_box".to_owned(),
+        });
+        assert_eq!(state.quick_oauth.provider, AccountProvider::Dropbox);
+        assert_eq!(state.quick_oauth.reauth_remote.as_deref(), Some("team_box"));
+
+        state.apply(ConfigCommand::StartQuickOAuth {
+            provider: AccountProvider::Dropbox,
+            remote: Some("team_box".to_owned()),
+            label: None,
+            client_id: None,
+            client_secret: None,
+            reauth: true,
+        });
+        state.apply(ConfigCommand::QuickOAuthFinished {
+            provider: AccountProvider::Dropbox,
+            result: Ok("team_box".to_owned()),
+        });
+        assert_eq!(state.quick_oauth.reauth_remote, None);
+        assert_eq!(
+            state.quick_oauth.phase,
+            QuickOAuthPhase::Connected {
+                provider: AccountProvider::Dropbox,
+                remote: "team_box".to_owned(),
+            }
+        );
+
+        // Failure state transitions cleanly.
+        state.apply(ConfigCommand::StartQuickOAuth {
+            provider: AccountProvider::Google,
+            remote: None,
+            label: None,
+            client_id: None,
+            client_secret: None,
+            reauth: false,
+        });
+        state.apply(ConfigCommand::QuickOAuthFinished {
+            provider: AccountProvider::Google,
+            result: Err(ConfigSinkFailure::ProbeFailed),
+        });
+        assert_eq!(
+            state.quick_oauth.phase,
+            QuickOAuthPhase::Failed {
+                provider: AccountProvider::Google,
+                failure: ConfigSinkFailure::ProbeFailed,
+            }
+        );
+    }
+
+    #[test]
+    fn update_remote_label_emits_meta_effect_with_redacted_debug() {
+        let mut state = ConfigPageState::default();
+        let cmd = ConfigCommand::UpdateRemoteLabel {
+            remote: "google_drive".to_owned(),
+            backend: "drive".to_owned(),
+            label: Some("个人网盘".to_owned()),
+        };
+        assert!(!format!("{cmd:?}").contains("个人网盘"));
+
+        let effects = state.apply(cmd);
+        assert!(state.sink.is_writing());
+        assert_eq!(
+            effects,
+            vec![ConfigEffect::Sink(ConfigSinkEffect::UpdateLabel {
+                remote: "google_drive".to_owned(),
+                backend: "drive".to_owned(),
+                label: Some("个人网盘".to_owned()),
+            })]
+        );
+        assert!(!format!("{effects:?}").contains("个人网盘"));
+
+        state.apply(ConfigCommand::SinkFinished {
+            remote: "google_drive".to_owned(),
+            result: Ok(()),
+        });
+        assert!(!state.sink.is_writing());
+        assert_eq!(state.sink.success(), Some("google_drive"));
+    }
+
+    #[test]
+    fn google_drive_scope_defaults_to_readonly_and_supports_explicit_opt_in() {
+        let mut state = ConfigPageState::default();
+        assert_eq!(state.quick_oauth.google_scope, GoogleDriveScope::ReadOnly);
+
+        state.apply(ConfigCommand::SetGoogleDriveScope(
+            GoogleDriveScope::FullDrive,
+        ));
+        let effects = state.apply(ConfigCommand::StartQuickOAuth {
+            provider: AccountProvider::Google,
+            remote: None,
+            label: None,
+            client_id: None,
+            client_secret: None,
+            reauth: false,
+        });
+        assert_eq!(
+            effects,
+            vec![ConfigEffect::Sink(ConfigSinkEffect::AuthorizeQuickOAuth {
+                provider: AccountProvider::Google,
+                remote: None,
+                scope: Some("drive".to_owned()),
+                label: None,
+                client_id: None,
+                client_secret: None,
+                reauth: false,
+            })]
+        );
     }
 }

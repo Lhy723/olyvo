@@ -51,18 +51,30 @@ pub(crate) fn kind_icon_and_label(entry: &CloudEntry) -> (IconName, &'static str
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default();
-    let label = match ext.as_str() {
-        "pdf" => "PDF 文档",
-        "md" | "txt" | "rtf" | "doc" | "docx" => "文本文档",
-        "xls" | "xlsx" | "csv" | "tsv" => "表格文档",
-        "ppt" | "pptx" | "key" => "演示文稿",
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "heic" => "图片",
-        "mp4" | "mov" | "mkv" | "webm" | "avi" => "视频",
-        "mp3" | "wav" | "flac" | "m4a" | "aac" => "音频",
-        "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "xz" => "压缩包",
+    match ext.as_str() {
+        "pdf" => (IconName::File, "PDF 文档"),
+        "md" | "txt" | "rtf" | "doc" | "docx" => (IconName::File, "文本文档"),
+        "xls" | "xlsx" | "csv" | "tsv" => (IconName::File, "表格文档"),
+        "ppt" | "pptx" | "key" => (IconName::File, "演示文稿"),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "heic" | "bmp" => {
+            (IconName::FileImage, "图片")
+        }
+        "mp4" | "mov" | "mkv" | "webm" | "avi" => (IconName::FileVideoCamera, "视频"),
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" => (IconName::FileMusic, "音频"),
+        "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "xz" => (IconName::File, "压缩包"),
         "rs" | "py" | "js" | "ts" | "tsx" | "go" | "c" | "cpp" | "h" | "json" | "toml" | "yaml"
-        | "yml" | "sh" => "代码文件",
-        _ => "文件",
-    };
-    (IconName::File, label)
+        | "yml" | "sh" => (IconName::File, "代码文件"),
+        _ => (IconName::File, "文件"),
+    }
+}
+
+pub(crate) fn is_thumbnail_image_name(name: &str) -> bool {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif"
+    )
 }

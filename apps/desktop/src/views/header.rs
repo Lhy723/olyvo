@@ -7,14 +7,13 @@
 
 use crate::motion::{effective_duration_ms, effective_reduce_motion};
 use crate::session::{Command, PaneId, PaneLayout, SessionState, SidebarRemote, WorkspaceView};
-use crate::settings::MotionPreference;
+use crate::settings::{BrowseViewMode, MotionPreference};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, TOOLBAR_HEIGHT};
 use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::sidebar::SidebarToggleButton;
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex,
 };
@@ -530,7 +529,6 @@ impl Render for WorkspaceHeaderView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let state = self.store.read(cx).state();
-        let collapsed = state.sidebar_collapsed();
         let workspace_view = state.workspace_view();
         let welcome = state.should_show_welcome() && workspace_view == WorkspaceView::Browse;
         let active_pane = state.active_pane();
@@ -538,6 +536,7 @@ impl Render for WorkspaceHeaderView {
         let can_back = pane_state.can_go_back();
         let can_forward = pane_state.can_go_forward();
         let layout = state.pane_layout();
+        let view_mode = state.browse_view_mode();
         let inspector_open = state.inspector_open();
         let filter_open = state.folder_filter_open() || !pane_state.filter().is_empty();
         let is_spinning = self
@@ -546,7 +545,6 @@ impl Render for WorkspaceHeaderView {
         let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
         let header_for_refresh = cx.entity();
 
-        let store_sidebar = self.store.clone();
         let store_back = self.store.clone();
         let store_forward = self.store.clone();
         let store_layout = self.store.clone();
@@ -667,28 +665,6 @@ impl Render for WorkspaceHeaderView {
             .items_center()
             .border_b_1()
             .border_color(palette.border)
-            .when(collapsed, |this| {
-                // Leave clearance for macOS traffic lights at (14, 14) when
-                // the sidebar is hidden, plus an immediate expand button.
-                this.child(
-                    div()
-                        .id("hdr-traffic-light-clearance")
-                        .w(px(64.))
-                        .h_full()
-                        .flex_shrink_0()
-                        .window_control_area(WindowControlArea::Drag),
-                )
-                .child(
-                    SidebarToggleButton::new()
-                        .collapsed(true)
-                        .accessibility_label("展开侧边栏")
-                        .on_click(move |_, _, cx| {
-                            store_sidebar.update(cx, |s, cx| {
-                                s.dispatch(Command::ToggleSidebar, cx);
-                            });
-                        }),
-                )
-            })
             .child(left_area)
             // Draggable spacer occupying spare titlebar width.
             .child(
@@ -782,6 +758,39 @@ impl Render for WorkspaceHeaderView {
                             });
                         },
                     ))
+                    .child(
+                        h_flex()
+                            .id("hdr-view-mode-switcher")
+                            .items_center()
+                            .gap_0p5()
+                            .p_0p5()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.hover_bg)
+                            .children(BrowseViewMode::ALL.into_iter().map(|mode| {
+                                let icon = match mode {
+                                    BrowseViewMode::List => IconName::LayoutList,
+                                    BrowseViewMode::CompactGrid => IconName::Grid3x3,
+                                    BrowseViewMode::LargeGrid => IconName::LayoutGrid,
+                                    BrowseViewMode::MillerColumns => IconName::Columns3,
+                                    BrowseViewMode::Gallery => IconName::GalleryThumbnails,
+                                };
+                                let store_mode = self.store.clone();
+                                Button::new(("hdr-view-mode", mode as usize))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(icon)
+                                    .selected(view_mode == mode)
+                                    .tooltip(mode.label())
+                                    .accessibility_label(mode.label())
+                                    .on_click(move |_, _, cx| {
+                                        store_mode.update(cx, |s, cx| {
+                                            s.dispatch(Command::SetBrowseViewMode(mode), cx);
+                                        });
+                                    })
+                            })),
+                    )
                     .child(
                         Button::new("hdr-toggle-dual-pane")
                             .ghost()

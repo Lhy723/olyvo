@@ -12,8 +12,9 @@ mod process;
 
 pub use about::{AboutProbeError, StorageAboutOutcome, StorageQuota};
 pub use app_owned::{
-    APP_OWNED_CONFIG_FILE, AppOwnedConfigError, AppOwnedConfigPath, AppOwnedConfigRequest,
-    AppOwnedRclone,
+    APP_OWNED_CONFIG_FILE, AUTHORIZE_TIMEOUT, AppOwnedConfigError, AppOwnedConfigPath,
+    AppOwnedConfigRequest, AppOwnedOAuthCreateRequest, AppOwnedRclone, AuthorizedToken,
+    OAuthAuthorizeRequest,
 };
 pub use backend_catalog::{
     BackendCatalog, BackendOption, BackendOptionExample, BackendOptionType, BackendOverview,
@@ -206,6 +207,23 @@ impl RcloneClient {
         process::spawn_null_stdio(&self.executable, &args, None)
     }
 
+    /// Bounded read of the first `max_bytes` of a remote file (`rclone cat
+    /// --offset 0 --count N`) for text previews and image/media header parsing.
+    pub fn read_head_bytes(
+        &self,
+        path: &CloudPath,
+        max_bytes: usize,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, RcloneFailure> {
+        let target = path.as_rclone_arg();
+        let config = self.location_config(path)?;
+        let count_str = max_bytes.max(1).to_string();
+        let mut args = vec!["cat", "--offset", "0", "--count", &count_str, &target];
+        args.extend(config.as_deref());
+        process::run_capture(&self.executable, &args, timeout, cancel, max_bytes.max(1))
+    }
+
     /// Probe only the explicit capabilities reported by `rclone backend
     /// features <remote>: --json`.
     ///
@@ -372,6 +390,17 @@ impl RcloneClient {
             .map_err(RcloneError::from)
     }
 
+    /// Fast one-directory listing passing `--no-mimetype` so remote backends
+    /// skip per-object MIME probing during interactive Browse navigation.
+    pub fn list_directory_fast(
+        &self,
+        path: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CloudEntry>, RcloneFailure> {
+        self.list_directory_with_options(path, true, timeout, cancel)
+    }
+
     /// Bounded, cancellable one-directory listing.
     pub fn list_directory_bounded(
         &self,
@@ -379,9 +408,23 @@ impl RcloneClient {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<Vec<CloudEntry>, RcloneFailure> {
+        self.list_directory_with_options(path, false, timeout, cancel)
+    }
+
+    fn list_directory_with_options(
+        &self,
+        path: &CloudPath,
+        no_mimetype: bool,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CloudEntry>, RcloneFailure> {
         let target = path.as_rclone_arg();
         let config = self.location_config(path)?;
-        let mut args = vec!["lsjson", "--max-depth", "1", &target];
+        let mut args = vec!["lsjson", "--max-depth", "1"];
+        if no_mimetype {
+            args.push("--no-mimetype");
+        }
+        args.push(&target);
         args.extend(config.as_deref());
         let raw = self.execute_bounded(&args, timeout, cancel)?;
         parse::parse_entries(&raw)
@@ -477,6 +520,69 @@ impl RcloneClient {
         match process::run_null_stdio(&self.executable, &args, None, timeout, cancel) {
             Ok(_) => Ok(MkdirOutcome::Ensured),
             Err(RcloneFailure::Cancelled) => Ok(MkdirOutcome::Cancelled),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// ADR-0014 guarded same-remote rename (`rclone moveto <src> <dst> --no-traverse`).
+    ///
+    /// Cross-remote moves are refused before spawning. Callers must perform a
+    /// live collision check (and folder atomicity prompt when needed) beforehand.
+    pub fn move_item_bounded(
+        &self,
+        source: &CloudPath,
+        destination: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<MoveOutcome, RcloneFailure> {
+        if source.remote() != destination.remote()
+            || source.is_app_owned() != destination.is_app_owned()
+            || source == destination
+        {
+            return Err(RcloneFailure::InvalidResponse);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(MoveOutcome::Cancelled);
+        }
+        let src_arg = source.as_rclone_arg();
+        let dst_arg = destination.as_rclone_arg();
+        let config = self.location_config(source)?;
+        let mut args = vec![
+            "moveto",
+            src_arg.as_str(),
+            dst_arg.as_str(),
+            "--no-traverse",
+        ];
+        args.extend(config.as_deref());
+        match process::run_null_stdio(&self.executable, &args, None, timeout, cancel) {
+            Ok(_) => Ok(MoveOutcome::Moved),
+            Err(RcloneFailure::Cancelled) => Ok(MoveOutcome::Cancelled),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// ADR-0014 optimistic-locking edit write-back (`rclone copyto <local> <dst> --stats=0`).
+    ///
+    /// Callers MUST verify the unchanged remote baseline and save a local
+    /// `.olyvo-edit-backup` snapshot before invoking this method.
+    pub fn write_file_from_local_bounded(
+        &self,
+        local_path: &Path,
+        destination: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<WriteBackOutcome, RcloneFailure> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(WriteBackOutcome::Cancelled);
+        }
+        let local_str = local_path.to_str().ok_or(RcloneFailure::InvalidResponse)?;
+        let dst_arg = destination.as_rclone_arg();
+        let config = self.location_config(destination)?;
+        let mut args = vec!["copyto", local_str, dst_arg.as_str(), "--stats=0"];
+        args.extend(config.as_deref());
+        match process::run_null_stdio(&self.executable, &args, None, timeout, cancel) {
+            Ok(_) => Ok(WriteBackOutcome::Written),
+            Err(RcloneFailure::Cancelled) => Ok(WriteBackOutcome::Cancelled),
             Err(failure) => Err(failure),
         }
     }
@@ -714,6 +820,20 @@ pub struct CopyRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyOutcome {
     Copied,
+    Cancelled,
+}
+
+/// Outcome of one ADR-0014 guarded same-remote rename (`rclone moveto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveOutcome {
+    Moved,
+    Cancelled,
+}
+
+/// Outcome of one ADR-0014 optimistic-locking edit write-back (`rclone copyto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteBackOutcome {
+    Written,
     Cancelled,
 }
 
@@ -1081,6 +1201,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn read_head_bytes_uses_bounded_cat_offset_and_count() {
+        let (client, script, args_file) = copy_script(
+            "cat-head",
+            "printf '%s\\n' \"$@\" > '{args}'\nprintf 'PNGDATA'",
+        );
+        let path = CloudPath::parse("drive:photos/pic.png").unwrap();
+        let bytes = client
+            .read_head_bytes(&path, 65_536, DEFAULT_TIMEOUT, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(bytes, b"PNGDATA");
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "cat",
+                "--offset",
+                "0",
+                "--count",
+                "65536",
+                "drive:photos/pic.png"
+            ]
+        );
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn copy_item_dir_uses_copy() {
         let (client, script, args_file) =
             copy_script("dir-args", "printf '%s\\n' \"$@\" > '{args}'\nexit 0");
@@ -1392,6 +1540,21 @@ mod tests {
         assert_eq!(
             recorded.lines().collect::<Vec<_>>(),
             vec!["lsjson", "--max-depth", "1", "drive:my folder"]
+        );
+        let fast = client
+            .list_directory_fast(&path, Duration::from_secs(2), &AtomicBool::new(false))
+            .unwrap();
+        assert!(fast.is_empty());
+        let recorded_fast = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded_fast.lines().collect::<Vec<_>>(),
+            vec![
+                "lsjson",
+                "--max-depth",
+                "1",
+                "--no-mimetype",
+                "drive:my folder"
+            ]
         );
         cleanup_copy_script(&script, &args_file);
     }
@@ -1811,6 +1974,114 @@ mod tests {
         );
         std::fs::write(dir.join("notes"), "").unwrap();
         assert_eq!(find_executable_in(Path::new("notes"), [dir.clone()]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_item_rejects_cross_remote_and_executes_same_remote_moveto() {
+        let dir = std::env::temp_dir().join(format!("olyvo-rclone-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let args_file = dir.join("args.txt");
+        let script = dir.join("rclone");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        let client = RcloneClient::with_executable(script);
+
+        // Cross-remote moveto is refused without spawning.
+        let src = CloudPath::parse("drive:docs/a.txt").unwrap();
+        let foreign = CloudPath::parse("dropbox:docs/b.txt").unwrap();
+        assert!(matches!(
+            client.move_item_bounded(&src, &foreign, DEFAULT_TIMEOUT, &AtomicBool::new(false)),
+            Err(RcloneFailure::InvalidResponse)
+        ));
+        assert!(!args_file.exists());
+
+        // Same-remote moveto uses `moveto <src> <dst> --no-traverse`.
+        let dst = CloudPath::parse("drive:docs/renamed.txt").unwrap();
+        assert_eq!(
+            client
+                .move_item_bounded(&src, &dst, DEFAULT_TIMEOUT, &AtomicBool::new(false))
+                .unwrap(),
+            MoveOutcome::Moved
+        );
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "moveto",
+                "drive:docs/a.txt",
+                "drive:docs/renamed.txt",
+                "--no-traverse",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_from_local_passes_copyto_with_app_owned_config() {
+        let dir = std::env::temp_dir().join(format!("olyvo-rclone-wb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("Olyvo");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let args_file = dir.join("args.txt");
+        let local_file = dir.join("edited.txt");
+        std::fs::write(&local_file, "updated content").unwrap();
+        let script = dir.join("rclone");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        let app_cfg = AppOwnedConfigPath::new(data_dir).unwrap();
+        let client = RcloneClient::with_executable(script).with_app_config(app_cfg.clone());
+        let dst = CloudPath::parse("app/mydrive:notes/todo.md").unwrap();
+        assert_eq!(
+            client
+                .write_file_from_local_bounded(
+                    &local_file,
+                    &dst,
+                    DEFAULT_TIMEOUT,
+                    &AtomicBool::new(false)
+                )
+                .unwrap(),
+            WriteBackOutcome::Written
+        );
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        let expected_cfg = format!("--config={}", app_cfg.config_path().display());
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "copyto",
+                local_file.to_str().unwrap(),
+                "mydrive:notes/todo.md",
+                "--stats=0",
+                expected_cfg.as_str(),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
