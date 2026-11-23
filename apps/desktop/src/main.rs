@@ -50,6 +50,8 @@ mod thumbnail_service;
 mod transfer_service;
 #[cfg(test)]
 mod transfers_tests;
+#[cfg(test)]
+mod ui_path_bench;
 mod views;
 
 use gpui_kit::component::Theme;
