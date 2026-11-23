@@ -25,11 +25,11 @@ const HITS: usize = 250;
 const ACCOUNTS: usize = 5;
 
 fn entry(index: usize) -> CloudEntry {
-    let is_dir = index % 10 == 0;
+    let is_dir = index.is_multiple_of(10);
     CloudEntry {
         name: if is_dir {
             format!("folder-{index:05}")
-        } else if index % 3 == 0 {
+        } else if index.is_multiple_of(3) {
             format!("会议纪要-{index:05}.pdf")
         } else {
             format!("report-{index:05}.pdf")
