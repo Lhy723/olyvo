@@ -433,10 +433,19 @@ impl OlyvoApp {
         let make_cancel = || {
             let this = weak_app.clone();
             Rc::new(move |id: TaskId, cx: &mut App| {
-                let _ = this.update(cx, |app, cx| {
-                    app.service.cancel(id);
-                    app.sync_transfer_views(cx);
-                    cx.notify();
+                // The cancel button lives inside a child view entity
+                // (`TransfersView` / `TransferPill`). Its listener still holds
+                // that entity borrowed, and `sync_transfer_views` updates the
+                // same entity, so doing it synchronously re-enters the borrow
+                // and aborts the process. Defer one turn: the task is marked
+                // cancelling first, then the views refresh with the entity free.
+                let this = this.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        app.service.cancel(id);
+                        app.sync_transfer_views(cx);
+                        cx.notify();
+                    });
                 });
             })
         };
