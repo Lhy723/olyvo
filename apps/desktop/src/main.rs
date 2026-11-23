@@ -95,13 +95,24 @@ actions!(
         ExtendSelectionFirst,
         ExtendSelectionLast,
         ExtendSelectionPageUp,
-        ExtendSelectionPageDown
+        ExtendSelectionPageDown,
+        QuitApp
     ]
 );
 
 fn main() {
     diagnostics::mark_process_start();
-    application().with_assets(assets::AllAssets).run(|cx| {
+    let application = application().with_assets(assets::AllAssets);
+    // Closing the last window keeps the process alive (macOS document-style);
+    // the Dock icon must bring a window back.
+    application.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            open_main_window(cx);
+        } else {
+            cx.activate(true);
+        }
+    });
+    application.run(|cx| {
         init(cx);
         gpui_kit::component::set_locale("zh-CN");
         theme::register_root_plugin(cx);
@@ -172,32 +183,43 @@ fn main() {
                 ExtendSelectionPageDown,
                 Some(EXPLORER_CONTEXT),
             ),
+            // macOS convention: closing the last window keeps the app alive,
+            // so Cmd-Q must be an explicit, working quit path.
+            KeyBinding::new(if is_mac { "cmd-q" } else { "ctrl-q" }, QuitApp, None),
         ]);
-        let prefs = settings::load_ui_prefs();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                size(px(prefs.width), px(prefs.height)),
-                cx,
-            )),
-            window_min_size: Some(size(
-                px(settings::MIN_WINDOW_WIDTH),
-                px(settings::MIN_WINDOW_HEIGHT),
-            )),
-            window_background: WindowBackgroundAppearance::Blurred,
-            titlebar: Some(TitlebarOptions {
-                title: Some("Olyvo".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(14.), px(14.))),
-            }),
-            app_owns_titlebar_drag: true,
-            ..Default::default()
-        };
-        open_window(options, cx, move |window, cx| {
-            cx.new(|cx| OlyvoApp::new(window, cx, prefs))
-        })
-        .expect("Failed to create Olyvo window");
-        cx.activate(true);
+        // macOS handles Cmd-Q as a menu key equivalent before it reaches the
+        // window, so the quit path must also exist as an application menu
+        // item; the platform derives the shortcut from the binding above.
+        cx.set_menus([Menu::new("Olyvo").items([MenuItem::action("退出 Olyvo", QuitApp)])]);
+        open_main_window(cx);
     });
+}
+
+fn open_main_window(cx: &mut App) {
+    let prefs = settings::load_ui_prefs();
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(
+            size(px(prefs.width), px(prefs.height)),
+            cx,
+        )),
+        window_min_size: Some(size(
+            px(settings::MIN_WINDOW_WIDTH),
+            px(settings::MIN_WINDOW_HEIGHT),
+        )),
+        window_background: WindowBackgroundAppearance::Blurred,
+        titlebar: Some(TitlebarOptions {
+            title: Some("Olyvo".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(14.))),
+        }),
+        app_owns_titlebar_drag: true,
+        ..Default::default()
+    };
+    open_window(options, cx, move |window, cx| {
+        cx.new(|cx| OlyvoApp::new(window, cx, prefs))
+    })
+    .expect("Failed to create Olyvo window");
+    cx.activate(true);
 }
 
 type ShellKeystrokes = (

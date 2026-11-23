@@ -1932,6 +1932,13 @@ impl OlyvoApp {
         self.dispatch(Command::CloseTab { id: active_id }, cx);
     }
 
+    /// Cmd-Q. GPUI installs no application menu, so the standard macOS quit
+    /// shortcut has to be an explicit action; without it the process could
+    /// never be quit while a window was focused.
+    fn on_action_quit(&mut self, _: &crate::QuitApp, _: &mut Window, cx: &mut Context<Self>) {
+        cx.quit();
+    }
+
     fn on_action_toggle_dock(
         &mut self,
         _: &crate::ToggleDock,
@@ -2419,6 +2426,7 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_toggle_sidebar))
             .on_action(cx.listener(Self::on_action_new_tab))
             .on_action(cx.listener(Self::on_action_close_tab))
+            .on_action(cx.listener(Self::on_action_quit))
             .on_action(cx.listener(Self::on_action_toggle_dock))
             .on_action(cx.listener(Self::on_action_cancel_transfer))
             .on_action(cx.listener(Self::on_action_retry_transfer))
