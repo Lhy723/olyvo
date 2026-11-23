@@ -2,9 +2,11 @@
 
 **One search box across every cloud.** | 一个搜索框，找到所有云盘里的文件。
 
-> Project reset · 2026-11-15 · Rust 1.99.1 / GPUI Kit 0.9.0 / rclone 1.76.0
+> Baseline · Rust 1.99.1 / GPUI Kit 0.10.0（gpui-pre 0.3.12）/ rclone >= 1.76.0
 >
-> **当前状态：桌面端是单窗口 shell + 服务拥有的复制路径 + 传输坞收据 + 可选本地索引搜索 + mock 引导界面 + 通用 rclone 后端配置界面（W5A/M11、W3/M21、W4D/M27、C3/U3/M26、C5/M29、U5/M28、O5/M31、W4E/M33、M32、S7a/M44、S7b/M45、S7c/M46 已合入；main `82482d6`），不是 v1；后端已先行落地。** 已实现原生 GPUI 单窗口外壳（SessionStore、侧栏路由、Browse 的 Kit DataTable 多选/键盘/过滤/排序、可选详情面板、双栏高级开关、窗口大小与路由恢复）、rclone 检测、`TransferService` 拥有的逐文件复制（per-file manifest、逐项进度、取消、live 传输坞、持久化记录、中断恢复、重试需再次确认）、U5 的逐文件收据/部分产物/统一失败模板（能力声明才标 SHA-256，未完成不显示 100%，重试必须重开审批）与 W4D 空目录 `rclone mkdir` 接线、Home/Search 的本地文件名搜索（默认关闭的总开关 + 逐账号开关、隐私 CTA、索引状态/开始/取消/禁用/清除、150 ms 防抖、结果按账号分组且每组最多 50 条、过期/不完整/截断提示；定位或复制前先重新读取云端文件夹，复制仍走 W3 审批对话框）、Recent 的索引最近文件与本地复制记录（分开展示）、Cmd-K 聚焦搜索、只读 CLI（含 `catalog status`），以及 Accounts 引导界面（O5/M31：明确标注的 mock 凭据门/浏览器网关，报告真实 `-34018` BLOCKED，不开浏览器、不写 Keychain、不建账号）；**通用添加云端界面（M44/M45/M46）从 rclone 的 `config providers` 读取全部已安装后端（本机实测 71 个），提供搜索/分组、schema 表单、必填与高级字段、remote 名校验、敏感值只显示 set/unset、写前确认与带警告的完整命令显示/复制；确认后只写入应用独占 `~/Library/Application Support/Olyvo/rclone.conf`（目录 0700、文件与不可变 generation 备份 0600，失败自动恢复、用户确认回滚），配置感知 Browse 显式传 `--config=<app-owned>`，写入后必须 live probe 成功才显示“已连接”；绝不读写用户自己的 rclone 配置，也不启用 RC/authorize/sync/delete/move/覆盖**。adapter 的 W4E 只读能力探测后端（`rclone backend features`，desktop 消费待 M35），以及 `olyvo-transfer`（逐项 checkpoint）、`olyvo-catalog` + `olyvo-catalog-rclone`（扫描使用 `--files-only --no-mimetype`；C5 新增只读 `recent_files` 查询：按 `COALESCE(modified_at, indexed_at) DESC` 排序、上限 200、带 truncated/partial/stale，Debug 脱敏）、`olyvo-credentials`、`olyvo-oauth`、adapter 受管 env builder 与非破坏性 `mkdir`（W4D），以及 domain 的 capability-aware receipt/error-template 模型（R1A，仅内存、不写 journal、不 derive serde）；`cargo test --workspace` 为 **728 passed / 1 ignored（catalog 73, catalog-rclone 36, cli 43, credentials 37, desktop 230, domain 59, journal 36, oauth 68, oauth-spike 13, rclone 109, transfer 24）**。**已接线但有限制**：O5/M31 只是 mock 引导界面，真实 OAuth/Keychain 仍 BLOCKED（`-34018`）；M32 已将 C5 的索引 recent 查询接到 Home/Recent，索引快照与 journal 复制记录分开展示；W4E/M33 只是 adapter 探测后端，desktop 消费待 M35；通用配置路径的密钥会明文落盘、可能进入同用户 `ps`，备份保留旧值，这些残余风险已在界面中明确警示。**2026-11-17 真实 macOS GUI 已观察**：Accounts 页通用入口、全量后端列表（local/alias/webdav/ftp/sftp/s3…）、搜索 `webdav` 过滤到 1 项、WebDAV schema 表单（url/user/pass、remote 名校验、必填/高级字段）、安全边界与应用独占目标路径提示；**完整填写真实凭据 → 写入 → Browse 流程未视觉验证**，需持有真实凭据的人工验证。**尚未实现或未接线**：真实 OAuth 引导、下载打开、真实账号能力探测、打包签名、DnD/IME（U6）、S7d 通用 OAuth/供应商注册；credentials/oauth 仍未接到真实流程。**已知限制**：Recent 同时展示索引 recent 与本地 journal 复制记录两类来源，不合并成单一时间线；CloudPath 拒绝含空格/`+`/`@`/非 ASCII 的导入 remote 名，这类账号的搜索结果无法定位或复制；扫描与搜索共用一个 Catalog 句柄，扫描期间搜索会等待（界面如实显示并提供取消）；Cmd-K 仅单测覆盖、未在 GUI 观察。P0-1/P0-3/P0-4 已由 W3/U5 在代码与服务测试层面处理，但只观察到折叠 dock 的存在，expand/cancel/retry/receipt 与 GUI 进度未在屏幕上验证，因此不宣称已关闭。R1A/M22、W4C/M23、C4/M24、W3/M21、W4D/M27、C3/U3、C5/M29、U5/M28、O5/M31、W4E/M33、M32、S7a/M44、S7b/M45、S7c/M46 已 merged；M35 能力消费、U6、R2/R3 为下一波（R4 随后）。真实 GUI 内容（除新配置页已观察部分）、OAuth 流程、Keychain 真机 roundtrip、真实凭据写入与 1M benchmark 均未验证；distribution/Keychain 真机仍 BLOCKED（`-34018`）。Cmd/Shift-click、Shift+arrow、Cmd+A、sort-with-selection、双击、过滤、copy dialog、双栏 toggle、inspector、Home/Search/索引界面与 dock 展开交互未在屏幕上观察。产品方向已由项目所有者定为 **B：搜索优先的多云工作台**（ADR-0007），桌面端保留 GPUI Kit、重写外壳与编排层。
+> **当前状态：单窗口 Arc Floating Canvas 桌面端 + 服务拥有的复制/安全写入路径 + 可选本地索引搜索 + 通用 rclone 后端配置 + 应用独占 Quick OAuth（ADR-0013/0014），不是 v1。** 已实现：多标签（`MAX_TABS = 8`）、5 种浏览视图、懒加载缩略图、`PreviewSheet`（图片 / 512 KiB 代码预览 / 编辑写回 / Quick Look）、`RenameSheet`、`HomeView` 配额与索引概览、全页 `AddCloudView`（3 步 Quick OAuth + 通用后端表单）、4 页 `SettingsView`、`⌘K` 搜索浮层、统一传输时间线与逐文件收据。
+>
+> 2026-11-23 在 `c1af73e` 之上完成 P0-A / P0-B / P0-C / P1-C / P1-D：文档基线与测试数同步；索引读写分离补上「扫描中并发搜索/最近文件 < 100 ms」与「扫描中取消 + 清除索引」回归测试；`CloudPath` 与 rclone 的 remote 名规则对齐（含空格 / `+` / `@` / 非 ASCII 的导入账号可索引、搜索、定位、下载与跨云复制）；落地 R5 脱敏诊断导出；扩展 Ubuntu CI 并新增 `scripts/package_macos.sh`（可一键产出未签名本地 `Olyvo.app`）。质量门禁：`check_scaffold` PASS、`cargo fmt --check` 通过、`cargo clippy --workspace --all-targets -- -D warnings` 零告警、`cargo test --workspace` **862 passed / 0 failed / 1 ignored**（1M benchmark）。**仍未实机验证**：GUI 交互与中文 IME、真实云账号 OAuth/复制、1M 性能基准。
 
 ## 产品方向
 
@@ -79,7 +81,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 python3 scripts/check_scaffold.py
 ```
 
-CI 有两个 job：`headless`（Ubuntu：scaffold、fmt、domain/journal/rclone/cli 测试与 clippy）和 `mac-workspace`（macOS：`cargo test --workspace` + workspace clippy，728 tests，catalog 73，desktop 230）。Ubuntu job 仍不运行 transfer/catalog/catalog-rclone/credentials/oauth/oauth-spike，这是已知缺口；合并前请本地跑 `cargo test --workspace`。真实 GUI 内容验证需要在有屏幕录制权限的机器上人工观察；2026-11-17 观察到通用配置入口、全量后端列表、WebDAV 搜索过滤与 schema 表单及安全边界提示，但真实凭据写入与 Browse 仍需人工验证；W5A 单窗口 shell、C3/U3 搜索界面与 U5 收据/失败模板虽已合入，Cmd/Shift-click、Shift+arrow、Cmd+A、sort-with-selection、双击、过滤、copy dialog、双栏 toggle、inspector、Home/Search/索引界面、Cmd-K 以及 dock 的 expand/cancel/retry/receipt 均未在屏幕上验证。
+CI 有两个 job：`headless`（Ubuntu：`check_scaffold`、`cargo fmt --check`，以及 domain / journal / rclone / cli / transfer / catalog / catalog-rclone / oauth 的测试与 clippy）和 `mac-workspace`（macOS：`cargo test --workspace` + workspace clippy，当前 **862 tests**，catalog 74（+1 ignored 1M benchmark），desktop 337）。`olyvo-credentials`（Keychain）与 `olyvo-desktop`（GPUI Kit）仍只在 macOS job 运行。合并前请本地跑 `cargo test --workspace`。真实 GUI 内容验证需要在有屏幕录制权限的机器上人工观察：本轮（2026-11-23）未做屏幕观察，因此 Home/Search/索引界面、`⌘K`、诊断导出按钮、多视图、`RenameSheet`、`PreviewSheet`、中文 IME 与拖拽仍属「仅单测覆盖」。
 
 ## 本地数据
 
@@ -114,7 +116,7 @@ CI 有两个 job：`headless`（Ubuntu：scaffold、fmt、domain/journal/rclone/
 ## 版本来源
 
 - Rust https://blog.rust-lang.org/releases/ （1.99.1，2026-10-15）
-- GPUI Kit https://github.com/longbridge/gpui-kit/releases （v0.9.0 固定；0.9.1 已发布但未升级）
+- GPUI Kit https://github.com/longbridge/gpui-kit/releases （`=0.10.0` 固定，`gpui-pre 0.3.12`；升级需单独任务审批）
 - rclone https://rclone.org/changelog/ （v1.76.0，2026-11-06）
 - rclone RC security https://rclone.org/rc/ （RC 权限与运行用户相当；不启用 RC server）
 
