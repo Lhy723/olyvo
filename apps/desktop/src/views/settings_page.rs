@@ -9,11 +9,12 @@
 
 use crate::accounts_model::AccountsCommand;
 use crate::backend_config_model::ConfigCommand;
+use crate::diagnostics::{self, EXCLUDED_ITEMS, INCLUDED_ITEMS};
 use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
 use crate::settings::{
     MotionPreference, RowDensity, StartupPage, ThemePreference, normalize_capability_timeout_ms,
 };
-use crate::store::{SessionStore, connection_label};
+use crate::store::{SessionStore, connection_label, connection_status_token};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
@@ -409,6 +410,20 @@ struct SettingsBridge {
     data_dir_usage: Option<DataDirUsage>,
     data_dir_scanning: bool,
     confirming_clear_index: bool,
+    diagnostics_export: Option<DiagnosticsExportState>,
+}
+
+/// Result of the last "导出诊断摘要" action.
+///
+/// Only the export's *file name* is kept: the absolute data-directory path is
+/// never rendered, and the export text itself goes to the clipboard instead of
+/// being retained in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiagnosticsExportState {
+    pub file_name: String,
+    pub copied: bool,
+    /// Stable token for the failure line; never an OS error string.
+    pub failure: Option<&'static str>,
 }
 
 impl SettingsBridge {
@@ -509,6 +524,70 @@ impl SettingsBridge {
         })
         .detach();
     }
+
+    /// Builds the redacted R5 export on a background thread, writes it `0600`
+    /// into the private data directory and copies the text to the clipboard.
+    ///
+    /// Only the fixed `connection_status_token` label, a validated rclone
+    /// version, the remote *count* and aggregate counters leave the UI — no
+    /// name, path or query is ever handed to the exporter.
+    fn export_diagnostics(bridge: Entity<Self>, cx: &mut App) {
+        let (status, version, remotes) = {
+            let b = bridge.read(cx);
+            let state = b.store.read(cx).state();
+            (
+                connection_status_token(state.connection()),
+                state.rclone_version().map(str::to_owned),
+                state.configured_remote_names().len(),
+            )
+        };
+        let data_dir = olyvo_journal::default_data_dir();
+        let uptime = diagnostics::process_uptime();
+        bridge.update(cx, |b, cx| {
+            b.diagnostics_export = None;
+            cx.notify();
+        });
+        let work = cx.background_executor().spawn(async move {
+            let Some(data_dir) = data_dir else {
+                return Err("no_data_dir");
+            };
+            let text = diagnostics::build_export(
+                Some(&data_dir),
+                status,
+                version.as_deref(),
+                remotes,
+                uptime,
+            );
+            diagnostics::write_export(&data_dir, &text)
+                .map(|path| (text, path))
+                .map_err(|_| "write_failed")
+        });
+        cx.spawn(async move |cx| {
+            let outcome = work.await;
+            bridge.update(cx, |b, cx| {
+                b.diagnostics_export = Some(match outcome {
+                    Ok((text, path)) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        DiagnosticsExportState {
+                            file_name: path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            copied: true,
+                            failure: None,
+                        }
+                    }
+                    Err(token) => DiagnosticsExportState {
+                        file_name: String::new(),
+                        copied: false,
+                        failure: Some(token),
+                    },
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 pub(crate) struct SettingsView {
@@ -543,6 +622,7 @@ impl SettingsView {
             data_dir_usage: None,
             data_dir_scanning: false,
             confirming_clear_index: false,
+            diagnostics_export: None,
         });
 
         let bridge_sub = cx.observe(&bridge, |_, _, cx| cx.notify());
@@ -1726,6 +1806,8 @@ impl SettingsView {
 
             let s_probe = store.clone();
             let s_rollback = store;
+            let b_export = b_diag.clone();
+            let export_state = b_diag.read(cx).diagnostics_export.clone();
 
             v_flex()
                 .w_full()
@@ -1751,6 +1833,70 @@ impl SettingsView {
                     &mono,
                     &palette,
                 ))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .p_3()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.elevated_bg)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child("导出可分享的排障摘要"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(format!("包含：{}。", INCLUDED_ITEMS.join("；"))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(format!("绝不包含：{}。", EXCLUDED_ITEMS.join("；"))),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("settings-diag-export")
+                                        .small()
+                                        .icon(IconName::Copy)
+                                        .label("导出并复制诊断摘要")
+                                        .on_click(move |_, _, cx| {
+                                            SettingsBridge::export_diagnostics(
+                                                b_export.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .when_some(export_state.as_ref(), |row, state| {
+                                    row.child(
+                                        div().text_xs().text_color(palette.text_subtle).child(
+                                            match state.failure {
+                                                Some("no_data_dir") => {
+                                                    "未找到应用数据目录，未生成文件。".to_owned()
+                                                }
+                                                Some(_) => "写入诊断文件失败，可重试。".to_owned(),
+                                                None => format!(
+                                                    "已复制到剪贴板，并保存为 {}（0600）",
+                                                    state.file_name
+                                                ),
+                                            },
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
                 .child(
                     h_flex()
                         .w_full()
@@ -1800,7 +1946,16 @@ impl SettingsView {
                         ),
                 )
         })
-        .keywords(["rclone", "版本", "诊断", "回滚", "probe", "diagnostics"]);
+        .keywords([
+            "rclone",
+            "版本",
+            "诊断",
+            "回滚",
+            "probe",
+            "diagnostics",
+            "导出",
+            "分享",
+        ]);
 
         SettingPage::new("存储配置与诊断")
             .icon(IconName::HardDrive)
@@ -1910,7 +2065,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_summary_reports_honest_rollback_and_data_dir_without_r5_export() {
+    fn diagnostics_summary_reports_honest_rollback_and_data_dir() {
         let available = build_diagnostics_summary("已连接", Some("v1.76.0"), true, None);
         assert_eq!(available.rclone_version, "v1.76.0");
         assert!(available.data_dir_path.contains(DATA_DIR_DISPLAY_PATH));

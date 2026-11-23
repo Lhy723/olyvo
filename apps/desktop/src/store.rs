@@ -1556,17 +1556,31 @@ fn cancel_tokens(tokens: &mut BTreeMap<u64, CancelToken>) {
     tokens.clear();
 }
 
-/// Small helper so shell code can show the probe version without importing
-/// the whole session module.
+/// Fixed status vocabulary for the redacted diagnostics export.
+///
+/// Only these literals can reach the export; the connection state never carries
+/// a provider, path or account string.
+pub(crate) fn connection_status_token(connection: &Connection) -> &'static str {
+    match connection {
+        Connection::Probing => "正在检测 rclone",
+        Connection::Ready => "已连接",
+        Connection::MissingRclone => "未检测到 rclone",
+        Connection::Broken(_) => "rclone 不可用",
+        Connection::NoRemotes => "尚未配置云盘",
+    }
+}
+
 pub(crate) fn connection_label(connection: &Connection, cx: &App) -> (SharedString, Hsla) {
     let theme = cx.theme();
-    match connection {
-        Connection::Probing => (SharedString::from("正在检测 rclone"), theme.warning),
-        Connection::Ready => (SharedString::from("已连接"), theme.success),
-        Connection::MissingRclone => (SharedString::from("未检测到 rclone"), theme.danger),
-        Connection::Broken(_) => (SharedString::from("rclone 不可用"), theme.danger),
-        Connection::NoRemotes => (SharedString::from("尚未配置云盘"), theme.warning),
-    }
+    let color = match connection {
+        Connection::Probing | Connection::NoRemotes => theme.warning,
+        Connection::Ready => theme.success,
+        Connection::MissingRclone | Connection::Broken(_) => theme.danger,
+    };
+    (
+        SharedString::from(connection_status_token(connection)),
+        color,
+    )
 }
 
 #[cfg(test)]

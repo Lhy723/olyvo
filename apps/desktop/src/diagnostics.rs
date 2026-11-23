@@ -1,0 +1,750 @@
+//! Redacted, shareable diagnostics export (R5 release gate).
+//!
+//! The export is an aggregate-only summary a user can attach to a bug report.
+//! It is assembled from counters and closed-vocabulary enum tokens; the builder
+//! never receives a filename, a path, a remote name or a query, so there is
+//! nothing that could be "forgotten" during rendering.
+//!
+//! Data sources and what is taken from each:
+//!
+//! - compiled-in application version, OS and architecture;
+//! - the rclone probe's fixed status label plus a **validated** version token
+//!   (anything that is not `vMAJOR.MINOR[.PATCH][-suffix]` is reported as
+//!   unparseable, so a wrapper script cannot smuggle text into the export);
+//! - `remotes_meta.json` for the **backend type** of app-owned remotes only;
+//!   the remote names that key that file are never copied out, and the count of
+//!   imported remotes is passed in as a number;
+//! - [`olyvo_catalog::Catalog::read_status`] for catalog totals (accounts,
+//!   entries, directories, scan-state counts). It opens the database read-only
+//!   and never creates, migrates or repairs it;
+//! - `transfers.jsonl` folded into run states and item-status counts. Item
+//!   names, run ids, remotes and verification-issue text are dropped.
+//!
+//! What is deliberately absent: file/folder names, cloud or local paths,
+//! remote names, account e-mails, search queries, tokens, `client_secret`,
+//! rclone stderr and the local data-directory path (the UI shows a fixed
+//! `~/Library/Application Support/Olyvo` display string instead).
+//!
+//! Exports are written `0600` inside the existing private `0700` data directory
+//! with `create_new`, so an export can never overwrite a user file.
+
+use olyvo_catalog::CatalogStatus;
+use olyvo_domain::CopyRecordState;
+use olyvo_journal::{JOURNAL_FILE_NAME, TransferJournal};
+use std::{
+    collections::BTreeMap,
+    fs::OpenOptions,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Process start, recorded once from `main` so the export can state an honest
+/// uptime instead of "time since the settings page was opened".
+static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+/// Records process start for the export's uptime line. Idempotent.
+pub(crate) fn mark_process_start() {
+    PROCESS_START.get_or_init(Instant::now);
+}
+
+/// Elapsed time since [`mark_process_start`].
+pub(crate) fn process_uptime() -> Duration {
+    PROCESS_START.get_or_init(Instant::now).elapsed()
+}
+
+/// File-name prefix for an exported summary inside the data directory.
+pub(crate) const EXPORT_FILE_PREFIX: &str = "olyvo-diagnostics-";
+
+/// Shown to the user before export. Every entry is a fact the builder reads.
+pub(crate) const INCLUDED_ITEMS: [&str; 6] = [
+    "Olyvo 版本、操作系统与 CPU 架构",
+    "rclone 状态与版本号",
+    "已配置 remote 的数量与后端类型分布（不含名称）",
+    "本地索引聚合统计：账号/条目/目录数量与扫描状态计数（零文件名与路径）",
+    "传输日志聚合计数：运行状态、条目状态与错误/校验问题数量（零路径与项目名）",
+    "关键阶段耗时：本次运行时长、索引最近一次扫描距今时间",
+];
+
+/// Shown to the user before export — the hard exclusion list.
+pub(crate) const EXCLUDED_ITEMS: [&str; 5] = [
+    "任何文件名、文件夹名、云端路径或本地绝对路径",
+    "remote 名称、账号邮箱或授权信息",
+    "搜索历史或查询词",
+    "token、client_secret、密码或 rclone 配置内容",
+    "rclone stderr、原始命令行或进程环境",
+];
+
+/// Everything the renderer is allowed to see. No user-controlled string
+/// reaches this struct except the two validated tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Facts {
+    app_version: String,
+    os: &'static str,
+    arch: &'static str,
+    uptime: Duration,
+    rclone_status: &'static str,
+    rclone_version: Option<String>,
+    configured_remotes: usize,
+    /// `backend -> count`, sorted; `None` counts imported/unrecorded remotes.
+    backends: BTreeMap<Option<String>, usize>,
+    catalog: CatalogFact,
+    journal: JournalFact,
+    generated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CatalogFact {
+    /// No database file exists: the user never opted in.
+    Absent,
+    /// The database exists but read-only status failed; only the typed kind.
+    Unreadable(&'static str),
+    Status(CatalogStatus),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct JournalFact {
+    /// No journal file exists yet.
+    absent: bool,
+    runs: usize,
+    completed: usize,
+    failed: usize,
+    cancelled: usize,
+    interrupted: usize,
+    items: usize,
+    copied: usize,
+    skipped: usize,
+    item_failed: usize,
+    pending: usize,
+    verification_issues: usize,
+    ignored_events: usize,
+}
+
+/// Builds the export text from a private data directory (if one exists) and the
+/// already-known rclone/UI state. Never creates, migrates or repairs anything.
+pub(crate) fn build_export(
+    data_dir: Option<&Path>,
+    rclone_status: &'static str,
+    rclone_version: Option<&str>,
+    configured_remotes: usize,
+    uptime: Duration,
+) -> String {
+    let facts = Facts {
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        uptime,
+        rclone_status,
+        rclone_version: rclone_version.and_then(sanitize_version_token),
+        configured_remotes,
+        backends: data_dir.map(backend_distribution).unwrap_or_default(),
+        catalog: data_dir.map(catalog_fact).unwrap_or(CatalogFact::Absent),
+        journal: data_dir.map(journal_fact).unwrap_or(JournalFact {
+            absent: true,
+            ..JournalFact::default()
+        }),
+        generated_at: now_unix(),
+    };
+    render(&facts)
+}
+
+/// Writes the summary as a new `0600` file in `data_dir`.
+pub(crate) fn write_export(data_dir: &Path, text: &str) -> io::Result<PathBuf> {
+    olyvo_journal::ensure_data_dir(data_dir)?;
+    let mut attempt = 0_u32;
+    loop {
+        let candidate = data_dir.join(format!("{EXPORT_FILE_PREFIX}{}-{attempt}.txt", now_unix()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes())?;
+                file.flush()?;
+                let _ = olyvo_journal::ensure_private_file_mode(&candidate);
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                attempt = attempt.saturating_add(1);
+                if attempt > 32 {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The fixed display path shown in the UI; the real absolute path never leaves
+/// the process.
+pub(crate) const DATA_DIR_DISPLAY: &str = "~/Library/Application Support/Olyvo";
+
+fn render(facts: &Facts) -> String {
+    let mut out = String::new();
+    out.push_str("Olyvo 诊断摘要（安全分享版）\n");
+    out.push_str(&format!(
+        "生成时间(UTC): {}\n",
+        format_unix_utc(facts.generated_at)
+    ));
+    out.push_str("------------------------------------------------------------\n");
+
+    out.push_str("[应用]\n");
+    out.push_str(&format!("应用版本: {}\n", facts.app_version));
+    out.push_str(&format!("运行平台: {} / {}\n", facts.os, facts.arch));
+    out.push_str(&format!(
+        "本次运行时长: {}\n",
+        format_duration(facts.uptime)
+    ));
+
+    out.push_str("\n[rclone]\n");
+    out.push_str(&format!("状态: {}\n", facts.rclone_status));
+    out.push_str(&format!(
+        "版本: {}\n",
+        facts
+            .rclone_version
+            .as_deref()
+            .unwrap_or("未检测到/无法解析")
+    ));
+    out.push_str(&format!("已配置 remote: {}\n", facts.configured_remotes));
+    out.push_str(&format!(
+        "后端类型分布: {}\n",
+        render_backends(&facts.backends)
+    ));
+
+    out.push_str("\n[本地索引]\n");
+    match &facts.catalog {
+        CatalogFact::Absent => {
+            out.push_str("数据库: 不存在（从未启用本地索引）\n");
+        }
+        CatalogFact::Unreadable(kind) => {
+            out.push_str(&format!("数据库: 存在但只读状态读取失败（{kind}）\n"));
+        }
+        CatalogFact::Status(status) => {
+            out.push_str(&format!(
+                "数据库大小: {}\n",
+                format_bytes(status.database_bytes)
+            ));
+            out.push_str(&format!(
+                "总开关: {}\n",
+                if status.indexing_enabled {
+                    "已开启"
+                } else {
+                    "已关闭"
+                }
+            ));
+            out.push_str(&format!(
+                "账号: {}（已启用 {}）\n",
+                status.accounts, status.enabled_accounts
+            ));
+            out.push_str(&format!(
+                "条目: {} · 目录: {}\n",
+                status.entries, status.dirs
+            ));
+            out.push_str(&format!(
+                "扫描状态计数: never={} running={} complete={} partial={} cancelled={} error={}\n",
+                status.status_counts.never,
+                status.status_counts.running,
+                status.status_counts.complete,
+                status.status_counts.partial,
+                status.status_counts.cancelled,
+                status.status_counts.error
+            ));
+            out.push_str(&format!(
+                "部分账号: {} · 过期账号: {}\n",
+                status.partial_accounts, status.stale_accounts
+            ));
+            out.push_str(&format!(
+                "最近一次扫描开始(UTC): {}\n",
+                describe_timestamp(status.last_scan_started_at, facts.generated_at)
+            ));
+            out.push_str(&format!(
+                "最近一次完整扫描(UTC): {}\n",
+                describe_timestamp(status.last_scan_finished_at, facts.generated_at)
+            ));
+        }
+    }
+
+    out.push_str("\n[传输日志]\n");
+    let journal = &facts.journal;
+    if journal.absent {
+        out.push_str("记录: 无（尚未发生本地记录的复制任务）\n");
+    } else {
+        out.push_str(&format!(
+            "运行记录: {}（完成 {} · 失败 {} · 取消 {} · 中断 {}）\n",
+            journal.runs, journal.completed, journal.failed, journal.cancelled, journal.interrupted
+        ));
+        out.push_str(&format!(
+            "条目: {}（copied={} skipped={} failed={} pending={}）\n",
+            journal.items, journal.copied, journal.skipped, journal.item_failed, journal.pending
+        ));
+        out.push_str(&format!(
+            "校验问题: {} · 无法解析的事件: {}\n",
+            journal.verification_issues, journal.ignored_events
+        ));
+    }
+
+    out.push_str("\n[关键阶段耗时]\n");
+    out.push_str(&format!(
+        "应用启动至今: {}\n",
+        format_duration(facts.uptime)
+    ));
+    if let CatalogFact::Status(status) = &facts.catalog {
+        out.push_str(&format!(
+            "索引最近一次完整扫描距今: {}\n",
+            match status.last_scan_finished_at {
+                Some(at) if facts.generated_at >= at as u64 => {
+                    format_duration(Duration::from_secs(facts.generated_at - at as u64))
+                }
+                Some(_) => "时钟异常（时间戳在未来）".to_owned(),
+                None => "尚无完整扫描".to_owned(),
+            }
+        ));
+    }
+
+    out.push_str("------------------------------------------------------------\n");
+    out.push_str("不包含: 文件名、文件夹名、云端/本地路径、remote 名称、账号邮箱、搜索词、token、client_secret、rclone stderr 或配置内容。\n");
+    out.push_str(&format!(
+        "本机数据目录（仅显示固定占位路径）: {DATA_DIR_DISPLAY}\n"
+    ));
+    out
+}
+
+fn backend_distribution(data_dir: &Path) -> BTreeMap<Option<String>, usize> {
+    let mut out: BTreeMap<Option<String>, usize> = BTreeMap::new();
+    for meta in crate::app_owned_meta::load_remotes_meta(data_dir).into_values() {
+        // `load_remotes_meta` already rejects anything outside
+        // `[a-z0-9_-]`; re-check so a future caller cannot widen the grammar.
+        if meta
+            .backend
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        {
+            *out.entry(Some(meta.backend)).or_default() += 1;
+        } else {
+            *out.entry(None).or_default() += 1;
+        }
+    }
+    out
+}
+
+fn catalog_fact(data_dir: &Path) -> CatalogFact {
+    match olyvo_catalog::Catalog::read_status(data_dir) {
+        Ok(status) => CatalogFact::Status(status),
+        Err(error) => match error.kind() {
+            olyvo_catalog::CatalogErrorKind::Missing => CatalogFact::Absent,
+            kind => CatalogFact::Unreadable(kind_token(kind)),
+        },
+    }
+}
+
+/// Stable enum tokens only — never the error's `Display` text.
+fn kind_token(kind: olyvo_catalog::CatalogErrorKind) -> &'static str {
+    use olyvo_catalog::CatalogErrorKind as K;
+    match kind {
+        K::Missing => "missing",
+        K::Io => "io",
+        K::Permission => "permission",
+        K::Database => "database",
+        K::Schema => "schema",
+        K::UnsupportedVersion => "unsupported_version",
+        K::AccountNotFound => "account_not_found",
+        K::InvalidAccount => "invalid_account",
+        K::NotOptedIn => "not_opted_in",
+        K::Cancelled => "cancelled",
+        K::Auth => "auth",
+        K::Quota => "quota",
+        K::Network => "network",
+        K::NotFound => "not_found",
+        K::InvalidResponse => "invalid_response",
+        K::InvalidEntry => "invalid_entry",
+        K::Limit => "limit",
+        K::ClearFailed => "clear_failed",
+    }
+}
+
+fn journal_fact(data_dir: &Path) -> JournalFact {
+    let path = data_dir.join(JOURNAL_FILE_NAME);
+    if !path.try_exists().unwrap_or(false) {
+        return JournalFact {
+            absent: true,
+            ..JournalFact::default()
+        };
+    }
+    let journal = TransferJournal::new(path);
+    let (records, load_stats) = match journal.records() {
+        Ok(loaded) => loaded,
+        Err(_) => {
+            // An unreadable journal is reported as present-but-countless rather
+            // than as "no runs"; the error text itself is never included.
+            return JournalFact {
+                absent: false,
+                ..JournalFact::default()
+            };
+        }
+    };
+    // Folding already drops runs that do not replay; count what is left.
+    let mut fact = JournalFact {
+        absent: false,
+        ignored_events: load_stats.skipped_lines + load_stats.unknown_events,
+        runs: records.len(),
+        ..JournalFact::default()
+    };
+    for record in &records {
+        match record.state {
+            CopyRecordState::Completed => fact.completed += 1,
+            CopyRecordState::Failed => fact.failed += 1,
+            CopyRecordState::Cancelled => fact.cancelled += 1,
+            CopyRecordState::Interrupted => fact.interrupted += 1,
+        }
+        let (copied, skipped, failed, pending) = record.counts();
+        fact.items += record.items.len();
+        fact.copied += copied;
+        fact.skipped += skipped;
+        fact.item_failed += failed;
+        fact.pending += pending;
+        fact.verification_issues += record.verification_issues.len();
+    }
+    fact
+}
+
+fn render_backends(backends: &BTreeMap<Option<String>, usize>) -> String {
+    if backends.is_empty() {
+        return "未记录（无应用配置 remote 元数据）".to_owned();
+    }
+    let mut parts = Vec::with_capacity(backends.len());
+    for (backend, count) in backends {
+        let label = backend.as_deref().unwrap_or("导入/未探测");
+        parts.push(format!("{label}={count}"));
+    }
+    parts.join(", ")
+}
+
+/// Accepts `v1.76.0`, `v1.76`, `1.76.0-DEV` — and nothing else. Anything that
+/// does not look like a version is reported as unparseable instead of echoed.
+fn sanitize_version_token(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    let token = token.strip_prefix('v').unwrap_or(token);
+    let (core, suffix) = match token.split_once('-') {
+        Some((core, suffix)) => (core, Some(suffix)),
+        None => (token, None),
+    };
+    if suffix.is_some_and(|suffix| {
+        suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+    }) {
+        return None;
+    }
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    if !parts
+        .iter()
+        .all(|part| !part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(match suffix {
+        Some(suffix) => format!("v{core}-{suffix}"),
+        None => format!("v{core}"),
+    })
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value < KIB {
+        format!("{bytes} B")
+    } else if value < KIB * KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else if value < KIB * KIB * KIB {
+        format!("{:.1} MiB", value / (KIB * KIB))
+    } else {
+        format!("{:.2} GiB", value / (KIB * KIB * KIB))
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    let total = duration.as_secs();
+    let (days, hours, minutes, seconds) = (
+        total / 86_400,
+        (total % 86_400) / 3_600,
+        (total % 3_600) / 60,
+        total % 60,
+    );
+    if days > 0 {
+        format!("{days}d {hours}h {minutes}m")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn describe_timestamp(at: Option<i64>, now: u64) -> String {
+    match at {
+        None => "无".to_owned(),
+        Some(at) if at < 0 => "无".to_owned(),
+        Some(at) => {
+            let at = at as u64;
+            if at > now {
+                "时钟异常（时间戳在未来）".to_owned()
+            } else {
+                format!(
+                    "{}（距今 {}）",
+                    format_unix_utc(at),
+                    format_duration(Duration::from_secs(now - at))
+                )
+            }
+        }
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` without pulling in a time crate.
+fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let seconds_of_day = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a Gregorian
+/// date without any timezone or leap-second table.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports only: a glob import would shadow `#[test]` with GPUI's
+    // re-exported test macro.
+    use super::{
+        EXPORT_FILE_PREFIX, build_export, format_bytes, format_unix_utc, sanitize_version_token,
+        write_export,
+    };
+    use olyvo_domain::{CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState};
+    use olyvo_journal::TransferJournal;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    const FILE_SENTINEL: &str = "LEAK-FILE-SENTINEL";
+    const PATH_SENTINEL: &str = "LEAK-PATH-SENTINEL";
+    // Lowercase so it also passes `remotes_meta.json`'s app-owned name grammar;
+    // the export must still never print it.
+    const REMOTE_SENTINEL: &str = "leak_remote_sentinel";
+    const QUERY_SENTINEL: &str = "LEAK-QUERY-SENTINEL";
+    const TOKEN_SENTINEL: &str = "LEAK-TOKEN-SENTINEL";
+    const SECRET_SENTINEL: &str = "LEAK-CLIENT-SECRET-SENTINEL";
+    const STDERR_SENTINEL: &str = "LEAK-STDERR-SENTINEL";
+    const EMAIL_SENTINEL: &str = "leak@example.invalid";
+    const USER_PATH_SENTINEL: &str = "/Users/leak-user/private";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("olyvo-diagnostics-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sentinel_strings_never_reach_the_export() {
+        let dir = TempDir::new("sentinels");
+
+        // 1. A private remote-meta file whose keys are remote names.
+        let meta =
+            format!(r#"{{"{REMOTE_SENTINEL}":{{"backend":"webdav","label":"{EMAIL_SENTINEL}"}}}}"#);
+        fs::write(dir.path().join("remotes_meta.json"), meta).expect("meta");
+
+        // 2. A real catalog containing a sentinel account and a sentinel path.
+        {
+            let mut catalog = olyvo_catalog::Catalog::open(dir.path()).expect("open catalog");
+            catalog.set_indexing_enabled(true).expect("enable");
+            catalog
+                .register_account(REMOTE_SENTINEL)
+                .expect("register account");
+            catalog
+                .set_account_enabled(REMOTE_SENTINEL, true)
+                .expect("enable account");
+        }
+
+        // 3. A journal run whose remotes, item names and verification text all
+        //    carry sentinels (including a token and a local user path).
+        let journal = TransferJournal::new(dir.path().join(olyvo_journal::JOURNAL_FILE_NAME));
+        let source = CloudPath::parse(&format!("{REMOTE_SENTINEL} drive:{PATH_SENTINEL}")).unwrap();
+        let destination = CloudPath::parse("backup:inbox").unwrap();
+        let items = vec![(format!("{FILE_SENTINEL}.txt"), false)];
+        journal
+            .append(&JournalEvent::started(
+                format!("run-{TOKEN_SENTINEL}"),
+                1_700_000_000,
+                &source,
+                &destination,
+                &items,
+            ))
+            .expect("append started");
+        journal
+            .append(&JournalEvent::Finished {
+                id: format!("run-{TOKEN_SENTINEL}"),
+                at: 1_700_000_010,
+                state: TransferState::Failed,
+                items: vec![JournalItem {
+                    name: format!("{FILE_SENTINEL}.txt"),
+                    is_dir: false,
+                    status: CopyItemStatus::Failed,
+                }],
+                verification_issues: vec![format!(
+                    "{SECRET_SENTINEL} {STDERR_SENTINEL} {USER_PATH_SENTINEL}"
+                )],
+            })
+            .expect("append finished");
+
+        let export = build_export(
+            Some(dir.path()),
+            "已连接",
+            Some(&format!("v1.76.0-{STDERR_SENTINEL} {QUERY_SENTINEL}")),
+            1,
+            Duration::from_secs(90),
+        );
+
+        for sentinel in [
+            FILE_SENTINEL,
+            PATH_SENTINEL,
+            REMOTE_SENTINEL,
+            QUERY_SENTINEL,
+            TOKEN_SENTINEL,
+            SECRET_SENTINEL,
+            STDERR_SENTINEL,
+            EMAIL_SENTINEL,
+            USER_PATH_SENTINEL,
+            "/Users/",
+        ] {
+            assert!(
+                !export.contains(sentinel),
+                "{sentinel:?} leaked into the diagnostics export:\n{export}"
+            );
+        }
+
+        // Aggregate facts still show up: one run, one failed item, one issue.
+        assert!(export.contains("运行记录: 1"), "{export}");
+        assert!(export.contains("失败 1"), "{export}");
+        assert!(export.contains("校验问题: 1"), "{export}");
+        assert!(export.contains("已配置 remote: 1"), "{export}");
+        assert!(export.contains("webdav=1"), "{export}");
+        assert!(export.contains("条目: 0"), "{export}");
+    }
+
+    #[test]
+    fn export_file_is_private_and_never_overwrites() {
+        let dir = TempDir::new("export-file");
+        let first = write_export(dir.path(), "first").expect("write export");
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(EXPORT_FILE_PREFIX), "{name}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let dir_mode = fs::metadata(dir.path()).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
+        }
+        let second = write_export(dir.path(), "second").expect("second export");
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "second");
+    }
+
+    #[test]
+    fn missing_data_dir_reports_absent_sources_without_creating_anything() {
+        let dir = TempDir::new("absent");
+        let nested = dir.path().join("never-created");
+        let export = build_export(None, "未检测到 rclone", None, 0, Duration::ZERO);
+        assert!(export.contains("数据库: 不存在"), "{export}");
+        assert!(export.contains("记录: 无"), "{export}");
+        assert!(export.contains("版本: 未检测到/无法解析"), "{export}");
+        // `build_export` is read-only.
+        assert!(!nested.exists());
+        let export = build_export(Some(&nested), "尚未配置云盘", None, 0, Duration::ZERO);
+        assert!(!nested.exists());
+        assert!(export.contains("数据库: 不存在"), "{export}");
+    }
+
+    #[test]
+    fn version_tokens_are_validated_before_they_are_echoed() {
+        assert_eq!(
+            sanitize_version_token("v1.76.0"),
+            Some("v1.76.0".to_owned())
+        );
+        assert_eq!(sanitize_version_token("1.76"), Some("v1.76".to_owned()));
+        assert_eq!(
+            sanitize_version_token("v1.65.2-DEV"),
+            Some("v1.65.2-DEV".to_owned())
+        );
+        for hostile in [
+            "v1.76.0 see /Users/secret",
+            "v1.76.0\nSECOND-LINE",
+            "rclone v1.76.0",
+            "v1.76.0-",
+            "v1.76.0-<script>",
+            "v1.76.0.5.6",
+        ] {
+            assert_eq!(sanitize_version_token(hostile), None, "{hostile:?}");
+        }
+    }
+
+    #[test]
+    fn formatting_helpers_are_stable() {
+        assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+    }
+}

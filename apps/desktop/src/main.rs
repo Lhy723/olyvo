@@ -12,6 +12,7 @@ mod async_signal;
 #[allow(dead_code)]
 mod backend_config_model;
 mod catalog_service;
+mod diagnostics;
 #[allow(dead_code)]
 mod download_model;
 #[allow(dead_code)]
@@ -95,6 +96,7 @@ actions!(
 );
 
 fn main() {
+    diagnostics::mark_process_start();
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
         gpui_kit::component::set_locale("zh-CN");
