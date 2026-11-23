@@ -231,7 +231,6 @@ impl Render for InspectorView {
             .overflow_y_scrollbar()
             .border_l_1()
             .border_color(palette.border)
-            .bg(palette.card_bg)
             .p_3()
             .gap_3()
             .child(

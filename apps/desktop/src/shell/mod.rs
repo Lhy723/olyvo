@@ -1523,7 +1523,7 @@ impl OlyvoApp {
                                     });
                                 }
                             })
-                            .child(div().w_full().h(px(1.)).bg(palette.inset_highlight))
+                            .child(div().mx(px(12.)).h(px(1.)).bg(palette.inset_highlight))
                             .child(left_header)
                             .child(
                                 div().flex_1().min_h_0().w_full().child(
@@ -1584,7 +1584,7 @@ impl OlyvoApp {
                                     });
                                 }
                             })
-                            .child(div().w_full().h(px(1.)).bg(palette.inset_highlight))
+                            .child(div().mx(px(12.)).h(px(1.)).bg(palette.inset_highlight))
                             .child(right_header)
                             .child(
                                 h_flex()
@@ -2392,7 +2392,7 @@ impl Render for OlyvoApp {
                 .border_1()
                 .border_color(palette.border)
                 .overflow_hidden()
-                .child(div().w_full().h(px(1.)).bg(palette.inset_highlight))
+                .child(div().mx(px(12.)).h(px(1.)).bg(palette.inset_highlight))
                 .child(
                     self.header
                         .clone()

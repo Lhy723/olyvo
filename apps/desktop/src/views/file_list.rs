@@ -1421,7 +1421,6 @@ impl FileListView {
                     .flex_shrink_0()
                     .border_r_1()
                     .border_color(p.border)
-                    .bg(p.sidebar_bg)
                     .overflow_y_scroll()
                     .p_1p5()
                     .gap_0p5();
@@ -1509,7 +1508,6 @@ impl FileListView {
                     .flex_shrink_0()
                     .border_r_1()
                     .border_color(p.border)
-                    .bg(p.sidebar_bg)
                     .p_1p5()
                     .child(
                         h_flex()
@@ -1712,7 +1710,6 @@ impl FileListView {
                 .p_4()
                 .gap_3()
                 .items_center()
-                .bg(p.sidebar_bg)
                 .child(
                     div()
                         .flex_1()
@@ -1797,8 +1794,7 @@ impl FileListView {
             .px_3()
             .py_2()
             .border_t_1()
-            .border_color(p.border)
-            .bg(p.card_bg);
+            .border_color(p.border);
 
         for ix in 0..self.rows.len() {
             let row = &self.rows[ix];
@@ -2091,6 +2087,7 @@ impl Render for FileListView {
                     .gap_2()
                     .border_t_1()
                     .border_color(p.border)
+                    .rounded_b(px(11.))
                     .bg(p.accent_soft)
                     .child(
                         h_flex()
@@ -2155,7 +2152,6 @@ impl Render for FileListView {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(p.card_bg)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,

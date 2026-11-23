@@ -636,8 +636,9 @@ impl HomeView {
     ) -> Div {
         let unit_suffix = vm.bar_unit.suffix();
         let card = v_flex()
-            .flex_1()
-            .min_w(px(340.))
+            .w_full()
+            .h_full()
+            .min_w_0()
             .gap_2p5()
             .p_4()
             .rounded(px(12.))
@@ -647,7 +648,8 @@ impl HomeView {
             .child(
                 h_flex()
                     .w_full()
-                    .items_center()
+                    .min_h(px(38.))
+                    .items_start()
                     .justify_between()
                     .gap_2()
                     .child(
@@ -804,8 +806,9 @@ impl HomeView {
         }
 
         let card = v_flex()
-            .flex_1()
-            .min_w(px(340.))
+            .w_full()
+            .h_full()
+            .min_w_0()
             .gap_2p5()
             .p_4()
             .rounded(px(12.))
@@ -815,15 +818,26 @@ impl HomeView {
             .child(
                 h_flex()
                     .w_full()
-                    .items_center()
+                    .min_h(px(38.))
+                    .items_start()
                     .justify_between()
                     .gap_2()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child("空间与状态分布"),
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.text)
+                                    .child("空间与状态分布"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("按已用空间、索引文件数或连通状态占比展示"),
+                            ),
                     )
                     .child(metric_tabs),
             );
@@ -1262,9 +1276,10 @@ impl Render for HomeView {
 
         if vm.total_remotes > 0 {
             content = content.child(
-                h_flex()
+                div()
+                    .grid()
+                    .grid_cols(2)
                     .w_full()
-                    .flex_wrap()
                     .gap_3()
                     .child(self.render_bar_chart_card(&vm, &palette, cx))
                     .child(self.render_pie_chart_card(&vm, &palette, cx)),

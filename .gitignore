@@ -19,3 +19,7 @@ local-data/
 
 # Local agent session logs (not part of the project)
 .claude/logs/
+.alma-snapshots
+
+# Local agent tooling (not part of the project)
+/skills/
