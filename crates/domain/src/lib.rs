@@ -49,6 +49,30 @@ pub fn account_label(key: &str) -> String {
     }
 }
 
+/// Remote-name grammar shared with `olyvo-rclone`'s `listremotes` parser.
+///
+/// rclone treats a remote name as an opaque UTF-8 string: spaces, `+`, `@` and
+/// non-ASCII characters are all legal (only `:`, `/`, `\` and control
+/// characters are not). `CloudPath` mirrors that grammar so imported accounts
+/// stay addressable for search, reveal and copy.
+///
+/// On top of rclone's rule three Olyvo guards apply:
+///
+/// - leading/trailing whitespace is rejected, because `Display`, `join` and
+///   `segments` must round-trip to the same name;
+/// - a leading `-` is rejected, because the adapter passes `remote:path` as a
+///   positional argv token and rclone would read `--flag:path`-shaped input as
+///   an option;
+/// - the empty name and a bare `app/` prefix are rejected.
+fn is_valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && !name.starts_with('-')
+        && !name
+            .chars()
+            .any(|c| matches!(c, ':' | '/' | '\\') || c.is_control())
+}
+
 /// A virtual path: `remote:dir/file.ext`. Never a local file path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CloudPath {
@@ -58,21 +82,20 @@ pub struct CloudPath {
 
 impl CloudPath {
     pub fn root(remote: &str) -> Result<Self, DomainError> {
+        // Validate the raw name first: `format!("{remote}:")` would otherwise
+        // split at a `:` inside the name and silently reinterpret it as a path
+        // (for example `bad:name` becoming remote `bad`, path `name:`).
+        let name = remote.strip_prefix("app/").unwrap_or(remote);
+        if !is_valid_remote_name(name) {
+            return Err(DomainError::InvalidRemote);
+        }
         Self::parse(&format!("{remote}:"))
     }
 
     pub fn parse(input: &str) -> Result<Self, DomainError> {
         let (remote, path) = input.split_once(':').ok_or(DomainError::InvalidRemote)?;
         let name = remote.strip_prefix("app/").unwrap_or(remote);
-        if name.is_empty()
-            || !name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        {
+        if !is_valid_remote_name(name) {
             return Err(DomainError::InvalidRemote);
         }
         // Local-like absolute paths and traversal never cross the adapter boundary.
@@ -1409,13 +1432,111 @@ mod tests {
     #[test]
     fn rejects_traversal_and_local_path() {
         for input in [
-            "bad remote:x",
             "x:/etc",
             "x:../secret",
             "x:a/../b",
             "x:a\\b",
             "x:a\0b",
             "no-remote",
+        ] {
+            assert!(CloudPath::parse(input).is_err(), "{input:?}");
+        }
+    }
+    #[test]
+    fn accepts_imported_remote_names_with_spaces_plus_at_and_unicode() {
+        for (input, remote, path) in [
+            ("my drive:docs/a.txt", "my drive", "docs/a.txt"),
+            (
+                "user+work@corp:报告/2026.pdf",
+                "user+work@corp",
+                "报告/2026.pdf",
+            ),
+            ("app/家庭网盘:照片", "app/家庭网盘", "照片"),
+        ] {
+            let parsed =
+                CloudPath::parse(input).unwrap_or_else(|error| panic!("{input:?}: {error}"));
+            assert_eq!(parsed.remote(), remote, "{input:?}");
+            assert_eq!(parsed.relative_path(), path, "{input:?}");
+            assert_eq!(parsed.to_string(), input, "{input:?}");
+            assert_eq!(
+                CloudPath::parse(&parsed.to_string()).unwrap(),
+                parsed,
+                "{input:?}"
+            );
+            assert_eq!(
+                parsed.as_rclone_arg(),
+                format!("{}:{path}", parsed.remote_name()),
+                "{input:?}"
+            );
+        }
+
+        let path = CloudPath::parse("my drive:docs/a.txt").unwrap();
+        assert_eq!(path.parent().to_string(), "my drive:docs");
+        assert_eq!(
+            path.parent().join("b.txt").unwrap().to_string(),
+            "my drive:docs/b.txt"
+        );
+        assert_eq!(
+            path.segments()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec![
+                "my drive:".to_owned(),
+                "my drive:docs".to_owned(),
+                "my drive:docs/a.txt".to_owned(),
+            ]
+        );
+
+        let unicode = CloudPath::parse("user+work@corp:报告/2026.pdf").unwrap();
+        assert_eq!(unicode.parent().to_string(), "user+work@corp:报告");
+        assert_eq!(
+            unicode.parent().join("q1.pdf").unwrap().to_string(),
+            "user+work@corp:报告/q1.pdf"
+        );
+
+        // The `app/` scope prefix stays virtual: it never reaches rclone argv.
+        let app = CloudPath::parse("app/家庭网盘:照片").unwrap();
+        assert!(app.is_app_owned());
+        assert_eq!(app.remote_name(), "家庭网盘");
+        assert_eq!(app.as_rclone_arg(), "家庭网盘:照片");
+        assert_eq!(app.parent().to_string(), "app/家庭网盘:");
+        assert_eq!(
+            CloudPath::parse("家庭网盘:照片").unwrap().in_app_config(),
+            app
+        );
+        assert_eq!(
+            app.join("2026").unwrap().to_string(),
+            "app/家庭网盘:照片/2026"
+        );
+    }
+    #[test]
+    fn root_rejects_names_that_would_be_reinterpreted_as_a_path() {
+        // `root` must not let a `:` inside the name turn into a path part.
+        for name in ["bad:name", "", "app/", "-flag", " lead", "trail "] {
+            assert!(CloudPath::root(name).is_err(), "{name:?}");
+        }
+        assert_eq!(
+            CloudPath::root("app/my_drive").unwrap().to_string(),
+            "app/my_drive:"
+        );
+        assert_eq!(
+            CloudPath::root("my drive").unwrap().to_string(),
+            "my drive:"
+        );
+    }
+    #[test]
+    fn rejects_illegal_remote_names() {
+        for input in [
+            ":a",
+            "a/b:c",
+            "bad\nname:x",
+            "-flag:path",
+            " my drive:x",
+            "my drive :x",
+            "app/:x",
+            "x\\y:z",
+            "x:\u{0}y",
         ] {
             assert!(CloudPath::parse(input).is_err(), "{input:?}");
         }

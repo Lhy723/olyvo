@@ -17,11 +17,11 @@
 //!   skips per-object MIME detection. The catalog's files-only index semantics
 //!   are still enforced by a defensive directory filter: the flags are payload
 //!   optimizations, not correctness requirements.
-//! - Account names are addressed through [`CloudPath`], whose remote grammar
-//!   still rejects spaces, `+`, `@` and non-ASCII. Olyvo-managed names
-//!   (`olyvo_<provider>_<id>`) work; an imported rclone remote with those
-//!   characters returns [`CatalogErrorKind::InvalidAccount`] until the domain
-//!   remote-name fix lands.
+//! - Account names are addressed through [`CloudPath`], which mirrors rclone's
+//!   remote grammar: spaces, `+`, `@` and non-ASCII characters are legal, while
+//!   `:`/`/`/`\`, control characters, surrounding whitespace and a leading `-`
+//!   are rejected. Imported remotes are therefore indexable and searchable, and
+//!   `remote:path` is always passed as one argv token (no shell).
 //! - Provider failures are classified from the adapter's typed failure and
 //!   rclone exit code only. `auth` and `quota` cannot be distinguished without
 //!   reading stderr, which the security contract forbids; they are reported as
@@ -392,10 +392,23 @@ mod tests {
     }
 
     #[test]
-    fn legal_rclone_names_outside_cloud_path_are_reported_as_invalid_account() {
-        // The domain remote grammar still rejects these; the seam is documented
-        // on the crate so the composition root can show an actionable error.
+    fn imported_remote_names_are_addressable_accounts() {
+        // rclone accepts these names and `CloudPath` mirrors that grammar, so
+        // the composition crate must address them instead of rejecting them.
         for account in ["my drive", "work+backup", "me@home", "远程"] {
+            assert_eq!(
+                account_path(account, "").unwrap().as_rclone_arg(),
+                format!("{account}:"),
+                "{account:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn flag_like_whitespace_and_control_names_stay_invalid_accounts() {
+        // A leading `-` would reach rclone as an option, and surrounding
+        // whitespace would not round-trip through `Display`.
+        for account in ["-drive", " drive", "drive ", "a\u{0}b"] {
             assert_eq!(
                 account_path(account, "").unwrap_err().kind(),
                 CatalogErrorKind::InvalidAccount,

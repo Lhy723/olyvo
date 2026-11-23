@@ -126,8 +126,11 @@ pub fn group_search_hits(response: SearchResponse) -> SearchResults {
 /// Result/action outcome that is not an error of the query itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchActionFailure {
-    /// `CloudPath` still rejects some rclone remote names (spaces, `+`, `@`,
-    /// non-ASCII), so this account cannot be addressed by the copy path yet.
+    /// The indexed account key is not a legal rclone remote name (a corrupted
+    /// index row, or a name carrying `:`/`/`/`\`, control characters,
+    /// surrounding whitespace or a leading `-`), so no `CloudPath` can address
+    /// it. Legal imported names — including spaces, `+`, `@` and non-ASCII —
+    /// never produce this failure.
     UnsupportedAccount,
     /// The live listing no longer contains the hit.
     Missing,
@@ -139,7 +142,7 @@ impl SearchActionFailure {
     pub fn message(self) -> &'static str {
         match self {
             Self::UnsupportedAccount => {
-                "这个账号的名称包含 Olyvo 暂不支持的字符，无法打开或复制；请暂时在 rclone 中直接操作。"
+                "这个账号的名称不是合法的 rclone 远程名（索引可能已损坏），无法打开或复制；请重新扫描该账号或清除索引。"
             }
             Self::Missing => "索引中的这个项目已不存在（已重新读取所在文件夹）。",
             Self::KindChanged => "这个项目在索引之后改变了类型（文件/文件夹），已停止操作。",
@@ -354,11 +357,19 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_remote_names_become_an_actionable_failure() {
-        let hit = hit("my drive", "report.pdf", false);
+    fn imported_remote_names_resolve_to_actionable_paths() {
+        // Imported remotes may legally contain spaces, `+`, `@` and Unicode;
+        // a hit on such an account must still resolve to a real `CloudPath`.
+        let spaced = hit("my drive", "report.pdf", false);
         assert_eq!(
-            hit_parent_path(&hit).unwrap_err(),
-            olyvo_domain::DomainError::InvalidRemote
+            hit_parent_path(&spaced).unwrap().to_string(),
+            "my drive:",
+            "a root-level hit sits on the account root"
+        );
+        let nested = hit("user+work@corp", "报告.pdf", false);
+        assert_eq!(
+            hit_cloud_path(&nested).unwrap().to_string(),
+            "user+work@corp:报告.pdf"
         );
     }
 
@@ -393,6 +404,21 @@ mod tests {
         assert_eq!(plan.items.len(), 1);
         assert_eq!(plan.items[0].name, "report.pdf");
         assert_eq!(plan.items[0].bytes, Some(4096));
+    }
+
+    #[test]
+    fn copy_plan_builds_for_imported_remote_names() {
+        // End-to-end: a hit on a legal imported name resolves to a source
+        // folder, and the cross-cloud plan keeps both names intact.
+        let indexed = hit("user+work@corp 家庭", "报告/预算.pdf", false);
+        let live = vec![entry("预算.pdf", false, Some(2048))];
+        let destination = CloudPath::parse("backup drive:收件箱").unwrap();
+        let plan = copy_plan_from_listing(&indexed, &live, &destination).unwrap();
+        assert_eq!(plan.source.to_string(), "user+work@corp 家庭:报告");
+        assert_eq!(plan.destination.to_string(), "backup drive:收件箱");
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].name, "预算.pdf");
+        assert_eq!(plan.items[0].bytes, Some(2048));
     }
 
     #[test]

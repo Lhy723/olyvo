@@ -36,7 +36,7 @@ impl DownloadFailure {
     pub fn message(self) -> &'static str {
         match self {
             Self::UnsupportedAccount => {
-                "这个账号的名称包含 Olyvo 暂不支持的字符，无法下载；请暂时在 rclone 中直接操作。"
+                "这个账号的名称不是合法的 rclone 远程名（索引可能已损坏），无法下载；请重新扫描该账号或清除索引。"
             }
             Self::Directory => "这是文件夹，不能直接下载并打开。请进入文件夹后选择单个文件。",
             Self::Missing => "重新读取云端文件夹后，没有找到这个文件；未开始下载。",
@@ -373,14 +373,25 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_accounts_and_live_entries_are_actionable() {
-        let bad = hit("report.pdf", false, Some(1));
-        let bad = SearchHit {
+    fn imported_accounts_download_and_malformed_accounts_stay_actionable() {
+        // Legal imported names (spaces/`+`/`@`/Unicode) are addressable now.
+        let spaced = SearchHit {
             account: "my drive".to_owned(),
-            ..bad
+            ..hit("report.pdf", false, Some(1))
+        };
+        let plan =
+            download_from_live_entry(&spaced, &[entry("report.pdf", false, Some(1))]).unwrap();
+        assert_eq!(plan.source.to_string(), "my drive:docs/report.pdf");
+
+        // A malformed indexed account key still fails with a typed, redacted
+        // reason instead of a panic or an empty path.
+        let malformed = SearchHit {
+            account: "bad:name".to_owned(),
+            ..hit("report.pdf", false, Some(1))
         };
         assert_eq!(
-            download_from_live_entry(&bad, &[entry("report.pdf", false, Some(1))]).unwrap_err(),
+            download_from_live_entry(&malformed, &[entry("report.pdf", false, Some(1))])
+                .unwrap_err(),
             DownloadFailure::UnsupportedAccount
         );
     }

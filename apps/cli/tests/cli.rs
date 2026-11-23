@@ -413,12 +413,10 @@ if [ "$1" = "listremotes" ]; then printf 'my drive:\nshare+x:\nmail@host:\n'; ex
 exit 0"#,
     );
     let output = sandbox.run(&["doctor"]);
-    // The pre-hardening adapter rejects this list as one unparseable response;
-    // a hardened adapter (M8) will list the names and doctor must still warn.
-    // Both worlds must stay actionable and leak-free.
-    let code = exit_code(&output);
-    assert!(code == 0 || code == 1, "unexpected exit code {code}");
-    assert_contains(&stdout(&output), &["空格", "+", "@", "兼容"]);
+    // Legal imported names are listed and are now addressable: doctor informs
+    // about the characters instead of asking for a rename.
+    assert_eq!(exit_code(&output), 0);
+    assert_contains(&stdout(&output), &["空格", "+", "@", "无需重命名"]);
     assert_no_secret_leak(&output);
 }
 
@@ -431,7 +429,7 @@ exit 7"#,
     );
     let output = sandbox.run(&["doctor"]);
     assert_eq!(exit_code(&output), 1);
-    assert_contains(&stdout(&output), &["退出码 7", "空格", "next:"]);
+    assert_contains(&stdout(&output), &["退出码 7", "配置损坏", "next:"]);
     assert_no_secret_leak(&output);
 }
 
@@ -501,7 +499,7 @@ fn remotes_explains_a_failure_without_stderr() {
     assert_eq!(exit_code(&output), 1);
     assert_contains(
         &stdout(&output),
-        &["无法列出已配置的云盘", "退出码 3", "空格", "next:"],
+        &["无法列出已配置的云盘", "退出码 3", "配置不可读", "next:"],
     );
     assert_no_secret_leak(&output);
 }

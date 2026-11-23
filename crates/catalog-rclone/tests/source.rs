@@ -102,16 +102,43 @@ fn invalid_accounts_are_rejected_before_spawning() {
             "{account:?}"
         );
     }
-    // The domain remote grammar still rejects legal rclone names with spaces,
-    // `+`, `@` or non-ASCII; the seam is documented on the crate.
-    for account in ["my drive", "work+backup", "me@home", "远程"] {
+    // A leading `-` would be parsed by rclone as an option, and surrounding
+    // whitespace would not round-trip through `CloudPath`'s `Display`.
+    for account in ["-drive", " drive", "drive "] {
         assert_eq!(
             source.probe_account(account).unwrap_err().kind(),
             CatalogErrorKind::InvalidAccount,
             "{account:?}"
         );
     }
-    assert!(!shim.spawned());
+    assert!(
+        !shim.spawned(),
+        "an invalid account must never spawn rclone"
+    );
+}
+
+#[test]
+fn imported_remote_names_probe_instead_of_being_rejected() {
+    let shim = Shim::new("imported-account", &empty_stream());
+    let mut source = shim.source();
+    for account in [
+        "my drive",
+        "work+backup",
+        "me@home",
+        "远程",
+        "家庭 网盘+备份@corp",
+    ] {
+        assert_eq!(
+            source.probe_account(account).unwrap(),
+            ProbeOutcome::Present,
+            "{account:?}"
+        );
+        assert!(
+            shim.args().iter().any(|arg| arg == &format!("{account}:")),
+            "{account:?} must reach rclone as one argv token"
+        );
+    }
+    assert!(shim.spawned());
 }
 
 #[test]

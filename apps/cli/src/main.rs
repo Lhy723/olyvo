@@ -69,9 +69,9 @@ fn run_doctor_ready(probe: &RcloneProbe) -> ExitCode {
     }
     println!("已配置云盘: {}", probe.remotes.len());
     for remote in &probe.remotes {
-        if needs_compatibility_note(remote) {
+        if needs_remote_name_note(remote) {
             println!(
-                "注意(远程名兼容性): 远程「{}」包含空格、+、@ 或其他非 [a-z0-9_.-] 字符;旧版 Olyvo 可能无法读取该名称。若 `olyvo-cli ls` 失败,可先在 rclone 中重命名该远程(建议只用字母、数字、_、-、.)。",
+                "提示(远程名): 远程「{}」包含空格、+、@ 或非 ASCII 字符;rclone 允许这类名称,当前版本可正常读取、索引与定位,无需重命名。仅旧版 Olyvo 解析不了该名称。",
                 display_text(remote)
             );
         }
@@ -104,20 +104,16 @@ fn run_doctor_failed(probe: &RcloneProbe, status: &RcloneStatus) -> ExitCode {
             Some(code) => {
                 println!("status: rclone 命令执行失败(退出码 {code});未显示 rclone 的 stderr。");
                 println!(
-                    "可能原因: 某个远程名包含空格、+、@ 等字符(已知兼容性问题),或 rclone 配置损坏/无法读取。"
+                    "可能原因: rclone 配置损坏或无法读取(远程名含空格/+/@ 在当前离线版本中已是合法输入)。"
                 );
-                println!(
-                    "next: 运行 `rclone listremotes` 确认远程名;若名称含空格/+/@,请暂时重命名为字母、数字、_、-、. 组合后重试。"
-                );
+                println!("next: 运行 `rclone listremotes` 确认远程名与配置可读;修正后重试。");
             }
             None => {
                 println!("status: rclone 能报告版本,但 `listremotes` 的输出无法解析。");
                 println!(
-                    "可能原因: 远程名包含空格、+、@ 等字符(旧版解析限制,属于远程名兼容性问题),或输出格式异常。"
+                    "可能原因: `rclone listremotes` 输出格式异常,或某个远程行不符合 `<name>:` 结构。"
                 );
-                println!(
-                    "next: 运行 `rclone listremotes` 确认远程名;若名称含空格/+/@,请暂时重命名后重试。"
-                );
+                println!("next: 运行 `rclone listremotes` 逐行确认远程名;修正后重试。");
             }
         }
     } else {
@@ -165,9 +161,7 @@ fn run_remotes(client: &RcloneClient, args: &[String]) -> ExitCode {
                     "next: 安装 rclone >= 1.76.0(例如 `brew install rclone`),确认它在 PATH 中后重试。"
                 );
             } else {
-                println!(
-                    "可能原因: rclone 配置不可读,或远程名包含空格、+、@ 等字符导致旧版解析失败。"
-                );
+                println!("可能原因: rclone 配置不可读,或 `listremotes` 输出格式异常。");
                 println!(
                     "next: 运行 `rclone listremotes` 确认;修正后重试。Olyvo 未打印配置内容或 stderr。"
                 );
@@ -695,7 +689,7 @@ fn report_version_check(version_line: &str) -> bool {
     }
 }
 
-fn needs_compatibility_note(remote: &str) -> bool {
+fn needs_remote_name_note(remote: &str) -> bool {
     remote
         .chars()
         .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')))
@@ -727,7 +721,9 @@ fn rclone_failure_hint(error: &RcloneError) -> &'static str {
 fn parse_path(label: &str, raw: &str) -> Result<CloudPath, ExitCode> {
     CloudPath::parse(raw).map_err(|error| {
         let reason = match error {
-            DomainError::InvalidRemote => "远程名只能包含字母、数字、下划线、减号和点",
+            DomainError::InvalidRemote => {
+                "远程名不能为空,不能含 : / \\ 或控制字符,不能有首尾空白,也不能以 - 开头"
+            }
             DomainError::InvalidPath => "路径不能以 / 或反斜杠开头,不能包含 . / .. 段或控制字符",
             _ => "路径格式无效",
         };
@@ -798,9 +794,7 @@ fn print_help() {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        VersionCheck, check_version, display_text, needs_compatibility_note, parse_version,
-    };
+    use super::{VersionCheck, check_version, display_text, needs_remote_name_note, parse_version};
 
     #[test]
     fn parses_release_versions() {
@@ -828,12 +822,12 @@ mod tests {
     }
 
     #[test]
-    fn flags_legal_rclone_names_for_a_compatibility_note() {
-        assert!(!needs_compatibility_note("drive"));
-        assert!(!needs_compatibility_note("my_remote-1.bak"));
-        assert!(needs_compatibility_note("my drive"));
-        assert!(needs_compatibility_note("share+x"));
-        assert!(needs_compatibility_note("mail@host"));
+    fn flags_legal_rclone_names_for_a_display_note() {
+        assert!(!needs_remote_name_note("drive"));
+        assert!(!needs_remote_name_note("my_remote-1.bak"));
+        assert!(needs_remote_name_note("my drive"));
+        assert!(needs_remote_name_note("share+x"));
+        assert!(needs_remote_name_note("mail@host"));
     }
 
     #[test]

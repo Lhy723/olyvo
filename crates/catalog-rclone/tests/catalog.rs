@@ -355,3 +355,46 @@ exit 2
     assert_eq!(catalog.accounts().unwrap().len(), 1);
     assert_eq!(catalog.indexed_entries("acct").unwrap().len(), 1);
 }
+
+/// Imported rclone remotes may legally contain spaces, `+`, `@` and non-ASCII
+/// characters. The catalog addresses accounts through `CloudPath`, so such a
+/// name must index, search and reach the shim as one intact argv token.
+#[test]
+fn imported_remote_names_with_spaces_plus_at_and_unicode_are_addressable() {
+    let account = "user+work@corp 家庭";
+    let rows = [
+        r#"{"Path":"报告/2026/预算.pdf","Name":"预算.pdf","IsDir":false,"Size":42,"MimeType":"application/pdf","ModTime":"2024-01-02T03:04:05Z"}"#,
+    ];
+    let shim = Shim::new("catalog-imported-name", &stream_body(&rows, true, 0));
+    let dir = TempDir::new("catalog-imported-name-db");
+    let mut catalog = enabled_catalog(&dir, account);
+    let mut source = shim.source();
+
+    let report = catalog
+        .scan_account(
+            account,
+            &mut source,
+            ScanLimits::default(),
+            &CancelToken::new(),
+        )
+        .expect("scan succeeds");
+    assert_eq!(report.status, ScanStatus::Complete);
+    assert_eq!(report.files_indexed, 1);
+
+    let found = catalog
+        .search("预算", &SearchOptions::default())
+        .expect("search");
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].account, account);
+    assert_eq!(found.hits[0].path, "报告/2026/预算.pdf");
+
+    // `remote:path` must stay a single argv token: no shell, no re-splitting.
+    let args = shim.args();
+    assert!(
+        args.iter().any(|arg| arg == &format!("{account}:")),
+        "argv must carry the whole remote name as one token, got {args:?}"
+    );
+    // The adapter's path resolution agrees with the domain grammar.
+    let root = olyvo_domain::CloudPath::root(found.hits[0].account.as_str()).expect("root path");
+    assert_eq!(root.as_rclone_arg(), format!("{account}:"));
+}
