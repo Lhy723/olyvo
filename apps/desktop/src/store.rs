@@ -51,7 +51,7 @@ pub(crate) struct SessionStore {
     recent_tokens: BTreeMap<u64, CancelToken>,
     /// The real OAuth/credential/managed-rclone gateway. All calls are blocking
     /// and run on the background executor; no token enters this store.
-    accounts: Arc<dyn crate::account_gateway::AccountGateway>,
+    accounts: Arc<dyn crate::accounts_contract::AccountGateway>,
     /// The one debounce timer alive for the current query generation.
     scheduled_search: Option<SearchRequestId>,
     /// Active cancellation flag for the running `rclone authorize` Quick OAuth
@@ -90,7 +90,7 @@ impl SessionStore {
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
             search_tokens: BTreeMap::new(),
             recent_tokens: BTreeMap::new(),
-            accounts: Arc::new(crate::account_gateway::production_gateway()),
+            accounts: crate::accounts_contract::production_gateway(),
             scheduled_search: None,
             quick_oauth_cancel: None,
             listing_cache: crate::listing_cache::DirListingCache::default(),
@@ -121,7 +121,7 @@ impl SessionStore {
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
             search_tokens: BTreeMap::new(),
             recent_tokens: BTreeMap::new(),
-            accounts: Arc::new(crate::account_gateway::production_gateway()),
+            accounts: crate::accounts_contract::production_gateway(),
             scheduled_search: None,
             quick_oauth_cancel: None,
             listing_cache: crate::listing_cache::DirListingCache::default(),
@@ -688,7 +688,7 @@ impl SessionStore {
                 // Remember which identity the fresh authorization must reuse.
                 // No old-credential probe runs here: the new authorization's
                 // own live probe is the only state-changing evidence.
-                let identity = crate::account_gateway::AccountIdentity::new(account_id, remote);
+                let identity = crate::accounts_contract::AccountIdentity::new(account_id, remote);
                 for tab in &mut self.tabs {
                     tab.state.set_reauth_identity(identity.clone());
                 }

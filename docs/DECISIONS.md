@@ -19,6 +19,8 @@ Status vocabulary: **accepted** = decided; **provisional** = temporary; **supers
 | 0011 | 2026-11-15 | accepted | macOS first, cross-platform retained |
 | 0012 | 2026-11-17 | accepted; S7a–S7c implemented | App-owned rclone config: approved A-route exception |
 | 0013 | 2026-11-20 | accepted; implemented | Cross-platform app-owned `rclone authorize` OAuth & unified `0600` persistence |
+| 0014 | 2026-11-21 | accepted; implemented | Safe same-directory rename, optimistic-locking edit write-back, optional Google Drive writable scopes |
+| 0015 | 2026-11-23 | accepted; implemented | ADR-0013 is the only v1 desktop OAuth path; `keychain-oauth` becomes an opt-in feature |
 
 ## ADR-0001: Native Rust + GPUI Kit
 
@@ -361,3 +363,42 @@ Date: 2026-11-20. Status: accepted and implemented (S7d extension on `feat/arc-c
 - **Genuine preference wiring & temp-cache hygiene:** Added persisted `window.txt` controls (`StartupPage`, `PaneLayout`, `Sort`, `show_hidden` dotfile filtering in `PaneState`, `MotionPreference` wired into `header`/`transfer_pill`/`command_search`, and `probe_capabilities` + `capability_timeout_ms` read by `TransferService::plan_remote`), plus background-scanned `DataDirUsage` and two-step confirmed cleanup restricted strictly to orphaned `olyvo-download-*` temp directories (skipping active downloads and live PIDs without `unsafe`).
 - **Cross-platform App-Owned Quick OAuth (ADR-0013, 2026-11-20):** With explicit owner sign-off on `feat/arc-canvas-refactor`, `AppOwnedRclone` (`authorize_oauth` & `write_oauth_remote`) + `ConfigSink::authorize_and_probe_oauth` + `AddCloudTab::QuickOAuth` replace the blocked Keychain `-34018` path for desktop Quick OAuth (`drive` `drive.readonly`, `onedrive`, `dropbox`). Credentials persist in Olyvo's isolated app-owned `0600` `rclone.conf` (`default_data_dir()`) across macOS and Windows with zero per-launch password prompts, immutable `0600` backup/rollback snapshots, FileVault/BitLocker disclosure, and live `lsjson` gating, while user `~/.config/rclone/rclone.conf` remains untouched and `olyvo-credentials` keeps its Keychain-only invariant.
 - **Verification & honest GUI status:** `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets -- -D warnings` pass; `cargo test --workspace` passes **823 tests, 0 failed, 1 ignored** (`olyvo-desktop` **308**, `olyvo-rclone` **125 unit + 1 live schema**, plus unchanged `catalog` 73, `catalog-rclone` 36, `cli` 38+5, `credentials` 37, `domain` 59, `journal` 36, `oauth` 68, `oauth-spike` 13, `transfer` 24). Real browser OAuth end-to-end login against live Google/Microsoft/Dropbox accounts remains unverified offline (tested via shell-shim `rclone` + cancellation + rollback + redaction unit tests).
+
+## ADR-0015: ADR-0013 is the only v1 desktop OAuth path (`keychain-oauth` is opt-in)
+
+Date: 2026-11-23. Status: accepted and implemented. **Explicitly approved by the project owner on 2026-11-23**, choosing Plan A of the P1-A task in `docs/AGENT_DEVELOPMENT_GUIDE.md`: do not chase an Apple Developer ID + provisioning profile for v1, and stop paying the compile/dead-code cost of the blocked Keychain path in the default build.
+
+### Context
+
+Two desktop OAuth tracks exist side by side:
+
+- **ADR-0009 / `olyvo-oauth` + `olyvo-credentials`** — Keychain-managed accounts with short-lived access tokens. On real hardware the Keychain write returns `-34018` without a data-protection entitlement and a matching provisioning profile, so the path is **BLOCKED** and no account can be created through it.
+- **ADR-0013** — app-owned `rclone --config= authorize`, tokens persisted in Olyvo's isolated `0600` `rclone.conf`. Implemented, shipped and used by `AddCloudView`'s Quick OAuth for `drive`/`onedrive`/`dropbox` with no per-launch prompt.
+
+Keeping the blocked track linked in every build costs a `Security.framework` dependency, ~1.7k lines of desktop gateway code that cannot succeed, and a permanent "which path is real?" ambiguity for users and contributors.
+
+### Decision
+
+1. **ADR-0013 is the single desktop OAuth path for v1.** Quick OAuth in `AddCloudView` is the supported flow; no feature or UI implies that a Keychain-managed account can be created in an unsigned build.
+2. **The Keychain/`olyvo-oauth` implementation is compiled only behind an opt-in feature.** `apps/desktop/Cargo.toml` declares:
+   ```toml
+   [features]
+   default = []
+   keychain-oauth = ["dep:olyvo-credentials", "dep:olyvo-oauth"]
+   ```
+   `olyvo-credentials` and `olyvo-oauth` are `optional = true`. `apps/desktop/src/account_gateway.rs` is `#[cfg(feature = "keychain-oauth")]`.
+3. **The shell keeps a dependency-free contract.** `apps/desktop/src/accounts_contract.rs` owns the outcome types, typed failures, the `AccountGateway` seam and the fixed user-facing strings, with no provider crate dependency. `production_gateway()` selects the real gateway under the feature and otherwise returns `DisabledAccountGateway`, which answers every call with `ConfigurationFailure::FeatureDisabled` → `OnboardingFailure::FeatureDisabled`. The seam therefore stays honest — it opens no browser, writes no credential and saves nothing, and its user copy points at Quick OAuth. Note that the Workbench v2 shell has **no Accounts route** any more, so in the default build this path is unreachable rather than merely disabled; the stub exists so a future signed build cannot silently inherit a half-wired seam.
+4. **Nothing is deleted.** `crates/oauth`, `crates/credentials`, their tests and `apps/oauth-spike` remain workspace members and keep passing; re-enabling the path is a one-flag change plus a signed build.
+5. **Drift guards.** `scripts/check_scaffold.py` fails if the desktop default feature list becomes non-empty, if `keychain-oauth` stops gating exactly `dep:olyvo-credentials` + `dep:olyvo-oauth`, or if either dependency stops being optional. macOS CI runs `cargo test`/`cargo clippy` for the desktop **with** `--features keychain-oauth` so the gated code cannot rot.
+
+### Consequences
+
+- The default `olyvo-desktop` build no longer links `olyvo-credentials`/`olyvo-oauth` (and therefore no Keychain/`Security.framework` code path); the 17 `account_gateway` tests only run with the feature.
+- Default desktop tests: **320**; with `--features keychain-oauth`: **337**. Workspace: **845** default / **862** with the feature (1 ignored benchmark in both).
+- `olyvo-credentials` keeps its Keychain-only invariant and `olyvo-oauth` keeps its protocol scope; neither crate learns about the desktop.
+- Unchanged by this ADR: ADR-0013's `0600` app-owned config, its backup/rollback, its live-probe gate, and every ADR-0002/0003/0012 prohibition (no RC, no `sync`/`delete`/`move`/overwrite, no secrets in logs/journal/catalog/diagnostics).
+- **Not verified:** a real Keychain roundtrip on a signed build (still BLOCKED `-34018`), and on-screen observation of the Accounts route in either configuration. Reopening Plan B (Developer ID + provisioning profile) requires a signed-build probe plus an amendment here, not a silent feature flip.
+
+### Rollback
+
+Remove `--features keychain-oauth` gating and the `DisabledAccountGateway`, restore the two crates as non-optional dependencies, and drop the scaffold guard. The contract module can stay; it is a strict subset of the current gateway surface. No data migration is involved because the disabled path never wrote a credential.

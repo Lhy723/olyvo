@@ -24,132 +24,13 @@ use olyvo_rclone::{
     ManagedAccount, ManagedError, ManagedProvider, ManagedRclone, RcloneClient, RcloneFailure,
 };
 
+pub(crate) use crate::accounts_contract::*;
 use crate::accounts_model::{AccountProvider, OnboardingFailure};
 
 const CLIENT_ID_ENV: &str = "OLYVO_OAUTH_{PROVIDER}_CLIENT_ID";
 const REDIRECT_URI_ENV: &str = "OLYVO_OAUTH_{PROVIDER}_REDIRECT_URI";
 const FIXED_PORT_ENV: &str = "OLYVO_OAUTH_{PROVIDER}_PORT";
 const GOOGLE_PUBLIC_SECRET_ENV: &str = "OLYVO_OAUTH_GOOGLE_CLIENT_SECRET";
-
-/// Placeholder notice shown for legacy env-based managed OAuth mode.
-#[allow(dead_code)]
-pub const PLACEHOLDER_NOTICE: &str = "OAuth 客户端配置占位：尚未配置 OAuth client ID；请提供 provider 应用注册信息。当前不会打开浏览器，也不会保存凭据。";
-pub const MISSING_CLIENT_ID_MESSAGE: &str =
-    "尚未配置 OAuth client ID；请提供 provider 应用注册信息。没有打开浏览器，也没有保存凭据。";
-pub const MISSING_REDIRECT_MESSAGE: &str = "尚未配置与此应用注册一致的 redirect URI；请提供 provider 应用注册信息。没有打开浏览器，也没有保存凭据。";
-pub const SIGNED_BUILD_MESSAGE: &str = "受保护 Keychain 写入探测失败（OSStatus -34018）。当前构建没有数据保护权限，因此没有打开浏览器，也没有保存任何凭据。";
-pub const SIGNED_BUILD_NEXT: &str = "下一步：安装带有数据保护 Keychain entitlement 和匹配 provisioning profile 的签名 .app，然后重新打开账号页；当前没有 plaintext 回退。";
-pub const CONFIG_NEXT: &str = "下一步：为所选提供方配置已批准的 client ID 与注册一致的 redirect URI；不要手动填入客户端密钥。";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigurationFailure {
-    MissingClientId,
-    MissingRedirectUri,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum GatewayStep {
-    CredentialGate,
-    Browser,
-    Persistence,
-    LiveProbe,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GatewayFailure {
-    Configuration(ConfigurationFailure),
-    Credential(OnboardingFailure),
-    OAuth(OnboardingFailure),
-    Managed(OnboardingFailure),
-}
-
-#[allow(dead_code)]
-impl GatewayFailure {
-    pub fn onboarding(&self) -> OnboardingFailure {
-        match self {
-            Self::Configuration(ConfigurationFailure::MissingClientId) => {
-                OnboardingFailure::MissingClientId
-            }
-            Self::Configuration(ConfigurationFailure::MissingRedirectUri) => {
-                OnboardingFailure::MissingRedirectUri
-            }
-            Self::Credential(failure) | Self::OAuth(failure) | Self::Managed(failure) => {
-                failure.clone()
-            }
-        }
-    }
-
-    /// Safe, user-facing text. Never includes a provider body, URL, token or
-    /// subprocess output.
-    pub fn happened(&self) -> String {
-        match self {
-            Self::Configuration(ConfigurationFailure::MissingClientId) => {
-                MISSING_CLIENT_ID_MESSAGE.to_owned()
-            }
-            Self::Configuration(ConfigurationFailure::MissingRedirectUri) => {
-                MISSING_REDIRECT_MESSAGE.to_owned()
-            }
-            Self::Credential(failure) | Self::OAuth(failure) | Self::Managed(failure) => {
-                failure.happened()
-            }
-        }
-    }
-
-    pub fn next_step(&self) -> &'static str {
-        match self {
-            Self::Configuration(_) => CONFIG_NEXT,
-            Self::Credential(OnboardingFailure::CredentialBlocked {
-                status: Some(-34018),
-            }) => SIGNED_BUILD_NEXT,
-            Self::Credential(failure) | Self::OAuth(failure) | Self::Managed(failure) => {
-                failure.next_step()
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthorizeOutcome {
-    Succeeded {
-        account_id: String,
-        email: String,
-        remote: String,
-        expires_at_unix: Option<u64>,
-        /// Recorded after the managed live probe succeeded. This is the only
-        /// evidence the reducer needs to mark an existing account connected.
-        probe_at_unix: u64,
-    },
-    Failed {
-        step: GatewayStep,
-        failure: GatewayFailure,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProbeOutcome {
-    Connected {
-        remote: String,
-        at_unix: u64,
-    },
-    Failed {
-        remote: String,
-        failure: OnboardingFailure,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DisconnectOutcome {
-    Removed {
-        remote: String,
-        local_deleted: bool,
-        revoke: String,
-    },
-    Failed {
-        remote: String,
-        failure: OnboardingFailure,
-    },
-}
 
 /// Provider configuration from the local process environment. No value is
 /// ever printed or logged. The loopback port is derived from the registered
@@ -296,38 +177,6 @@ impl BrowserOpener for SystemBrowser {
             Err(BrowserError)
         }
     }
-}
-
-/// Stable identity for one authorization. New sign-ins pass `None`; a
-/// re-authorization passes the existing opaque id and generated remote so the
-/// refresh token is updated in place without creating a duplicate account.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountIdentity {
-    pub account_id: String,
-    pub remote: String,
-}
-
-impl AccountIdentity {
-    pub fn new(account_id: impl Into<String>, remote: impl Into<String>) -> Self {
-        Self {
-            account_id: account_id.into(),
-            remote: remote.into(),
-        }
-    }
-}
-
-/// The only seam the desktop app needs. Every method blocks and is called on
-/// a background executor by [`crate::store::SessionStore`].
-pub trait AccountGateway: Send + Sync {
-    fn probe_credentials(&self) -> Result<(), GatewayFailure>;
-    fn authorize(
-        &self,
-        provider: AccountProvider,
-        email_hint: &str,
-        existing: Option<AccountIdentity>,
-    ) -> AuthorizeOutcome;
-    fn probe_live(&self, remote: &str, account_id: &str) -> ProbeOutcome;
-    fn disconnect(&self, remote: &str, account_id: &str) -> DisconnectOutcome;
 }
 
 struct CachedAccess {

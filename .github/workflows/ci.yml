@@ -48,3 +48,7 @@ jobs:
           components: clippy
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # ADR-0015: the opt-in Keychain/olyvo-oauth path must keep compiling even
+      # though the default build does not link it.
+      - run: cargo test -p olyvo-desktop --features keychain-oauth
+      - run: cargo clippy -p olyvo-desktop --all-targets --features keychain-oauth -- -D warnings

@@ -5,14 +5,21 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# ADR-0015: ADR-0013 (app-owned `rclone authorize` + `0600` rclone.conf) is the
+# only v1 desktop OAuth path. The blocked Keychain/`olyvo-oauth` implementation
+# stays available as an opt-in feature for future signed builds.
+keychain-oauth = ["dep:olyvo-credentials", "dep:olyvo-oauth"]
+
 [dependencies]
 gpui-kit = "=0.10.0"
 olyvo-catalog.workspace = true
 olyvo-catalog-rclone.workspace = true
-olyvo-credentials.workspace = true
+olyvo-credentials = { workspace = true, optional = true }
 olyvo-domain.workspace = true
 olyvo-journal.workspace = true
-olyvo-oauth.workspace = true
+olyvo-oauth = { workspace = true, optional = true }
 olyvo-rclone.workspace = true
 olyvo-transfer.workspace = true
 serde_json.workspace = true

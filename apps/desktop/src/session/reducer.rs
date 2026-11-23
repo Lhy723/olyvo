@@ -346,7 +346,7 @@ impl SessionState {
         &self.accounts
     }
 
-    pub fn set_reauth_identity(&mut self, identity: crate::account_gateway::AccountIdentity) {
+    pub fn set_reauth_identity(&mut self, identity: crate::accounts_contract::AccountIdentity) {
         self.accounts.set_reauth_identity(identity);
     }
 

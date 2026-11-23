@@ -136,20 +136,30 @@ impl OnboardingPhase {
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnboardingFailure {
-    CredentialBlocked { status: Option<i32> },
+    CredentialBlocked {
+        status: Option<i32>,
+    },
     CredentialUnavailable,
     ReauthorizationRequired,
-    ConsentRequired { code: String },
+    ConsentRequired {
+        code: String,
+    },
     NetworkRetryable,
     RcloneMissing,
-    ProviderRejected { code: String },
+    ProviderRejected {
+        code: String,
+    },
     InternalError,
-    InvalidCallback { reason: &'static str },
+    InvalidCallback {
+        reason: &'static str,
+    },
     MalformedCallback,
     BrowserUnavailable,
     Configuration,
     MissingClientId,
     MissingRedirectUri,
+    /// This build was compiled without the `keychain-oauth` feature (ADR-0015).
+    FeatureDisabled,
 }
 
 impl OnboardingFailure {
@@ -165,9 +175,10 @@ impl OnboardingFailure {
             Self::InternalError => "Olyvo 内部错误",
             Self::InvalidCallback { .. } | Self::MalformedCallback => "授权回调被拒绝",
             Self::BrowserUnavailable => "无法打开系统浏览器",
-            Self::Configuration | Self::MissingClientId | Self::MissingRedirectUri => {
-                "当前构建不能开始授权"
-            }
+            Self::Configuration
+            | Self::MissingClientId
+            | Self::MissingRedirectUri
+            | Self::FeatureDisabled => "当前构建不能开始授权",
         }
     }
 
@@ -175,7 +186,7 @@ impl OnboardingFailure {
     pub fn happened(&self) -> String {
         match self {
             Self::CredentialBlocked { status: Some(-34018) } => {
-                crate::account_gateway::SIGNED_BUILD_MESSAGE.to_owned()
+                crate::accounts_contract::SIGNED_BUILD_MESSAGE.to_owned()
             }
             Self::CredentialBlocked { status: Some(code) } => format!(
                 "受保护 Keychain 写入探测失败（OSStatus {code}）。当前构建没有数据保护权限，因此没有打开浏览器，也没有保存任何凭据。"
@@ -216,10 +227,13 @@ impl OnboardingFailure {
             Self::Configuration => {
                 "当前构建没有已批准的提供方客户端配置；没有发起授权，也没有写入任何凭据。".to_owned()
             }
-            Self::MissingClientId => crate::account_gateway::MISSING_CLIENT_ID_MESSAGE.to_owned(),
-            Self::MissingRedirectUri => {
-                crate::account_gateway::MISSING_REDIRECT_MESSAGE.to_owned()
+            Self::MissingClientId => {
+                crate::accounts_contract::MISSING_CLIENT_ID_MESSAGE.to_owned()
             }
+            Self::MissingRedirectUri => {
+                crate::accounts_contract::MISSING_REDIRECT_MESSAGE.to_owned()
+            }
+            Self::FeatureDisabled => crate::accounts_contract::FEATURE_DISABLED_MESSAGE.to_owned(),
         }
     }
 
@@ -228,7 +242,7 @@ impl OnboardingFailure {
         match self {
             Self::CredentialBlocked {
                 status: Some(-34018),
-            } => crate::account_gateway::SIGNED_BUILD_NEXT,
+            } => crate::accounts_contract::SIGNED_BUILD_NEXT,
             Self::CredentialBlocked { .. } => {
                 "下一步：安装带有数据保护 Keychain entitlement 和匹配 provisioning profile 的签名 .app，然后重新打开账号页；当前没有 plaintext 回退。"
             }
@@ -261,7 +275,10 @@ impl OnboardingFailure {
             Self::Configuration => {
                 "下一步：等待带有已批准客户端注册与签名渠道的构建；不要手动填入客户端密钥。"
             }
-            Self::MissingClientId | Self::MissingRedirectUri => crate::account_gateway::CONFIG_NEXT,
+            Self::MissingClientId | Self::MissingRedirectUri => {
+                crate::accounts_contract::CONFIG_NEXT
+            }
+            Self::FeatureDisabled => crate::accounts_contract::FEATURE_DISABLED_NEXT,
         }
     }
 
@@ -350,7 +367,7 @@ pub struct AccountsState {
     pub last_disconnect: Option<String>,
     /// Identity to reuse for the authorization started by a reauth request.
     /// Consumed on success; cleared on cancel/failure/new sign-in.
-    pub reauth_identity: Option<crate::account_gateway::AccountIdentity>,
+    pub reauth_identity: Option<crate::accounts_contract::AccountIdentity>,
 }
 
 impl Default for AccountsState {
@@ -687,7 +704,7 @@ impl AccountsState {
         }
     }
 
-    pub fn set_reauth_identity(&mut self, identity: crate::account_gateway::AccountIdentity) {
+    pub fn set_reauth_identity(&mut self, identity: crate::accounts_contract::AccountIdentity) {
         self.reauth_identity = Some(identity);
     }
 
@@ -945,7 +962,7 @@ mod tests {
             remote: "olyvo_google_acct-1".to_owned(),
             at_unix: 1,
         });
-        state.set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+        state.set_reauth_identity(crate::accounts_contract::AccountIdentity::new(
             "acct-1",
             "olyvo_google_acct-1",
         ));
@@ -976,7 +993,7 @@ mod tests {
         });
         assert!(!state.accounts[0].is_connected());
         assert!(state.accounts[0].needs_reauth);
-        state.set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+        state.set_reauth_identity(crate::accounts_contract::AccountIdentity::new(
             "acct-1",
             "olyvo_google_acct-1",
         ));
@@ -1013,7 +1030,7 @@ mod tests {
             account_id: "acct-1".to_owned(),
         }));
         // SessionStore applies the Reauth effect by storing this identity.
-        state.set_reauth_identity(crate::account_gateway::AccountIdentity::new(
+        state.set_reauth_identity(crate::accounts_contract::AccountIdentity::new(
             "acct-1",
             "olyvo_google_acct-1",
         ));

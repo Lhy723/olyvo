@@ -233,6 +233,29 @@ for unsafe_cmd in ('["sync"', '["delete"', '["purge"', 'sh -c', 'cmd /c'):
     if unsafe_cmd in adapter:
         errors.append('unsafe command in adapter: ' + unsafe_cmd)
 
+# ADR-0015: ADR-0013 is the only v1 desktop OAuth path. The blocked
+# Keychain/`olyvo-oauth` implementation may only be compiled behind the opt-in
+# `keychain-oauth` feature, so the default build must not link either crate.
+desktop_cargo = tomllib.loads((ROOT / 'apps/desktop/Cargo.toml').read_text())
+desktop_features = desktop_cargo.get('features', {})
+if desktop_features.get('default') not in (None, []):
+    errors.append('apps/desktop default features must stay empty (ADR-0015)')
+expected_feature_deps = {'dep:olyvo-credentials', 'dep:olyvo-oauth'}
+if set(desktop_features.get('keychain-oauth', [])) != expected_feature_deps:
+    errors.append(
+        'apps/desktop keychain-oauth must gate exactly '
+        + ', '.join(sorted(expected_feature_deps))
+        + ' (ADR-0015)'
+    )
+desktop_dependencies = desktop_cargo.get('dependencies', {})
+for optional_crate in ('olyvo-credentials', 'olyvo-oauth'):
+    entry = desktop_dependencies.get(optional_crate)
+    if not (isinstance(entry, dict) and entry.get('optional') is True):
+        errors.append(
+            f'apps/desktop must depend on {optional_crate} only as an optional '
+            'feature dependency (ADR-0015)'
+        )
+
 json.loads((ROOT / 'fixtures/rclone-lsjson.sample.json').read_text())
 version = tomllib.loads(
     (ROOT / 'apps/desktop/Cargo.toml').read_text()

@@ -3,7 +3,9 @@
 
 #![recursion_limit = "256"]
 
+#[cfg(feature = "keychain-oauth")]
 mod account_gateway;
+mod accounts_contract;
 #[allow(dead_code)]
 mod accounts_model;
 mod app_owned_config;
