@@ -1,9 +1,21 @@
 //! Application-level owner of the local filename index.
 //!
-//! One dedicated OS thread owns the [`Catalog`] and the rclone-backed
-//! [`ListingSource`]. Nothing in a view touches SQLite, rclone or the listing
-//! trait directly: views dispatch commands and read [`IndexSnapshot`]s from the
-//! session, exactly like the transfer service owns copy tasks.
+//! Two dedicated OS threads serve the index and nothing in a view touches
+//! SQLite, rclone or the listing trait directly: views dispatch commands and
+//! read [`IndexSnapshot`]s from the session, exactly like the transfer service
+//! owns copy tasks.
+//!
+//! - the **scan worker** owns the writable [`Catalog`] handle and the
+//!   rclone-backed [`ListingSource`]; it performs opt-ins, scans and clears;
+//! - the **query worker** opens a `SQLITE_OPEN_READ_ONLY` +
+//!   `PRAGMA query_only` [`olyvo_catalog::CatalogReader`] snapshot per request
+//!   and answers `search`/`recent` from the last committed WAL revision. It
+//!   never creates, migrates or writes the database, so searches keep
+//!   answering while a recursive scan is still running.
+//!
+//! Both channels share one `lifecycle` mutex that only `clear` takes: the
+//! query worker holds it for the duration of a snapshot, so unlink()ing the
+//! database can never race a live read handle. A remote scan never touches it.
 //!
 //! Safety rules enforced here:
 //!
@@ -23,10 +35,10 @@
 //! - search results and scan reports are never logged; their `Debug` output is
 //!   counts and enum tokens only.
 //!
-//! A `Catalog` handle is not `Sync`, and a recursive scan runs on the same
-//! handle, so a search issued while a scan is running waits for the scan thread
-//! to return. The UI shows that state honestly ("正在索引") and offers cancel
-//! instead of pretending the index can answer during the first build.
+//! A first build is still incomplete until its scan commits: the UI keeps the
+//! honest "正在索引（结果可能不完整）" badge and offers cancel, and a query
+//! returns the rows committed so far instead of pretending the index is whole.
+//! The UI thread itself never opens the database.
 
 use crate::{
     async_signal::{NotifierSlot, NotifySender, SignalSender},
@@ -1473,6 +1485,144 @@ mod tests {
         service.shutdown();
     }
 
+    /// Opt in and enable the `drive` account, so `start_scan` has work to do.
+    fn scan_ready_service(tag: &str, source: FakeSource) -> (TempDir, CatalogService) {
+        let (dir, mut service) = enabled_service(tag, source);
+        service.set_account_enabled("drive".to_owned(), true);
+        wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                CatalogEvent::Snapshot(snapshot)
+                    if snapshot.accounts.iter().any(|account| account.enabled)
+            )
+        });
+        (dir, service)
+    }
+
+    #[test]
+    fn search_and_recent_answer_while_a_scan_is_running() {
+        // ~3 s of listing work: long enough that any shared-handle design
+        // would make the queries wait for the scanner to finish.
+        let files: Vec<ListedEntry> = (0..120)
+            .map(|index| file(&format!("docs/f{index:03}.pdf")))
+            .collect();
+        let source = FakeSource::with_delay(files, Duration::from_millis(25));
+        let (_dir, mut service) = scan_ready_service("query-during-scan", source);
+
+        service.start_scan();
+        wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::ScanStarted { .. })
+        });
+
+        let started = Instant::now();
+        service.search(71, "f001".to_owned(), CancelToken::new());
+        service.recent(72, 10, CancelToken::new());
+        let mut saw_search = false;
+        let mut saw_recent = false;
+        while !(saw_search && saw_recent) {
+            for event in service.poll() {
+                match &event {
+                    CatalogEvent::SearchFinished { request: 71, .. } => saw_search = true,
+                    CatalogEvent::RecentFinished { request: 72, .. } => saw_recent = true,
+                    // The scanner must still be mid-run; a `ScanFinished` here
+                    // would make this test prove nothing.
+                    CatalogEvent::ScanFinished { .. } => {
+                        panic!("the scan finished before the queries returned")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "search/recent must answer during a scan in < 100 ms (took {:?})",
+                started.elapsed()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Drain the scan so the worker is idle before shutdown.
+        service.cancel_scan();
+        wait_for(&mut service, Duration::from_secs(10), |event| {
+            matches!(event, CatalogEvent::ScanFinished { .. })
+        });
+        service.shutdown();
+    }
+
+    #[test]
+    fn cancel_then_clear_during_a_scan_deletes_the_old_index_without_handle_conflicts() {
+        let files: Vec<ListedEntry> = (0..400)
+            .map(|index| file(&format!("docs/f{index:03}.pdf")))
+            .collect();
+        let source = FakeSource::with_delay(files, Duration::from_millis(10));
+        let (dir, mut service) = scan_ready_service("clear-during-scan", source);
+
+        service.start_scan();
+        wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::ScanStarted { .. })
+        });
+
+        // Query snapshots are open/closed on the reader thread; clearing must
+        // wait for them instead of unlink()ing files under a live handle.
+        service.search(81, "f001".to_owned(), CancelToken::new());
+        service.recent(82, 10, CancelToken::new());
+        service.cancel_scan();
+        service.clear_index();
+
+        let events = wait_until(&mut service, Duration::from_secs(15), |events| {
+            let cleared = events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::IndexCleared));
+            let scan_done = events
+                .iter()
+                .any(|event| matches!(event, CatalogEvent::ScanFinished { .. }));
+            cleared && scan_done
+        });
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                CatalogEvent::Failed {
+                    action: IndexAction::Clear,
+                    ..
+                }
+            )),
+            "clear must not report a file-handle failure: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                CatalogEvent::ScanFinished { outcome, .. } if outcome.status == ScanStatus::Cancelled
+            )),
+            "the running scan must end as cancelled: {events:?}"
+        );
+
+        // The old index is physically gone: the recreated database is empty,
+        // the opt-in is off and no rollback journal survived.
+        let status = olyvo_catalog::Catalog::read_status(dir.path()).expect("fresh catalog status");
+        assert_eq!(status.entries, 0);
+        assert_eq!(status.accounts, 0);
+        assert!(!status.indexing_enabled);
+        assert!(!dir.path().join("catalog.sqlite3-journal").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for name in [
+                "catalog.sqlite3",
+                "catalog.sqlite3-wal",
+                "catalog.sqlite3-shm",
+            ] {
+                let path = dir.path().join(name);
+                if path.exists() {
+                    let mode = fs::metadata(&path)
+                        .expect("sidecar metadata")
+                        .permissions()
+                        .mode();
+                    assert_eq!(mode & 0o777, 0o600, "{name} must stay private");
+                }
+            }
+        }
+        service.shutdown();
+    }
+
     #[test]
     fn service_events_never_expose_search_text_or_paths() {
         let response = SearchResponse {
@@ -1647,9 +1797,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_remote_name_still_builds_a_path_error() {
-        // Guards the documented gap: CloudPath rejects some legal rclone names.
-        assert!(CloudPath::root("my drive").is_err());
+    fn imported_remote_names_with_spaces_build_addressable_paths() {
+        // The adapter accepts legal rclone names with spaces/`+`/`@`/Unicode;
+        // `CloudPath` mirrors that grammar so catalog hits stay actionable.
+        assert_eq!(
+            CloudPath::root("my drive").unwrap().to_string(),
+            "my drive:"
+        );
+        assert_eq!(
+            CloudPath::root("user+work@corp")
+                .unwrap()
+                .join("报告.pdf")
+                .unwrap()
+                .to_string(),
+            "user+work@corp:报告.pdf"
+        );
     }
 
     #[test]
