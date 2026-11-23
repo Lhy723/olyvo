@@ -97,9 +97,11 @@ pub(crate) fn classify_preview_kind(name: &str) -> PreviewKind {
             PreviewKind::Image
         }
         "md" | "txt" | "json" | "toml" | "yaml" | "yml" | "rs" | "py" | "js" | "ts" | "tsx"
-        | "jsx" | "go" | "c" | "cpp" | "cc" | "h" | "hpp" | "java" | "kt" | "swift" | "sh"
-        | "bash" | "zsh" | "css" | "scss" | "html" | "htm" | "xml" | "svg" | "csv" | "tsv"
-        | "log" | "ini" | "conf" | "env" | "sql" | "gitignore" | "lock" => PreviewKind::TextCode,
+        | "cs" | "jsx" | "go" | "c" | "cpp" | "cc" | "h" | "hpp" | "java" | "kt" | "swift"
+        | "sh" | "bash" | "zsh" | "css" | "scss" | "html" | "htm" | "xml" | "svg" | "csv"
+        | "tsv" | "log" | "ini" | "conf" | "env" | "sql" | "gitignore" | "lock" => {
+            PreviewKind::TextCode
+        }
         "pdf" | "mp4" | "mov" | "mkv" | "webm" | "avi" | "mp3" | "wav" | "flac" | "m4a" | "aac"
         | "ogg" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "key" | "rtf" | "heic" => {
             PreviewKind::QuickLookNative
@@ -569,6 +571,12 @@ mod tests {
         assert_eq!(classify_preview_kind("photo.JPG"), PreviewKind::Image);
         assert_eq!(classify_preview_kind("README.md"), PreviewKind::TextCode);
         assert_eq!(classify_preview_kind("Cargo.toml"), PreviewKind::TextCode);
+        // C# sources are code, not opaque binaries (found in GUI acceptance).
+        assert_eq!(
+            classify_preview_kind("Play_control.cs"),
+            PreviewKind::TextCode
+        );
+        assert_eq!(classify_preview_kind("play.CS"), PreviewKind::TextCode);
         assert_eq!(
             classify_preview_kind("deck.pdf"),
             PreviewKind::QuickLookNative

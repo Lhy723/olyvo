@@ -186,6 +186,7 @@ fn editor_language_for_name(name: &str) -> Option<&'static str> {
         "yaml" | "yml" => Some("yaml"),
         "md" | "markdown" => Some("markdown"),
         "py" => Some("python"),
+        "cs" => Some("csharp"),
         "js" | "jsx" => Some("javascript"),
         "ts" | "tsx" => Some("typescript"),
         "sh" | "zsh" | "bash" => Some("bash"),

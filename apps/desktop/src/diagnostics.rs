@@ -427,8 +427,20 @@ fn render_backends(backends: &BTreeMap<Option<String>, usize>) -> String {
 /// Accepts `v1.76.0`, `v1.76`, `1.76.0-DEV` — and nothing else. Anything that
 /// does not look like a version is reported as unparseable instead of echoed.
 fn sanitize_version_token(raw: &str) -> Option<String> {
-    let token = raw.trim();
-    let token = token.strip_prefix('v').unwrap_or(token);
+    // The store keeps `rclone version`'s first line ("rclone v1.76.0"), so pick
+    // the first version-shaped token instead of rejecting the whole line. The
+    // emitted string is rebuilt from digits and dots only, so surrounding text
+    // can never leak into the export.
+    let candidate = raw
+        .split_whitespace()
+        .find(|token| {
+            let body = token.strip_prefix('v').unwrap_or(token);
+            body.chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_digit())
+        })
+        .unwrap_or("");
+    let token = candidate.strip_prefix('v').unwrap_or(candidate);
     let (core, suffix) = match token.split_once('-') {
         Some((core, suffix)) => (core, Some(suffix)),
         None => (token, None),
@@ -727,15 +739,30 @@ mod tests {
             sanitize_version_token("v1.65.2-DEV"),
             Some("v1.65.2-DEV".to_owned())
         );
-        for hostile in [
-            "v1.76.0 see /Users/secret",
-            "v1.76.0\nSECOND-LINE",
-            "rclone v1.76.0",
-            "v1.76.0-",
-            "v1.76.0-<script>",
-            "v1.76.0.5.6",
+        // A full `rclone version` line is the real caller input.
+        assert_eq!(
+            sanitize_version_token("rclone v1.76.0"),
+            Some("v1.76.0".to_owned())
+        );
+        // Hostile surroundings are dropped: only a rebuilt version token is kept.
+        for (hostile, expected) in [
+            ("v1.76.0 see /Users/secret", Some("v1.76.0")),
+            ("v1.76.0\nSECOND-LINE", Some("v1.76.0")),
+            ("v1.76.0-", None),
+            ("v1.76.0-<script>", None),
+            ("v1.76.0.5.6", None),
+            ("no version here", None),
         ] {
-            assert_eq!(sanitize_version_token(hostile), None, "{hostile:?}");
+            assert_eq!(
+                sanitize_version_token(hostile).as_deref(),
+                expected,
+                "{hostile:?}"
+            );
+        }
+        for hostile in ["v1.76.0 see /Users/secret", "v1.76.0\nSECOND-LINE"] {
+            let token = sanitize_version_token(hostile).expect("a version token");
+            assert!(!token.contains("/Users"), "{token}");
+            assert!(!token.contains("SECOND"), "{token}");
         }
     }
 
