@@ -1785,7 +1785,12 @@ mod tests {
             ("views/recent.rs", include_str!("views/recent.rs")),
             ("shell/mod.rs", include_str!("shell/mod.rs")),
             ("store.rs", include_str!("store.rs")),
-            ("session.rs", include_str!("session.rs")),
+            ("session/mod.rs", include_str!("session/mod.rs")),
+            ("session/types.rs", include_str!("session/types.rs")),
+            ("session/pane.rs", include_str!("session/pane.rs")),
+            ("session/commands.rs", include_str!("session/commands.rs")),
+            ("session/reducer.rs", include_str!("session/reducer.rs")),
+            ("session/tests.rs", include_str!("session/tests.rs")),
         ] {
             for needle in &needles {
                 assert!(
