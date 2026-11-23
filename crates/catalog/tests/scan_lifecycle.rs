@@ -259,6 +259,44 @@ fn failed_scan_keeps_old_and_partial_rows() {
 }
 
 #[test]
+fn unreadable_subtree_keeps_rows_and_reports_partial_not_error() {
+    // A provider-locked folder makes the source fail *after* usable rows.
+    let dir = TempDir::new("partial-source");
+    let mut catalog = Catalog::open(dir.path()).expect("open");
+    enable_account(&mut catalog, "drive");
+    let mut source = FakeSource::new();
+    source.set_files(
+        "drive",
+        &["docs/a.txt", "docs/b.txt", "docs/c.txt", "docs/d.txt"],
+    );
+    source.fail_scan("drive", 3, CatalogErrorKind::SourcePartial);
+
+    let report = scan(
+        &mut catalog,
+        &mut source,
+        "drive",
+        ScanLimits {
+            max_entries: 10,
+            ..ScanLimits::default()
+        },
+    );
+    assert_eq!(report.status, ScanStatus::Partial);
+    assert_eq!(report.error_kind, None, "partial is not an error token");
+    assert_eq!(report.limit_hit, None, "partial did not come from a limit");
+    assert_eq!(report.deleted_stale_rows, 0);
+    assert_eq!(report.files_indexed, 3);
+
+    // The rows already committed survive, and the account is not "complete".
+    assert_eq!(
+        indexed_paths(&catalog, "drive"),
+        ["docs/a.txt", "docs/b.txt", "docs/c.txt"]
+    );
+    let account = catalog.account("drive").expect("account");
+    assert_eq!(account.status, AccountStatus::Partial);
+    assert_eq!(account.entry_count, 3);
+}
+
+#[test]
 fn interrupted_running_scan_becomes_partial_on_reopen() {
     let dir = TempDir::new("lifecycle-crash");
     let mut catalog = Catalog::open(dir.path()).expect("open");

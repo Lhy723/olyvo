@@ -33,6 +33,8 @@ pub enum IndexFailure {
     Limit,
     ClearFailed,
     Io,
+    /// Usable rows were indexed, then a subtree could not be listed.
+    SourcePartial,
 }
 
 impl IndexFailure {
@@ -57,6 +59,7 @@ impl IndexFailure {
             }
             CatalogErrorKind::Limit => Self::Limit,
             CatalogErrorKind::ClearFailed => Self::ClearFailed,
+            CatalogErrorKind::SourcePartial => Self::SourcePartial,
         }
     }
 
@@ -84,6 +87,9 @@ impl IndexFailure {
                 "有索引文件未能删除，数据可能仍然存在。请关闭其他 Olyvo 窗口并检查目录权限后重试。"
             }
             Self::Io => "本地索引读取或写入失败，请检查磁盘空间与目录权限。",
+            Self::SourcePartial => {
+                "部分目录无法读取（例如受保护的保险箱文件夹）；已读取的文件已保留，索引为部分完成。"
+            }
         }
     }
 }
@@ -323,7 +329,8 @@ impl ScanOutcome {
     pub fn label(self) -> &'static str {
         match self.status {
             ScanStatus::Complete => "完整",
-            ScanStatus::Partial => "部分完成（达到上限）",
+            ScanStatus::Partial if self.limit_hit => "部分完成（达到上限）",
+            ScanStatus::Partial => "部分完成（部分目录无法读取）",
             ScanStatus::Cancelled => "已取消",
             ScanStatus::Error => "出错",
         }

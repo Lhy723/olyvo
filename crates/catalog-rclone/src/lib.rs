@@ -22,6 +22,10 @@
 //!   `:`/`/`/`\`, control characters, surrounding whitespace and a leading `-`
 //!   are rejected. Imported remotes are therefore indexable and searchable, and
 //!   `remote:path` is always passed as one argv token (no shell).
+//! - A non-zero exit after rows were streamed is reported as
+//!   [`CatalogErrorKind::SourcePartial`], not as a network error: one
+//!   unreadable subtree (a provider-locked folder) must not discard an
+//!   otherwise good generation or masquerade as a connectivity problem.
 //! - Provider failures are classified from the adapter's typed failure and
 //!   rclone exit code only. `auth` and `quota` cannot be distinguished without
 //!   reading stderr, which the security contract forbids; they are reported as
@@ -184,6 +188,7 @@ impl ListingSource for RcloneListingSource {
         }
         let path = account_path(request.account, request.root)?;
 
+        let mut visited_rows = 0_u64;
         let adapter_cancel = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let watcher = {
@@ -228,6 +233,7 @@ impl ListingSource for RcloneListingSource {
                     size_bytes: bytes,
                     modified_at: modified_at.as_deref().and_then(parse_rfc3339_seconds),
                 };
+                visited_rows = visited_rows.saturating_add(1);
                 if visit(listed) == EntryFlow::Stop {
                     stopped_by_visitor = true;
                     adapter_cancel.store(true, Ordering::Relaxed);
@@ -253,7 +259,21 @@ impl ListingSource for RcloneListingSource {
             // so it must not turn a `partial` verdict into `error`. Cancellation
             // was already handled above.
             Err(_) if stopped_by_visitor => Ok(()),
-            Err(failure) => Err(error_from_failure(failure)),
+            // A provider can refuse one subtree (OneDrive's Personal Vault
+            // answers `invalidResourceId`) and still stream every other row,
+            // but rclone then exits non-zero for the whole command. With rows
+            // already committed this is a partial generation, not a network
+            // failure: keep the rows and let the catalog record `partial`.
+            // Malformed responses stay `InvalidResponse` — data loss is never
+            // downgraded to "partial".
+            Err(failure) => {
+                let error = error_from_failure(failure);
+                if visited_rows > 0 && error.kind() == CatalogErrorKind::Network {
+                    Err(CatalogError::new(CatalogErrorKind::SourcePartial))
+                } else {
+                    Err(error)
+                }
+            }
         }
     }
 }

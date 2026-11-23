@@ -363,6 +363,7 @@ fn kind_token(kind: olyvo_catalog::CatalogErrorKind) -> &'static str {
         K::InvalidResponse => "invalid_response",
         K::InvalidEntry => "invalid_entry",
         K::Limit => "limit",
+        K::SourcePartial => "partial_source",
         K::ClearFailed => "clear_failed",
     }
 }

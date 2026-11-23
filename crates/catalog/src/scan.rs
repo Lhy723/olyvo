@@ -457,6 +457,11 @@ impl Catalog {
         } else if let Some(error) = &source_error {
             if error.kind() == CatalogErrorKind::Cancelled {
                 ScanStatus::Cancelled
+            } else if error.kind() == CatalogErrorKind::SourcePartial && seen > 0 {
+                // Usable rows were committed before the source failed on an
+                // unreadable subtree; keep them and say "partial", never
+                // "complete" and never a fabricated "network" error.
+                ScanStatus::Partial
             } else {
                 ScanStatus::Error
             }
@@ -469,6 +474,9 @@ impl Catalog {
         };
 
         let mut error_kind = source_error.as_ref().map(|error| error.kind());
+        if status == ScanStatus::Partial && error_kind == Some(CatalogErrorKind::SourcePartial) {
+            error_kind = None;
+        }
         if error_kind.is_none() && status == ScanStatus::Error {
             error_kind = Some(CatalogErrorKind::InvalidResponse);
         }

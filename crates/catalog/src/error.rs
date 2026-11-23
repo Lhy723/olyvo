@@ -43,6 +43,11 @@ pub enum CatalogErrorKind {
     InvalidEntry,
     /// A configured scan/refresh limit was reached; the result is partial.
     Limit,
+    /// The listing stream produced usable rows, then the source failed on a
+    /// subtree it could not read (for example a provider-locked folder such as
+    /// OneDrive's Personal Vault). Rows are kept and the account becomes
+    /// `partial`; this is never a complete generation.
+    SourcePartial,
     /// The local index files could not be deleted; data may still be present.
     ClearFailed,
 }
@@ -56,6 +61,9 @@ impl CatalogErrorKind {
             Self::Network => "network",
             Self::NotFound => "not_found",
             Self::InvalidResponse | Self::InvalidEntry => "invalid_response",
+            // The DB column has a closed vocabulary; the `partial` scan status
+            // already carries the meaning, so no error token is needed.
+            Self::SourcePartial => "unknown",
             Self::Cancelled => "cancelled",
             Self::Missing
             | Self::Io
@@ -103,6 +111,9 @@ impl CatalogErrorKind {
             Self::InvalidResponse => "the provider returned an unexpected listing response",
             Self::InvalidEntry => "a listing row was rejected by local validation",
             Self::Limit => "an indexing limit was reached; the index is partial",
+            Self::SourcePartial => {
+                "part of the remote could not be listed; the rows read so far are kept and the index is partial"
+            }
             Self::ClearFailed => {
                 "the local index files could not be deleted; close other Olyvo windows and check permissions"
             }

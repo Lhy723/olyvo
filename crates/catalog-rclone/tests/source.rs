@@ -343,10 +343,19 @@ fn scan_reports_non_zero_exits_without_raw_stderr() {
     let mut source = network.source();
     let (result, entries) = collect(&mut source, &request("acct", "", CancelToken::new()));
     let error = result.unwrap_err();
-    assert_eq!(error.kind(), CatalogErrorKind::Network);
+    // Rows were streamed before the non-zero exit, so the adapter reports a
+    // partial source instead of a network failure (the catalog keeps the rows).
+    assert_eq!(error.kind(), CatalogErrorKind::SourcePartial);
     assert_eq!(entries.len(), 1);
     assert!(!error.to_string().contains("SECRET-TOKEN-123"));
     assert!(!format!("{error:?}").contains("SECRET-TOKEN-123"));
+
+    // No rows at all: the failure stays a typed error, never "partial".
+    let empty_failure = Shim::new("scan-exit-1-empty", &stream_body(&[], true, 1));
+    let mut source = empty_failure.source();
+    let (result, entries) = collect(&mut source, &request("acct", "", CancelToken::new()));
+    assert_eq!(result.unwrap_err().kind(), CatalogErrorKind::Network);
+    assert!(entries.is_empty());
 
     let missing = Shim::new("scan-exit-3", &stream_body(&[], true, 3));
     let mut source = missing.source();

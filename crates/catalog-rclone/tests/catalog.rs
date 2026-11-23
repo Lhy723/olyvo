@@ -398,3 +398,39 @@ fn imported_remote_names_with_spaces_plus_at_and_unicode_are_addressable() {
     let root = olyvo_domain::CloudPath::root(found.hits[0].account.as_str()).expect("root path");
     assert_eq!(root.as_rclone_arg(), format!("{account}:"));
 }
+
+/// A provider can refuse a single subtree (OneDrive's Personal Vault answers
+/// `invalidResourceId`) yet still stream every readable row, with rclone then
+/// exiting non-zero. That must keep the rows and mark the account `partial`,
+/// never `error` and never `complete`.
+#[test]
+fn non_zero_exit_after_rows_is_partial_and_keeps_them() {
+    let rows = [
+        r#"{"Path":"docs/a.txt","Name":"a.txt","IsDir":false,"Size":1}"#,
+        r#"{"Path":"docs/b.txt","Name":"b.txt","IsDir":false,"Size":2}"#,
+        r#"{"Path":"docs/c.txt","Name":"c.txt","IsDir":false,"Size":3}"#,
+    ];
+    let shim = Shim::new("catalog-partial", &stream_body(&rows, true, 1));
+    let dir = TempDir::new("catalog-partial-db");
+    let mut catalog = enabled_catalog(&dir, "acct");
+    let mut source = shim.source();
+
+    let report = catalog
+        .scan_account(
+            "acct",
+            &mut source,
+            ScanLimits::default(),
+            &CancelToken::new(),
+        )
+        .expect("a partial source is a report, not an error");
+    assert_eq!(report.status, ScanStatus::Partial);
+    assert_eq!(report.error_kind, None);
+    assert_eq!(report.limit_hit, None);
+    assert_eq!(report.files_indexed, 3);
+    assert_eq!(report.deleted_stale_rows, 0);
+
+    assert_eq!(catalog.indexed_entries("acct").unwrap().len(), 3);
+    let account = catalog.account("acct").unwrap();
+    assert_eq!(account.status, AccountStatus::Partial);
+    assert_eq!(account.entry_count, 3);
+}
