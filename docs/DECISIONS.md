@@ -393,7 +393,7 @@ Keeping the blocked track linked in every build costs a `Security.framework` dep
 
 ### Consequences
 
-- The default `olyvo-desktop` build no longer links `olyvo-credentials`/`olyvo-oauth` (and therefore no Keychain/`Security.framework` code path); the 17 `account_gateway` tests only run with the feature.
+- The default `olyvo-desktop` build no longer links `olyvo-credentials`/`olyvo-oauth`, and `security-framework` / `security-framework-sys` leave the normal dependency graph entirely, so no Olyvo crate in that build can reach a Keychain API. (The binary still carries a `Security.framework` load command because a UI dependency links it; that is not an Olyvo credential path.) The 17 `account_gateway` tests only run with the feature.
 - Default desktop tests: **320**; with `--features keychain-oauth`: **337**. Workspace: **845** default / **862** with the feature (1 ignored benchmark in both).
 - `olyvo-credentials` keeps its Keychain-only invariant and `olyvo-oauth` keeps its protocol scope; neither crate learns about the desktop.
 - Unchanged by this ADR: ADR-0013's `0600` app-owned config, its backup/rollback, its live-probe gate, and every ADR-0002/0003/0012 prohibition (no RC, no `sync`/`delete`/`move`/overwrite, no secrets in logs/journal/catalog/diagnostics).
