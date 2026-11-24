@@ -489,3 +489,16 @@ These tasks were completed before the direction reset. They are kept for traceab
 - **V2-B1 第二轮文件拆分（3 个 PR）— DONE (2026-11-24).** `settings_page`（2164 → 857/178/251/426/477）、`shell`（2583 → 996/617/466/415/186）、`transfer_service`（2688 → 851/412 + 1440 测试）、`backend_config_model`（2381 → 1102/51/534/720 测试）全部改为目录模块，纯搬移、零测试改动，组装回原文 diff 仅 rustfmt 换行。`transfer_service/tests.rs` 1440 行属测试数据，故保留。
 - **V2-B2 `.dmg` 与干净账户安装 — 部分完成 (2026-11-24).** `OLYVO_BUILD_DMG=1` 产出 `.dmg` + `.sha256`（已验证可挂载、含 `/Applications` 软链与内置 rclone），签名/公证路径已接好但无证书；`docs/DEVELOPMENT.md` 增加干净账户安装/首启/卸载/残留检查。**「新建干净 macOS 账户并安装」仍需人类执行。**
 - **V2-B3 `olyvo-cli catalog search` — DONE (2026-11-24).** 只读搜索（默认 50、上限 200、`--account` 过滤），复用 `CatalogReader::snapshot`；顺手修掉它比 `catalog status` 宽松的打开方式（会重建 `-wal`/`-shm`）。CLI 测试 4 个新增；实机 `catalog search 微信 --limit 3` 命中 2 个账号并给出 partial/stale/truncated 警告。
+
+### V2 进度（2026-11-24）
+
+| 任务 | 状态 |
+| --- | --- |
+| V2-A1 内置 rclone 发现 | DONE（实机：`PATH=/usr/bin:/bin` 下命中 bundle 副本） |
+| V2-A2 取消时延 + 故障注入 | 自动化 DONE；实机取消耗时待采集 |
+| V2-A3 分支清理 + Dock reopen | DONE（删除 56 个已合并分支；reopen PASS） |
+| V2-B1 四个大文件拆分 | DONE（3 个纯搬移提交，零测试改动） |
+| V2-B2 `.dmg` + 干净账户 | 脚本与文档 DONE；干净账户安装待人类执行 |
+| V2-B3 CLI 只读搜索 | DONE（含 `-wal`/`-shm` 泄漏修复） |
+| V2-C1 无障碍审计 | TODO |
+| V2-C2 G5 演练 / 品牌决策 | 需人类参与 |
