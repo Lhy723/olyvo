@@ -54,7 +54,8 @@ pub use scan::{
     RefreshOptions, RefreshReport, ScanLimit, ScanReport, ScanStatus, UpsertSkip,
 };
 pub use search::{
-    MAX_RESULTS, RankTier, STALE_ACCOUNT_AGE_SECS, SearchHit, SearchOptions, SearchResponse,
+    MAX_RESULTS, QueryFilter, QueryFilterKey, QueryFilterToken, RankTier, STALE_ACCOUNT_AGE_SECS,
+    SearchHit, SearchOptions, SearchResponse, parse_query_filters, parse_size,
 };
 pub use status::{AccountStatusCounts, CatalogStatus, DirectorySnapshotEntry};
 

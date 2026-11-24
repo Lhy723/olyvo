@@ -427,40 +427,106 @@ fn run_catalog_status(args: &[String]) -> ExitCode {
     }
 }
 
-/// Read-only local search (V2-B3). Uses [`CatalogReader::snapshot`], which opens
-/// the existing database read-only: it never creates, migrates or repairs the
-/// index, and never calls rclone or the network.
+/// Read-only local search (V2-B3, multi-dimensional filters in V3-5A). Uses
+/// [`CatalogReader::snapshot`], which opens the existing database read-only: it
+/// never creates, migrates or repairs the index, and never calls rclone or the
+/// network.
+///
+/// Every filter is handed to [`SearchOptions`], so it is applied inside the
+/// candidate SQL: a narrow filter can never hide matches behind the row cap.
 fn run_catalog_search(args: &[String]) -> ExitCode {
     const DEFAULT_LIMIT: usize = 50;
     const MAX_LIMIT: usize = 200;
+    const USAGE: &str =
+        "<关键词> [--account <云盘>] [--ext pdf,png] [--min-size 10mb] [--days 30] [--limit <N>]";
+    const EXAMPLE: &str = "catalog search 图片 --ext jpg,png --min-size 10mb --days 30 --limit 20";
 
     let mut query: Option<String> = None;
-    let mut account: Option<String> = None;
-    let mut limit = DEFAULT_LIMIT;
+    let mut options = SearchOptions {
+        limit: DEFAULT_LIMIT,
+        ..SearchOptions::default()
+    };
+    let mut days: Option<i64> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--account" => {
                 let Some(value) = args.get(index + 1) else {
-                    return usage_error(
-                        "catalog search",
-                        "<关键词> [--account <云盘>] [--limit <N>]",
-                        "catalog search 图片 --account onedrive --limit 20",
-                    );
+                    return usage_error("catalog search", USAGE, EXAMPLE);
                 };
-                account = Some(value.clone());
+                if value.trim().is_empty() {
+                    eprintln!("Olyvo: `--account` 需要一个云盘名称。");
+                    eprintln!("next: 用法 `olyvo-cli catalog search {USAGE}`。");
+                    return ExitCode::FAILURE;
+                }
+                options.account = Some(value.clone());
+                index += 2;
+            }
+            "--ext" => {
+                let Some(value) = args.get(index + 1) else {
+                    return usage_error("catalog search", USAGE, EXAMPLE);
+                };
+                let extensions: Vec<String> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|extension| !extension.is_empty())
+                    .map(|extension| {
+                        extension
+                            .trim_start_matches('.')
+                            .trim()
+                            .to_ascii_lowercase()
+                    })
+                    .filter(|extension| !extension.is_empty())
+                    .collect();
+                if extensions.is_empty() {
+                    eprintln!(
+                        "Olyvo: `--ext` 需要至少一个扩展名(如 `pdf,png`,收到 `{}`)。",
+                        display_text(value)
+                    );
+                    eprintln!("next: 用法 `olyvo-cli catalog search {USAGE}`。");
+                    return ExitCode::FAILURE;
+                }
+                options.extensions = extensions;
+                index += 2;
+            }
+            "--min-size" => {
+                let Some(value) = args.get(index + 1) else {
+                    return usage_error("catalog search", USAGE, EXAMPLE);
+                };
+                let Some(bytes) = olyvo_catalog::parse_size(value) else {
+                    eprintln!(
+                        "Olyvo: `--min-size` 需要带单位的大小(如 `10mb`、`512kb`),收到 `{}`。",
+                        display_text(value)
+                    );
+                    eprintln!("next: 用法 `olyvo-cli catalog search {USAGE}`。");
+                    return ExitCode::FAILURE;
+                };
+                options.min_bytes = Some(bytes);
+                index += 2;
+            }
+            "--days" => {
+                let Some(value) = args.get(index + 1) else {
+                    return usage_error("catalog search", USAGE, EXAMPLE);
+                };
+                match value.parse::<i64>() {
+                    Ok(parsed) if parsed > 0 => days = Some(parsed),
+                    _ => {
+                        eprintln!(
+                            "Olyvo: `--days` 需要正整数天数(如 `30`),收到 `{}`。",
+                            display_text(value)
+                        );
+                        eprintln!("next: 用法 `olyvo-cli catalog search {USAGE}`。");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 index += 2;
             }
             "--limit" => {
                 let Some(value) = args.get(index + 1) else {
-                    return usage_error(
-                        "catalog search",
-                        "<关键词> [--account <云盘>] [--limit <N>]",
-                        "catalog search report --limit 20",
-                    );
+                    return usage_error("catalog search", USAGE, EXAMPLE);
                 };
                 match value.parse::<usize>() {
-                    Ok(parsed) if parsed > 0 => limit = parsed.min(MAX_LIMIT),
+                    Ok(parsed) if parsed > 0 => options.limit = parsed.min(MAX_LIMIT),
                     _ => {
                         eprintln!(
                             "Olyvo: `--limit` 需要正整数(收到 `{}`)。",
@@ -473,9 +539,7 @@ fn run_catalog_search(args: &[String]) -> ExitCode {
             }
             other if other.starts_with("--") => {
                 eprintln!("Olyvo: 未知选项 `{}`。", display_text(other));
-                eprintln!(
-                    "next: 用法 `olyvo-cli catalog search <关键词> [--account <云盘>] [--limit <N>]`。"
-                );
+                eprintln!("next: 用法 `olyvo-cli catalog search {USAGE}`。");
                 return ExitCode::FAILURE;
             }
             other => {
@@ -490,22 +554,28 @@ fn run_catalog_search(args: &[String]) -> ExitCode {
     }
 
     let Some(query) = query else {
-        return usage_error(
-            "catalog search",
-            "<关键词> [--account <云盘>] [--limit <N>]",
-            "catalog search 图片",
-        );
+        return usage_error("catalog search", USAGE, EXAMPLE);
     };
+
+    if let Some(days) = days {
+        // Inclusive lower bound: `--days 30` keeps everything modified in the
+        // last 30 days, matching the palette's `after:30d`.
+        let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+        options.modified_after = Some(now.saturating_sub(days.saturating_mul(86_400)));
+    }
+    let limit = options.limit;
 
     println!("Olyvo 本地索引搜索(只读;不访问网络或 rclone)");
     println!(
         "查询: {} · 账号: {} · 上限: {}",
         display_text(&query),
-        account
+        options
+            .account
             .as_deref()
             .map_or_else(|| "全部".to_owned(), display_text),
         limit
     );
+    println!("筛选: {}", filters_label(&options, days));
 
     let Some(data_dir) = olyvo_journal::default_data_dir() else {
         println!("status: 无法定位本地数据目录(HOME / XDG_DATA_HOME / APPDATA 均未设置)。");
@@ -531,13 +601,9 @@ fn run_catalog_search(args: &[String]) -> ExitCode {
         }
     };
 
-    // An account filter is applied after the query, so ask for the largest
-    // allowed page first; otherwise the filter could hide hits behind the cap.
-    let search_limit = if account.is_some() { MAX_LIMIT } else { limit };
-    let options = SearchOptions {
-        limit: search_limit,
-        ..SearchOptions::default()
-    };
+    // Every filter rides on `SearchOptions`, so the catalog applies it before
+    // the row cap: the page is filled with matches, never with rows a later
+    // filter would drop.
     let response = match reader.search(&query, &options) {
         Ok(response) => response,
         Err(error) => {
@@ -547,10 +613,6 @@ fn run_catalog_search(args: &[String]) -> ExitCode {
     };
 
     let mut hits: Vec<SearchHit> = response.hits;
-    if let Some(key) = account.as_deref() {
-        hits.retain(|hit| hit.account == key);
-    }
-    let filtered_out = hits.len() > limit;
     hits.truncate(limit);
 
     if hits.is_empty() {
@@ -586,12 +648,37 @@ fn run_catalog_search(args: &[String]) -> ExitCode {
         }
     }
 
-    print_search_warnings(
-        response.partial,
-        response.stale,
-        response.truncated || filtered_out,
-    );
+    print_search_warnings(response.partial, response.stale, response.truncated);
     ExitCode::SUCCESS
+}
+
+/// One line naming every active filter, so a narrowed result set is never
+/// mistaken for a short index. `无(全部结果)` when nothing narrows the search.
+fn filters_label(options: &SearchOptions, days: Option<i64>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(account) = &options.account {
+        parts.push(format!("账号 {}", display_text(account)));
+    }
+    if !options.extensions.is_empty() {
+        parts.push(format!("扩展名 {}", options.extensions.join(",")));
+    }
+    if let Some(min) = options.min_bytes {
+        parts.push(format!("大小 ≥ {}", bytes_label(Some(min))));
+    }
+    if let Some(max) = options.max_bytes {
+        parts.push(format!("大小 ≤ {}", bytes_label(Some(max))));
+    }
+    if let (Some(days), Some(after)) = (days, options.modified_after) {
+        parts.push(format!(
+            "{days} 天内(修改时间 ≥ {})",
+            timestamp_label(Some(after))
+        ));
+    }
+    if parts.is_empty() {
+        "无(全部结果)".to_owned()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn print_search_warnings(partial: bool, stale: bool, truncated: bool) {
@@ -1010,7 +1097,7 @@ fn print_help() {
     println!("  olyvo-cli plan-copy <源目录> <目标目录>  只读预览目录复制(同名跳过)");
     println!("  olyvo-cli catalog status               查看本地索引状态汇总(只读;不访问云盘)");
     println!(
-        "  olyvo-cli catalog search <关键词>       搜索本地索引(只读;--account <云盘> --limit <N>)"
+        "  olyvo-cli catalog search <关键词>       搜索本地索引(只读;--account <云盘> --ext pdf,png --min-size 10mb --days 30 --limit <N>)"
     );
     println!("  olyvo-cli transfers                    查看本地复制记录与中断任务(只读)");
     println!();

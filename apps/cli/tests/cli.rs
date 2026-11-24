@@ -918,8 +918,53 @@ fn transfers_requires_a_data_directory() {
     assert_no_secret_leak(&output);
 }
 
+/// Unix seconds for fixtures that need a modification time relative to "now".
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// Rows with a real size and modification time, so a fixture can be narrowed
+/// by extension, size or age instead of only by name.
+struct RichSource {
+    files: Vec<(&'static str, u64, i64)>,
+}
+
+impl ListingSource for RichSource {
+    fn probe_account(&mut self, _account: &str) -> Result<ProbeOutcome, CatalogError> {
+        Ok(ProbeOutcome::Present)
+    }
+
+    fn list_directory(
+        &mut self,
+        _account: &str,
+        _directory: &str,
+    ) -> Result<Vec<ListedEntry>, CatalogError> {
+        Ok(Vec::new())
+    }
+
+    fn scan_recursive(
+        &mut self,
+        _request: &ScanRequest<'_>,
+        visit: &mut dyn FnMut(ListedEntry) -> EntryFlow,
+    ) -> Result<(), CatalogError> {
+        for (path, size, modified) in &self.files {
+            let entry = ListedEntry::file(*path, Some(*size), Some(*modified));
+            if visit(entry) == EntryFlow::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Two accounts: `drive-a` complete (Chinese + English names) and `drive-b`
 /// partial, which also makes the index stale.
+///
+/// The `归档/季度报告*` rows exist so the filter tests can narrow one fixture
+/// across extension, size and age without changing what the keyword searches
+/// above see.
 fn seed_search_catalog(sandbox: &Sandbox) {
     let mut catalog = Catalog::open(sandbox.olyvo_data_dir()).expect("open catalog");
     catalog.set_indexing_enabled(true).expect("enable index");
@@ -930,15 +975,20 @@ fn seed_search_catalog(sandbox: &Sandbox) {
             .expect("enable account");
     }
     let cancel = CancelToken::new();
+    let now = now_unix();
+    const MIB: u64 = 1024 * 1024;
     let complete = catalog
         .scan_account(
             "drive-a",
-            &mut TestSource {
+            &mut RichSource {
                 files: vec![
-                    "图片/微信图片_2026.jpg".to_owned(),
-                    "docs/report-2026.pdf".to_owned(),
+                    ("图片/微信图片_2026.jpg", 1, 1_700_000_000),
+                    ("docs/report-2026.pdf", 1, 1_700_000_000),
+                    // Recent, large, and one of each kind the filters cover.
+                    ("归档/季度报告_2026.pdf", 15 * MIB, now - 2 * 86_400),
+                    ("归档/季度报告_截图.png", 12 * MIB, now - 10 * 86_400),
+                    ("归档/季度报告_b.docx", 2 * MIB, now - 60 * 86_400),
                 ],
-                fail_after: None,
             },
             ScanLimits::default(),
             &cancel,
@@ -1076,6 +1126,143 @@ fn catalog_search_rejects_bad_arguments() {
     let unknown = sandbox.run(&["catalog", "search", "图片", "--nope"]);
     assert_eq!(exit_code(&unknown), 1);
     assert_contains(&stderr(&unknown), &["未知选项"]);
+}
+
+#[test]
+fn catalog_search_narrows_by_extension_size_and_age() {
+    let sandbox = Sandbox::new("catalog-search-filters");
+    seed_search_catalog(&sandbox);
+    let database = sandbox.catalog_path();
+    let before_bytes = fs::read(&database).expect("snapshot database");
+
+    let all = sandbox.run(&["catalog", "search", "报告"]);
+    assert_eq!(exit_code(&all), 0, "{}", combined(&all));
+    assert_contains(
+        &stdout(&all),
+        &["命中: 3 个", "筛选: 无(全部结果)", "季度报告_2026.pdf"],
+    );
+
+    // Extension: case-insensitive and dot-free, and it excludes the siblings.
+    let pdf = sandbox.run(&["catalog", "search", "报告", "--ext", ".PDF"]);
+    assert_eq!(exit_code(&pdf), 0, "{}", combined(&pdf));
+    let text = stdout(&pdf);
+    assert_contains(
+        &text,
+        &["命中: 1 个", "季度报告_2026.pdf", "筛选: 扩展名 pdf"],
+    );
+    assert!(
+        !text.contains("季度报告_截图.png") && !text.contains("季度报告_b.docx"),
+        "the extension filter must exclude other kinds:\n{text}"
+    );
+
+    // Size floor: only the two large rows survive.
+    let big = sandbox.run(&["catalog", "search", "报告", "--min-size", "10mb"]);
+    assert_eq!(exit_code(&big), 0, "{}", combined(&big));
+    let text = stdout(&big);
+    assert_contains(
+        &text,
+        &[
+            "命中: 2 个",
+            "季度报告_2026.pdf",
+            "季度报告_截图.png",
+            "大小 ≥ 10.0 MB",
+        ],
+    );
+    assert!(
+        !text.contains("季度报告_b.docx"),
+        "the size floor must drop the small row:\n{text}"
+    );
+
+    // Age: one row is two days old, one ten and one sixty.
+    let week = sandbox.run(&["catalog", "search", "报告", "--days", "7"]);
+    assert_eq!(exit_code(&week), 0, "{}", combined(&week));
+    assert_contains(
+        &stdout(&week),
+        &["命中: 1 个", "季度报告_2026.pdf", "7 天内"],
+    );
+
+    // Filters combine and each appears on the single 筛选 line.
+    let combined_filters = sandbox.run(&[
+        "catalog",
+        "search",
+        "报告",
+        "--ext",
+        "pdf",
+        "--min-size",
+        "10mb",
+        "--days",
+        "30",
+    ]);
+    assert_eq!(
+        exit_code(&combined_filters),
+        0,
+        "{}",
+        combined(&combined_filters)
+    );
+    let text = stdout(&combined_filters);
+    assert_contains(
+        &text,
+        &[
+            "命中: 1 个",
+            "季度报告_2026.pdf",
+            "扩展名 pdf",
+            "大小 ≥ 10.0 MB",
+            "30 天内",
+        ],
+    );
+
+    // Harmless: nothing is written, and a filter that matches nothing is 0 hits.
+    let nothing = sandbox.run(&["catalog", "search", "报告", "--ext", "mkv"]);
+    assert_eq!(exit_code(&nothing), 0, "{}", combined(&nothing));
+    assert_contains(&stdout(&nothing), &["命中: 0 个"]);
+
+    assert_eq!(
+        fs::read(&database).expect("unchanged database"),
+        before_bytes,
+        "filtered search must not write the database"
+    );
+    assert!(
+        sandbox.args().is_none(),
+        "catalog search must not invoke rclone"
+    );
+    assert_no_secret_leak(&all);
+}
+
+#[test]
+fn catalog_search_rejects_bad_filter_values() {
+    let sandbox = Sandbox::new("catalog-search-bad-filters");
+
+    for (args, hint) in [
+        (
+            vec!["catalog", "search", "图片", "--min-size", "ten"],
+            "--min-size",
+        ),
+        (
+            vec!["catalog", "search", "图片", "--min-size", "10xb"],
+            "--min-size",
+        ),
+        (vec!["catalog", "search", "图片", "--days", "0"], "--days"),
+        (
+            vec!["catalog", "search", "图片", "--days", "soon"],
+            "--days",
+        ),
+        (vec!["catalog", "search", "图片", "--ext", ","], "--ext"),
+        (
+            vec!["catalog", "search", "图片", "--account", "  "],
+            "--account",
+        ),
+    ] {
+        let output = sandbox.run(&args);
+        assert_eq!(exit_code(&output), 1, "args: {args:?}");
+        assert_contains(&stderr(&output), &[hint, "需要", "next:"]);
+        // A rejected value must not have created or read an index.
+        assert!(!sandbox.catalog_path().exists(), "args: {args:?}");
+    }
+
+    // A flag without its value is a usage error, not a silent default.
+    let missing = sandbox.run(&["catalog", "search", "图片", "--ext"]);
+    assert_eq!(exit_code(&missing), 1);
+    assert_contains(&stderr(&missing), &["参数不正确", "用法:"]);
 }
 
 #[test]

@@ -51,6 +51,36 @@ fn measure_p95(catalog: &Catalog, query: &str) -> Duration {
     p95(samples)
 }
 
+/// V3-5A: the same p95 budget with the multi-dimensional filters on, so a
+/// filter can never turn a ranked candidate scan into a table scan.
+fn measure_filtered_p95(catalog: &Catalog, query: &str) -> Duration {
+    let options = || SearchOptions {
+        extensions: vec!["pdf".to_owned(), "docx".to_owned()],
+        min_bytes: Some(1),
+        modified_after: Some(1_700_000_000),
+        ..SearchOptions::default()
+    };
+    for _ in 0..3 {
+        catalog
+            .search(query, &options())
+            .expect("warmup filtered search");
+    }
+    let samples: Vec<Duration> = (0..SEARCH_RUNS)
+        .map(|_| {
+            let started = Instant::now();
+            let response: SearchResponse =
+                catalog.search(query, &options()).expect("filtered search");
+            let elapsed = started.elapsed();
+            assert!(
+                !response.hits.is_empty(),
+                "filtered benchmark query must match indexed rows"
+            );
+            elapsed
+        })
+        .collect();
+    p95(samples)
+}
+
 fn database_bytes(catalog: &Catalog) -> u64 {
     let database = catalog.database_path();
     let mut total = fs::metadata(database).map_or(0, |metadata| metadata.len());
@@ -102,6 +132,15 @@ fn one_million_names_scan_and_search() {
         println!("query p95 {query:?}: {latency:?}");
     }
 
+    // The same budget with the filters on: extensions, a size floor and a
+    // modification window narrow the candidate SQL, not a post-pass.
+    let mut worst_filtered_p95 = Duration::ZERO;
+    for query in ["会议纪要", "报告", "invoice"] {
+        let latency = measure_filtered_p95(&catalog, query);
+        worst_filtered_p95 = worst_filtered_p95.max(latency);
+        println!("filtered query p95 {query:?}: {latency:?}");
+    }
+
     // In-flight cancellation of a bounded fallback pass that scans the table.
     let (sender, receiver) = mpsc::channel();
     let cancel = CancelToken::new();
@@ -143,6 +182,10 @@ fn one_million_names_scan_and_search() {
         assert!(
             worst_p95 <= Duration::from_millis(120),
             "worst query p95 {worst_p95:?} exceeds 120 ms at 1M"
+        );
+        assert!(
+            worst_filtered_p95 <= Duration::from_millis(120),
+            "worst filtered query p95 {worst_filtered_p95:?} exceeds 120 ms at 1M"
         );
         assert!(
             cancel_latency <= Duration::from_millis(100),
