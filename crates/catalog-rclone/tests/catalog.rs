@@ -110,9 +110,14 @@ fn catalog_limit_marks_partial_and_stops_the_stream() {
     assert_eq!(report.limit_hit, Some(ScanLimit::Entries));
     assert_eq!(report.entries_seen, 3);
     assert_eq!(report.files_indexed, 3);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // The property is "the limit stops the 1,000-row stream early", not "this
+    // machine spawns a shell in under two seconds". `entries_seen == 3` proves
+    // the stop; these two bounds only have to be far below the shim's own
+    // runtime, so a loaded CI box cannot turn them into a false failure. The
+    // strict 1 s cancel budget lives in `crates/rclone-adapter/tests/cancel_latency.rs`.
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert!(
-        shim.wait_until_dead(Duration::from_secs(2)),
+        shim.wait_until_dead(Duration::from_secs(10)),
         "a catalog limit must stop and reap the adapter child"
     );
     let account = catalog.account("acct").unwrap();
@@ -147,7 +152,9 @@ fn catalog_cancel_preserves_partial_rows_and_reaps_the_child() {
         catalog.account("acct").unwrap().status,
         AccountStatus::Cancelled
     );
-    assert!(shim.wait_until_dead(Duration::from_secs(2)));
+    // Same reasoning: the scan already returned `Cancelled`; this only checks
+    // the child is gone, not how fast this host is.
+    assert!(shim.wait_until_dead(Duration::from_secs(10)));
 }
 
 #[test]
