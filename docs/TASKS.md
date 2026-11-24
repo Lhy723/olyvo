@@ -519,4 +519,4 @@ These tasks were completed before the direction reset. They are kept for traceab
 | V3-5B 空间洞察 | DONE（类型占比 / Top20 / 重复候选，纯只读） |
 | V3-5C 预览 2.0 | 部分（媒体元数据完成；缩放/旋转/←→/Markdown/JSON 视图待做） |
 | V3-4A 二维键盘导航 / 面包屑快切 / 弹窗焦点回归 | TODO |
-| V3-4B 置顶文件夹 | TODO |
+| V3-4B 置顶文件夹 | DONE（0600 JSON、上限 20、损坏降级、侧边栏常用位置） |

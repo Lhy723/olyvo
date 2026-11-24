@@ -19,6 +19,7 @@ use gpui_kit::component::sidebar::{
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::rc::Rc;
 
 /// Returns the semantic `(dot_color, status_label)` for an account's honest
 /// live-probe status. Never maps `Unprobed` or `Failed` to a connected green dot.
@@ -43,7 +44,114 @@ pub(crate) struct SidebarView {
     store: Entity<SessionStore>,
     drag: WindowDragHandle,
     active_tasks_count: usize,
+    /// Folders the user pinned. The shell owns the store; this view only shows
+    /// a snapshot and reports intents back through `on_pin_intent`.
+    pinned: Vec<crate::pinned::PinnedFolder>,
+    on_pin_intent: PinIntentHandler,
     _subscriptions: Vec<Subscription>,
+}
+
+pub(crate) type PinIntentHandler = Rc<dyn Fn(PinIntent, &mut Window, &mut App)>;
+
+/// What a click inside the "常用位置" group asks the shell to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PinIntent {
+    /// Pin the directory the active pane is showing right now.
+    PinActivePane,
+    Unpin(olyvo_domain::CloudPath),
+}
+
+impl SidebarView {
+    /// The shell pushes the current list after every change.
+    pub(crate) fn set_pinned(
+        &mut self,
+        pinned: Vec<crate::pinned::PinnedFolder>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pinned = pinned;
+        cx.notify();
+    }
+
+    /// Installed once by the shell, which owns the persisted store.
+    pub(crate) fn set_pin_handler(&mut self, handler: PinIntentHandler) {
+        self.on_pin_intent = handler;
+    }
+
+    /// `常用位置` group: pinned directories plus a `+` that pins whatever the
+    /// active pane is showing. Rendered only when there is something to show.
+    fn pinned_group(&mut self) -> Option<SidebarGroup<SidebarMenu>> {
+        let handler_for_add = self.on_pin_intent.clone();
+        let mut menu = SidebarMenu::new();
+        if self.pinned.is_empty() {
+            // The section stays visible while empty: its `+` is the only way to
+            // create the first pin, so hiding it would be a dead end.
+            menu = menu.child(SidebarMenuItem::new("点 + 置顶当前文件夹").icon(IconName::Pin));
+        }
+        for pin in &self.pinned {
+            let label = SharedString::from(pin.label());
+            let path_for_click = pin.path.clone();
+            let store = self.store.clone();
+            let handler = self.on_pin_intent.clone();
+            menu = menu.child(
+                SidebarMenuItem::new(label.clone())
+                    .accessibility_label(SharedString::from(format!("常用位置 {label}")))
+                    .icon(IconName::Pin)
+                    .suffix({
+                        let path_for_unpin = pin.path.clone();
+                        let handler = self.on_pin_intent.clone();
+                        move |_window, _cx| {
+                            let path = path_for_unpin.clone();
+                            let handler = handler.clone();
+                            Button::new(SharedString::from(format!(
+                                "sidebar-unpin-{}",
+                                path.relative_path()
+                            )))
+                            .icon(IconName::Close)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("取消置顶")
+                            .accessibility_label("取消置顶")
+                            .on_click(move |_, window, cx| {
+                                handler(PinIntent::Unpin(path.clone()), window, cx);
+                            })
+                            .into_any_element()
+                        }
+                    })
+                    .on_click(move |_, window, cx| {
+                        let pane = store.read(cx).state().active_pane();
+                        store.update(cx, |s, cx| {
+                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::Browse), cx);
+                            s.dispatch(
+                                Command::Navigate {
+                                    pane,
+                                    path: path_for_click.clone(),
+                                },
+                                cx,
+                            );
+                        });
+                        let _ = &handler;
+                        let _ = window;
+                    }),
+            );
+        }
+        Some(
+            SidebarGroup::new("常用位置")
+                .suffix(move |_, _cx| {
+                    let handler = handler_for_add.clone();
+                    Button::new("sidebar-pin-current")
+                        .icon(IconName::Plus)
+                        .ghost()
+                        .xsmall()
+                        .tooltip("置顶当前文件夹")
+                        .accessibility_label("置顶当前文件夹")
+                        .on_click(move |_, window, cx| {
+                            handler(PinIntent::PinActivePane, window, cx);
+                        })
+                        .into_any_element()
+                })
+                .child(menu),
+        )
+    }
 }
 
 impl SidebarView {
@@ -55,6 +163,8 @@ impl SidebarView {
             store,
             drag: WindowDragHandle::new(),
             active_tasks_count: 0,
+            pinned: Vec::new(),
+            on_pin_intent: Rc::new(|_, _, _| {}),
             _subscriptions: vec![sub],
         }
     }
@@ -305,6 +415,7 @@ impl Render for SidebarView {
             let _ = &mut views_menu;
             views_menu
         });
+        let pinned_group = self.pinned_group();
 
         let footer = h_flex()
             .w_full()
@@ -372,6 +483,7 @@ impl Render for SidebarView {
             .collapsed(collapsed)
             .header(header)
             .child(remotes_group)
+            .when_some(pinned_group, |this, group| this.child(group))
             .child(views_group)
             .footer(footer);
 

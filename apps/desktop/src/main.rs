@@ -29,6 +29,7 @@ mod memory_reclaim;
 mod motion;
 mod onboarding_service;
 mod orphan_sweep;
+mod pinned;
 mod rclone_backend;
 #[allow(dead_code)]
 mod receipt;

@@ -62,6 +62,37 @@ impl OlyvoApp {
         let downloads = DownloadService::new_with_signal(download_tx);
 
         let sidebar = cx.new(|cx| SidebarView::new(store.clone(), cx));
+        // Pinned folders live in the shell, which owns the persisted store; the
+        // sidebar only renders a snapshot and reports intents back.
+        let pinned_store = Rc::new(std::cell::RefCell::new(crate::pinned::PinnedStore::load(
+            &olyvo_journal::default_data_dir().unwrap_or_default(),
+        )));
+        {
+            let sidebar_for_pins = sidebar.clone();
+            let store_for_pins = store.clone();
+            let pins = pinned_store.clone();
+            sidebar.update(cx, |view, cx| {
+                view.set_pinned(pins.borrow().entries().to_vec(), cx);
+                view.set_pin_handler(Rc::new(move |intent, _window, cx| {
+                    let mut store = pins.borrow_mut();
+                    match intent {
+                        crate::views::sidebar::PinIntent::PinActivePane => {
+                            let state = store_for_pins.read(cx).state();
+                            let pane = state.active_pane();
+                            if let Some(location) = state.pane(pane).location().cloned() {
+                                let _ = store.add(location, None);
+                            }
+                        }
+                        crate::views::sidebar::PinIntent::Unpin(path) => {
+                            let _ = store.remove(&path);
+                        }
+                    }
+                    let snapshot = store.entries().to_vec();
+                    drop(store);
+                    sidebar_for_pins.update(cx, |view, cx| view.set_pinned(snapshot, cx));
+                }));
+            });
+        }
         let weak_app = cx.entity().downgrade();
 
         let on_copy_to_other = {
