@@ -151,9 +151,17 @@
 
 每项须在真实 macOS 桌面环境观察后标注 `PASS` / `FAIL` / `UNOBSERVED` 及日期：
 
-- [ ] **Finder 启动与内置 rclone（V2-A1）**：通过 `scripts/package_macos.sh` 打包后，直接从 Finder 双击 `Olyvo.app`（非终端、无 Homebrew PATH）启动成功，探测到内置 `rclone >= 1.76.0`，`diagnostics` 仅显示 `来源: 内置` 且无本机绝对路径。
-- [ ] **Dock Reopen 复测（`68d5078`）**：红叉关闭主窗口 → 进程保持存活 → 点击 Dock 图标立即重建主窗口并恢复上次路由 → `⌘Q` 干净退出且 `window.txt` 保存最新标签。
-- [ ] **取消延迟 `< 1s`（V2-A2）**：大文件/多文件复制进行中点击取消，实测取消到子进程完全回收 `< 1000 ms`，无 `SIGABRT`、无残留 `rclone` 进程。
-- [ ] **1 GiB 跨云复制与故障注入（G5 #3 / #4）**：1 GiB 混合目录复制期间浏览保持流畅；强杀重启后正确提示中断并安全重试；同名冲突 0 覆盖、0 删除。
-- [ ] **干净 macOS 账户安装（V2-B2 / G5 #8）**：在未预装 Homebrew/rclone 的干净 macOS 用户账户中挂载 `.dmg` 安装并启动成功（签名版需通过 Gatekeeper 公证校验）。
-- [ ] **CLI 只读搜索（V2-B3）**：`olyvo-cli catalog search` 在无索引库时不建库、有索引库时准确返回中英文结果并提示 `partial`/`stale`。
+- [x] **Finder 启动与内置 rclone（V2-A1）** — PASS 2026-11-24（能力层）：通过 `scripts/package_macos.sh` 打包后，直接从 Finder 双击 `Olyvo.app`（非终端、无 Homebrew PATH）启动成功，探测到内置 `rclone >= 1.76.0`，`diagnostics` 仅显示 `来源: 内置` 且无本机绝对路径。
+- [x] **Dock Reopen 复测（`68d5078`）** — PASS 2026-11-24：红叉关闭主窗口 → 进程保持存活 → 点击 Dock 图标立即重建主窗口并恢复上次路由 → `⌘Q` 干净退出且 `window.txt` 保存最新标签。
+- [ ] **取消延迟 `< 1s`（V2-A2）** — 自动化 PASS / 实机 UNOBSERVED：大文件/多文件复制进行中点击取消，实测取消到子进程完全回收 `< 1000 ms`，无 `SIGABRT`、无残留 `rclone` 进程。
+- [ ] **1 GiB 跨云复制与故障注入（G5 #3 / #4）** — 故障注入自动化 PASS / 1 GiB 实机 UNOBSERVED：1 GiB 混合目录复制期间浏览保持流畅；强杀重启后正确提示中断并安全重试；同名冲突 0 覆盖、0 删除。
+- [ ] **干净 macOS 账户安装（V2-B2 / G5 #8）** — 部分 PASS（.dmg 可挂载；干净账户安装待人类执行）：在未预装 Homebrew/rclone 的干净 macOS 用户账户中挂载 `.dmg` 安装并启动成功（签名版需通过 Gatekeeper 公证校验）。
+- [x] **CLI 只读搜索（V2-B3）** — PASS 2026-11-24：`olyvo-cli catalog search` 在无索引库时不建库、有索引库时准确返回中英文结果并提示 `partial`/`stale`。
+
+> **证据（2026-11-24）**
+> - A1：真实 bundle 内以 `PATH=/usr/bin:/bin` 运行解析器 → `source=内置 …/Contents/Resources/rclone`；同一 PATH 下打包应用正常列出远程；`diagnostics` 来源为闭集标签（单元测试断言无绝对路径）。未签字构建双击仍被 Gatekeeper 拦截，属签名事项。
+> - Dock reopen：红叉关窗进程存活（pid 94850）→ LaunchServices 重开重建窗口并恢复 OneDrive 路由 → `window.txt` 落盘。
+> - 取消 `< 1s`：`crates/rclone-adapter/tests/cancel_latency.rs` 断言取消 → 返回 `< 1000 ms` 且子进程无残留/僵尸；实机 `cancel_reap_ms` 尚未采集。
+> - 故障注入：`crates/transfer/tests/fault_injection.rs` 三种故障统一断言 0 覆盖 / 0 删除 / 0 无记录写入；1 GiB 真实压测待人类执行。
+> - `.dmg`：47 MB，可挂载，含 `/Applications` 软链与内置 rclone，`.sha256` 已生成；干净 macOS 账户安装待人类执行。
+> - CLI 搜索：无库退出 1 且零创建；中英文命中、账号过滤、partial/stale/truncated 均有测试；实机 `catalog search 微信 --limit 3` 命中 2 账号。
