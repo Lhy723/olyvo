@@ -6,10 +6,12 @@ mod about;
 mod app_owned;
 mod backend_catalog;
 mod capability;
+mod discovery;
 mod managed;
 mod parse;
 mod process;
 
+pub use crate::discovery::{RcloneSource, ResolvedRclone, resolve_rclone_executable};
 pub use about::{AboutProbeError, StorageAboutOutcome, StorageQuota};
 pub use app_owned::{
     APP_OWNED_CONFIG_FILE, AUTHORIZE_TIMEOUT, AppOwnedConfigError, AppOwnedConfigPath,
@@ -27,6 +29,7 @@ pub use managed::{
     ManagedAccessToken, ManagedAccount, ManagedEnvBuilder, ManagedEnvironment, ManagedError,
     ManagedProbe, ManagedProvider, ManagedRclone,
 };
+
 use olyvo_domain::{CloudEntry, CloudPath};
 pub use parse::{MINIMUM_RCLONE_VERSION, RcloneVersion, RemoteListing, parse_remote_listing};
 use std::{
@@ -159,9 +162,13 @@ impl Default for RcloneClient {
     }
 }
 impl RcloneClient {
+    /// Locates `rclone` once per process: bundled copy in a macOS `.app`
+    /// first, then `PATH`, then the well-known install directories. A Finder
+    /// launch inherits a minimal `PATH`, so the bundled copy is the only
+    /// reliable source there.
     pub fn new() -> Self {
         Self {
-            executable: PathBuf::from("rclone"),
+            executable: crate::discovery::resolve_rclone_executable().path.clone(),
             owned: None,
         }
     }

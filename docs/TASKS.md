@@ -480,3 +480,12 @@ These tasks were completed before the direction reset. They are kept for traceab
 4. Update `docs/DECISIONS.md` (new ADR or dated note), `docs/TASKS.md`, and `CHANGELOG.md` when behavior or a decision changes.
 5. Keep the diff small and within the task scope; file out-of-scope findings instead of fixing them silently.
 6. The 1M catalog benchmark is opt-in and ignored by default: `cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture`. A benchmark number quoted in docs must name the release build and the date it ran.
+
+## V2 (RC 收官)
+
+- **V2-A1 打通 `.app` 内置 rclone 发现 — DONE (2026-11-24).** `discovery.rs` 按「bundle → PATH → 系统目录 → 裸名」解析一次并全局复用；`diagnostics` 只输出闭集来源标签，绝不输出绝对路径。实机：在真实 bundle 内以 Finder 级 `PATH`（`/usr/bin:/bin`）运行，命中 `Contents/Resources/rclone`，`source=内置`。
+- **V2-A2 取消时延插桩与故障注入 — TODO**
+- **V2-A3 分支清理与 Dock reopen 复测 — TODO**
+- **V2-B1 第二轮文件拆分（3 个 PR）— TODO**
+- **V2-B2 `.dmg` 与干净账户安装 — TODO**
+- **V2-B3 `olyvo-cli catalog search` — TODO**

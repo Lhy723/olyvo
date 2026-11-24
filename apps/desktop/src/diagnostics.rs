@@ -210,6 +210,12 @@ fn render(facts: &Facts) -> String {
             .as_deref()
             .unwrap_or("未检测到/无法解析")
     ));
+    // Closed vocabulary only ("内置" / "PATH" / "系统目录" / "未找到"); the
+    // resolved absolute path must never reach the shareable export.
+    out.push_str(&format!(
+        "来源: {}\n",
+        olyvo_rclone::resolve_rclone_executable().source.label()
+    ));
     out.push_str(&format!("已配置 remote: {}\n", facts.configured_remotes));
     out.push_str(&format!(
         "后端类型分布: {}\n",
@@ -727,6 +733,22 @@ mod tests {
         let export = build_export(Some(&nested), "尚未配置云盘", None, 0, Duration::ZERO);
         assert!(!nested.exists());
         assert!(export.contains("数据库: 不存在"), "{export}");
+    }
+
+    #[test]
+    fn rclone_source_line_is_a_closed_label_without_paths() {
+        let export = build_export(None, "已就绪", Some("v1.76.0"), 0, Duration::ZERO);
+        let line = export
+            .lines()
+            .find(|line| line.starts_with("来源: "))
+            .expect("the export must show where rclone came from");
+        let label = line.trim_start_matches("来源: ");
+        assert!(
+            matches!(label, "内置" | "PATH" | "系统目录" | "未找到"),
+            "unexpected rclone source label: {label:?}"
+        );
+        assert!(!export.contains("/opt/homebrew"), "no install paths");
+        assert!(!export.contains("/usr/local/bin"), "no install paths");
     }
 
     #[test]
