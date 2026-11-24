@@ -116,6 +116,24 @@ impl From<PlanError> for PlanFailure {
     }
 }
 
+/// Most recent cancel → reaped wall time, in memory only. `u64::MAX` means
+/// "no cancelled run yet". The diagnostics export reads it; nothing is ever
+/// written to the journal.
+static LAST_CANCEL_REAP_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Latest measured cancel latency, for the diagnostics export and tests.
+pub(crate) fn last_cancel_reap_ms() -> Option<u64> {
+    match LAST_CANCEL_REAP_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => None,
+        value => Some(value),
+    }
+}
+
+fn record_cancel_reap_ms(value: u64) {
+    LAST_CANCEL_REAP_MS.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Elapsed milliseconds from a cancel request to the terminal event, i.e.
 /// until the child was killed and reaped. `None` when the run was not cancelled.
 fn cancel_reap_ms(requested: Option<Instant>, finished_at: Instant) -> Option<u64> {

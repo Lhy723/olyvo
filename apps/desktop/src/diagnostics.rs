@@ -216,6 +216,11 @@ fn render(facts: &Facts) -> String {
         "来源: {}\n",
         olyvo_rclone::resolve_rclone_executable().source.label()
     ));
+    out.push_str(&format!(
+        "最近取消回收: {}\n",
+        crate::transfer_service::last_cancel_reap_ms()
+            .map_or_else(|| "无记录".to_owned(), |ms| format!("{ms} ms"))
+    ));
     out.push_str(&format!("已配置 remote: {}\n", facts.configured_remotes));
     out.push_str(&format!(
         "后端类型分布: {}\n",
@@ -733,6 +738,21 @@ mod tests {
         let export = build_export(Some(&nested), "尚未配置云盘", None, 0, Duration::ZERO);
         assert!(!nested.exists());
         assert!(export.contains("数据库: 不存在"), "{export}");
+    }
+
+    #[test]
+    fn cancel_reap_line_is_present_and_never_a_path() {
+        let export = build_export(None, "已就绪", Some("v1.76.0"), 0, Duration::ZERO);
+        let line = export
+            .lines()
+            .find(|line| line.starts_with("最近取消回收: "))
+            .expect("the export must report the latest cancel latency");
+        let value = line.trim_start_matches("最近取消回收: ");
+        assert!(
+            value == "无记录" || value.ends_with(" ms"),
+            "unexpected cancel latency label: {value:?}"
+        );
+        assert!(!value.contains('/'), "no path may appear here");
     }
 
     #[test]

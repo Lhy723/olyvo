@@ -240,6 +240,9 @@ impl TaskRecord {
                 self.snapshot.current_item = None;
                 self.snapshot.cancelling = false;
                 self.snapshot.cancel_reap_ms = cancel_reap_ms(self.cancel_requested_at, now);
+                if let Some(value) = self.snapshot.cancel_reap_ms {
+                    super::record_cancel_reap_ms(value);
+                }
                 self.snapshot.verification = outcome.verification_level();
                 self.snapshot.checkpoint_failures = outcome.checkpoint_failures;
                 // A `started` append fails before any remote call, so no item
