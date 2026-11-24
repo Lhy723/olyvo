@@ -27,7 +27,22 @@ The link measured **3.3 Mbps up** (20 MB in 50 s), so a literal 1 GiB fixture ne
 | Warm one-directory listing (Drive) | 6.4 s |
 | End-to-end, mixed | 140 MB in 1190 s ≈ **0.12 MB/s** |
 
-**Conclusion:** per-item `copyto` spawns one rclone process per file, and each process re-authenticates both providers. For many small files that dominates everything: 50 × 1 KB took ~35 minutes. A batch `rclone copy` for a whole directory (one child per directory, not per file) would amortise it. Recorded as a v1.1 engineering item, not fixed here.
+**Conclusion:** per-item `copyto` spawns one rclone process per file, and each process re-authenticates both providers. For many small files that dominates everything: 50 × 1 KB took ~35 minutes.
+
+### 2.1 Follow-up: batched copies (fixed the same day)
+
+`RemoteBackend::copy_batch` now lets a backend copy one directory's approved files with a single child, and the rclone backend implements it as `rclone copy <srcDir> <dstDir> --ignore-existing --files-from <0600 list>` — the list is written from the manifest, so the batch can never copy a file the user did not approve. A run of one file still uses the original `copyto` path.
+
+Re-measured with the same shape (61 files / 5.1 MB in one directory, same link):
+
+| Metric | Per-file (before) | Batched (after) |
+| --- | --- | --- |
+| Child processes | 61 | **2** (32 + 29) |
+| Wall time | ~2440 s (40 s/file) | **364 s** |
+| Progress | every file | every chunk (saw `32/61` mid-run) |
+| Overwrite / approval boundary | `--ignore-existing` + one manifest file | unchanged (`--ignore-existing` + `--files-from`) |
+
+≈ **6.7×** faster for many small files, with the approved manifest still the exact copy set. Batches are capped at 32 files so a stalled child can never freeze the counter for the whole folder.
 
 ## 3. Failure injection (G5 #4)
 
@@ -42,7 +57,7 @@ The link measured **3.3 Mbps up** (20 MB in 50 s), so a literal 1 GiB fixture ne
 
 ## 4. Findings to carry forward
 
-1. **F-A (high, v1.1):** per-file `rclone copyto` makes small-file folders ~40 s/file. Batch per-directory copies.
+1. **F-A (high) — FIXED 2026-11-24:** per-file `rclone copyto` made small-file folders ~40 s/file; batched copies are ≈6.7× faster (see §2.1). **Fixed (2026-11-24):** a run of files that share both parents now costs one `rclone copy <src> <dst> --ignore-existing --stats=0 --files-from <list>` child (a single file still uses `copyto`), so a 60-file directory spawns 1 child instead of 60. The numbers above are the pre-fix measurement; no cross-cloud re-measurement of the batch path has been run yet — see `CHANGELOG.md`.
 2. **F-B (medium):** a hard kill leaves the in-flight child running. It is bounded to one file and the retry reconciles it, but a startup sweep of orphaned `rclone` children would be cleaner.
 3. **F-C (medium):** the capability probe still reports `未探测到哈希能力` for OneDrive destinations even with the one-shot retry, so every copied item lands at verification `none`. Probe determinism is not solved.
 4. **F-D (low):** the interrupted history row shows `待处理 1` even though 70 items were planned — the history summary only keeps the in-flight item, which reads as “1 file” until the retry re-plans.

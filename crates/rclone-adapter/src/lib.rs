@@ -38,7 +38,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::RecvTimeoutError,
     },
     time::{Duration, Instant},
@@ -488,6 +488,79 @@ impl RcloneClient {
         }
     }
 
+    /// Copies several files from one source directory into one destination
+    /// directory with a single child process.
+    ///
+    /// `files` are paths relative to `source`; they are written to a `0600`
+    /// list file that the child reads through `--files-from`, so the batch can
+    /// only ever see the names it was given. The argv is
+    /// `copy <source> <destination> --ignore-existing --stats=0
+    /// --files-from <list>`: non-overwriting, no shell, null stdin/stdout/
+    /// stderr, and the list file is deleted on every exit path.
+    ///
+    /// A non-zero exit is [`CopyBatchOutcome::Failed`] rather than an error,
+    /// because the caller must still inspect the destination to learn which
+    /// files landed. A cancelled or failed-to-spawn child is killed and reaped
+    /// before this returns.
+    pub fn copy_batch_bounded(
+        &self,
+        source: &CloudPath,
+        destination: &CloudPath,
+        files: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<CopyBatchOutcome, RcloneError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(CopyBatchOutcome::Cancelled);
+        }
+        if source.is_app_owned() != destination.is_app_owned() || files.is_empty() {
+            return Err(RcloneError::InvalidResponse);
+        }
+        if files.iter().any(|name| !is_transferable_name(name)) {
+            return Err(RcloneError::InvalidResponse);
+        }
+        let config = self.location_config(source)?;
+        let source_arg = source.as_rclone_arg();
+        let destination_arg = destination.as_rclone_arg();
+        // The guard removes the list file on every return path, including a
+        // cancelled child and a spawn failure.
+        let list = FileList::write(files)?;
+        let list_arg = list.path.to_str().ok_or(RcloneError::InvalidResponse)?;
+        let mut args = vec![
+            "copy",
+            &source_arg,
+            &destination_arg,
+            "--ignore-existing",
+            "--stats=0",
+            "--files-from",
+            list_arg,
+        ];
+        args.extend(config.as_deref());
+        let mut child = process::spawn_null_stdio(&self.executable, &args, None)?;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(CopyBatchOutcome::Cancelled);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(if status.success() {
+                        CopyBatchOutcome::Completed
+                    } else {
+                        CopyBatchOutcome::Failed(status.code())
+                    });
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(RcloneError::Io(err));
+                }
+            }
+        }
+    }
+
     /// Create one remote directory without deleting or replacing anything.
     ///
     /// Runs `rclone mkdir <remote:path>` with an argument vector (never a
@@ -830,6 +903,22 @@ pub enum CopyOutcome {
     Cancelled,
 }
 
+/// Outcome of one batched, non-overwriting directory copy.
+///
+/// A successful exit is not per-file evidence: rclone only reports that the
+/// child finished. The caller must list the destination to learn which of the
+/// requested files actually landed, and must treat anything it cannot see as
+/// failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyBatchOutcome {
+    /// The child exited successfully; per-file results still need confirming.
+    Completed,
+    /// The child exited non-zero after possibly writing some of the files.
+    Failed(Option<i32>),
+    /// No child ran, or a running child was killed and reaped.
+    Cancelled,
+}
+
 /// Outcome of one ADR-0014 guarded same-remote rename (`rclone moveto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveOutcome {
@@ -842,6 +931,71 @@ pub enum MoveOutcome {
 pub enum WriteBackOutcome {
     Written,
     Cancelled,
+}
+
+/// A source-relative name that may appear in a `--files-from` list.
+///
+/// The list is a safety boundary, so anything ambiguous is refused: an empty
+/// name, an absolute or backslash path, a `.`/`..` segment, or a control
+/// character that would split or end a line.
+fn is_transferable_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+        && !name
+            .split('/')
+            .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
+}
+
+/// The `0600` list file handed to one batch child.
+///
+/// The file is deleted by `Drop`, so cancel, spawn failure and a non-zero exit
+/// all clean up without a second code path. It lives in the system temporary
+/// directory and holds only source-relative names, never credentials or local
+/// paths of the user's files.
+struct FileList {
+    path: PathBuf,
+}
+
+impl FileList {
+    fn write(files: &[String]) -> Result<Self, RcloneError> {
+        static LIST_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let sequence = LIST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "olyvo-rclone-batch-{}-{nanos:09}-{sequence}.txt",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(RcloneError::Io)?;
+        let mut body = String::new();
+        for name in files {
+            body.push_str(name);
+            body.push('\n');
+        }
+        use std::io::Write;
+        if let Err(err) = file.write_all(body.as_bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(RcloneError::Io(err));
+        }
+        drop(file);
+        Ok(Self { path })
+    }
+}
+
+impl Drop for FileList {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Outcome of one non-destructive directory creation.

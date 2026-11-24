@@ -426,8 +426,10 @@ fn cancellation_checkpoints_only_resolved_items() {
     let dir = temp_dir("cancel-checkpoints");
     let journal = journal_in(&dir);
     let backend = FakeBackend::new();
-    backend.add_file("drive:a.txt", 5, "a");
-    backend.add_file("drive:b.txt", 5, "b");
+    // One file per directory: each is its own batch group, so the cancelled
+    // group cannot have copied the second file before the first checkpoint.
+    backend.add_file("drive:one/a.txt", 5, "a");
+    backend.add_file("drive:two/b.txt", 5, "b");
     let cancel = CancelToken::new();
     // Cancels as soon as the first per-item checkpoint is durable: a.txt is
     // resolved, the loop stops before b.txt is attempted.
@@ -437,7 +439,7 @@ fn cancellation_checkpoints_only_resolved_items() {
         &backend,
         cloud("drive:"),
         cloud("backup:"),
-        vec![file_root("a.txt", Some(5)), file_root("b.txt", Some(5))],
+        vec![folder_root("one"), folder_root("two")],
         &CancelToken::new(),
         PlanOptions::default(),
     )
@@ -448,7 +450,7 @@ fn cancellation_checkpoints_only_resolved_items() {
     assert_eq!(outcome.state, TransferState::Cancelled);
     assert_eq!(outcome.copied_files(), 1);
     assert_eq!(outcome.pending_files(), 1);
-    assert_eq!(backend.copy_calls(), vec!["backup:a.txt".to_owned()]);
+    assert_eq!(backend.copy_calls(), vec!["backup:one/a.txt".to_owned()]);
 
     let loaded = journal.load().unwrap();
     let records = loaded.records();
@@ -457,11 +459,11 @@ fn cancellation_checkpoints_only_resolved_items() {
     assert_eq!(record.state, CopyRecordState::Cancelled);
     assert_eq!(record.item_checkpoints.len(), 1);
     assert_eq!(
-        record.checkpoint("a.txt").unwrap().status,
+        record.checkpoint("one/a.txt").unwrap().status,
         CopyItemStatus::Copied
     );
     assert!(
-        record.checkpoint("b.txt").is_none(),
+        record.checkpoint("two/b.txt").is_none(),
         "an unattempted file must not be checkpointed"
     );
     assert!(record.is_resumable());

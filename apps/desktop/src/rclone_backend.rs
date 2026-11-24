@@ -14,15 +14,17 @@
 use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_rclone::{
     Availability as AdapterAvailability, BackendCapabilities as AdapterCapabilities,
-    CaseSensitivity as AdapterCaseSensitivity, CopyOutcome as RcloneCopyOutcome, CopyRequest,
-    DEFAULT_TIMEOUT, HashKind as AdapterHashKind, MkdirOutcome, RcloneClient, RcloneError,
+    CaseSensitivity as AdapterCaseSensitivity, CopyBatchOutcome as RcloneCopyBatchOutcome,
+    CopyOutcome as RcloneCopyOutcome, CopyRequest, DEFAULT_TIMEOUT, HashKind as AdapterHashKind,
+    MkdirOutcome, RcloneClient, RcloneError,
 };
 use olyvo_transfer::{
-    BackendCapabilities, BackendError, BackendErrorKind, CancelToken, CapabilityAvailability,
-    CaseSensitivity, CopyOutcome, DirectoryOutcome, HashKind, RemoteBackend, RemoteObject,
+    BackendCapabilities, BackendError, BackendErrorKind, BatchCopyResults, CancelToken,
+    CapabilityAvailability, CaseSensitivity, CopyOutcome, CopyPair, DirectoryOutcome, HashKind,
+    RemoteBackend, RemoteObject,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, MutexGuard, atomic::AtomicBool},
     time::Duration,
 };
@@ -178,6 +180,24 @@ fn remote_object(entry: &CloudEntry) -> RemoteObject {
     }
 }
 
+/// The single path component that names `path` inside `parent`.
+///
+/// `None` for anything else, so a `--files-from` line can only ever be one
+/// direct child of the directory the batch was given.
+fn direct_child_name(parent: &CloudPath, path: &CloudPath) -> Option<String> {
+    if path.remote() != parent.remote() || path.is_root() {
+        return None;
+    }
+    let rest = if parent.is_root() {
+        path.relative_path()
+    } else {
+        path.relative_path()
+            .strip_prefix(parent.relative_path())?
+            .strip_prefix('/')?
+    };
+    (!rest.is_empty() && !rest.contains('/')).then(|| rest.to_owned())
+}
+
 impl RemoteBackend for RcloneBackend {
     fn capabilities(&self) -> BackendCapabilities {
         self.capabilities
@@ -252,6 +272,88 @@ impl RemoteBackend for RcloneBackend {
             RcloneCopyOutcome::Copied => Ok(CopyOutcome::Copied),
             RcloneCopyOutcome::Cancelled => Ok(CopyOutcome::Cancelled),
         }
+    }
+
+    /// Copies one directory's files with one `rclone copy` child.
+    ///
+    /// A single file keeps the exact `copyto` path. A group becomes one child
+    /// with `--files-from` naming only the approved files, so provider setup
+    /// (and both re-authentications) is paid once instead of once per file.
+    /// `--ignore-existing` still refuses to replace anything, and every result
+    /// is confirmed against one fresh destination listing: a file this listing
+    /// does not contain is a failure, never a success.
+    fn copy_batch(&self, pairs: &[CopyPair], cancel: &CancelToken) -> BatchCopyResults {
+        if pairs.len() <= 1 {
+            return pairs
+                .iter()
+                .map(|pair| self.copy_file(&pair.source, &pair.destination, cancel))
+                .collect();
+        }
+        let source_parent = pairs[0].source.parent();
+        let destination_parent = pairs[0].destination.parent();
+        // The engine groups by both parents; anything that would break that
+        // invariant is refused instead of being silently approximated.
+        let mut names = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            match direct_child_name(&source_parent, &pair.source) {
+                Some(name) if pair.destination.parent() == destination_parent => names.push(name),
+                _ => {
+                    return vec![
+                        Err(BackendError::failed(
+                            "batch copy refused: the group spans more than one directory",
+                        ));
+                        pairs.len()
+                    ];
+                }
+            }
+        }
+
+        let outcome = self.client.copy_batch_bounded(
+            &source_parent,
+            &destination_parent,
+            &names,
+            cancel.flag(),
+        );
+        // The batch wrote into this directory (or may have): a cached index of
+        // it is stale, and verification must re-list instead of reusing it.
+        self.invalidate_parent(&pairs[0].destination);
+
+        let mut results: BatchCopyResults = Vec::with_capacity(pairs.len());
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let error = backend_error(error);
+                return vec![Err(error); pairs.len()];
+            }
+        };
+        if outcome == RcloneCopyBatchOutcome::Cancelled {
+            return vec![Ok(CopyOutcome::Cancelled); pairs.len()];
+        }
+        // Even a non-zero exit is reported from what actually landed, so a
+        // partial batch is neither a silent success nor a blanket failure.
+        let entries = match self.list_dir(&destination_parent) {
+            Ok(entries) => entries,
+            Err(error) => return vec![Err(error); pairs.len()],
+        };
+        let landed: HashSet<&str> = entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.name.as_str())
+            .collect();
+        for pair in pairs {
+            let name = pair
+                .destination
+                .relative_path()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            results.push(if landed.contains(name) {
+                Ok(CopyOutcome::Copied)
+            } else {
+                Err(BackendError::failed("missing after batch copy"))
+            });
+        }
+        results
     }
 
     fn ensure_directory(
@@ -540,6 +642,274 @@ mod tests {
         assert!(!error.detail.contains("SECRET-STDERR"), "{error:?}");
         let args = fs::read_to_string(&args).unwrap();
         assert!(args.contains("mkdir backup:empty"), "{args}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A shim for batch copies. `lsjson backup:dir` reports the names the copy
+    /// child wrote to `delivered.txt`, so the destination only contains what
+    /// actually landed. The child skips names listed in `skip.txt` and exits
+    /// with the code in `exit-code.txt` (0 when absent).
+    #[cfg(unix)]
+    fn batch_shim(dir: &Path) -> RcloneBackend {
+        use std::os::unix::fs::PermissionsExt;
+        let args = dir.join("args.txt");
+        let delivered = dir.join("delivered.txt");
+        let skip = dir.join("skip.txt");
+        let exit_code = dir.join("exit-code.txt");
+        let source_json = dir.join("source.json");
+        let script = dir.join("rclone");
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{args}'\n\
+             if [ \"$1\" = \"lsjson\" ]; then\n\
+             \x20 if [ \"$4\" = \"backup:dir\" ] || [ \"$4\" = \"backup:bulk\" ]; then\n\
+             \x20   printf '['\n\
+             \x20   sep=''\n\
+             \x20   if [ -f '{delivered}' ]; then\n\
+             \x20     while read -r name; do\n\
+             \x20       [ -z \"$name\" ] && continue\n\
+             \x20       printf '%s{{\"Name\":\"%s\",\"Size\":5,\"IsDir\":false}}' \"$sep\" \"$name\"\n\
+             \x20       sep=','\n\
+             \x20     done < '{delivered}'\n\
+             \x20   fi\n\
+             \x20   printf ']\\n'\n\
+             \x20 elif [ -f '{source_json}' ] && [ \"$4\" = \"drive:bulk\" ]; then\n\
+             \x20   cat '{source_json}'\n\
+             \x20 elif [ -f '{source_json}' ] && [ \"$4\" = \"drive:\" ]; then\n\
+             \x20   printf '[{{\"Name\":\"bulk\",\"Size\":-1,\"IsDir\":true}}]\\n'\n\
+             \x20 else\n\
+             \x20   printf '[]\\n'\n\
+             \x20 fi\n\
+             \x20 exit 0\n\
+             fi\n\
+             prev=''\n\
+             for token in \"$@\"; do\n\
+             \x20 if [ \"$prev\" = '--files-from' ]; then\n\
+             \x20   while read -r name; do\n\
+             \x20     [ -z \"$name\" ] && continue\n\
+             \x20     skipit=0\n\
+             \x20     if [ -f '{skip}' ] && grep -qx \"$name\" '{skip}' 2>/dev/null; then skipit=1; fi\n\
+             \x20     if [ \"$skipit\" = '0' ]; then printf '%s\\n' \"$name\" >> '{delivered}'; fi\n\
+             \x20   done < \"$token\"\n\
+             \x20 fi\n\
+             \x20 prev=\"$token\"\n\
+             done\n\
+             echo 'SECRET-STDERR' >&2\n\
+             code=0\n\
+             if [ -f '{exit_code}' ]; then code=$(cat '{exit_code}'); fi\n\
+             exit \"$code\"\n",
+            args = args.display(),
+            delivered = delivered.display(),
+            skip = skip.display(),
+            exit_code = exit_code.display(),
+            source_json = source_json.display(),
+        );
+        fs::write(&script, body).unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        RcloneBackend::with_client(RcloneClient::with_executable(script))
+    }
+
+    #[cfg(unix)]
+    fn batch_pairs(names: &[&str]) -> Vec<CopyPair> {
+        names
+            .iter()
+            .map(|name| CopyPair {
+                source: cloud(&format!("drive:dir/{name}")),
+                destination: cloud(&format!("backup:dir/{name}")),
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_directory_batch_runs_one_child_and_copies_every_file() {
+        let dir = temp_dir("batch-one-child");
+        let backend = batch_shim(&dir);
+        let pairs = batch_pairs(&["a.txt", "b.txt", "c.txt"]);
+
+        // Warm the parent listing so a stale cache would be visible later.
+        assert_eq!(
+            backend.stat(&cloud("backup:dir/a.txt"), &CancelToken::new()),
+            Ok(None)
+        );
+
+        let results = backend.copy_batch(&pairs, &CancelToken::new());
+        assert_eq!(
+            results,
+            vec![
+                Ok(CopyOutcome::Copied),
+                Ok(CopyOutcome::Copied),
+                Ok(CopyOutcome::Copied)
+            ]
+        );
+
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        let copies: Vec<&str> = args
+            .lines()
+            .filter(|line| line.starts_with("copy ") || line.starts_with("copyto "))
+            .collect();
+        assert_eq!(copies.len(), 1, "three files must cost one child: {args}");
+        assert!(
+            copies[0].starts_with("copy drive:dir backup:dir "),
+            "{args}"
+        );
+        assert!(copies[0].contains("--ignore-existing"), "{args}");
+        assert!(copies[0].contains("--files-from"), "{args}");
+        assert!(
+            !args.contains("copyto") && !args.contains("sync") && !args.contains("delete"),
+            "only a non-overwriting batch copy may run: {args}"
+        );
+
+        // The cached index of the destination is invalidated by the batch, so
+        // verification re-lists instead of reusing the pre-copy view.
+        assert_eq!(
+            backend.stat(&cloud("backup:dir/a.txt"), &CancelToken::new()),
+            Ok(Some(RemoteObject {
+                is_dir: false,
+                bytes: Some(5)
+            }))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_never_reports_copied_for_a_file_the_listing_lacks() {
+        let dir = temp_dir("batch-missing");
+        let backend = batch_shim(&dir);
+        // The child claims success but never delivers b.txt.
+        fs::write(dir.join("skip.txt"), "b.txt\n").unwrap();
+
+        let results = backend.copy_batch(
+            &batch_pairs(&["a.txt", "b.txt", "c.txt"]),
+            &CancelToken::new(),
+        );
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0], Ok(CopyOutcome::Copied));
+        assert_eq!(results[2], Ok(CopyOutcome::Copied));
+        let missing = results[1].as_ref().unwrap_err();
+        assert_eq!(missing.kind, BackendErrorKind::Failed);
+        assert_eq!(missing.detail, "missing after batch copy");
+        assert!(!missing.detail.contains("SECRET"), "{missing:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_that_exits_non_zero_still_reports_what_landed() {
+        let dir = temp_dir("batch-failed-exit");
+        let backend = batch_shim(&dir);
+        fs::write(dir.join("exit-code.txt"), "4\n").unwrap();
+        fs::write(dir.join("skip.txt"), "b.txt\nc.txt\n").unwrap();
+
+        let results = backend.copy_batch(
+            &batch_pairs(&["a.txt", "b.txt", "c.txt"]),
+            &CancelToken::new(),
+        );
+        assert_eq!(results.len(), 3, "one result per input, in order");
+        assert_eq!(
+            results[0],
+            Ok(CopyOutcome::Copied),
+            "a delivered file is reported from the listing, not from the exit code"
+        );
+        for result in &results[1..] {
+            let error = result.as_ref().unwrap_err();
+            assert_eq!(error.kind, BackendErrorKind::Failed);
+            assert_eq!(error.detail, "missing after batch copy");
+            assert!(!error.detail.contains("SECRET"), "{error:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_single_pair_batch_keeps_the_per_file_copyto_path() {
+        let dir = temp_dir("batch-single");
+        let backend = batch_shim(&dir);
+
+        let results = backend.copy_batch(&batch_pairs(&["a.txt"]), &CancelToken::new());
+        assert_eq!(results, vec![Ok(CopyOutcome::Copied)]);
+
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        assert!(
+            args.lines()
+                .any(|line| line.starts_with("copyto drive:dir/a.txt backup:dir/a.txt")),
+            "one file keeps the per-file path: {args}"
+        );
+        assert!(!args.contains("--files-from"), "{args}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F-A end to end: a folder of 60 files costs one `copy` child instead of
+    /// sixty `copyto` children, and every file is still confirmed individually.
+    #[cfg(unix)]
+    #[test]
+    fn sixty_files_in_one_directory_spawn_one_copy_child() {
+        let dir = temp_dir("batch-sixty");
+        let journal_path = dir.join("transfers.jsonl");
+        let backend = batch_shim(&dir);
+        let mut listing = String::from("[");
+        for index in 0..60 {
+            if index > 0 {
+                listing.push(',');
+            }
+            listing.push_str(&format!(
+                "{{\"Name\":\"file{index:02}.txt\",\"Size\":5,\"IsDir\":false}}"
+            ));
+        }
+        listing.push(']');
+        fs::write(dir.join("source.json"), listing).unwrap();
+
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![olyvo_domain::CopyPreviewItem {
+                name: "bulk".to_owned(),
+                is_dir: true,
+                bytes: None,
+            }],
+        };
+        let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve();
+        let mut service = crate::transfer_service::TransferService::with_journal(Some(Arc::new(
+            TransferJournal::new(&journal_path),
+        )));
+        service.start(approved, backend).unwrap();
+        let finished = run_until_terminal(&mut service, Duration::from_secs(30));
+
+        assert_eq!(
+            finished.state,
+            TaskState::Completed,
+            "args={} journal={}",
+            fs::read_to_string(dir.join("args.txt")).unwrap_or_default(),
+            fs::read_to_string(&journal_path).unwrap_or_default()
+        );
+        assert_eq!(finished.copied, 60);
+
+        let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+        let copies: Vec<&str> = args
+            .lines()
+            .filter(|line| line.starts_with("copy ") || line.starts_with("copyto "))
+            .collect();
+        // 60 files in one directory: two children (32 + 28), not sixty.
+        assert_eq!(
+            copies.len(),
+            2,
+            "sixty files must cost two bounded children, saw: {copies:?}"
+        );
+        for line in &copies {
+            assert!(line.starts_with("copy drive:bulk backup:bulk "), "{args}");
+        }
+        assert!(copies[0].contains("--files-from"), "{args}");
+        let delivered = fs::read_to_string(dir.join("delivered.txt")).unwrap();
+        assert_eq!(
+            delivered.lines().count(),
+            60,
+            "the list must name every approved file"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -6,8 +6,8 @@
 
 use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_transfer::{
-    BackendCapabilities, BackendError, BackendErrorKind, CancelToken, CopyOutcome,
-    DirectoryOutcome, HashKind, RemoteBackend, RemoteObject,
+    BackendCapabilities, BackendError, BackendErrorKind, BatchCopyResults, CancelToken,
+    CopyOutcome, CopyPair, DirectoryOutcome, HashKind, RemoteBackend, RemoteObject,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,6 +47,7 @@ impl FakeObject {
 pub struct FakeState {
     objects: BTreeMap<String, FakeObject>,
     copy_calls: Vec<String>,
+    batch_calls: Vec<Vec<String>>,
     created_dirs: Vec<String>,
     started_copies: usize,
     active_children: usize,
@@ -144,6 +145,12 @@ impl FakeBackend {
 
     pub fn copy_calls(&self) -> Vec<String> {
         self.state.lock().unwrap().copy_calls.clone()
+    }
+
+    /// One entry per [`RemoteBackend::copy_batch`] call, holding the
+    /// destination of each file the engine asked for, in order.
+    pub fn batch_calls(&self) -> Vec<Vec<String>> {
+        self.state.lock().unwrap().batch_calls.clone()
     }
 
     pub fn created_dirs(&self) -> Vec<String> {
@@ -341,6 +348,30 @@ impl RemoteBackend for FakeBackend {
             },
         );
         Ok(CopyOutcome::Copied)
+    }
+
+    /// Records the group the engine asked for, then copies it file by file.
+    ///
+    /// A cancelled child stops the group, like a single rclone child that was
+    /// killed: the remaining files are reported as not attempted by returning
+    /// fewer results than inputs.
+    fn copy_batch(&self, pairs: &[CopyPair], cancel: &CancelToken) -> BatchCopyResults {
+        let destinations = pairs
+            .iter()
+            .map(|pair| pair.destination.as_rclone_arg())
+            .collect();
+        self.state.lock().unwrap().batch_calls.push(destinations);
+        let mut results = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let result = self.copy_file(&pair.source, &pair.destination, cancel);
+            let cancelled = matches!(&result, Ok(CopyOutcome::Cancelled))
+                || matches!(&result, Err(error) if error.kind == BackendErrorKind::Cancelled);
+            results.push(result);
+            if cancelled {
+                break;
+            }
+        }
+        results
     }
 
     fn ensure_directory(

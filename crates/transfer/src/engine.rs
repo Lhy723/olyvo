@@ -1,7 +1,7 @@
 //! Execution and verification of an approved transfer.
 
 use crate::backend::{
-    BackendErrorKind, CancelToken, CopyOutcome, DirectoryOutcome, HashKind, RemoteBackend,
+    BackendErrorKind, CancelToken, CopyOutcome, CopyPair, DirectoryOutcome, HashKind, RemoteBackend,
 };
 use crate::issue::{IssueReason, TransferIssue};
 use crate::plan::ApprovedTransfer;
@@ -452,6 +452,29 @@ fn create_directories<B: RemoteBackend, O: TransferObserver + ?Sized>(
     false
 }
 
+/// Resolves one manifest path against both roots.
+fn copy_pair(manifest: &TransferManifest, relative_path: &str) -> Option<CopyPair> {
+    let source = manifest.source_path(relative_path).ok()?;
+    let destination = manifest.destination_path(relative_path).ok()?;
+    Some(CopyPair {
+        source,
+        destination,
+    })
+}
+
+/// How many files one batch may carry. Chosen so a stalled batch can never
+/// freeze the progress counter for long: with the measured ~6 s per small file
+/// a full piece still finishes in a couple of minutes, and it stays far below
+/// any provider's `--files-from` comfort zone.
+const MAX_BATCH_FILES: usize = 32;
+
+/// Copies every pending file, batching consecutive files that share both
+/// parents into one [`RemoteBackend::copy_batch`] call.
+///
+/// Status, checkpoint and issue handling are per file and identical to the
+/// one-call-per-file path; only the number of backend calls changes, so a
+/// backend can amortise provider setup across one directory. A run of one
+/// file is exactly the historical behaviour.
 fn copy_files<B: RemoteBackend, O: TransferObserver + ?Sized>(
     backend: &B,
     manifest: &mut TransferManifest,
@@ -460,86 +483,122 @@ fn copy_files<B: RemoteBackend, O: TransferObserver + ?Sized>(
     observer: &O,
     checkpoint: &mut dyn FnMut(&str, CopyItemStatus, VerificationLevel),
 ) -> bool {
-    for index in 0..manifest.files.len() {
+    let mut index = 0;
+    while index < manifest.files.len() {
         if cancel.is_cancelled() {
             return true;
         }
         if manifest.files[index].status != CopyItemStatus::Pending {
+            index += 1;
             continue;
         }
         let relative_path = manifest.files[index].relative_path.clone();
-        observer.item_started(&relative_path, false);
-        let source = match manifest.source_path(&relative_path) {
-            Ok(source) => source,
-            Err(_) => {
-                manifest.files[index].status = CopyItemStatus::Failed;
-                issues.push(TransferIssue::new(
-                    relative_path.clone(),
-                    IssueReason::VerificationFailed {
-                        detail: "invalid manifest path".to_owned(),
-                    },
-                ));
-                checkpoint(
-                    &relative_path,
-                    CopyItemStatus::Failed,
-                    VerificationLevel::None,
-                );
-                continue;
-            }
+        let Some(first) = copy_pair(manifest, &relative_path) else {
+            manifest.files[index].status = CopyItemStatus::Failed;
+            issues.push(TransferIssue::new(
+                relative_path.clone(),
+                IssueReason::VerificationFailed {
+                    detail: "invalid manifest path".to_owned(),
+                },
+            ));
+            checkpoint(
+                &relative_path,
+                CopyItemStatus::Failed,
+                VerificationLevel::None,
+            );
+            index += 1;
+            continue;
         };
-        let destination = match manifest.destination_path(&relative_path) {
-            Ok(destination) => destination,
-            Err(_) => {
-                manifest.files[index].status = CopyItemStatus::Failed;
-                issues.push(TransferIssue::new(
-                    relative_path.clone(),
-                    IssueReason::VerificationFailed {
-                        detail: "invalid manifest path".to_owned(),
-                    },
-                ));
-                checkpoint(
-                    &relative_path,
-                    CopyItemStatus::Failed,
-                    VerificationLevel::None,
-                );
-                continue;
+
+        // Grow the run while the next pending file keeps both parents, so one
+        // batch never spans two directories on either side. The cap bounds how
+        // long the UI can sit on an unchanged counter: a whole-folder batch
+        // reports nothing until its child exits, so a large directory is split
+        // into pieces that each refresh progress when they finish.
+        let source_parent = first.source.parent();
+        let destination_parent = first.destination.parent();
+        let mut pairs = vec![first];
+        let mut indices = vec![index];
+        let mut next = index + 1;
+        while indices.len() < MAX_BATCH_FILES
+            && next < manifest.files.len()
+            && manifest.files[next].status == CopyItemStatus::Pending
+        {
+            let candidate = manifest.files[next].relative_path.clone();
+            let Some(pair) = copy_pair(manifest, &candidate) else {
+                // Handled per file by the next pass of the outer loop.
+                break;
+            };
+            if pair.source.parent() != source_parent
+                || pair.destination.parent() != destination_parent
+            {
+                break;
             }
-        };
-        match backend.copy_file(&source, &destination, cancel) {
-            Ok(CopyOutcome::Copied) => {
-                manifest.files[index].status = CopyItemStatus::Copied;
-                // Verification follows and refines this checkpoint.
-                checkpoint(
-                    &relative_path,
-                    CopyItemStatus::Copied,
-                    VerificationLevel::None,
-                );
-            }
-            Ok(CopyOutcome::SkippedExisting) => {
-                manifest.files[index].status = CopyItemStatus::Skipped;
-                checkpoint(
-                    &relative_path,
-                    CopyItemStatus::Skipped,
-                    VerificationLevel::None,
-                );
-            }
-            Ok(CopyOutcome::Cancelled) => return true,
-            Err(error) if error.kind == BackendErrorKind::Cancelled => return true,
-            Err(error) => {
-                manifest.files[index].status = CopyItemStatus::Failed;
-                issues.push(TransferIssue::new(
-                    relative_path.clone(),
-                    IssueReason::BackendFailed {
-                        detail: error.detail,
-                    },
-                ));
-                checkpoint(
-                    &relative_path,
-                    CopyItemStatus::Failed,
-                    VerificationLevel::None,
-                );
+            pairs.push(pair);
+            indices.push(next);
+            next += 1;
+        }
+
+        for &index in &indices {
+            let relative_path = manifest.files[index].relative_path.clone();
+            observer.item_started(&relative_path, false);
+        }
+        let results = backend.copy_batch(&pairs, cancel);
+        for (position, &index) in indices.iter().enumerate() {
+            let relative_path = manifest.files[index].relative_path.clone();
+            match results.get(position) {
+                Some(Ok(CopyOutcome::Copied)) => {
+                    manifest.files[index].status = CopyItemStatus::Copied;
+                    // Verification follows and refines this checkpoint.
+                    checkpoint(
+                        &relative_path,
+                        CopyItemStatus::Copied,
+                        VerificationLevel::None,
+                    );
+                }
+                Some(Ok(CopyOutcome::SkippedExisting)) => {
+                    manifest.files[index].status = CopyItemStatus::Skipped;
+                    checkpoint(
+                        &relative_path,
+                        CopyItemStatus::Skipped,
+                        VerificationLevel::None,
+                    );
+                }
+                Some(Ok(CopyOutcome::Cancelled)) => return true,
+                Some(Err(error)) if error.kind == BackendErrorKind::Cancelled => return true,
+                Some(Err(error)) => {
+                    manifest.files[index].status = CopyItemStatus::Failed;
+                    issues.push(TransferIssue::new(
+                        relative_path.clone(),
+                        IssueReason::BackendFailed {
+                            detail: error.detail.clone(),
+                        },
+                    ));
+                    checkpoint(
+                        &relative_path,
+                        CopyItemStatus::Failed,
+                        VerificationLevel::None,
+                    );
+                }
+                // A backend reported fewer results than inputs. Nothing
+                // observed this file, so it is a failure, never a success.
+                None => {
+                    manifest.files[index].status = CopyItemStatus::Failed;
+                    issues.push(TransferIssue::new(
+                        relative_path.clone(),
+                        IssueReason::BackendFailed {
+                            detail: "backend returned no result for this file".to_owned(),
+                        },
+                    ));
+                    checkpoint(
+                        &relative_path,
+                        CopyItemStatus::Failed,
+                        VerificationLevel::None,
+                    );
+                }
             }
         }
+        index = next;
     }
     false
 }

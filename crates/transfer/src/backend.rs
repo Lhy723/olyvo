@@ -57,6 +57,16 @@ pub enum CopyOutcome {
     Cancelled,
 }
 
+/// One planned file: source and destination are fully qualified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyPair {
+    pub source: CloudPath,
+    pub destination: CloudPath,
+}
+
+/// Per-file result of a batch, in the same order as the input.
+pub type BatchCopyResults = Vec<Result<CopyOutcome, BackendError>>;
+
 /// Outcome of creating one directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectoryOutcome {
@@ -190,6 +200,23 @@ pub trait RemoteBackend {
         destination: &CloudPath,
         cancel: &CancelToken,
     ) -> Result<CopyOutcome, BackendError>;
+
+    /// Copies files that share one destination directory.
+    ///
+    /// The default is the per-file loop; backends may amortise provider setup
+    /// across the group. Implementations must never overwrite and must return
+    /// one result per input, in order; cancellation must kill and reap any
+    /// child before a [`CopyOutcome::Cancelled`] result is returned.
+    ///
+    /// A short batch is not an error: a backend that stops early (for example
+    /// on cancellation) simply reports fewer results, and the engine treats an
+    /// unreported file as failed rather than as copied.
+    fn copy_batch(&self, pairs: &[CopyPair], cancel: &CancelToken) -> BatchCopyResults {
+        pairs
+            .iter()
+            .map(|pair| self.copy_file(&pair.source, &pair.destination, cancel))
+            .collect()
+    }
 
     /// Creates one directory without replacing anything.
     ///

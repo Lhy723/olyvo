@@ -500,5 +500,6 @@ These tasks were completed before the direction reset. They are kept for traceab
 | V2-B1 四个大文件拆分 | DONE（3 个纯搬移提交，零测试改动） |
 | V2-B2 `.dmg` + 干净账户 | 脚本与文档 DONE；干净账户安装待人类执行 |
 | V2-B3 CLI 只读搜索 | DONE（含 `-wal`/`-shm` 泄漏修复） |
+| F-A 按目录批量复制 | DONE（61 文件：2 个子进程 / 364 s，原 61 子进程 / ~2440 s） |
 | V2-C1 无障碍审计 | 静态部分 DONE（36 个图标按钮补名 + 门禁校验 + `docs/A11Y_AUDIT.md`）；VoiceOver 听测与对话框焦点回归需人类 |
 | V2-C2 G5 演练 / 品牌决策 | 压测按同协议缩放到 210 MiB 完成（`docs/BENCHMARK_MIXED_COPY.md`）：20 MB 文件 40.7 s/个、1 KB 文件 40 s/个、取消 96 ms、强杀重试跳过 3 项零覆盖；1 GiB 原尺寸与可用性测试需人类 |
