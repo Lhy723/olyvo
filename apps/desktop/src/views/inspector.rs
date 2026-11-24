@@ -251,6 +251,7 @@ impl Render for InspectorView {
                             .xsmall()
                             .icon(IconName::X)
                             .tooltip("关闭详情 (⌘I)")
+                            .accessibility_label("关闭详情面板")
                             .on_click(move |_, _, cx| {
                                 store_close.update(cx, |s, cx| {
                                     s.dispatch(Command::SetInspector(false), cx);
@@ -627,6 +628,11 @@ impl Render for InspectorView {
                                 IconName::Copy
                             })
                             .label(if copied {
+                                "已复制路径"
+                            } else {
+                                "复制云端路径"
+                            })
+                            .accessibility_label(if copied {
                                 "已复制路径"
                             } else {
                                 "复制云端路径"

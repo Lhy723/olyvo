@@ -151,6 +151,11 @@ impl FileListView {
                         } else {
                             "快速预览 (Space)"
                         })
+                        .accessibility_label(if is_dir {
+                            format!("进入文件夹 {}", row.name)
+                        } else {
+                            format!("快速预览 {}", row.name)
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_or_enter_row(ix, window, cx);
                         })),
@@ -161,6 +166,7 @@ impl FileListView {
                         .xsmall()
                         .icon(IconName::Copy)
                         .tooltip("复制到…")
+                        .accessibility_label(format!("复制 {} 到其他位置", row.name))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let already = this
                                 .store
@@ -198,6 +204,7 @@ impl FileListView {
                         .xsmall()
                         .icon(IconName::Info)
                         .tooltip("详情")
+                        .accessibility_label(format!("查看 {} 的详情", row.name))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.dispatch(
                                 Command::ClickRow {

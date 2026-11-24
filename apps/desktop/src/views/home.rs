@@ -603,6 +603,11 @@ impl HomeView {
                             } else {
                                 "打开设置"
                             })
+                            .accessibility_label(if vm.missing_rclone {
+                                "前往设置检查环境"
+                            } else {
+                                "打开设置"
+                            })
                             .on_click(move |_, _, cx| {
                                 store_settings.update(cx, |s, cx| {
                                     s.dispatch(
@@ -1107,6 +1112,10 @@ impl HomeView {
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
                                     .tooltip("检测此云盘连接与容量")
+                                    .accessibility_label(format!(
+                                        "检测 {} 连接与容量",
+                                        remote.display_name
+                                    ))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let r1 = raw_probe.clone();
                                         let r2 = raw_probe.clone();

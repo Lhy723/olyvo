@@ -233,6 +233,7 @@ impl Render for SidebarView {
                     .ghost()
                     .xsmall()
                     .tooltip("添加网盘")
+                    .accessibility_label("添加网盘")
                     .on_click(move |_, _, cx| {
                         store.update(cx, |s, cx| {
                             s.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);
@@ -350,6 +351,7 @@ impl Render for SidebarView {
                             .selected(workspace_view == WorkspaceView::Settings)
                             .icon(IconName::Settings)
                             .tooltip("设置")
+                            .accessibility_label("打开设置")
                             .on_click(move |_, _, cx| {
                                 store_for_settings.update(cx, |s, cx| {
                                     s.dispatch(

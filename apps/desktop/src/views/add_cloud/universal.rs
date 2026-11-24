@@ -860,6 +860,11 @@ impl AddCloudView {
                                 } else {
                                     "复制完整命令（有暴露风险）"
                                 })
+                                .accessibility_label(if self.copied_command_feedback {
+                                    "已复制（请注意清空剪贴板）"
+                                } else {
+                                    "复制完整命令（有暴露风险）"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_cmd.clone(),

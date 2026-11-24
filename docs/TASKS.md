@@ -500,5 +500,5 @@ These tasks were completed before the direction reset. They are kept for traceab
 | V2-B1 四个大文件拆分 | DONE（3 个纯搬移提交，零测试改动） |
 | V2-B2 `.dmg` + 干净账户 | 脚本与文档 DONE；干净账户安装待人类执行 |
 | V2-B3 CLI 只读搜索 | DONE（含 `-wal`/`-shm` 泄漏修复） |
-| V2-C1 无障碍审计 | TODO |
+| V2-C1 无障碍审计 | 静态部分 DONE（36 个图标按钮补名 + 门禁校验 + `docs/A11Y_AUDIT.md`）；VoiceOver 听测与对话框焦点回归需人类 |
 | V2-C2 G5 演练 / 品牌决策 | 需人类参与 |

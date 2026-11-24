@@ -422,6 +422,7 @@ impl WorkspaceHeaderView {
                     .icon(IconName::ChevronLeft)
                     .disabled(!can_back)
                     .tooltip("后退")
+                    .accessibility_label("后退")
                     .on_click(move |_, _, cx| {
                         store_back.update(cx, |s, cx| {
                             s.dispatch(Command::GoBack { pane }, cx);
@@ -435,6 +436,7 @@ impl WorkspaceHeaderView {
                     .icon(IconName::ChevronRight)
                     .disabled(!can_forward)
                     .tooltip("前进")
+                    .accessibility_label("前进")
                     .on_click(move |_, _, cx| {
                         store_forward.update(cx, |s, cx| {
                             s.dispatch(Command::GoForward { pane }, cx);
@@ -501,6 +503,7 @@ impl WorkspaceHeaderView {
                         .xsmall()
                         .icon(IconName::Columns2)
                         .tooltip("退出双栏模式")
+                        .accessibility_label("退出双栏模式")
                         .on_click(move |_, _, cx| {
                             store_exit_dual.update(cx, |s, cx| {
                                 s.dispatch(Command::SetPaneLayout(PaneLayout::Single), cx);
@@ -514,6 +517,7 @@ impl WorkspaceHeaderView {
                         .icon(IconName::PanelRightOpen)
                         .selected(inspector_open)
                         .tooltip("切换详情检查器 (⌘I)")
+                        .accessibility_label("切换详情检查器")
                         .on_click(move |_, _, cx| {
                             store_inspector.update(cx, |s, cx| {
                                 s.dispatch(Command::ToggleInspector, cx);
@@ -573,6 +577,7 @@ impl Render for WorkspaceHeaderView {
                             .icon(IconName::ChevronLeft)
                             .disabled(!can_back)
                             .tooltip("后退")
+                            .accessibility_label("后退")
                             .on_click(move |_, _, cx| {
                                 store_back.update(cx, |s, cx| {
                                     s.dispatch(Command::GoBack { pane: active_pane }, cx);
@@ -586,6 +591,7 @@ impl Render for WorkspaceHeaderView {
                             .icon(IconName::ChevronRight)
                             .disabled(!can_forward)
                             .tooltip("前进")
+                            .accessibility_label("前进")
                             .on_click(move |_, _, cx| {
                                 store_forward.update(cx, |s, cx| {
                                     s.dispatch(Command::GoForward { pane: active_pane }, cx);

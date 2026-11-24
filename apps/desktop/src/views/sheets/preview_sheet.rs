@@ -863,6 +863,11 @@ impl Render for PreviewSheet {
                                             } else {
                                                 "复制文本内容"
                                             })
+                                            .accessibility_label(if self.copied_text {
+                                                "已复制文本"
+                                            } else {
+                                                "复制文本内容"
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     text_copy.clone(),
@@ -1063,6 +1068,11 @@ impl Render for PreviewSheet {
                                 .icon(IconName::Eye)
                                 .disabled(*opening_ql)
                                 .label(if *opening_ql {
+                                    "正在打开快速查看…"
+                                } else {
+                                    "调用系统快速查看 (Quick Look)"
+                                })
+                                .accessibility_label(if *opening_ql {
                                     "正在打开快速查看…"
                                 } else {
                                     "调用系统快速查看 (Quick Look)"

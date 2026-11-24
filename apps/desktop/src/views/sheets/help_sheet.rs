@@ -284,6 +284,7 @@ impl Render for HelpSheet {
                     .small()
                     .icon(IconName::X)
                     .tooltip("关闭 (Esc)")
+                    .accessibility_label("关闭快捷键面板")
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             );
 

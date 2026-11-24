@@ -285,7 +285,12 @@ impl TransfersView {
                 .icon(IconName::X)
                 .label(cancel_label)
                 .disabled(task.cancelling)
-                .tooltip("终止传输并等待 rclone 子进程退出回收后才确认已取消");
+                .tooltip("终止传输并等待 rclone 子进程退出回收后才确认已取消")
+                .accessibility_label(if task.cancelling {
+                    format!("正在取消传输 {id}")
+                } else {
+                    format!("取消传输 {id}")
+                });
             if !task.cancelling {
                 cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _, cx| {
                     (this.on_cancel)(id, cx);

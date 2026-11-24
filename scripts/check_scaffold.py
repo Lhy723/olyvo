@@ -263,6 +263,33 @@ version = tomllib.loads(
 if version != '=0.10.0':
     errors.append('GPUI Kit expected =0.10.0')
 
+# Accessibility: an icon-only Button must carry an accessible name, otherwise
+# VoiceOver announces an unnamed "button". Text buttons are fine as-is; the
+# window is generous (16 lines) so a builder chain split across lines is read
+# as one element.
+def icon_button_label_offenders():
+    offenders = []
+    for path in sorted((ROOT / 'apps' / 'desktop' / 'src').rglob('*.rs')):
+        text = path.read_text()
+        if 'Button::new(' not in text:
+            continue
+        lines = text.splitlines()
+        for index, line in enumerate(lines):
+            if 'Button::new(' not in line:
+                continue
+            window = '\n'.join(lines[index:index + 16])
+            if 'accessibility_label' in window:
+                continue
+            has_visible_text = re.search(r'\.(label|child)\(\s*"', window) is not None
+            if has_visible_text or '.icon(' not in window:
+                continue
+            offenders.append(f'{path.relative_to(ROOT)}:{index + 1}')
+    return offenders
+
+
+for offender in icon_button_label_offenders():
+    errors.append('icon-only button without accessibility_label: ' + offender)
+
 print('Scaffold checks:', 'FAILED' if errors else 'PASS')
 for err in errors:
     print(' -', err)

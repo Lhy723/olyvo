@@ -428,6 +428,11 @@ impl CopySheet {
                             } else {
                                 "切换目标云盘"
                             })
+                            .accessibility_label(if parent.is_some() {
+                                "返回上一级"
+                            } else {
+                                "切换目标云盘"
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(parent_path) = &parent {
                                     this.visit_location(parent_path.clone(), cx);
@@ -529,6 +534,7 @@ impl CopySheet {
                                     .small()
                                     .w_full()
                                     .icon(IconName::Folder)
+                                    .accessibility_label(format!("打开文件夹 {folder_name}"))
                                     .label(folder_name)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.visit_location(target.clone(), cx);
@@ -607,6 +613,7 @@ impl CopySheet {
                             .small()
                             .w_full()
                             .icon(IconName::Cloud)
+                            .accessibility_label(format!("选择目标云盘 {display}"))
                             .label(label)
                             .disabled(!scope_compatible)
                             .on_click(cx.listener(move |this, _, _, cx| {

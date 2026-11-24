@@ -250,6 +250,11 @@ impl ReceiptSheet {
                         } else {
                             "复制诊断信息"
                         })
+                        .accessibility_label(if self.diagnostics_copied {
+                            "已复制脱敏诊断摘要"
+                        } else {
+                            "复制诊断信息"
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.copy_diagnostics(diag_text.clone(), cx);
                         })),

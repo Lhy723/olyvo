@@ -294,6 +294,11 @@ impl TransferPillView {
                 } else {
                     "取消"
                 })
+                .accessibility_label(if task.cancelling {
+                    format!("正在取消传输 {id}")
+                } else {
+                    format!("取消传输 {id}")
+                })
                 .disabled(task.cancelling);
             if !task.cancelling {
                 cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _, cx| {
@@ -530,6 +535,7 @@ impl TransferPillView {
                                         .xsmall()
                                         .icon(IconName::X)
                                         .tooltip("收起并隐藏空闲提示")
+                                        .accessibility_label("关闭传输胶囊")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dismiss(cx);
                                         })),
@@ -541,6 +547,7 @@ impl TransferPillView {
                                     .xsmall()
                                     .icon(IconName::ChevronDown)
                                     .tooltip("折叠为悬浮胶囊")
+                                    .accessibility_label("折叠传输胶囊")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_expanded(cx);
                                     })),

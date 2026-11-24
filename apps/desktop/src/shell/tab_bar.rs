@@ -140,6 +140,7 @@ impl OlyvoApp {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::X)
+                                .accessibility_label(format!("关闭标签页 {}", tab_id.0))
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     store_close.update(cx, |s, cx| {
@@ -165,6 +166,7 @@ impl OlyvoApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Plus)
+                    .accessibility_label("新建标签页")
                     .disabled(!can_add)
                     .on_click(move |_, _, cx| {
                         store_new.update(cx, |s, cx| {

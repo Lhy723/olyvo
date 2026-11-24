@@ -45,6 +45,11 @@ impl SettingsView {
                                 .small()
                                 .icon(IconName::RefreshCw)
                                 .label(if scanning { "正在扫描…" } else { "扫描可清理缓存" })
+                                .accessibility_label(if scanning {
+                                    "正在扫描…"
+                                } else {
+                                    "扫描可清理缓存"
+                                })
                                 .disabled(scanning || deleting)
                                 .on_click(move |_, _, cx| {
                                     SettingsBridge::start_temp_scan(b_scan_btn.clone(), cx);
@@ -60,6 +65,7 @@ impl SettingsView {
                                     .ghost()
                                     .small()
                                     .icon(IconName::Trash)
+                                    .accessibility_label(label.clone())
                                     .label(label)
                                     .disabled(scanning || deleting)
                                     .on_click(move |_, _, cx| {
@@ -256,6 +262,11 @@ impl SettingsView {
                             .small()
                             .icon(IconName::RefreshCw)
                             .label(if usage_scanning {
+                                "正在统计…"
+                            } else {
+                                "刷新占用统计"
+                            })
+                            .accessibility_label(if usage_scanning {
                                 "正在统计…"
                             } else {
                                 "刷新占用统计"

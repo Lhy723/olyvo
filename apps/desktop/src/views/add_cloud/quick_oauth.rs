@@ -265,6 +265,11 @@ impl AddCloudView {
                             } else {
                                 "高级与安全说明"
                             })
+                            .accessibility_label(if self.show_oauth_advanced {
+                                "收起高级与安全选项"
+                            } else {
+                                "高级与安全说明"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_oauth_advanced = !this.show_oauth_advanced;
                                 cx.notify();

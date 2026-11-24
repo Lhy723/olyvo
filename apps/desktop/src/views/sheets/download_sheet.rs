@@ -137,6 +137,11 @@ impl DownloadSheet {
                             } else {
                                 "复制路径"
                             })
+                            .accessibility_label(if self.path_copied {
+                                "已复制路径"
+                            } else {
+                                "复制路径"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_temp_path(cx);
                             })),
@@ -309,6 +314,11 @@ impl Render for DownloadSheetFooter {
                     } else {
                         "取消下载"
                     })
+                    .accessibility_label(if cancelling {
+                        "正在取消下载…"
+                    } else {
+                        "取消下载"
+                    })
                     .tooltip("确认前会等待复制进程被终止并回收")
                     .disabled(cancelling)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -327,6 +337,11 @@ impl Render for DownloadSheetFooter {
                     .icon(IconName::ExternalLink)
                     .label(if opening {
                         "正在打开…"
+                    } else {
+                        "用默认应用打开"
+                    })
+                    .accessibility_label(if opening {
+                        "正在用默认应用打开…"
                     } else {
                         "用默认应用打开"
                     })
