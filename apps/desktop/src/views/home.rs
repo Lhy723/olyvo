@@ -5,8 +5,18 @@
 //! Strictly obeys `AGENTS.md` Rule #3: never invents quota figures for
 //! unprobed or unsupported remotes, and never claims a remote is connected
 //! without a live probe.
+//!
+//! The storage-insights section (V3-5B) answers three questions from the local
+//! filename index only: the file-type breakdown feeds the existing breakdown
+//! chart, and the biggest files plus the duplicate candidates are listed for
+//! inspection. It asks the index once when Home is shown and again only on an
+//! explicit refresh, never lists a remote, never removes or dedupes anything,
+//! and labels every panel "仅基于当前本地索引快照" while the index is partial or
+//! stale.
 
-use crate::index_model::index_phase;
+use crate::catalog_service::{InsightsAnswer, InsightsService};
+use crate::index_model::{IndexFailure, index_phase};
+use crate::search_model::hit_cloud_path;
 use crate::session::{
     Command, Connection, ProbeStatus, RemoteQuotaState, RemoteSource, SessionState, SidebarRemote,
     WorkspaceView,
@@ -14,6 +24,7 @@ use crate::session::{
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::transfer_service::TransferHistory;
+use crate::views::command_search::format_epoch_utc;
 use crate::views::format::human_bytes;
 use crate::views::sidebar::remote_icon;
 use gpui_kit::assets::IconName;
@@ -27,25 +38,217 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use olyvo_catalog::{
+    DuplicateCopy, DuplicateGroup, FileKind, LargestFile, SearchHit, StorageInsights,
+};
 use olyvo_domain::CopyRecordState;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// Shown on every insights panel while the index is partial or stale, so a
+/// number read from an unfinished scan is never presented as the whole picture.
+const SNAPSHOT_LABEL: &str = "仅基于当前本地索引快照";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HomePieMetric {
     QuotaUsed,
     IndexedFiles,
+    FileTypes,
     Connectivity,
 }
 
 impl HomePieMetric {
-    pub(crate) const ALL: [Self; 3] = [Self::QuotaUsed, Self::IndexedFiles, Self::Connectivity];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::QuotaUsed,
+        Self::IndexedFiles,
+        Self::FileTypes,
+        Self::Connectivity,
+    ];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::QuotaUsed => "已用空间",
             Self::IndexedFiles => "索引文件数",
+            Self::FileTypes => "文件类型",
             Self::Connectivity => "连通状态",
         }
     }
+}
+
+/// Chinese label for one indexed kind. The catalog crate owns the stable
+/// [`FileKind`] tokens; the wording of them belongs to the view.
+pub(crate) const fn kind_label(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Image => "图片",
+        FileKind::Video => "视频",
+        FileKind::Audio => "音频",
+        FileKind::Document => "文档",
+        FileKind::Archive => "压缩包",
+        FileKind::Code => "代码",
+        FileKind::Other => "其他",
+    }
+}
+
+/// One indexed file the insights lists can act on.
+///
+/// `name`/`account` are the display strings; the `Debug` implementation prints
+/// lengths only so a diagnostic line can never carry a filename.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct InsightFileRow {
+    pub name: SharedString,
+    pub account: SharedString,
+    pub size_label: SharedString,
+    pub modified_label: SharedString,
+    /// Identity the existing reveal action consumes. Only account, path and name
+    /// are read from it; the row ids are unused by that action, exactly like the
+    /// Recent view's adapter.
+    pub hit: SearchHit,
+}
+
+impl std::fmt::Debug for InsightFileRow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InsightFileRow")
+            .field("size_label", &self.size_label)
+            .field("modified_label", &self.modified_label)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One group of rows that share a normalized name and a size.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DuplicateGroupRow {
+    pub name: SharedString,
+    pub size_label: SharedString,
+    pub copies: Vec<InsightFileRow>,
+    /// The catalog bounded the copies it returned; more exist.
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for DuplicateGroupRow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DuplicateGroupRow")
+            .field("size_label", &self.size_label)
+            .field("copies", &self.copies.len())
+            .field("truncated", &self.truncated)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds the minimal identity the existing search/reveal actions consume.
+fn action_hit(
+    account: &str,
+    path: &str,
+    name: &str,
+    size_bytes: Option<u64>,
+    modified_at: Option<i64>,
+    indexed_at: i64,
+) -> SearchHit {
+    SearchHit {
+        entry_id: 0,
+        account_id: 0,
+        account: account.to_owned(),
+        path: path.to_owned(),
+        name: name.to_owned(),
+        is_dir: false,
+        size_bytes,
+        modified_at,
+        indexed_at,
+        tier: olyvo_catalog::RankTier::Prefix,
+    }
+}
+
+impl InsightFileRow {
+    fn from_largest(file: &LargestFile) -> Self {
+        Self {
+            name: SharedString::from(file.name.clone()),
+            account: SharedString::from(file.account.clone()),
+            size_label: human_bytes(file.size_bytes),
+            modified_label: modified_label(file.modified_at),
+            hit: action_hit(
+                &file.account,
+                &file.path,
+                &file.name,
+                Some(file.size_bytes),
+                file.modified_at,
+                0,
+            ),
+        }
+    }
+
+    fn from_copy(group: &DuplicateGroup, copy: &DuplicateCopy) -> Self {
+        Self {
+            name: SharedString::from(copy.name.clone()),
+            account: SharedString::from(copy.account.clone()),
+            size_label: human_bytes(group.size_bytes),
+            modified_label: modified_label(copy.modified_at),
+            hit: action_hit(
+                &copy.account,
+                &copy.path,
+                &copy.name,
+                Some(group.size_bytes),
+                copy.modified_at,
+                copy.indexed_at,
+            ),
+        }
+    }
+}
+
+/// `修改于 2026-11-09 15:52 UTC`, or an honest "provider did not report a time".
+fn modified_label(modified_at: Option<i64>) -> SharedString {
+    match modified_at {
+        Some(seconds) => SharedString::from(format!("修改于 {}", format_epoch_utc(seconds))),
+        None => SharedString::from("修改时间未报告"),
+    }
+}
+
+impl DuplicateGroupRow {
+    fn from_group(group: &DuplicateGroup) -> Self {
+        Self {
+            name: SharedString::from(group.normalized_name.clone()),
+            size_label: human_bytes(group.size_bytes),
+            copies: group
+                .copies
+                .iter()
+                .map(|copy| InsightFileRow::from_copy(group, copy))
+                .collect(),
+            truncated: group.truncated,
+        }
+    }
+}
+
+/// Why the insights read produced no snapshot. Both variants are actionable and
+/// neither invents a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsightsFailure {
+    /// The catalog read itself failed; `IndexFailure` already carries an
+    /// actionable message.
+    Catalog(IndexFailure),
+    /// The read worker stopped without answering.
+    WorkerStopped,
+}
+
+impl InsightsFailure {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Catalog(failure) => failure.message(),
+            Self::WorkerStopped => {
+                "本地索引洞察的读取线程已停止，未读到任何数据；请重新打开窗口后再试。"
+            }
+        }
+    }
+}
+
+/// The Home view's own copy of the last insights answer.
+///
+/// `snapshot` is `None` until the first answer arrives; an empty *indexed*
+/// snapshot (an index with no rows) is a real answer and must not be confused
+/// with "nothing was read yet".
+#[derive(Debug, Default)]
+pub(crate) struct HomeInsightsState {
+    pub(crate) snapshot: Option<StorageInsights>,
+    pub(crate) loading: bool,
+    pub(crate) failure: Option<InsightsFailure>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,8 +350,22 @@ pub(crate) struct HomeSummaryViewModel {
     pub quota_bars: Vec<QuotaBarDatum>,
     pub quota_slices: Vec<PieSliceDatum>,
     pub index_slices: Vec<PieSliceDatum>,
+    pub file_type_slices: Vec<PieSliceDatum>,
     pub connectivity_slices: Vec<PieSliceDatum>,
     pub cards: Vec<StorageCardModel>,
+    /// Total indexed bytes and rows behind the file-type slices.
+    pub file_type_total: SharedString,
+    /// The index was read at all; `false` means "missing database or indexing
+    /// off", never "the drives are empty".
+    pub insight_indexed: bool,
+    /// The answer must be labelled [`SNAPSHOT_LABEL`].
+    pub insight_snapshot_label: bool,
+    pub insight_loading: bool,
+    pub insight_error: Option<&'static str>,
+    pub top_files: Vec<InsightFileRow>,
+    pub top_files_truncated: bool,
+    pub duplicate_groups: Vec<DuplicateGroupRow>,
+    pub duplicate_groups_truncated: bool,
 }
 
 impl HomeSummaryViewModel {
@@ -156,6 +373,7 @@ impl HomeSummaryViewModel {
         state: &SessionState,
         active_transfers: usize,
         history: &TransferHistory,
+        insights: Option<&StorageInsights>,
     ) -> Self {
         let remotes = state.sidebar_remotes();
         let snapshot = state.index_snapshot();
@@ -351,6 +569,70 @@ impl HomeSummaryViewModel {
             });
         }
 
+        // Storage insights (V3-5B). Every slice, row and total below comes from
+        // the local index snapshot the view asked for; nothing is estimated and
+        // an unread index stays visibly unread.
+        let mut file_type_slices: Vec<PieSliceDatum> = Vec::new();
+        let mut top_files: Vec<InsightFileRow> = Vec::new();
+        let mut duplicate_groups: Vec<DuplicateGroupRow> = Vec::new();
+        let mut file_type_total = SharedString::from("尚无本地索引数据");
+        let mut insight_indexed = false;
+        let mut insight_snapshot_label = false;
+        let mut top_files_truncated = false;
+        let mut duplicate_groups_truncated = false;
+        if let Some(snapshot) = insights {
+            insight_indexed = snapshot.indexed;
+            insight_snapshot_label = snapshot.needs_snapshot_label();
+            let breakdown = &snapshot.breakdown;
+            if breakdown.total_files > 0 {
+                file_type_total = SharedString::from(format!(
+                    "{} · {} 个文件",
+                    human_bytes(breakdown.total_bytes),
+                    breakdown.total_files
+                ));
+            }
+            // Bytes drive the share; an index where no provider reported a size
+            // falls back to the row count so the chart still shows the mix, and
+            // says so instead of pretending the bytes are zero.
+            let by_bytes = breakdown.total_bytes > 0;
+            for (slot, totals) in breakdown
+                .kinds
+                .iter()
+                .filter(|totals| totals.files > 0)
+                .enumerate()
+            {
+                let detail = if by_bytes {
+                    format!("{} · {} 个文件", human_bytes(totals.bytes), totals.files)
+                } else {
+                    format!("{} 个文件（大小未报告）", totals.files)
+                };
+                file_type_slices.push(PieSliceDatum {
+                    label: SharedString::from(kind_label(totals.kind)),
+                    value: if by_bytes {
+                        totals.bytes as f32
+                    } else {
+                        totals.files as f32
+                    },
+                    detail: SharedString::from(detail),
+                    color_slot: slot,
+                });
+            }
+            top_files = snapshot
+                .largest
+                .files
+                .iter()
+                .map(InsightFileRow::from_largest)
+                .collect();
+            top_files_truncated = snapshot.largest.truncated;
+            duplicate_groups = snapshot
+                .duplicates
+                .groups
+                .iter()
+                .map(DuplicateGroupRow::from_group)
+                .collect();
+            duplicate_groups_truncated = snapshot.duplicates.truncated;
+        }
+
         let mut history_completed = 0usize;
         let mut history_interrupted = 0usize;
         let mut history_failed = 0usize;
@@ -395,9 +677,26 @@ impl HomeSummaryViewModel {
             quota_bars,
             quota_slices,
             index_slices,
+            file_type_slices,
             connectivity_slices,
             cards,
+            file_type_total,
+            insight_indexed,
+            insight_snapshot_label,
+            insight_loading: false,
+            insight_error: None,
+            top_files,
+            top_files_truncated,
+            duplicate_groups,
+            duplicate_groups_truncated,
         }
+    }
+
+    /// Records the view-owned fetch state (loading, failure) that the pure
+    /// session snapshot cannot know about.
+    pub(crate) fn apply_insights_state(&mut self, state: &HomeInsightsState) {
+        self.insight_loading = state.loading;
+        self.insight_error = state.failure.map(InsightsFailure::message);
     }
 
     pub(crate) fn effective_pie_metric(&self, requested: Option<HomePieMetric>) -> HomePieMetric {
@@ -408,6 +707,8 @@ impl HomeSummaryViewModel {
             HomePieMetric::QuotaUsed
         } else if !self.index_slices.is_empty() {
             HomePieMetric::IndexedFiles
+        } else if !self.file_type_slices.is_empty() {
+            HomePieMetric::FileTypes
         } else {
             HomePieMetric::Connectivity
         }
@@ -417,7 +718,24 @@ impl HomeSummaryViewModel {
         match metric {
             HomePieMetric::QuotaUsed => &self.quota_slices,
             HomePieMetric::IndexedFiles => &self.index_slices,
+            HomePieMetric::FileTypes => &self.file_type_slices,
             HomePieMetric::Connectivity => &self.connectivity_slices,
+        }
+    }
+
+    /// Honest empty-state text for one breakdown dimension.
+    fn empty_slice_text(&self, metric: HomePieMetric) -> &'static str {
+        match metric {
+            HomePieMetric::QuotaUsed => "尚无已用的云盘配额字节数据",
+            HomePieMetric::IndexedFiles => "尚无已收录的本地文件名索引数据",
+            HomePieMetric::FileTypes => {
+                if !self.insight_indexed {
+                    "本地索引未开启，未读取任何文件信息"
+                } else {
+                    "本地索引中还没有可归类的文件"
+                }
+            }
+            HomePieMetric::Connectivity => "暂无已配置的云存储空间",
         }
     }
 }
@@ -427,6 +745,12 @@ pub(crate) struct HomeView {
     active_transfers: usize,
     history: TransferHistory,
     selected_pie_metric: Option<HomePieMetric>,
+    insights: HomeInsightsState,
+    insights_service: InsightsService,
+    /// The in-flight request's answer channel; `None` when nothing is pending.
+    insights_answer: Option<Receiver<InsightsAnswer>>,
+    /// Outcome of the last row action (path copied, or why it was not).
+    insight_notice: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -435,13 +759,77 @@ impl HomeView {
         let sub = cx.subscribe(&store, |_this, _store, _event: &StoreEvent, cx| {
             cx.notify();
         });
-        Self {
+        let mut insights_service = InsightsService::new();
+        // One wakeup loop for the life of the view: the insights worker signals
+        // when an answer is ready, so nobody polls or blocks the UI thread.
+        if let Some(mut signal) = insights_service.take_signal() {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    signal.notified().await;
+                    if this.update(cx, |view, cx| view.poll_insights(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let mut view = Self {
             store,
             active_transfers: 0,
             history: TransferHistory::default(),
             selected_pie_metric: None,
+            insights: HomeInsightsState::default(),
+            insights_service,
+            insights_answer: None,
+            insight_notice: None,
             _subscriptions: vec![sub],
+        };
+        // Asked once when Home is shown; afterwards only an explicit refresh
+        // reads the index again.
+        view.refresh_insights(cx);
+        view
+    }
+
+    /// Asks the read-only insights worker for a fresh snapshot.
+    ///
+    /// Ignored while a request is already in flight, so a burst of clicks cannot
+    /// queue reads behind each other.
+    fn refresh_insights(&mut self, cx: &mut Context<Self>) {
+        if self.insights.loading {
+            return;
         }
+        self.insights.loading = true;
+        self.insights.failure = None;
+        self.insights_answer = Some(self.insights_service.request());
+        cx.notify();
+    }
+
+    /// Drains the pending answer, if it has arrived. Never blocks.
+    fn poll_insights(&mut self, cx: &mut Context<Self>) {
+        let received = match self.insights_answer.as_ref() {
+            Some(answers) => answers.try_recv(),
+            None => return,
+        };
+        match received {
+            Ok(Ok(snapshot)) => {
+                self.insights_answer = None;
+                self.insights.snapshot = Some(snapshot);
+                self.insights.loading = false;
+                self.insights.failure = None;
+            }
+            Ok(Err(failure)) => {
+                self.insights_answer = None;
+                self.insights.loading = false;
+                self.insights.failure = Some(InsightsFailure::Catalog(failure));
+            }
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.insights_answer = None;
+                self.insights.loading = false;
+                self.insights.failure = Some(InsightsFailure::WorkerStopped);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_transfer_summary(
@@ -837,12 +1225,15 @@ impl HomeView {
                                     .text_color(palette.text)
                                     .child("空间与状态分布"),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child("按已用空间、索引文件数或连通状态占比展示"),
-                            ),
+                            .child(div().text_xs().text_color(palette.text_muted).child(
+                                if active_metric == HomePieMetric::FileTypes {
+                                    vm.file_type_total.clone()
+                                } else {
+                                    SharedString::from(
+                                        "按已用空间、索引文件数、文件类型或连通状态占比展示",
+                                    )
+                                },
+                            )),
                     )
                     .child(metric_tabs),
             );
@@ -859,13 +1250,12 @@ impl HomeView {
                     .bg(palette.card_bg)
                     .border_1()
                     .border_color(palette.border)
-                    .child(div().text_xs().text_color(palette.text_muted).child(
-                        match active_metric {
-                            HomePieMetric::QuotaUsed => "尚无已用的云盘配额字节数据",
-                            HomePieMetric::IndexedFiles => "尚无已收录的本地文件名索引数据",
-                            HomePieMetric::Connectivity => "暂无已配置的云存储空间",
-                        },
-                    )),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(vm.empty_slice_text(active_metric)),
+                    ),
             );
         }
 
@@ -931,6 +1321,389 @@ impl HomeView {
                 .child(div().w(px(190.)).h(px(190.)).flex_shrink_0().child(pie))
                 .child(legend),
         )
+        .when(
+            active_metric == HomePieMetric::FileTypes && vm.insight_snapshot_label,
+            |card| card.child(Self::render_snapshot_note(palette)),
+        )
+    }
+
+    /// The honesty badge every insights panel carries while the index is partial
+    /// or stale. The text is fixed so a screenshot cannot claim a whole picture.
+    fn render_snapshot_note(palette: &Palette) -> Div {
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(5.))
+            .bg(palette.amber_soft)
+            .text_xs()
+            .text_color(palette.amber)
+            .child(SNAPSHOT_LABEL)
+    }
+
+    /// `定位到目录`: dispatches the existing reveal action, which navigates to
+    /// the containing folder in Browse and selects the row there after the live
+    /// re-listing. Home revalidates nothing on its own.
+    fn reveal_row(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
+        let hit = hit.clone();
+        self.insight_notice = None;
+        self.store.update(cx, |store, cx| {
+            let pane = store.state().active_pane();
+            store.dispatch(Command::SetWorkspaceView(WorkspaceView::Browse), cx);
+            store.dispatch(Command::RevealHit { pane, hit }, cx);
+        });
+        cx.notify();
+    }
+
+    /// `复制路径`: copies the account-qualified cloud path of one indexed row.
+    /// Clipboard only — no network call and no filesystem access.
+    fn copy_row_path(&mut self, hit: &SearchHit, cx: &mut Context<Self>) {
+        match hit_cloud_path(hit) {
+            Ok(path) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
+                self.insight_notice = Some("已复制该文件的云端路径");
+            }
+            Err(_) => {
+                self.insight_notice = Some("这个账号名无法组成云端路径，未复制任何内容。");
+            }
+        }
+        cx.notify();
+    }
+
+    /// One indexed row with the two actions Home can honestly perform.
+    ///
+    /// Home owns no preview handler: the preview sheet needs the shell's
+    /// thumbnail store and download callback, so a "preview" button here would
+    /// be a button that cannot do what it says. The row reveals the file in
+    /// Browse instead, where the existing Space binding previews it, and the
+    /// card header says so.
+    fn render_insight_row(
+        &self,
+        row: &InsightFileRow,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let reveal = row.hit.clone();
+        let copy = row.hit.clone();
+        let key = format!("{}/{}", row.hit.account, row.hit.path);
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .py_1p5()
+            .border_t_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette.text)
+                    .child(row.name.clone()),
+            )
+            .child(
+                div()
+                    .w(px(120.))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(row.account.clone()),
+            )
+            .child(
+                div()
+                    .w(px(88.))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(palette.text)
+                    .child(row.size_label.clone()),
+            )
+            .child(
+                div()
+                    .w(px(196.))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette.text_subtle)
+                    .child(row.modified_label.clone()),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!("home-insight-reveal-{key}")))
+                            .ghost()
+                            .xsmall()
+                            .label("定位到目录")
+                            .accessibility_label(format!("在浏览中定位 {}", row.name))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reveal_row(&reveal, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("home-insight-copy-{key}")))
+                            .ghost()
+                            .xsmall()
+                            .label("复制路径")
+                            .accessibility_label(format!("复制 {} 的云端路径", row.name))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_row_path(&copy, cx);
+                            })),
+                    ),
+            )
+    }
+
+    /// A compact honest empty/failure box for an insights panel.
+    fn insight_empty_box(palette: &Palette, message: impl Into<SharedString>) -> Div {
+        v_flex()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .py_6()
+            .rounded(px(8.))
+            .bg(palette.card_bg)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .text_center()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(message.into()),
+            )
+    }
+
+    fn render_insights_header(
+        &self,
+        title: &'static str,
+        subtitle: SharedString,
+        vm: &HomeSummaryViewModel,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        h_flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .when(vm.insight_snapshot_label, |row| {
+                        row.child(Self::render_snapshot_note(palette))
+                    })
+                    .when(vm.insight_loading, |row| row.child(Spinner::new().small()))
+                    .child(
+                        Button::new("home-insights-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label("刷新洞察")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_insights(cx))),
+                    ),
+            )
+    }
+
+    fn render_top_files_card(
+        &self,
+        vm: &HomeSummaryViewModel,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut card = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2p5()
+            .p_4()
+            .rounded(px(12.))
+            .bg(palette.elevated_bg)
+            .border_1()
+            .border_color(palette.border)
+            .child(self.render_insights_header(
+                "全云盘最大文件 Top 20",
+                SharedString::from(
+                    "点选任意一行会在浏览中定位到所在目录并选中该文件，按空格即可预览；只列出本地索引中报告过大小的文件",
+                ),
+                vm,
+                palette,
+                cx,
+            ));
+
+        if let Some(error) = vm.insight_error {
+            return card.child(Self::insight_empty_box(palette, error));
+        }
+        if let Some(notice) = self.insight_notice {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_subtle)
+                    .child(notice),
+            );
+        }
+        if !vm.insight_indexed {
+            return card.child(Self::insight_empty_box(
+                palette,
+                "本地索引未开启，Olyvo 不读取任何文件信息。可在「设置 → 存储配置与诊断」开启本地索引后重建快照。",
+            ));
+        }
+        if vm.top_files.is_empty() {
+            return card.child(Self::insight_empty_box(
+                palette,
+                if vm.insight_loading {
+                    "正在读取本地索引快照…"
+                } else {
+                    "本地索引中还没有报告过文件大小的记录"
+                },
+            ));
+        }
+
+        let mut list = v_flex().w_full().pt_1();
+        for row in &vm.top_files {
+            list = list.child(self.render_insight_row(row, palette, cx));
+        }
+        card.child(list)
+            .child(div().text_xs().text_color(palette.text_subtle).child(
+                if vm.top_files_truncated {
+                    format!(
+                        "仅显示最大的 {} 个文件，索引中还有更小的记录",
+                        vm.top_files.len()
+                    )
+                } else {
+                    format!("索引中报告过大小的 {} 个文件全部列出", vm.top_files.len())
+                },
+            ))
+    }
+
+    fn render_duplicate_candidates_card(
+        &self,
+        vm: &HomeSummaryViewModel,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let card = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2p5()
+            .p_4()
+            .rounded(px(12.))
+            .bg(palette.elevated_bg)
+            .border_1()
+            .border_color(palette.border)
+            .child(self.render_insights_header(
+                "跨云同名同大小文件（只读检视）",
+                SharedString::from(
+                    "按规范化文件名与大小聚合得到的候选副本；Olyvo 不提供删除或自动去重，请自行确认后再处理",
+                ),
+                vm,
+                palette,
+                cx,
+            ));
+
+        if let Some(error) = vm.insight_error {
+            return card.child(Self::insight_empty_box(palette, error));
+        }
+        if !vm.insight_indexed {
+            return card.child(Self::insight_empty_box(
+                palette,
+                "本地索引未开启，Olyvo 不读取任何文件信息，因此也没有可检视的候选副本。",
+            ));
+        }
+        if vm.duplicate_groups.is_empty() {
+            return card.child(Self::insight_empty_box(
+                palette,
+                if vm.insight_loading {
+                    "正在读取本地索引快照…"
+                } else {
+                    "当前索引中没有文件名与大小都相同的记录"
+                },
+            ));
+        }
+
+        let mut list = v_flex().w_full().pt_1();
+        for group in &vm.duplicate_groups {
+            let mut group_card = v_flex()
+                .w_full()
+                .gap_1()
+                .p_2p5()
+                .rounded(px(8.))
+                .bg(palette.card_bg)
+                .border_1()
+                .border_color(palette.border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette.text)
+                                .child(group.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_features(tabular_figures())
+                                .text_color(palette.text_muted)
+                                .child(SharedString::from(format!(
+                                    "{} · {} 份副本{}",
+                                    group.size_label,
+                                    group.copies.len(),
+                                    if group.truncated {
+                                        "（还有更多）"
+                                    } else {
+                                        ""
+                                    }
+                                ))),
+                        ),
+                );
+            for copy in &group.copies {
+                group_card = group_card.child(self.render_insight_row(copy, palette, cx));
+            }
+            list = list.child(group_card);
+        }
+        card.child(list)
+            .child(div().text_xs().text_color(palette.text_subtle).child(
+                if vm.duplicate_groups_truncated {
+                    format!(
+                        "仅显示占用最大的 {} 组候选（还有更多组）",
+                        vm.duplicate_groups.len()
+                    )
+                } else {
+                    format!("共 {} 组候选", vm.duplicate_groups.len())
+                },
+            ))
     }
 
     fn render_storage_card(
@@ -1168,10 +1941,16 @@ impl HomeView {
 impl Render for HomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
-        let vm = {
+        let mut vm = {
             let state = self.store.read(cx).state();
-            HomeSummaryViewModel::build(state, self.active_transfers, &self.history)
+            HomeSummaryViewModel::build(
+                state,
+                self.active_transfers,
+                &self.history,
+                self.insights.snapshot.as_ref(),
+            )
         };
+        vm.apply_insights_state(&self.insights);
 
         let quota_value = match (vm.probed_used_bytes, vm.probed_total_bytes) {
             (Some(used), Some(total)) => {
@@ -1294,6 +2073,16 @@ impl Render for HomeView {
                     .child(self.render_pie_chart_card(&vm, &palette, cx)),
             );
 
+            // Storage insights (V3-5B): the same local index snapshot the chart
+            // above reads, listed for inspection. Nothing here can write.
+            content = content.child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(self.render_top_files_card(&vm, &palette, cx))
+                    .child(self.render_duplicate_candidates_card(&vm, &palette, cx)),
+            );
+
             let mut grid = h_flex().w_full().flex_wrap().gap_3();
             for model in &vm.cards {
                 grid = grid.child(self.render_storage_card(model, &palette, cx));
@@ -1392,7 +2181,7 @@ mod tests {
             state: RemoteQuotaState::Unsupported,
         });
 
-        let vm = HomeSummaryViewModel::build(&session, 0, &TransferHistory::default());
+        let vm = HomeSummaryViewModel::build(&session, 0, &TransferHistory::default(), None);
         assert_eq!(vm.total_remotes, 2);
         assert_eq!(vm.quota_reported_count, 1);
         assert_eq!(vm.quota_unsupported_count, 1);
@@ -1418,7 +2207,8 @@ mod tests {
             remotes: vec!["drive".to_owned()],
         });
 
-        let vm_unprobed = HomeSummaryViewModel::build(&session, 0, &TransferHistory::default());
+        let vm_unprobed =
+            HomeSummaryViewModel::build(&session, 0, &TransferHistory::default(), None);
         assert_eq!(
             vm_unprobed.effective_pie_metric(None),
             HomePieMetric::Connectivity
@@ -1441,7 +2231,8 @@ mod tests {
                 other_bytes: None,
             }),
         });
-        let vm_with_quota = HomeSummaryViewModel::build(&session, 0, &TransferHistory::default());
+        let vm_with_quota =
+            HomeSummaryViewModel::build(&session, 0, &TransferHistory::default(), None);
         assert_eq!(
             vm_with_quota.effective_pie_metric(None),
             HomePieMetric::QuotaUsed

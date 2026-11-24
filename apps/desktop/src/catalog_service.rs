@@ -47,7 +47,7 @@
 //! The UI thread itself never opens the database.
 
 use crate::{
-    async_signal::{NotifierSlot, NotifySender, SignalSender},
+    async_signal::{AsyncSignal, NotifierSlot, NotifySender, SignalSender},
     index_model::{
         IndexAccount, IndexAction, IndexFailure, IndexSnapshot, ScanOutcome, scan_error_from_token,
     },
@@ -512,6 +512,90 @@ impl Drop for CatalogService {
             drop(self.reader.take());
         }
     }
+}
+
+/// One answer to a storage-insights question: the read-only snapshot, or the
+/// typed reason it could not be read.
+pub(crate) type InsightsAnswer = Result<olyvo_catalog::StorageInsights, IndexFailure>;
+
+/// Read-only storage-insights handle for a view (V3-5B).
+///
+/// The app-wide [`CatalogService`] lives inside `SessionStore`, which hands no
+/// handle to a view, and a view must neither open SQLite nor read the data
+/// directory itself (AGENTS.md #5, and "never block the GPUI UI thread on
+/// SQLite"). This handle is the smallest surface that keeps both rules: one
+/// worker thread answering [`olyvo_catalog::Catalog::read_insights`] requests, a
+/// fresh reply channel per request, and one wakeup signal so the view repaints
+/// once per answer instead of polling.
+///
+/// It deliberately does **not** reuse the scan/query worker: that worker owns a
+/// writable [`Catalog`] handle and its status refresh opens — and may therefore
+/// migrate or repair — an existing database, while an insights read must leave a
+/// missing, older or disabled index exactly as it found it.
+pub(crate) struct InsightsService {
+    requests: Sender<Sender<InsightsAnswer>>,
+    signal: Option<AsyncSignal>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl InsightsService {
+    pub(crate) fn new() -> Self {
+        let (requests, request_rx) = mpsc::channel::<Sender<InsightsAnswer>>();
+        let (signal_tx, signal) = AsyncSignal::pair();
+        let worker = thread::Builder::new()
+            .name("olyvo-catalog-insights".to_owned())
+            .spawn(move || {
+                while let Ok(reply) = request_rx.recv() {
+                    let _ = reply.send(read_insights_once());
+                    // Wake the view even when the answer is a failure: it must
+                    // replace the spinner with the honest failure text.
+                    signal_tx.notify();
+                }
+            })
+            .expect("failed to spawn the catalog insights worker");
+        Self {
+            requests,
+            signal: Some(signal),
+            worker: Some(worker),
+        }
+    }
+
+    /// Asks for one snapshot. The answer arrives on the returned receiver and
+    /// fires the wakeup signal; an answer to a superseded request is dropped
+    /// with its receiver.
+    pub(crate) fn request(&self) -> Receiver<InsightsAnswer> {
+        let (reply, answers) = mpsc::channel();
+        let _ = self.requests.send(reply);
+        answers
+    }
+
+    /// Hands the wakeup receiver to its owner once, for its notify loop.
+    pub(crate) fn take_signal(&mut self) -> Option<AsyncSignal> {
+        self.signal.take()
+    }
+}
+
+impl Drop for InsightsService {
+    fn drop(&mut self) {
+        // Dropping the request channel after this body ends the worker loop. The
+        // thread handle is dropped rather than joined so a read in flight never
+        // delays a window close.
+        drop(self.worker.take());
+    }
+}
+
+/// Reads one snapshot from the existing local index, off the UI thread.
+///
+/// [`olyvo_catalog::Catalog::read_insights`] never creates, migrates or writes
+/// the database and answers an empty snapshot when the index is missing or the
+/// opt-in is off, so a user who never enabled indexing sees an honest empty
+/// section instead of an error or a fabricated zero.
+fn read_insights_once() -> InsightsAnswer {
+    let Some(data_dir) = olyvo_journal::default_data_dir() else {
+        return Err(IndexFailure::NoDataDir);
+    };
+    olyvo_catalog::Catalog::read_insights(data_dir)
+        .map_err(|error| IndexFailure::from_kind(error.kind()))
 }
 
 struct Worker {

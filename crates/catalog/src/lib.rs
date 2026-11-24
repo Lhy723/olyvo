@@ -27,7 +27,11 @@
 //!   account that opted in and is not mid-scan;
 //! - [`Catalog::recent_files`] reads the newest indexed rows through the
 //!   `query_only` connection, never scans or writes, and reports freshness
-//!   flags so a partial/stale index is never presented as a complete history.
+//!   flags so a partial/stale index is never presented as a complete history;
+//! - [`Catalog::read_insights`] aggregates kind totals, the biggest files and
+//!   duplicate candidates from the same read-only snapshot, answers an empty
+//!   snapshot instead of an error when the index is missing or indexing is off,
+//!   and offers no dedupe/removal path at all.
 //!
 //! [`Catalog::open`] expects the Olyvo data directory; platform path discovery
 //! and the shared `ensure_data_dir()` helper belong to the composition root
@@ -36,6 +40,7 @@
 mod db;
 mod error;
 mod grams;
+mod insights;
 mod listing;
 mod recent;
 mod scan;
@@ -45,6 +50,11 @@ mod status;
 pub use db::{APPLICATION_ID, Catalog, CatalogReader, SCHEMA_VERSION};
 pub use error::{CatalogError, CatalogErrorKind};
 pub use grams::{NameGrams, NormalizedQuery, normalize};
+pub use insights::{
+    DEFAULT_DUPLICATE_GROUPS, DEFAULT_LARGEST_FILES, DuplicateCandidates, DuplicateCopy,
+    DuplicateGroup, FileKind, KindTotals, LargestFile, LargestFiles, MAX_DUPLICATE_COPIES,
+    MAX_DUPLICATE_GROUPS, MAX_LARGEST_FILES, StorageInsights, TypeBreakdown,
+};
 pub use listing::{
     CancelToken, EntryFlow, ListedEntry, ListingSource, ProbeOutcome, ScanLimits, ScanRequest,
 };
