@@ -520,3 +520,25 @@ These tasks were completed before the direction reset. They are kept for traceab
 | V3-5C 预览 2.0 | 部分（媒体元数据完成；缩放/旋转/←→/Markdown/JSON 视图待做） |
 | V3-4A 二维键盘导航 / 面包屑快切 / 弹窗焦点回归 | TODO |
 | V3-4B 置顶文件夹 | DONE（0600 JSON、上限 20、损坏降级、侧边栏常用位置） |
+
+### 下次接续：V3 剩余两项（2026-11-25 交接）
+
+**V3-4A 键盘与焦点**，建议按 3 步拆，每步单独提交：
+
+1. **弹窗焦点回归（最小、最接近验收）** — `docs/A11Y_AUDIT.md` 的 F4。
+   - 目标：`CopySheet` / `RenameSheet` / `PreviewSheet` / `ReceiptSheet` / `DownloadSheet` / `HelpSheet` 在 `Esc` 关闭后把焦点还给打开前的 Pane。
+   - 已修的先例：`CommandSearchOverlay` 用 `CommandSearch → None` 转移 + `focus_pane`（提交 `7a06228`），照抄这条路径即可。
+   - 验收：`F2 → Esc → Space`、`⌘K → Esc → ⌘K` 全链路不用鼠标。当前 **F2 未选中行时是 no-op**，先确认选中/焦点链路再做结论。
+2. **二维方向键** — `session/{pane,reducer}.rs` + `views/file_list/{grid_view,gallery_view}.rs`。
+   - `←/→/↑/↓` 按列数换算索引，`Shift+方向` 连续多选，`Enter/Space/F2` 与 List 一致；`session/tests.rs` 补换算与多选测试。
+3. **面包屑快切** — `views/header.rs`，点祖先段弹出同级目录菜单（数据来自 `DirListingCache`），一步跨分支。
+
+**V3-5C 预览 2.0 交互**（媒体元数据已在 `d0c96c0` 落地，只差 UI）：
+- 已确认：GPUI 0.3.12 **没有旋转 transform**，旋转必须走 `sips -r` 生成 `0600` 私有副本（`thumbnail_service` 同款做法），四转回原图不损失质量。
+- 纯 helper 可以直接复用上一轮被回退的实现（`clamp_zoom` / `step_index` / `pretty_json` / 净化版 markdown 解析器）：当时它们编译通过、只差接进 `render`。
+- 顺序建议：先接 `on_key_down`（⌘+/⌘-/⌘0、←/→）与 `on_scroll`，再接工具栏，最后才是 Markdown/JSON 视图。
+
+**踩过的坑，别重复**：
+- `cargo test --workspace` 首跑偶发 1 个失败（多为 `olyvo-catalog-rclone` 的 shim 时序），重跑即过；判断回归前先跑两次。
+- 子 agent 容易撞步数上限留半成品：每个任务做完必须自己跑 5 条门禁，**不留编译不过的树**。
+- `check_scaffold.py` 的图标按钮规则：`.label(...)` 任意形态算可见文字，`.child(...)` 仅字符串字面量算；新控件照此加 `accessibility_label`。
