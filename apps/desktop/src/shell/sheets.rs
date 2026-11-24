@@ -5,6 +5,7 @@
 //! sheets and own the transfer-approval bridge they all share.
 
 use super::*;
+use gpui_kit::base::transition;
 
 fn retry_request_from_task(task: &TaskSnapshot) -> Option<TransferRequest> {
     if !task.retry_affordance() {
@@ -359,36 +360,45 @@ impl OlyvoApp {
         receipt_sheet::open_receipt_sheet(task, retry, window, cx);
     }
 
-    pub(super) fn render_sheet_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_sheet_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let active_sheet = self.store.read(cx).state().active_sheet();
+        let palette = Palette::current(cx);
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        // Sampled on every frame — including while no sheet is open — so opening
+        // interpolates from transparent instead of adopting its target on the
+        // first frame that renders the sheet. Under Reduce Motion the policy is
+        // zero-length, so this resolves to exactly `1.0` in one frame and no
+        // animation callback survives to fade the modal in.
+        let appear = transition(
+            "arc-sheet-appear",
+            if active_sheet == ActiveSheet::Help {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            overlay_transition(reduce_motion),
+            window,
+            cx,
+        );
         let content: AnyElement = match active_sheet {
             ActiveSheet::Help => self.help_sheet.clone().into_any_element(),
             ActiveSheet::None | ActiveSheet::CommandSearch => return None,
         };
-        let palette = Palette::current(cx);
-        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
-        let modal_dur = effective_duration_ms(OVERLAY_MS, reduce_motion);
         let store_backdrop = self.store.clone();
         let store_esc = self.store.clone();
-        let host = div()
+        let modal_el: AnyElement = div()
             .id("arc-sheet-modal-host")
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .child(content);
-        let modal_el: AnyElement = if modal_dur > Duration::ZERO {
-            host.with_animation(
-                "arc-sheet-modal-enter",
-                gpui_kit::Animation::new(modal_dur).with_easing(gpui_kit::ease_out_quint()),
-                |el, delta| {
-                    let d = delta.clamp(0.0, 1.0);
-                    el.opacity(d).mt(px((1.0 - d) * 10.0))
-                },
-            )
-            .into_any_element()
-        } else {
-            host.into_any_element()
-        };
+            .child(content)
+            .opacity(appear)
+            .mt(px((1.0 - appear) * 10.0))
+            .into_any_element();
 
         Some(
             div()

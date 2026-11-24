@@ -6,11 +6,14 @@
 //! window be moved by the empty part of the bar.
 
 use super::*;
+use crate::motion::{MICRO_MS, effective_duration_ms, effective_reduce_motion, micro_transition};
+use gpui_kit::base::{Interpolate, transition};
 
 impl OlyvoApp {
     pub(super) fn render_tab_bar(
         &self,
         sidebar_collapsed: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::current(cx);
@@ -80,6 +83,23 @@ impl OlyvoApp {
                 let store_select = self.store.clone();
                 let store_close = self.store.clone();
                 let store_mid = self.store.clone();
+                // One `135ms` phase drives the whole active highlight, so moving
+                // the selection crossfades the pill instead of snapping it.
+                let highlight = transition(
+                    (("workspace-tab-highlight", tab_id.0), "fill"),
+                    if selected { 1.0_f32 } else { 0.0_f32 },
+                    micro_transition(reduce_motion),
+                    window,
+                    cx,
+                );
+                let border_color = palette
+                    .border
+                    .interpolate(&palette.border_strong, highlight);
+                let background = palette.hover_bg.interpolate(&palette.card_bg, highlight);
+                let icon_color = palette
+                    .text_muted
+                    .interpolate(&palette.accent_text, highlight);
+                let title_color = palette.text_muted.interpolate(&palette.text, highlight);
                 let pill = h_flex()
                     .id(("workspace-tab", tab_id.0))
                     .h(px(28.))
@@ -92,16 +112,8 @@ impl OlyvoApp {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .border_1()
-                    .border_color(if selected {
-                        palette.border_strong
-                    } else {
-                        palette.border
-                    })
-                    .bg(if selected {
-                        palette.card_bg
-                    } else {
-                        palette.hover_bg
-                    })
+                    .border_color(border_color)
+                    .bg(background)
                     .when(!selected, |pill| pill.hover(|s| s.bg(palette.selected_bg)))
                     .on_click(move |_, _, cx| {
                         store_select.update(cx, |s, cx| {
@@ -115,11 +127,7 @@ impl OlyvoApp {
                             });
                         }
                     })
-                    .child(Icon::new(icon).xsmall().text_color(if selected {
-                        palette.accent_text
-                    } else {
-                        palette.text_muted
-                    }))
+                    .child(Icon::new(icon).xsmall().text_color(icon_color))
                     .child(
                         div()
                             .flex_1()
@@ -127,11 +135,7 @@ impl OlyvoApp {
                             .text_xs()
                             .font_medium()
                             .truncate()
-                            .text_color(if selected {
-                                palette.text
-                            } else {
-                                palette.text_muted
-                            })
+                            .text_color(title_color)
                             .child(title),
                     )
                     .when(can_close, |pill| {

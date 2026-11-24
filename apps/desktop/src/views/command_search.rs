@@ -16,7 +16,7 @@
 
 use crate::feedback::{render_failure_panel, search_failure};
 use crate::index_model::{IndexFailure, IndexPhase, IndexScan, IndexSnapshot};
-use crate::motion::{OVERLAY_MS, effective_reduce_motion};
+use crate::motion::{OVERLAY_MS, effective_reduce_motion, overlay_transition};
 use crate::search_model::{
     LiveEntry, SEARCH_GROUP_CAP, SearchActionFailure, SearchGroup, SearchNotice, SearchResults,
     SearchStatus, find_live_entry, hit_cloud_path, hit_parent_path,
@@ -26,6 +26,7 @@ use crate::settings::MotionPreference;
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, SEARCH_MODAL_WIDTH, tabular_figures};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
     alert::Alert,
@@ -1307,6 +1308,20 @@ impl Render for CommandSearchOverlay {
             )
         };
 
+        // Sampled on every frame — including while the overlay is closed — so
+        // opening interpolates from transparent instead of adopting its target
+        // on the first rendered frame. Under Reduce Motion the policy is
+        // zero-length, so this resolves to exactly `1.0` in one frame and no
+        // animation callback survives to fade the palette in.
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        let appear = transition(
+            "cmd-search-appear",
+            if is_open { 1.0_f32 } else { 0.0_f32 },
+            overlay_transition(reduce_motion),
+            window,
+            cx,
+        );
+
         if !is_open {
             self.was_open = false;
             return div().id("cmd-search-hidden").into_any_element();
@@ -1483,19 +1498,8 @@ impl Render for CommandSearchOverlay {
                     .child(content),
             )
             .child(self.render_footer(&snapshot, phase, cx))
-            .with_animation(
-                "cmd-search-modal-entrance",
-                gpui_kit::Animation::new(crate::motion::effective_duration_ms(
-                    OVERLAY_MS,
-                    effective_reduce_motion(self.motion_pref, cx.reduce_motion()),
-                ))
-                .with_easing(gpui_kit::ease_out_quint()),
-                |el, delta| {
-                    let opacity = delta.clamp(0.0, 1.0);
-                    let offset_y = (1.0 - opacity) * 8.0;
-                    el.opacity(opacity).mt(px(offset_y))
-                },
-            );
+            .opacity(appear)
+            .mt(px((1.0 - appear) * 8.0));
 
         div()
             .id("cmd-search-scrim")

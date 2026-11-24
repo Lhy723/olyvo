@@ -3,8 +3,9 @@
 //! Replaces the fixed bottom dock bar with an unobtrusive floating pill:
 //! - Hidden automatically when idle and there are no active, unseen, or
 //!   interrupted journal tasks (`should_show_pill`).
-//! - Collapsed `36px` capsule ↔ expanded `380px` floating card using
-//!   `panel_spring()` (`380, 32, 1.0`) when `!cx.reduce_motion()`.
+//! - Collapsed `36px` capsule ↔ expanded `380px` floating card crossfading over
+//!   `micro_transition()` (`135ms` ease-out), collapsing to a single frame under
+//!   Reduce Motion.
 //! - Surfacing startup `Interrupted` journal runs in amber on first paint so
 //!   crashed transfers are never hidden silently.
 //! - Progress bar caps at `99%` (`display_progress_percent`) while running,
@@ -15,11 +16,12 @@
 
 #![allow(dead_code)]
 
-use crate::motion::{effective_reduce_motion, effective_spring};
+use crate::motion::{effective_reduce_motion, micro_transition};
 use crate::settings::MotionPreference;
 use crate::theme::palette::{DOCK_MAX_HEIGHT, Palette, tabular_figures};
 use crate::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TransitionState;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -131,6 +133,10 @@ pub(crate) struct TransferPillView {
     expanded: bool,
     dismissed: bool,
     motion_pref: MotionPreference,
+    /// Expand/collapse phase, owned by the view rather than keyed to the mounted
+    /// element: the card and the pill are different elements, so the phase has to
+    /// survive the swap to make the collapse read as a transition.
+    expand_transition: TransitionState<f32>,
     on_cancel: PillCancelHandler,
     on_retry_task: PillRetryTaskHandler,
     on_open_receipt: PillOpenReceiptHandler,
@@ -150,6 +156,7 @@ impl TransferPillView {
             expanded: false,
             dismissed: false,
             motion_pref: MotionPreference::System,
+            expand_transition: TransitionState::default(),
             on_cancel,
             on_retry_task,
             on_open_receipt,
@@ -429,7 +436,7 @@ impl TransferPillView {
         row
     }
 
-    fn render_collapsed_pill(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_collapsed_pill(&self, expansion: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let palette = Palette::current(cx);
         let has_running = self.tasks.iter().any(TaskSnapshot::is_running);
         let has_interrupted = self.interrupted_journal_count > 0;
@@ -497,17 +504,17 @@ impl TransferPillView {
                     .xsmall()
                     .text_color(palette.text_muted),
             )
+            // Mirror of the card's fade: on collapse the phase is still close to
+            // `1.0`, so the capsule fades back in over the same `135ms` instead
+            // of snapping the moment the card unmounts.
+            .opacity(1.0 - expansion)
     }
 
-    fn render_expanded_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_expanded_card(&self, expansion: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let has_running = self.tasks.iter().any(TaskSnapshot::is_running);
-        let spring_opt = effective_spring(effective_reduce_motion(
-            self.motion_pref,
-            cx.reduce_motion(),
-        ));
 
-        let mut card = v_flex()
+        let card = v_flex()
             .id("transfer-pill-expanded")
             .w(EXPANDED_WIDTH)
             .max_h(DOCK_MAX_HEIGHT)
@@ -636,36 +643,37 @@ impl TransferPillView {
             body = body.child(self.render_task_card_row(task, cx));
         }
 
-        card = card.child(body);
-        if let Some(spring_cfg) = spring_opt {
-            card.with_spring(
-                "transfer-pill-spring-expand",
-                gpui_kit::SpringAnimation::new(spring_cfg)
-                    .to(1.0_f32)
-                    .from(0.0_f32),
-                |el, val| {
-                    let t = val.clamp(0.0, 1.0);
-                    let offset_y = (1.0 - t) * 12.0;
-                    el.opacity(t).mt(px(offset_y))
-                },
-            )
+        card.child(body)
+            .opacity(expansion)
+            .mt(px((1.0 - expansion) * 12.0))
             .into_any_element()
-        } else {
-            card.into_any_element()
-        }
     }
 }
 
 impl Render for TransferPillView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        // Sampled before the visibility check so the phase keeps tracking while the
+        // capsule is dismissed. Under Reduce Motion the policy is zero-length, so
+        // this settles on the target in the frame the state flips.
+        let expansion = self
+            .expand_transition
+            .sample(
+                if self.expanded { 1.0 } else { 0.0 },
+                micro_transition(reduce_motion),
+                window,
+                cx,
+            )
+            .value;
+
         if !self.is_visible() {
             return div().id("transfer-pill-hidden").into_any_element();
         }
 
         if self.expanded {
-            self.render_expanded_card(cx).into_any_element()
+            self.render_expanded_card(expansion, cx).into_any_element()
         } else {
-            self.render_collapsed_pill(cx).into_any_element()
+            self.render_collapsed_pill(expansion, cx).into_any_element()
         }
     }
 }

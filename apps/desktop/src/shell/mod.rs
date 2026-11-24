@@ -13,7 +13,10 @@ use crate::async_signal::AsyncSignal;
 use crate::backend_config_model::ConfigCommand;
 use crate::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
 use crate::download_service::{DownloadId, DownloadService, DownloadSnapshot, DownloadState};
-use crate::motion::{MICRO_MS, OVERLAY_MS, effective_duration_ms, effective_reduce_motion};
+use crate::motion::{
+    OVERLAY_MS, effective_duration_ms, effective_reduce_motion, effective_spring,
+    overlay_transition,
+};
 use crate::rclone_backend::RcloneBackend;
 use crate::session::{
     ActiveSheet, Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
@@ -747,8 +750,14 @@ impl Render for OlyvoApp {
         let inspector_open = state.inspector_open();
         let pill_visible = self.transfer_pill.read(cx).is_visible();
         let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        // Publish the resolved preference on GPUI's own flag too: `with_animation`
+        // and `with_spring`, plus the `Sidebar` component's internal width
+        // transition, only consult that one. Without it, `MotionPreference::Reduced`
+        // would still animate library-owned motion for its full duration.
+        if reduce_motion != cx.reduce_motion() {
+            cx.set_reduce_motion(reduce_motion);
+        }
         let route_dur = effective_duration_ms(OVERLAY_MS, reduce_motion);
-        let micro_dur = effective_duration_ms(MICRO_MS, reduce_motion);
 
         let main_surface: AnyElement = if show_welcome && workspace_view == WorkspaceView::Browse {
             self.render_welcome_card(cx)
@@ -791,23 +800,23 @@ impl Render for OlyvoApp {
                             .h_full()
                             .flex_shrink_0()
                             .child(inspector_el);
-                        if micro_dur > Duration::ZERO {
-                            this.child(
-                                panel.with_animation(
-                                    SharedString::from(format!(
-                                        "inspector-slide-{}",
-                                        active_pane.key()
-                                    )),
-                                    gpui_kit::Animation::new(micro_dur)
-                                        .with_easing(gpui_kit::ease_out_quint()),
-                                    |el, delta| {
-                                        let d = delta.clamp(0.0, 1.0);
-                                        el.opacity(d).ml(px((1.0 - d) * 12.0))
-                                    },
-                                ),
-                            )
-                        } else {
-                            this.child(panel)
+                        match effective_spring(reduce_motion) {
+                            // The drawer is mounted at its final width and slides
+                            // in through offset and opacity, so the file list beside
+                            // it takes its destination width on the first frame and
+                            // only the drawer's own paint interpolates.
+                            Some(spring) => this.child(panel.with_spring(
+                                SharedString::from(format!(
+                                    "inspector-drawer-spring-{}",
+                                    active_pane.key()
+                                )),
+                                gpui_kit::SpringAnimation::new(spring).to(true).from(false),
+                                |el, expanded: gpui_kit::AnimationPhase| {
+                                    let phase = expanded.0.clamp(0.0, 1.0);
+                                    el.opacity(phase).ml(px((1.0 - phase) * 12.0))
+                                },
+                            )),
+                            None => this.child(panel),
                         }
                     })
                     .into_any_element(),
@@ -898,7 +907,7 @@ impl Render for OlyvoApp {
                 .into_any_element()
         };
 
-        let sheet_overlay = self.render_sheet_overlay(cx);
+        let sheet_overlay = self.render_sheet_overlay(window, cx);
 
         div()
             .id("olyvo-arc-root")
@@ -953,7 +962,7 @@ impl Render for OlyvoApp {
                             .px(px(CANVAS_PADDING_PX))
                             .pb(px(CANVAS_PADDING_PX))
                             .when(!sidebar_collapsed, |d| d.pl(px(0.)))
-                            .child(self.render_tab_bar(sidebar_collapsed, cx))
+                            .child(self.render_tab_bar(sidebar_collapsed, window, cx))
                             .child(main_surface)
                             .when(pill_visible, |this| {
                                 this.child(

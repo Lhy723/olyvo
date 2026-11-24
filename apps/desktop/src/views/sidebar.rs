@@ -4,6 +4,7 @@
 //! rebuilds the remote list, and `SidebarCollapsible::Offcanvas` collapses
 //! cleanly to `0px` (`⌘\`) without losing keyboard clarity.
 
+use crate::motion::effective_spring;
 use crate::session::{
     ActiveSheet, Command, ProbeStatus, RemoteSource, SidebarRemote, WorkspaceView,
 };
@@ -374,26 +375,55 @@ impl Render for SidebarView {
             .child(views_group)
             .footer(footer);
 
-        div()
-            .relative()
-            .h_full()
-            .flex_shrink_0()
-            .when(collapsed, |d| d.w_0().overflow_hidden())
-            .child(sidebar)
-            .when(!collapsed, |this| {
-                this.child(
-                    self.drag.attach(
-                        div()
-                            .id("sidebar-top-edge-drag")
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right(px(44.))
-                            .h(px(40.))
-                            .window_control_area(WindowControlArea::Drag),
-                    ),
+        // The drag strip only exists while the sidebar is open. It is built up
+        // front so the spring branch can move it into its one-shot animator.
+        let top_edge_drag: AnyElement = self
+            .drag
+            .attach(
+                div()
+                    .id("sidebar-top-edge-drag")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right(px(44.))
+                    .h(px(40.))
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .into_any_element();
+
+        // `OlyvoApp::render` already folds the persisted motion preference into
+        // GPUI's flag, so children read the resolved value directly.
+        let reduce_motion = cx.reduce_motion();
+        // The panel spring drives the container's clip width, so the visible edge
+        // follows a 206ms critically damped curve that never overshoots.
+        // `with_spring` keeps its position and velocity across target changes, so
+        // a rapid `⌘\` reverses instead of restarting. The inner `Sidebar` keeps
+        // its `SidebarCollapsible::Offcanvas` contract: content stays mounted
+        // while it slides out, then leaves the tab order.
+        let container = div().relative().h_full().flex_shrink_0();
+        match effective_spring(reduce_motion) {
+            Some(spring) => container
+                .with_spring(
+                    "arc-sidebar-width",
+                    gpui_kit::SpringAnimation::new(spring).to(!collapsed),
+                    move |el, expanded: gpui_kit::AnimationPhase| {
+                        let phase = expanded.0.clamp(0.0, 1.0);
+                        el.w(px(f32::from(SIDEBAR_WIDTH) * phase))
+                            // Clip only while the reveal is in flight, so the open
+                            // sidebar keeps painting exactly as before.
+                            .when(phase < 1.0, |this| this.overflow_hidden())
+                            .child(sidebar)
+                            .when(!collapsed, |this| this.child(top_edge_drag))
+                    },
                 )
-            })
+                .into_any_element(),
+            None => container
+                .w(if collapsed { px(0.) } else { SIDEBAR_WIDTH })
+                .when(collapsed, |this| this.overflow_hidden())
+                .child(sidebar)
+                .when(!collapsed, |this| this.child(top_edge_drag))
+                .into_any_element(),
+        }
     }
 }
 
