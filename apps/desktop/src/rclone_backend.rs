@@ -71,20 +71,13 @@ pub(crate) fn probe_location_capabilities(
     if cancel.is_cancelled() {
         return None;
     }
-    // A cold provider often misses the first short probe; one bounded retry
-    // with a doubled budget avoids reporting "未探测到哈希能力" for a remote
-    // that does advertise hashes.
+    // One attempt with a measured budget (4.4–8.8 s observed for OneDrive).
+    // A retry at double the budget would only double the worst-case planning
+    // wait, and the caller now distinguishes "probe failed" from "this provider
+    // advertises no usable hash" in the UI text.
     client
         .probe_capabilities_for_path(path, timeout, cancel.flag())
         .ok()
-        .or_else(|| {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            client
-                .probe_capabilities_for_path(path, timeout.saturating_mul(2), cancel.flag())
-                .ok()
-        })
 }
 
 impl RcloneBackend {

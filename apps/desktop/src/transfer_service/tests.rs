@@ -820,20 +820,32 @@ fn history_reports_missing_journal_instead_of_empty_success() {
 
 #[test]
 fn capability_snapshot_maps_explicit_values_and_conservative_defaults() {
-    let default = capability_snapshot(olyvo_transfer::BackendCapabilities::default());
-    assert_eq!(default.hash, HashCapability::Unavailable);
+    // A disabled or failed probe is not a claim about the provider.
+    let default = capability_snapshot(olyvo_transfer::BackendCapabilities::default(), false);
+    assert!(!default.probed);
+    assert!(capability_note(&default).contains("能力探测未完成"));
+
+    // A completed probe that advertised no usable hash is a different message.
+    let completed = capability_snapshot(olyvo_transfer::BackendCapabilities::default(), true);
+    assert!(completed.probed);
+    assert_eq!(completed.hash, HashCapability::Unavailable);
+    assert!(capability_note(&completed).contains("QuickXor"));
     assert_eq!(default.server_side_copy, CapabilityAvailability::Unknown);
     assert_eq!(default.case_sensitivity, None);
     assert_eq!(default.mod_time, CapabilityAvailability::Unknown);
     assert_eq!(default.versioning, CapabilityAvailability::Unknown);
 
-    let probed = capability_snapshot(olyvo_transfer::BackendCapabilities {
-        hash: HashKind::Md5,
-        server_side_copy: CapabilityAvailability::Supported,
-        case_sensitivity: Some(CaseSensitivity::Sensitive),
-        mod_time: CapabilityAvailability::Unsupported,
-        versioning: CapabilityAvailability::Supported,
-    });
+    let probed = capability_snapshot(
+        olyvo_transfer::BackendCapabilities {
+            hash: HashKind::Md5,
+            server_side_copy: CapabilityAvailability::Supported,
+            case_sensitivity: Some(CaseSensitivity::Sensitive),
+            mod_time: CapabilityAvailability::Unsupported,
+            versioning: CapabilityAvailability::Supported,
+        },
+        true,
+    );
+    assert!(probed.probed);
     assert_eq!(probed.hash, HashCapability::Md5Only);
     assert_eq!(probed.server_side_copy, CapabilityAvailability::Supported);
     assert_eq!(probed.case_sensitivity, Some(CaseSensitivity::Sensitive));

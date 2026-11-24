@@ -27,6 +27,7 @@ mod listing_cache;
 mod media_meta;
 mod motion;
 mod onboarding_service;
+mod orphan_sweep;
 mod rclone_backend;
 #[allow(dead_code)]
 mod receipt;
@@ -102,6 +103,10 @@ actions!(
 
 fn main() {
     diagnostics::mark_process_start();
+    // A SIGKILL leaves the in-flight rclone child reparented to init; it keeps
+    // writing until that file finishes. Terminate those leftovers before this
+    // instance can start its own copy on the same paths.
+    orphan_sweep::sweep_orphaned_children();
     let application = application().with_assets(assets::AllAssets);
     // Closing the last window keeps the process alive (macOS document-style);
     // the Dock icon must bring a window back. `cx.windows()` can still list a

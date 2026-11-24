@@ -23,7 +23,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_domain::{CopyPreviewItem, CopyRecord, CopyRecordState};
+use olyvo_domain::{CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState};
 use std::rc::Rc;
 
 pub(crate) use crate::transfer_service::TransferHistory;
@@ -50,7 +50,32 @@ pub(crate) fn record_age_label(record: &CopyRecord) -> String {
 }
 
 /// Formats item counts recorded in the journal (`已复制 X · 跳过 Y [· 失败 Z] [· 待处理 W]`).
+///
+/// The journal's `started` event records the roots the user picked, not every
+/// expanded file, so a folder root must never read as "1 pending file": when a
+/// record contains a folder, the label counts the per-file checkpoints instead
+/// and says so.
 pub(crate) fn counts_label(record: &CopyRecord) -> String {
+    let folder_roots = record.items.iter().filter(|item| item.is_dir).count();
+    if folder_roots > 0 {
+        let mut copied = 0;
+        let mut skipped = 0;
+        let mut failed = 0;
+        for checkpoint in &record.item_checkpoints {
+            match checkpoint.status {
+                CopyItemStatus::Copied => copied += 1,
+                CopyItemStatus::Skipped => skipped += 1,
+                CopyItemStatus::Failed => failed += 1,
+                CopyItemStatus::Pending => {}
+            }
+        }
+        let mut label = format!("已确认文件 {copied} 个 · 跳过 {skipped}");
+        if failed > 0 {
+            label.push_str(&format!(" · 失败 {failed}"));
+        }
+        label.push_str(&format!(" · 文件夹根 {folder_roots} 个（展开明细见回执）"));
+        return label;
+    }
     let (copied, skipped, failed, pending) = record.counts();
     let mut label = format!("已复制 {copied} · 跳过 {skipped}");
     if failed > 0 {
@@ -828,6 +853,50 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(counts_label(&mixed), "已复制 1 · 跳过 0 · 待处理 1");
+    }
+
+    #[test]
+    fn a_folder_root_never_reads_as_one_pending_file() {
+        let source = CloudPath::parse("drive:").unwrap();
+        let destination = CloudPath::parse("backup:").unwrap();
+        // The journal records the picked root only; two files were confirmed
+        // before the process died.
+        let roots = vec![("olyvo-bench".to_owned(), true)];
+        let checkpoints: Vec<JournalEvent> = ["olyvo-bench/a.txt", "olyvo-bench/b.txt"]
+            .iter()
+            .enumerate()
+            .map(|(index, path)| JournalEvent::ItemFinished {
+                id: "run-1".to_owned(),
+                at: 1_700_000_010 + index as u64,
+                path: (*path).to_owned(),
+                status: CopyItemStatus::Copied,
+                verification: olyvo_domain::VerificationLevel::Size,
+            })
+            .collect();
+        let mut events = vec![JournalEvent::started(
+            "run-1",
+            1_700_000_000,
+            &source,
+            &destination,
+            &roots,
+        )];
+        events.extend(checkpoints);
+        let mut records = fold_journal(events);
+        let record = records.remove(0);
+
+        let label = counts_label(&record);
+        assert!(
+            label.contains("已确认文件 2 个"),
+            "copied files must be counted from checkpoints: {label}"
+        );
+        assert!(
+            label.contains("文件夹根 1 个"),
+            "the folder root must be named as such: {label}"
+        );
+        assert!(
+            !label.contains("待处理 1"),
+            "a folder root must never read as one pending file: {label}"
+        );
     }
 
     #[test]

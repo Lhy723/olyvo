@@ -60,7 +60,10 @@ mod worker;
 mod tests;
 
 /// Bounded timeout for destination capability probing during transfer planning.
-pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// `rclone backend features` measured 4.4–8.8 s for OneDrive on a cold start,
+/// so the old 3 s budget timed out more often than not and reported
+/// "未探测到哈希能力" for a perfectly reachable remote.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Listing budget while planning a copy. A cold provider listing can take
 /// 20–40 s, so planning gets more headroom than interactive browsing.
 pub(crate) const PLAN_LIST_TIMEOUT: Duration = Duration::from_secs(75);
@@ -73,6 +76,9 @@ const MAX_TASKS: usize = 16;
 /// keeps the conservative defaults and shows no capability as supported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TransferCapabilities {
+    /// `false` when the probe was disabled, timed out or failed: `hash` is then
+    /// a conservative default, not a claim about the provider.
+    pub(crate) probed: bool,
     pub(crate) hash: HashCapability,
     pub(crate) server_side_copy: CapabilityAvailability,
     pub(crate) case_sensitivity: Option<CaseSensitivity>,
@@ -297,7 +303,7 @@ pub(crate) fn plan_remote_with_options(
     let plan = plan_with_backend(&backend, request, cancel)?;
     Ok(PlanOutcome {
         plan,
-        capabilities: capability_snapshot(backend.capabilities()),
+        capabilities: capability_snapshot(backend.capabilities(), probed.is_some()),
     })
 }
 
@@ -668,7 +674,7 @@ impl TransferService {
         // Read the probed capability before the backend moves to the worker
         // thread. Only an explicitly observed SHA-256 can support that receipt.
         let capabilities =
-            capabilities.unwrap_or_else(|| capability_snapshot(backend.capabilities()));
+            capabilities.unwrap_or_else(|| capability_snapshot(backend.capabilities(), false));
         let record = TaskRecord::begin(id, &approved, capabilities);
         let cancel = record.cancel.clone();
         self.tasks.push(record);
@@ -821,13 +827,17 @@ impl Drop for TransferService {
 ///
 /// MD5 is a capability flag, never a receipt level; only SHA-256 can upgrade an
 /// item beyond `verified — size`. Unknown values stay unsupported/hidden.
-fn capability_snapshot(capabilities: olyvo_transfer::BackendCapabilities) -> TransferCapabilities {
+fn capability_snapshot(
+    capabilities: olyvo_transfer::BackendCapabilities,
+    probed: bool,
+) -> TransferCapabilities {
     let hash = match capabilities.hash {
         HashKind::None => HashCapability::Unavailable,
         HashKind::Md5 => HashCapability::Md5Only,
         HashKind::Sha256 => HashCapability::Sha256,
     };
     TransferCapabilities {
+        probed,
         hash,
         server_side_copy: capabilities.server_side_copy,
         case_sensitivity: capabilities.case_sensitivity,
@@ -841,7 +851,10 @@ fn capability_snapshot(capabilities: olyvo_transfer::BackendCapabilities) -> Tra
 /// made from manifest evidence in the receipt, never from this string.
 pub(crate) fn capability_note(capabilities: &TransferCapabilities) -> String {
     let hash = match capabilities.hash {
-        HashCapability::Unavailable => "未探测到哈希能力：仅按大小或存在性校验",
+        _ if !capabilities.probed => "能力探测未完成（可能超时）：仅按大小或存在性校验，可重试",
+        HashCapability::Unavailable => {
+            "该云盘公布的哈希（如 QuickXor）不用于校验：仅按大小或存在性校验"
+        }
         HashCapability::Md5Only => "仅探测到 MD5：不是回执校验级别，仍按大小校验",
         HashCapability::Sha256 => "探测到 SHA-256：仅实际哈希校验成功的项目显示内容哈希",
     };

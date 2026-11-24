@@ -58,9 +58,9 @@ Re-measured with the same shape (61 files / 5.1 MB in one directory, same link):
 ## 4. Findings to carry forward
 
 1. **F-A (high) — FIXED 2026-11-24:** per-file `rclone copyto` made small-file folders ~40 s/file; batched copies are ≈6.7× faster (see §2.1). **Fixed (2026-11-24):** a run of files that share both parents now costs one `rclone copy <src> <dst> --ignore-existing --stats=0 --files-from <list>` child (a single file still uses `copyto`), so a 60-file directory spawns 1 child instead of 60. The numbers above are the pre-fix measurement; no cross-cloud re-measurement of the batch path has been run yet — see `CHANGELOG.md`.
-2. **F-B (medium):** a hard kill leaves the in-flight child running. It is bounded to one file and the retry reconciles it, but a startup sweep of orphaned `rclone` children would be cleaner.
-3. **F-C (medium):** the capability probe still reports `未探测到哈希能力` for OneDrive destinations even with the one-shot retry, so every copied item lands at verification `none`. Probe determinism is not solved.
-4. **F-D (low):** the interrupted history row shows `待处理 1` even though 70 items were planned — the history summary only keeps the in-flight item, which reads as “1 file” until the retry re-plans.
+2. **F-B (medium) — FIXED 2026-11-24:** a hard kill left the in-flight child running. Startup now terminates rclone children reparented to `init` that carry the app-owned `--config=` (verified live with a `ppid 1` orphan).
+3. **F-C (medium) — FIXED 2026-11-24:** the probe budget was smaller than the measured probe time (3 s vs 4.4–8.8 s), and OneDrive's `Hashes` field only advertises QuickXor, which this app does not use for verification. The budget is 10 s and the UI now says which of the two applies instead of "未探测到哈希能力" for both.
+4. **F-D (low) — FIXED 2026-11-24:** the interrupted row showed `待处理 1` for a 70-file folder; it now counts per-file checkpoints and names the folder root.
 
 ## 5. Cleanup
 
