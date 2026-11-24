@@ -18,6 +18,8 @@ use crate::thumbnail_service::{
 use crate::views::format::{
     format_modified, format_modified_short, human_bytes, kind_icon_and_label,
 };
+use crate::views::header::{DocFilter, doc_filter, set_doc_filter};
+use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _, StyledExt as _,
@@ -38,6 +40,31 @@ use std::{
 pub(crate) const HOVER_DWELL_MS: u64 = crate::motion::HOVER_DWELL_MS;
 pub(crate) const SPINNER_DELAY_MS: u64 = crate::motion::SPINNER_DELAY_MS;
 const TYPE_AHEAD_RESET_MS: u64 = 750;
+/// Placeholder list rows painted while a cold listing has no rows yet. A tall
+/// pane only ever paints the visible slice, so this just has to exceed one
+/// screenful at the largest row density.
+const SKELETON_ROWS: usize = 16;
+/// Placeholder grid cards, sized so the first painted rows cover the viewport.
+const SKELETON_CARDS: usize = 32;
+
+/// Whether the loading placeholder should stand in for the real rows.
+///
+/// `SPINNER_DELAY_MS` is a flash guard: a listing that answers within `300 ms`
+/// paints nothing extra, so a fast directory never blinks a skeleton onto the
+/// screen. A pane that is already painting cached rows (`has_prefill`) has real
+/// content to show and never needs a placeholder either.
+pub(crate) fn should_show_skeleton(
+    loading_started_at: Option<Instant>,
+    now: Instant,
+    has_prefill: bool,
+) -> bool {
+    if has_prefill {
+        return false;
+    }
+    loading_started_at.is_some_and(|started| {
+        now.saturating_duration_since(started) >= Duration::from_millis(SPINNER_DELAY_MS)
+    })
+}
 
 pub(crate) type OpenFileHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
 pub(crate) type CopyRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
@@ -93,6 +120,17 @@ pub(crate) fn build_row_display_data(entry: &CloudEntry) -> RowDisplayData {
     }
 }
 
+/// Pure projection of the pane's visible rows through the active kind chip:
+/// returns the rows that survive, as indices into the pane's visible order.
+///
+/// Kept apart from [`DocFilter::matches`] so a test can assert the *order* and
+/// the *indices* the view paints, not just the predicate. `None` entries (a
+/// row the pane cannot resolve) are dropped, exactly like
+/// [`build_row_display_data`] does.
+pub(crate) fn project_rows(filter: DocFilter, rows: &[Option<&CloudEntry>]) -> Option<Vec<usize>> {
+    (filter != DocFilter::All).then(|| filter.keep(rows))
+}
+
 /// Pure type-ahead matcher: finds the first row whose name starts with
 /// `query` (case-insensitive), falling back to a substring match.
 pub(crate) fn find_type_ahead_match(rows: &[RowDisplayData], query: &str) -> Option<usize> {
@@ -114,6 +152,7 @@ struct SnapshotSignature {
     total_count: usize,
     visible_count: usize,
     filter: String,
+    doc_filter: DocFilter,
     sort: Sort,
     first_name: Option<String>,
     last_name: Option<String>,
@@ -129,10 +168,16 @@ pub(crate) struct FileListView {
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     row_density: RowDensity,
+    /// Every row the session keeps after the keyword filter, in session order.
+    /// Gallery and Miller columns paint straight from this slice, which is why
+    /// it is never renumbered.
     rows: Rc<Vec<RowDisplayData>>,
+    /// The kind chip's projection of `rows`: painted index -> index into `rows`
+    /// (and into the pane's visible order). `None` while the chip is `全部`,
+    /// where painting order is the identity and costs nothing.
+    display: Option<Rc<Vec<usize>>>,
     signature: Option<SnapshotSignature>,
     loading_started_at: Option<Instant>,
-    show_delayed_spinner: bool,
     hovered_row: Option<usize>,
     dwell_ready_row: Option<usize>,
     type_ahead_buffer: String,
@@ -180,9 +225,9 @@ impl FileListView {
             focus_handle,
             row_density,
             rows: Rc::new(Vec::new()),
+            display: None,
             signature: None,
             loading_started_at: None,
-            show_delayed_spinner: false,
             hovered_row: None,
             dwell_ready_row: None,
             type_ahead_buffer: String::new(),
@@ -234,13 +279,14 @@ impl FileListView {
             if self.loading_started_at.is_none() {
                 let started = Instant::now();
                 self.loading_started_at = Some(started);
-                self.show_delayed_spinner = false;
+                // One timer, and it only asks for the frame that crosses the
+                // deadline: the decision itself is `should_show_skeleton` in
+                // `render`, so there is no second copy of the threshold.
                 let delay = Duration::from_millis(SPINNER_DELAY_MS);
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(delay).await;
                     let _ = this.update(cx, |view, cx| {
                         if view.loading_started_at == Some(started) {
-                            view.show_delayed_spinner = true;
                             cx.notify();
                         }
                     });
@@ -249,7 +295,6 @@ impl FileListView {
             }
         } else {
             self.loading_started_at = None;
-            self.show_delayed_spinner = false;
         }
         self.recompute_rows_if_needed(cx);
         cx.notify();
@@ -269,6 +314,7 @@ impl FileListView {
             total_count: pane.total_count(),
             visible_count,
             filter: pane.filter().to_owned(),
+            doc_filter: doc_filter(self.pane),
             sort: pane.sort(),
             first_name,
             last_name,
@@ -282,20 +328,74 @@ impl FileListView {
             .signature
             .as_ref()
             .is_some_and(|prev| prev.location != sig.location);
+        let chip = sig.doc_filter;
         self.signature = Some(sig);
 
+        let session_rows: Vec<Option<&CloudEntry>> =
+            (0..visible_count).map(|ix| pane.visible_row(ix)).collect();
         let mut built = Vec::with_capacity(visible_count);
-        for ix in 0..visible_count {
-            if let Some(entry) = pane.visible_row(ix) {
-                built.push(build_row_display_data(entry));
-            }
+        for entry in session_rows.iter().flatten() {
+            built.push(build_row_display_data(entry));
         }
         self.rows = Rc::new(built);
+        self.display = project_rows(chip, &session_rows).map(Rc::new);
         if location_changed {
             self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
             self.hovered_row = None;
             self.dwell_ready_row = None;
         }
+    }
+
+    /// How many rows the active view paints (all of them while the chip is
+    /// `全部`).
+    fn display_len(&self) -> usize {
+        self.display
+            .as_ref()
+            .map_or(self.rows.len(), |display| display.len())
+    }
+
+    /// Row data and session index for a painted index: the session index is
+    /// what every `Command` addresses, the painted index is only for layout.
+    fn display_row_ref(&self, display_ix: usize) -> Option<(&RowDisplayData, usize)> {
+        let session_ix = match self.display.as_ref() {
+            Some(display) => *display.get(display_ix)?,
+            None => display_ix,
+        };
+        Some((self.rows.get(session_ix)?, session_ix))
+    }
+
+    /// Owned version of [`Self::display_row_ref`] for render closures.
+    fn display_row(&self, display_ix: usize) -> Option<(RowDisplayData, usize)> {
+        self.display_row_ref(display_ix)
+            .map(|(row, session_ix)| (row.clone(), session_ix))
+    }
+
+    /// Painted position of a session row, or `None` when the chip hides it.
+    /// `display` is ascending, so the lookup is a binary search.
+    fn display_position(&self, session_ix: usize) -> Option<usize> {
+        match self.display.as_ref() {
+            Some(display) => display.binary_search(&session_ix).ok(),
+            None => (session_ix < self.rows.len()).then_some(session_ix),
+        }
+    }
+
+    /// Type-ahead over what is actually painted, returning a session index, so
+    /// a chip never answers a keystroke with an invisible selection.
+    fn find_type_ahead_in_display(&self, query: &str) -> Option<usize> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let prefix = (0..self.display_len())
+            .filter_map(|display_ix| self.display_row_ref(display_ix))
+            .find(|(row, _)| row.name.to_lowercase().starts_with(&needle));
+        prefix
+            .or_else(|| {
+                (0..self.display_len())
+                    .filter_map(|display_ix| self.display_row_ref(display_ix))
+                    .find(|(row, _)| row.name.to_lowercase().contains(&needle))
+            })
+            .map(|(_, session_ix)| session_ix)
     }
 
     fn on_row_hover(&mut self, row_ix: usize, hovered: bool, cx: &mut Context<Self>) {
@@ -472,9 +572,36 @@ impl FileListView {
                 },
                 cx,
             );
-            if let Some(focus_ix) = self.store.read(cx).state().pane(self.pane).focus_position() {
+            // A chip hides rows the session still walks over. Step on in the
+            // same direction until the focus lands on a painted row, so an
+            // arrow key never moves the highlight somewhere invisible. The
+            // loop is bounded by the row count: at the end of the listing the
+            // dispatch simply stops moving.
+            if !mods.shift && self.display.is_some() {
+                for _ in 0..self.rows.len() {
+                    let Some(focus_ix) =
+                        self.store.read(cx).state().pane(self.pane).focus_position()
+                    else {
+                        break;
+                    };
+                    if self.display_position(focus_ix).is_some() {
+                        break;
+                    }
+                    self.dispatch(
+                        Command::MoveFocus {
+                            pane: self.pane,
+                            movement,
+                            extend: false,
+                        },
+                        cx,
+                    );
+                }
+            }
+            if let Some(focus_ix) = self.store.read(cx).state().pane(self.pane).focus_position()
+                && let Some(painted_ix) = self.display_position(focus_ix)
+            {
                 self.scroll_handle
-                    .scroll_to_item(focus_ix, ScrollStrategy::Nearest);
+                    .scroll_to_item(painted_ix, ScrollStrategy::Nearest);
             }
             return;
         }
@@ -520,7 +647,11 @@ impl FileListView {
             }
             self.type_ahead_buffer.push(ch);
             self.type_ahead_last_at = Some(now);
-            if let Some(target_ix) = find_type_ahead_match(&self.rows, &self.type_ahead_buffer) {
+            let target = match self.display.as_ref() {
+                Some(_) => self.find_type_ahead_in_display(&self.type_ahead_buffer),
+                None => find_type_ahead_match(&self.rows, &self.type_ahead_buffer),
+            };
+            if let Some(target_ix) = target {
                 self.dispatch(
                     Command::ClickRow {
                         pane: self.pane,
@@ -532,8 +663,10 @@ impl FileListView {
                     },
                     cx,
                 );
-                self.scroll_handle
-                    .scroll_to_item(target_ix, ScrollStrategy::Nearest);
+                if let Some(painted_ix) = self.display_position(target_ix) {
+                    self.scroll_handle
+                        .scroll_to_item(painted_ix, ScrollStrategy::Nearest);
+                }
             }
         }
     }
@@ -663,6 +796,8 @@ impl Render for FileListView {
         };
 
         let pane_id = self.pane;
+        let has_prefill = prefill.is_some();
+        let chip = doc_filter(pane_id);
         let header = (view_mode == BrowseViewMode::List).then(|| self.render_column_header(&p, cx));
 
         let body: AnyElement = if !has_location {
@@ -691,23 +826,40 @@ impl Render for FileListView {
         } else if let Some(err) = error {
             self.render_error_card(err.path, err.message, &p, cx)
         } else if is_loading && self.rows.is_empty() {
-            v_flex()
-                .flex_1()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .when(self.show_delayed_spinner, |d| {
-                    d.child(Spinner::new().small()).child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child("正在读取云端目录…"),
-                    )
-                })
-                .into_any_element()
-        } else if self.rows.is_empty() {
-            if !filter_empty {
+            // Cold load: a placeholder stands in for the rows once the listing
+            // has had `SPINNER_DELAY_MS` to answer, so the frame that finally
+            // paints content does not move anything. Under the deadline the
+            // stage stays empty instead of flashing a spinner.
+            if should_show_skeleton(self.loading_started_at, Instant::now(), has_prefill) {
+                let placeholder: AnyElement = match view_mode {
+                    BrowseViewMode::List => self.render_skeleton_rows(cx),
+                    BrowseViewMode::CompactGrid | BrowseViewMode::LargeGrid => {
+                        let is_large = view_mode == BrowseViewMode::LargeGrid;
+                        self.render_skeleton_grid(is_large, window, cx)
+                    }
+                    // Gallery and Miller columns have their own shape; they
+                    // keep the empty stage rather than a mismatched skeleton.
+                    _ => v_flex().flex_1().w_full().into_any_element(),
+                };
+                v_flex()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    // The placeholders are decorative: the frame carries one
+                    // accessible name instead of exposing six empty rows.
+                    .id("file-list-skeleton-stage")
+                    .role(Role::ProgressIndicator)
+                    .aria_label("正在读取云端目录")
+                    .child(placeholder)
+                    .into_any_element()
+            } else {
+                v_flex().flex_1().w_full().into_any_element()
+            }
+        } else if self.display_len() == 0 {
+            // Either the keyword box or the chip (or both) filtered everything
+            // out; one button clears both, so the empty state never strands a
+            // filter the user cannot see.
+            if !filter_empty || chip != DocFilter::All {
                 v_flex()
                     .flex_1()
                     .w_full()
@@ -731,6 +883,7 @@ impl Render for FileListView {
                         .small()
                         .label("清空筛选")
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            set_doc_filter(pane_id, DocFilter::All);
                             this.dispatch(
                                 Command::SetFilter {
                                     pane: pane_id,
@@ -738,6 +891,7 @@ impl Render for FileListView {
                                 },
                                 cx,
                             );
+                            cx.refresh_windows();
                         })),
                     )
                     .into_any_element()
@@ -764,7 +918,7 @@ impl Render for FileListView {
                 crate::motion::effective_duration_ms(crate::motion::MICRO_MS, reduce_motion);
             let mode_content: AnyElement = match view_mode {
                 BrowseViewMode::List => {
-                    let count = self.rows.len();
+                    let count = self.display_len();
                     let list_id =
                         SharedString::from(format!("uniform-file-list-{}", pane_id.key()));
                     uniform_list(list_id, count, cx.processor(Self::render_rows))
@@ -776,7 +930,7 @@ impl Render for FileListView {
                 BrowseViewMode::CompactGrid | BrowseViewMode::LargeGrid => {
                     let is_large = view_mode == BrowseViewMode::LargeGrid;
                     let cols = self.grid_columns_count(is_large, window, cx);
-                    let grid_rows = self.rows.len().div_ceil(cols);
+                    let grid_rows = self.display_len().div_ceil(cols);
                     let list_id = SharedString::from(format!(
                         "uniform-file-grid-{}-{}",
                         if is_large { "lg" } else { "sm" },

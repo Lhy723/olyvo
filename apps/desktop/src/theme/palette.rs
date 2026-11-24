@@ -45,6 +45,10 @@ pub(crate) struct Palette {
     pub border: Hsla,
     pub border_strong: Hsla,
     pub inset_highlight: Hsla,
+    /// Neutral fill for loading placeholders. Sits between `card_bg` and
+    /// `border_strong` so a skeleton block reads as "content not here yet"
+    /// without competing with real text or icons.
+    pub skeleton_bg: Hsla,
     pub text: Hsla,
     pub text_muted: Hsla,
     pub text_subtle: Hsla,
@@ -85,6 +89,7 @@ impl Palette {
                 border: Hsla::from(rgb(0xffffff)).opacity(0.085),
                 border_strong: Hsla::from(rgb(0xffffff)).opacity(0.15),
                 inset_highlight: Hsla::from(rgb(0xffffff)).opacity(0.06),
+                skeleton_bg: Hsla::from(rgb(0xffffff)).opacity(0.09),
                 text: rgb(0xf4f4f5).into(),
                 text_muted: rgb(0xa1a1aa).into(),
                 text_subtle: rgb(0x71717a).into(),
@@ -116,6 +121,7 @@ impl Palette {
                 border: Hsla::from(rgb(0x0f172a)).opacity(0.09),
                 border_strong: Hsla::from(rgb(0x0f172a)).opacity(0.16),
                 inset_highlight: Hsla::from(rgb(0xffffff)).opacity(0.85),
+                skeleton_bg: Hsla::from(rgb(0x0f172a)).opacity(0.12),
                 text: rgb(0x18181b).into(),
                 text_muted: rgb(0x52525b).into(),
                 text_subtle: rgb(0x71717a).into(),
@@ -398,6 +404,17 @@ mod tests {
             "dark elevated_bg lightness ({}) must exceed card_bg lightness ({})",
             dark.elevated_bg.l,
             dark.card_bg.l
+        );
+        // A skeleton block has to be visible against the row background and
+        // still weaker than the border that separates real content.
+        assert!(
+            dark.skeleton_bg.a > dark.border.a && dark.skeleton_bg.a < dark.border_strong.a,
+            "skeleton_bg alpha must sit between border and border_strong"
+        );
+        let light = Palette::for_mode(false);
+        assert!(
+            light.skeleton_bg.a > light.border.a && light.skeleton_bg.a < light.border_strong.a,
+            "light skeleton_bg alpha must sit between border and border_strong"
         );
 
         let mut theme = Theme::from(ThemeColor::dark().as_ref());

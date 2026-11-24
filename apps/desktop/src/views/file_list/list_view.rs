@@ -2,7 +2,94 @@
 
 use super::*;
 
+/// Placeholder block widths for the loading rows. Fixed pixel widths from the
+/// real row layout's scale, varied by row so the placeholder reads as a list
+/// rather than a stack of identical bars.
+const SKELETON_NAME_WIDTHS: [f32; 5] = [132., 214., 96., 168., 118.];
+const SKELETON_SIZE_WIDTHS: [f32; 3] = [36., 48., 28.];
+const SKELETON_TIME_WIDTHS: [f32; 3] = [72., 96., 60.];
+
 impl FileListView {
+    /// Placeholder rows for a cold listing.
+    ///
+    /// Every measurement comes from [`Self::render_rows`]: the same
+    /// `row_density` height, the same `px_3` padding, the same `104`/`148` px
+    /// trailing columns. Swapping to real rows is therefore a repaint, not a
+    /// reflow.
+    pub(super) fn render_skeleton_rows(&self, cx: &mut Context<Self>) -> AnyElement {
+        let list_id = SharedString::from(format!("uniform-file-skeleton-{}", self.pane.key()));
+        uniform_list(
+            list_id,
+            SKELETON_ROWS,
+            cx.processor(Self::render_skeleton_row_range),
+        )
+        .flex_1()
+        .w_full()
+        .into_any_element()
+    }
+
+    fn render_skeleton_row_range(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = Palette::current(cx);
+        let row_h = px(self.row_density.row_height_px());
+        let pane_id = self.pane;
+        let bar = move |w: f32, h: f32| {
+            div()
+                .w(px(w))
+                .h(px(h))
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .bg(p.skeleton_bg)
+        };
+
+        range
+            .map(|ix| {
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "file-skeleton-{}-{ix}",
+                        pane_id.key()
+                    )))
+                    .w_full()
+                    .h(row_h)
+                    .px_3()
+                    .items_center()
+                    .gap_2()
+                    .child(bar(16., 16.))
+                    .child(div().flex_1().min_w_0().child(bar(
+                        SKELETON_NAME_WIDTHS[ix % SKELETON_NAME_WIDTHS.len()],
+                        9.,
+                    )))
+                    .child(
+                        div()
+                            .w(px(104.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .child(bar(
+                                SKELETON_SIZE_WIDTHS[ix % SKELETON_SIZE_WIDTHS.len()],
+                                8.,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(148.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .child(bar(
+                                SKELETON_TIME_WIDTHS[ix % SKELETON_TIME_WIDTHS.len()],
+                                8.,
+                            )),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     pub(super) fn render_column_header(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let sort = self.store.read(cx).state().pane(self.pane).sort();
         let pane = self.pane;
@@ -92,11 +179,12 @@ impl FileListView {
             (pane.selection().clone(), pane.location().cloned())
         };
         let dwell_ready = self.dwell_ready_row;
-        let rows_snapshot = self.rows.clone();
 
         let mut items = Vec::with_capacity(range.len());
-        for ix in range {
-            let Some(row) = rows_snapshot.get(ix).cloned() else {
+        for painted_ix in range {
+            // `painted_ix` is a layout position; `ix` is the session row index
+            // every command addresses. With the `全部` chip they are equal.
+            let Some((row, ix)) = self.display_row(painted_ix) else {
                 continue;
             };
             let is_selected = selection.contains(row.name.as_ref());

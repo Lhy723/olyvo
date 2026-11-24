@@ -2,14 +2,16 @@
 //!
 //! Renders inside the floating workspace card: macOS traffic-light clearance
 //! (when the sidebar is collapsed), back/forward history, clickable breadcrumbs,
-//! collapsible `⌘F` folder filter pill, bounded-spin `⌘R` refresh button,
-//! single/dual-pane switcher, and `⌘I` inspector toggle.
+//! collapsible `⌘F` folder filter pill, one-click kind filter chips
+//! ([`DocFilter`]), bounded-spin `⌘R` refresh button, single/dual-pane switcher,
+//! and `⌘I` inspector toggle.
 
 use crate::motion::{effective_duration_ms, effective_reduce_motion};
 use crate::session::{Command, PaneId, PaneLayout, SessionState, SidebarRemote, WorkspaceView};
 use crate::settings::{BrowseViewMode, MotionPreference};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, TOOLBAR_HEIGHT};
+use crate::views::format::kind_icon_and_label;
 use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -19,7 +21,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_domain::CloudPath;
+use olyvo_domain::{CloudEntry, CloudPath};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +30,175 @@ const PANE_HEADER_HEIGHT: f32 = 40.0;
 const REFRESH_SPIN_MS: u64 = 480;
 
 pub(crate) type CopyToOtherHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Byte threshold behind the `大文件 >50MB` chip. Files strictly larger match;
+/// a file exactly at the threshold does not.
+pub(crate) const LARGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// One-click kind filter for the current directory, combined with whatever
+/// keyword the `⌘F` filter box holds.
+///
+/// Classification is delegated to [`kind_icon_and_label`], the same helper the
+/// row icons use, so a chip and a row can never disagree about what a file is;
+/// the label strings matched below are that helper's stable output (the tests
+/// pin the extensions). Kinds without a chip (`音频`, `压缩包`, `文件`) stay
+/// reachable through [`DocFilter::All`]: the row is a shortcut, not a second
+/// classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DocFilter {
+    #[default]
+    All,
+    Folders,
+    Images,
+    Documents,
+    Videos,
+    LargeFiles,
+}
+
+impl DocFilter {
+    /// Chips in bar order. `全部` is first so the row always carries its own
+    /// clear affordance.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::All,
+        Self::Folders,
+        Self::Images,
+        Self::Documents,
+        Self::Videos,
+        Self::LargeFiles,
+    ];
+
+    /// Visible chip text.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Folders => "文件夹",
+            Self::Images => "图片",
+            Self::Documents => "文档",
+            Self::Videos => "视频",
+            Self::LargeFiles => "大文件 >50MB",
+        }
+    }
+
+    /// Spoken name: the visible text alone reads as a bare noun, so the chip
+    /// also says what it does.
+    pub(crate) fn accessibility_label(self) -> SharedString {
+        SharedString::from(match self {
+            Self::All => "筛选：全部项目",
+            Self::Folders => "筛选：仅文件夹",
+            Self::Images => "筛选：仅图片",
+            Self::Documents => "筛选：仅文档",
+            Self::Videos => "筛选：仅视频",
+            Self::LargeFiles => "筛选：仅大于 50 MB 的大文件",
+        })
+    }
+
+    /// Hover text, which also teaches the second click that clears the chip.
+    pub(crate) fn tooltip(self, is_active: bool) -> SharedString {
+        if is_active {
+            return SharedString::from(format!("清除筛选（{}）", self.label()));
+        }
+        SharedString::from(format!(
+            "只显示{}（与关键字过滤组合生效）",
+            match self {
+                Self::All => "全部项目",
+                Self::Folders => "文件夹",
+                Self::Images => "图片",
+                Self::Documents => "文档",
+                Self::Videos => "视频",
+                Self::LargeFiles => "大于 50 MB 的文件",
+            }
+        ))
+    }
+
+    /// Stable element-id fragment and persistence-safe key.
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Folders => "folders",
+            Self::Images => "images",
+            Self::Documents => "documents",
+            Self::Videos => "videos",
+            Self::LargeFiles => "large",
+        }
+    }
+
+    /// Whether `entry` survives this chip.
+    ///
+    /// An unknown byte count never counts as large: a remote that reported no
+    /// size is not evidence that the file is over 50 MB.
+    pub(crate) fn matches(self, entry: &CloudEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Folders => entry.is_dir,
+            Self::LargeFiles => {
+                !entry.is_dir && entry.bytes.is_some_and(|bytes| bytes > LARGE_FILE_BYTES)
+            }
+            Self::Images => kind_icon_and_label(entry).1 == "图片",
+            Self::Documents => matches!(
+                kind_icon_and_label(entry).1,
+                "PDF 文档" | "文本文档" | "表格文档" | "演示文稿" | "代码文件"
+            ),
+            Self::Videos => kind_icon_and_label(entry).1 == "视频",
+        }
+    }
+
+    /// Keeps the session's rows that this chip allows, in listing order.
+    ///
+    /// The returned indices address the pane's own visible-row order, which is
+    /// what every row action dispatches; the view only renumbers what it paints.
+    pub(crate) fn keep(self, rows: &[Option<&CloudEntry>]) -> Vec<usize> {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(ix, entry)| entry.is_some_and(|entry| self.matches(entry)).then_some(ix))
+            .collect()
+    }
+}
+
+/// Chip click semantics: picking the active chip again clears it, so the filter
+/// is one click on and one click off.
+pub(crate) fn toggled_doc_filter(current: DocFilter, clicked: DocFilter) -> DocFilter {
+    if current == clicked {
+        DocFilter::All
+    } else {
+        clicked
+    }
+}
+
+thread_local! {
+    /// Kind chip per pane. The chips render in the header and the rows they
+    /// filter live in `FileListView`; those two entities share only the
+    /// `SessionStore`, which has no field for a view-only filter, so the
+    /// selection lives here on the UI thread. Nothing is persisted and nothing
+    /// reaches the session: a relaunch opens every pane on `全部`.
+    static DOC_FILTERS: Cell<[DocFilter; 2]> = const { Cell::new([DocFilter::All; 2]) };
+}
+
+/// The kind chip currently applied to `pane`.
+pub(crate) fn doc_filter(pane: PaneId) -> DocFilter {
+    DOC_FILTERS.with(|state| state.get()[pane.index()])
+}
+
+/// Applies a kind chip to `pane`. Callers repaint through
+/// `App::refresh_windows`, because the file list is a separate entity.
+pub(crate) fn set_doc_filter(pane: PaneId, filter: DocFilter) {
+    DOC_FILTERS.with(|state| {
+        let mut panes = state.get();
+        panes[pane.index()] = filter;
+        state.set(panes);
+    });
+}
+
+/// Whether this view mode paints rows through the chip projection.
+///
+/// Gallery and Miller columns read `FileListView::rows` by session index (they
+/// do not know about the projection), so the chips are simply not offered
+/// there rather than pretending to filter a list that ignores them.
+pub(crate) fn doc_chips_supported(view_mode: BrowseViewMode) -> bool {
+    matches!(
+        view_mode,
+        BrowseViewMode::List | BrowseViewMode::CompactGrid | BrowseViewMode::LargeGrid
+    )
+}
 
 /// Resolves the friendly label for one breadcrumb segment: root shows the
 /// sidebar remote's display name if known; child folders show their basename.
@@ -338,6 +510,83 @@ impl WorkspaceHeaderView {
             .accessibility_label("刷新目录")
             .on_click(on_refresh)
             .into_any_element()
+    }
+
+    /// Kind chips for `pane`, sitting next to the keyword filter box.
+    ///
+    /// A click writes the process-local selection and repaints *every* view
+    /// through `refresh_windows`: the file list is a different entity and the
+    /// store owns no filter field, so a repaint is how it learns that the
+    /// projection changed. Selection is announced with `aria_selected` on a
+    /// button-role chip that carries its own label.
+    fn render_doc_chips(
+        &self,
+        id_prefix: &str,
+        pane: PaneId,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = doc_filter(pane);
+        let mut row = h_flex()
+            .id(SharedString::from(format!("{id_prefix}-doc-chips")))
+            .items_center()
+            .gap_0p5()
+            .flex_shrink_0();
+        for chip in DocFilter::ALL {
+            let is_active = chip == active;
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-doc-chip-{}",
+                        chip.key()
+                    )))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if is_active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
+                    .bg(if is_active {
+                        palette.accent_soft
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .text_size(px(11.))
+                    .font_medium()
+                    .text_color(if is_active {
+                        palette.accent_text
+                    } else {
+                        palette.text_muted
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| {
+                        if is_active {
+                            style
+                        } else {
+                            style.bg(palette.hover_bg).text_color(palette.text)
+                        }
+                    })
+                    .role(Role::Button)
+                    .aria_label(chip.accessibility_label())
+                    .aria_selected(is_active)
+                    .tooltip({
+                        let tip = chip.tooltip(is_active);
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                .build(window, cx)
+                        }
+                    })
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        set_doc_filter(pane, toggled_doc_filter(active, chip));
+                        cx.refresh_windows();
+                    }))
+                    .child(chip.label()),
+            );
+        }
+        row.into_any_element()
     }
 
     /// Compact `40px` per-pane card header used in ArcMD Split-Card Dual Pane.
@@ -661,6 +910,12 @@ impl Render for WorkspaceHeaderView {
             }
         };
 
+        // Built before the bar because it needs `&mut Context` for its click
+        // listeners; the store borrow above is finished by now.
+        let doc_chips =
+            (!welcome && workspace_view == WorkspaceView::Browse && doc_chips_supported(view_mode))
+                .then(|| self.render_doc_chips("hdr", active_pane, &palette, cx));
+
         h_flex()
             .id("workspace-header-44px")
             .map(|bar| self.drag.attach(bar))
@@ -754,6 +1009,7 @@ impl Render for WorkspaceHeaderView {
                                 })),
                         )
                     })
+                    .when_some(doc_chips, |this, chips| this.child(chips))
                     .child(Self::render_refresh_button(
                         "hdr-refresh",
                         is_spinning,
@@ -832,9 +1088,66 @@ impl Render for WorkspaceHeaderView {
 
 #[cfg(test)]
 mod tests {
-    use super::{breadcrumb_label, compact_segments};
+    use super::{
+        DocFilter, LARGE_FILE_BYTES, breadcrumb_label, compact_segments, toggled_doc_filter,
+    };
     use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
+    use olyvo_domain::CloudEntry;
     use olyvo_domain::CloudPath;
+
+    fn entry(name: &str, is_dir: bool, bytes: Option<u64>) -> CloudEntry {
+        CloudEntry {
+            name: name.to_owned(),
+            is_dir,
+            bytes,
+            mime_type: None,
+            modified_at: None,
+        }
+    }
+
+    #[test]
+    fn each_chip_selects_its_own_kind() {
+        let folder = entry("Docs", true, None);
+        let image = entry("cat.png", false, Some(1024));
+        let video = entry("clip.mp4", false, Some(1024));
+        let document = entry("report.pdf", false, Some(1024));
+        let big = entry("archive.bin", false, Some(LARGE_FILE_BYTES + 1));
+        let small = entry("note.txt", false, Some(16));
+
+        assert!(DocFilter::All.matches(&folder) && DocFilter::All.matches(&image));
+        assert!(DocFilter::Folders.matches(&folder) && !DocFilter::Folders.matches(&image));
+        assert!(DocFilter::Images.matches(&image) && !DocFilter::Images.matches(&video));
+        assert!(DocFilter::Videos.matches(&video) && !DocFilter::Videos.matches(&image));
+        assert!(DocFilter::Documents.matches(&document));
+        assert!(DocFilter::LargeFiles.matches(&big));
+        assert!(!DocFilter::LargeFiles.matches(&small));
+        // A directory is never a "large file", however many bytes it reports.
+        assert!(!DocFilter::LargeFiles.matches(&entry("big", true, Some(LARGE_FILE_BYTES * 2))));
+    }
+
+    #[test]
+    fn a_chip_keeps_only_its_rows_and_composes_with_the_keyword() {
+        let cat = entry("cat.png", false, Some(10));
+        let report = entry("report.pdf", false, Some(20));
+        // `None` stands for a row the keyword box already hid.
+        let rows = [Some(&cat), Some(&report), None];
+        assert_eq!(DocFilter::All.keep(&rows), vec![0, 1]);
+        assert_eq!(DocFilter::Images.keep(&rows), vec![0]);
+        assert_eq!(DocFilter::Documents.keep(&rows), vec![1]);
+        assert_eq!(DocFilter::Videos.keep(&rows), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn clicking_the_active_chip_clears_it() {
+        assert_eq!(
+            toggled_doc_filter(DocFilter::All, DocFilter::Images),
+            DocFilter::Images
+        );
+        assert_eq!(
+            toggled_doc_filter(DocFilter::Images, DocFilter::Images),
+            DocFilter::All
+        );
+    }
 
     #[test]
     fn breadcrumb_label_uses_friendly_remote_name_for_root() {

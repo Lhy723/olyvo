@@ -3,6 +3,131 @@
 use super::*;
 
 impl FileListView {
+    /// Height every grid card is floored to, real and placeholder alike.
+    ///
+    /// Derived from the card's own box: `p_2` (8 px) top and bottom, the 1 px
+    /// border, the thumbnail frame, one `gap_1p5` (6 px), the name line and — in
+    /// the large grid — a second gap plus the size line. A text line is its font
+    /// size times GPUI's 1.618 line-height ratio, rounded up. Both kinds of card
+    /// paint into this floor, which is what keeps the swap from shifting the
+    /// rows below it.
+    pub(super) fn grid_card_height(is_large: bool) -> Pixels {
+        const NAME_LINE: f32 = 20.; // 12 px `text_xs` at 1.618
+        const SIZE_LINE: f32 = 19.; // 11 px at 1.618
+        const PADDING: f32 = 8.; // p_2
+        const GAP: f32 = 6.; // gap_1p5
+        const BORDER: f32 = 1.;
+        let tile = if is_large { 108. } else { 52. };
+        let mut height = PADDING * 2. + BORDER * 2. + tile + GAP + NAME_LINE;
+        if is_large {
+            height += GAP + SIZE_LINE;
+        }
+        px(height)
+    }
+
+    /// Placeholder cards for a cold listing: the same grid, gaps, padding,
+    /// thumbnail frame and card height as [`Self::render_grid_rows`].
+    pub(super) fn render_skeleton_grid(
+        &self,
+        is_large: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cols = self.grid_columns_count(is_large, window, cx);
+        let grid_rows = SKELETON_CARDS.div_ceil(cols);
+        let list_id = SharedString::from(format!(
+            "uniform-file-grid-skeleton-{}-{}",
+            if is_large { "lg" } else { "sm" },
+            self.pane.key()
+        ));
+        uniform_list(
+            list_id,
+            grid_rows,
+            cx.processor(move |this, range, window, cx| {
+                this.render_skeleton_grid_rows(is_large, range, window, cx)
+            }),
+        )
+        .flex_1()
+        .w_full()
+        .into_any_element()
+    }
+
+    fn render_skeleton_grid_rows(
+        &mut self,
+        is_large: bool,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = Palette::current(cx);
+        let cols = self.grid_columns_count(is_large, window, cx);
+        let tile_box = if is_large { px(108.) } else { px(52.) };
+        let row_gap = px(10.);
+        let card_h = Self::grid_card_height(is_large);
+        let pane_id = self.pane;
+        // Bars stay inside the tile's width so a narrow compact card never
+        // paints a placeholder wider than the card.
+        let tile_px = f32::from(tile_box);
+        let name_widths = [0.82_f32, 0.62, 0.92, 0.5];
+        let size_widths = [0.42_f32, 0.32, 0.38];
+
+        range
+            .map(|row_idx| {
+                let start = row_idx * cols;
+                let mut row_line = div()
+                    .id(SharedString::from(format!(
+                        "grid-skeleton-row-{}-{row_idx}",
+                        pane_id.key()
+                    )))
+                    .grid()
+                    .grid_cols(cols as u16)
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .gap(row_gap);
+                for ix in start..start + cols {
+                    let name_w = px(tile_px * name_widths[ix % name_widths.len()]);
+                    let size_w = px(tile_px * size_widths[ix % size_widths.len()]);
+                    row_line =
+                        row_line.child(
+                            v_flex()
+                                .id(SharedString::from(format!(
+                                    "grid-skeleton-tile-{}-{ix}",
+                                    pane_id.key()
+                                )))
+                                .w_full()
+                                .min_w_0()
+                                .min_h(card_h)
+                                .p_2()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.card_bg)
+                                .child(
+                                    div()
+                                        .w(tile_box)
+                                        .h(tile_box)
+                                        .flex_shrink_0()
+                                        .rounded(px(8.))
+                                        .bg(p.skeleton_bg),
+                                )
+                                .child(div().w(tile_box).flex().justify_center().child(
+                                    div().w(name_w).h(px(9.)).rounded(px(4.)).bg(p.skeleton_bg),
+                                ))
+                                .when(is_large, |card| {
+                                    card.child(div().w(tile_box).flex().justify_center().child(
+                                        div().w(size_w).h(px(8.)).rounded(px(4.)).bg(p.skeleton_bg),
+                                    ))
+                                }),
+                        );
+                }
+                row_line.into_any_element()
+            })
+            .collect()
+    }
+
     pub(super) fn estimated_pane_width_px(&self, window: &Window, cx: &App) -> f32 {
         let state = self.store.read(cx).state();
         let total = f32::from(window.viewport_size().width).max(640.0);
@@ -168,16 +293,25 @@ impl FileListView {
         );
         let pane_id = self.pane;
         let cols = self.grid_columns_count(is_large, window, cx);
+        let card_h = Self::grid_card_height(is_large);
+        let painted_len = self.display_len();
         let (selection, focus_name, location, entries) = {
             let store = self.store.read(cx);
             let pane = store.state().pane(pane_id);
+            let entries = (0..painted_len)
+                .map(|painted_ix| {
+                    let session_ix = match self.display.as_ref() {
+                        Some(display) => *display.get(painted_ix)?,
+                        None => painted_ix,
+                    };
+                    pane.visible_row(session_ix).cloned()
+                })
+                .collect::<Vec<_>>();
             (
                 pane.selection().clone(),
                 pane.selection().focus().map(str::to_owned),
                 pane.location().cloned(),
-                (0..self.rows.len())
-                    .map(|ix| pane.visible_row(ix).cloned())
-                    .collect::<Vec<_>>(),
+                entries,
             )
         };
         let tile_box = if is_large { px(108.) } else { px(52.) };
@@ -186,7 +320,7 @@ impl FileListView {
         let mut out = Vec::with_capacity(range.len());
         for row_idx in range {
             let start = row_idx * cols;
-            let end = (start + cols).min(self.rows.len());
+            let end = (start + cols).min(painted_len);
             let mut row_line = div()
                 .id(SharedString::from(format!(
                     "grid-row-{}-{row_idx}",
@@ -199,9 +333,13 @@ impl FileListView {
                 .py_1()
                 .gap(row_gap);
 
-            for ix in start..end {
-                let row = &self.rows[ix];
-                let entry = entries.get(ix).and_then(|e| e.as_ref());
+            for painted_ix in start..end {
+                // `ix` addresses the session row (what every command takes);
+                // `painted_ix` is only the grid position.
+                let Some((row, ix)) = self.display_row(painted_ix) else {
+                    continue;
+                };
+                let entry = entries.get(painted_ix).and_then(|e| e.as_ref());
                 let is_selected = selection.contains(row.name.as_ref());
                 let is_focused = focus_name.as_deref() == Some(row.name.as_ref());
                 let thumb_state = if entry.is_some_and(is_eligible_for_thumbnail) {
@@ -221,6 +359,9 @@ impl FileListView {
                     )))
                     .w_full()
                     .min_w_0()
+                    // The same floor the placeholder cards use, so a real card
+                    // and the skeleton it replaces are the same height.
+                    .min_h(card_h)
                     .p_2()
                     .gap_1p5()
                     .items_center()
@@ -301,7 +442,7 @@ impl FileListView {
                         }),
                     )
                     .child(self.render_visual_thumbnail(
-                        row,
+                        &row,
                         thumb_state,
                         ThumbBoxOptions {
                             box_size: tile_box,

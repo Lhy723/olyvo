@@ -72,3 +72,31 @@ fn type_ahead_finds_prefix_then_substring() {
     assert_eq!(find_type_ahead_match(&rows, "2026"), Some(1));
     assert_eq!(find_type_ahead_match(&rows, "zzz"), None);
 }
+
+#[test]
+fn a_fast_listing_never_flashes_a_skeleton() {
+    use super::should_show_skeleton;
+    let start = std::time::Instant::now();
+    assert!(!should_show_skeleton(
+        Some(start),
+        start + std::time::Duration::from_millis(299),
+        false
+    ));
+    assert!(should_show_skeleton(
+        Some(start),
+        start + std::time::Duration::from_millis(300),
+        false
+    ));
+}
+
+#[test]
+fn a_prefilled_pane_never_needs_a_placeholder() {
+    use super::should_show_skeleton;
+    let start = std::time::Instant::now();
+    assert!(!should_show_skeleton(
+        Some(start),
+        start + std::time::Duration::from_secs(5),
+        true
+    ));
+    assert!(!should_show_skeleton(None, start, false));
+}

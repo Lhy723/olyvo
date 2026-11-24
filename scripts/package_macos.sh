@@ -120,6 +120,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/licenses"
 install -m 0755 "$BINARY_SRC" "$APP/Contents/MacOS/olyvo-desktop"
 
+# A built icon is used by default; the artwork is still a placeholder (see
+# assets/icon/README.md), so this can be overridden with OLYVO_ICON.
+if [[ -z "${OLYVO_ICON:-}" && -f "$ROOT/assets/icon/AppIcon.icns" ]]; then
+  OLYVO_ICON="$ROOT/assets/icon/AppIcon.icns"
+  note "icon: assets/icon/AppIcon.icns (placeholder artwork)"
+fi
+
 ICON_KEY=""
 if [[ -n "${OLYVO_ICON:-}" ]]; then
   [[ -f "$OLYVO_ICON" ]] || fail "OLYVO_ICON does not point at a file: $OLYVO_ICON"
