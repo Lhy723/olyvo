@@ -488,4 +488,4 @@ These tasks were completed before the direction reset. They are kept for traceab
 - **V2-A3 分支清理与 Dock reopen 复测 — DONE (2026-11-24).** 已合并 `feat/*` 分支删除 56 个（保留 `main` 与两个 worktree 分支）；Dock reopen 实机复测 PASS（关窗后进程存活 → 重建窗口并恢复 OneDrive 路由 → `window.txt` 落盘）；V1 §5 七项已全部勾选并附观察日期。
 - **V2-B1 第二轮文件拆分（3 个 PR）— TODO**
 - **V2-B2 `.dmg` 与干净账户安装 — TODO**
-- **V2-B3 `olyvo-cli catalog search` — TODO**
+- **V2-B3 `olyvo-cli catalog search` — DONE (2026-11-24).** 只读搜索（默认 50、上限 200、`--account` 过滤），复用 `CatalogReader::snapshot`；顺手修掉它比 `catalog status` 宽松的打开方式（会重建 `-wal`/`-shm`）。CLI 测试 4 个新增；实机 `catalog search 微信 --limit 3` 命中 2 个账号并给出 partial/stale/truncated 警告。

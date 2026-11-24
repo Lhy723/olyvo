@@ -46,7 +46,9 @@ impl CatalogReader {
         if !path.try_exists()? {
             return Err(CatalogError::new(CatalogErrorKind::Missing));
         }
-        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // Same guarded opener as `read_status`: a cleanly closed index is read
+        // through `immutable=1`, so a query never recreates `-wal`/`-shm`.
+        let connection = crate::status::open_read_only(&path)?;
         configure_read(&connection)?;
         connection.execute_batch("BEGIN DEFERRED")?;
         crate::status::validate_schema(&connection)?;

@@ -202,6 +202,40 @@ impl ListingSource for TestSource {
     }
 }
 
+/// A source that delivers some rows and then reports an unreadable subtree,
+/// which the catalog records as `Partial` (never `Error`).
+struct PartialSource {
+    files: Vec<String>,
+}
+
+impl ListingSource for PartialSource {
+    fn probe_account(&mut self, _account: &str) -> Result<ProbeOutcome, CatalogError> {
+        Ok(ProbeOutcome::Present)
+    }
+
+    fn list_directory(
+        &mut self,
+        _account: &str,
+        _directory: &str,
+    ) -> Result<Vec<ListedEntry>, CatalogError> {
+        Ok(Vec::new())
+    }
+
+    fn scan_recursive(
+        &mut self,
+        _request: &ScanRequest<'_>,
+        visit: &mut dyn FnMut(ListedEntry) -> EntryFlow,
+    ) -> Result<(), CatalogError> {
+        for file in &self.files {
+            let entry = ListedEntry::file(file.clone(), Some(2_048), Some(1_700_000_000));
+            if visit(entry) == EntryFlow::Stop {
+                return Ok(());
+            }
+        }
+        Err(CatalogError::new(CatalogErrorKind::SourcePartial))
+    }
+}
+
 /// Seeds four accounts: complete, partial, failed and never-scanned. Account
 /// names and indexed file names are sentinels so the CLI test can prove they
 /// never appear in `catalog status` output.
@@ -884,6 +918,166 @@ fn transfers_requires_a_data_directory() {
     assert_no_secret_leak(&output);
 }
 
+/// Two accounts: `drive-a` complete (Chinese + English names) and `drive-b`
+/// partial, which also makes the index stale.
+fn seed_search_catalog(sandbox: &Sandbox) {
+    let mut catalog = Catalog::open(sandbox.olyvo_data_dir()).expect("open catalog");
+    catalog.set_indexing_enabled(true).expect("enable index");
+    for account in ["drive-a", "drive-b"] {
+        catalog.register_account(account).expect("register");
+        catalog
+            .set_account_enabled(account, true)
+            .expect("enable account");
+    }
+    let cancel = CancelToken::new();
+    let complete = catalog
+        .scan_account(
+            "drive-a",
+            &mut TestSource {
+                files: vec![
+                    "图片/微信图片_2026.jpg".to_owned(),
+                    "docs/report-2026.pdf".to_owned(),
+                ],
+                fail_after: None,
+            },
+            ScanLimits::default(),
+            &cancel,
+        )
+        .expect("complete scan");
+    assert_eq!(complete.status, ScanStatus::Complete);
+    let partial = catalog
+        .scan_account(
+            "drive-b",
+            // Rows land, then a subtree cannot be listed: a partial index.
+            &mut PartialSource {
+                files: vec![
+                    "图片/微信图片_2026_b.jpg".to_owned(),
+                    "图片/微信图片_2026_c.jpg".to_owned(),
+                ],
+            },
+            ScanLimits::default(),
+            &cancel,
+        )
+        .expect("partial scan");
+    assert_eq!(partial.status, ScanStatus::Partial);
+}
+
+#[test]
+fn catalog_search_without_an_index_exits_with_a_hint_and_creates_nothing() {
+    let sandbox = Sandbox::new("catalog-search-missing");
+    let output = sandbox.run(&["catalog", "search", "图片"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stdout(&output),
+        &[
+            "Olyvo 本地索引搜索(只读",
+            "查询: 图片",
+            "数据库不存在",
+            "next:",
+            "不会创建或迁移索引",
+        ],
+    );
+    assert!(
+        !sandbox.catalog_path().exists(),
+        "search must not create the index"
+    );
+    assert!(
+        sandbox.args().is_none(),
+        "catalog search must not invoke rclone"
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn catalog_search_finds_chinese_and_english_names_read_only() {
+    let sandbox = Sandbox::new("catalog-search-hits");
+    seed_search_catalog(&sandbox);
+    let database = sandbox.catalog_path();
+    let before_bytes = fs::read(&database).expect("snapshot database");
+    let before_files = data_dir_files(&sandbox.olyvo_data_dir());
+
+    let chinese = sandbox.run(&["catalog", "search", "图片"]);
+    assert_eq!(exit_code(&chinese), 0, "{}", combined(&chinese));
+    let text = stdout(&chinese);
+    assert_contains(
+        &text,
+        &[
+            "命中: 3 个 · 账号: 2 个",
+            "[drive-a] 1 个",
+            "[drive-b] 2 个",
+            "图片/微信图片_2026.jpg",
+            "图片/微信图片_2026_b.jpg",
+            "KB",
+        ],
+    );
+
+    let english = sandbox.run(&["catalog", "search", "report"]);
+    assert_eq!(exit_code(&english), 0, "{}", combined(&english));
+    assert_contains(&stdout(&english), &["命中: 1 个", "docs/report-2026.pdf"]);
+
+    assert_eq!(
+        fs::read(&database).expect("unchanged database"),
+        before_bytes,
+        "search must not write the database"
+    );
+    assert_eq!(
+        data_dir_files(&sandbox.olyvo_data_dir()),
+        before_files,
+        "search must not create sidecars"
+    );
+    assert!(
+        sandbox.args().is_none(),
+        "catalog search must not invoke rclone"
+    );
+    assert_no_secret_leak(&chinese);
+}
+
+#[test]
+fn catalog_search_filters_by_account_and_reports_partial_indexes() {
+    let sandbox = Sandbox::new("catalog-search-filter");
+    seed_search_catalog(&sandbox);
+
+    let filtered = sandbox.run(&["catalog", "search", "图片", "--account", "drive-b"]);
+    assert_eq!(exit_code(&filtered), 0, "{}", combined(&filtered));
+    let text = stdout(&filtered);
+    assert_contains(
+        &text,
+        &[
+            "账号: drive-b",
+            "命中: 2 个 · 账号: 1 个",
+            "微信图片_2026_b.jpg",
+            "微信图片_2026_c.jpg",
+        ],
+    );
+    assert!(
+        !text.contains("微信图片_2026.jpg"),
+        "the account filter must exclude other accounts:\n{text}"
+    );
+
+    // drive-b never finished a scan, so the index is both partial and stale.
+    assert_contains(&text, &["警告:", "partial", "stale"]);
+
+    let limited = sandbox.run(&["catalog", "search", "微信", "--limit", "1"]);
+    assert_eq!(exit_code(&limited), 0, "{}", combined(&limited));
+    assert_contains(&stdout(&limited), &["命中: 1 个", "truncated"]);
+}
+
+#[test]
+fn catalog_search_rejects_bad_arguments() {
+    let sandbox = Sandbox::new("catalog-search-args");
+    let missing = sandbox.run(&["catalog", "search"]);
+    assert_eq!(exit_code(&missing), 1);
+    assert_contains(&stderr(&missing), &["参数不正确", "用法:"]);
+
+    let bad_limit = sandbox.run(&["catalog", "search", "图片", "--limit", "0"]);
+    assert_eq!(exit_code(&bad_limit), 1);
+    assert_contains(&stderr(&bad_limit), &["--limit"]);
+
+    let unknown = sandbox.run(&["catalog", "search", "图片", "--nope"]);
+    assert_eq!(exit_code(&unknown), 1);
+    assert_contains(&stderr(&unknown), &["未知选项"]);
+}
+
 #[test]
 fn catalog_status_reports_a_missing_index_without_creating_it() {
     let sandbox = Sandbox::new("catalog-missing");
@@ -999,11 +1193,17 @@ fn catalog_rejects_missing_or_unknown_subcommands() {
         &["参数不正确", "olyvo-cli catalog status", "next:"],
     );
 
+    // `catalog search` is a real subcommand now; a missing query is a usage
+    // error, and only an unknown verb reaches the "unsupported" branch.
     let output = sandbox.run(&["catalog", "search"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stderr(&output), &["参数不正确", "catalog search", "next:"]);
+
+    let output = sandbox.run(&["catalog", "purge"]);
     assert_eq!(exit_code(&output), 1);
     assert_contains(
         &stderr(&output),
-        &["不支持的 catalog 子命令", "search", "next:"],
+        &["不支持的 catalog 子命令", "purge", "next:"],
     );
 
     let output = sandbox.run(&["catalog", "status", "extra"]);

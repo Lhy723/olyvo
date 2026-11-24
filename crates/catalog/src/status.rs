@@ -296,7 +296,7 @@ fn read_directory_children(
     Ok(Some(items))
 }
 
-fn open_read_only(database: &Path) -> Result<Connection, CatalogError> {
+pub(crate) fn open_read_only(database: &Path) -> Result<Connection, CatalogError> {
     // A cleanly closed catalog has no `-wal`: open it with `immutable=1` so
     // SQLite does not recreate `-wal`/`-shm` just to read the main database.
     // A live writer leaves both sidecars; read them with a plain read-only

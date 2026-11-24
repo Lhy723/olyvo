@@ -1,5 +1,6 @@
 use olyvo_catalog::{
-    Catalog, CatalogError, CatalogErrorKind, CatalogStatus, STALE_ACCOUNT_AGE_SECS,
+    Catalog, CatalogError, CatalogErrorKind, CatalogReader, CatalogStatus, STALE_ACCOUNT_AGE_SECS,
+    SearchHit, SearchOptions,
 };
 use olyvo_domain::{
     CloudPath, CopyPlan, CopyPreview, CopyPreviewItem, CopyRecordState, DomainError,
@@ -379,13 +380,16 @@ fn report_preview_error(error: &DomainError) -> ExitCode {
 fn run_catalog(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("status") => run_catalog_status(&args[1..]),
-        None => usage_error("catalog", "status", "catalog status"),
+        Some("search") => run_catalog_search(&args[1..]),
+        None => usage_error("catalog", "status|search", "catalog status"),
         Some(subcommand) => {
             eprintln!(
                 "Olyvo: 不支持的 catalog 子命令 `{}`。",
                 display_text(subcommand)
             );
-            eprintln!("next: 运行 `olyvo-cli catalog status` 查看本地索引状态(只读)。");
+            eprintln!(
+                "next: 运行 `olyvo-cli catalog status` 查看本地索引状态,或 `olyvo-cli catalog search <关键词>` 搜索(均为只读)。"
+            );
             ExitCode::FAILURE
         }
     }
@@ -421,6 +425,233 @@ fn run_catalog_status(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Read-only local search (V2-B3). Uses [`CatalogReader::snapshot`], which opens
+/// the existing database read-only: it never creates, migrates or repairs the
+/// index, and never calls rclone or the network.
+fn run_catalog_search(args: &[String]) -> ExitCode {
+    const DEFAULT_LIMIT: usize = 50;
+    const MAX_LIMIT: usize = 200;
+
+    let mut query: Option<String> = None;
+    let mut account: Option<String> = None;
+    let mut limit = DEFAULT_LIMIT;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--account" => {
+                let Some(value) = args.get(index + 1) else {
+                    return usage_error(
+                        "catalog search",
+                        "<关键词> [--account <云盘>] [--limit <N>]",
+                        "catalog search 图片 --account onedrive --limit 20",
+                    );
+                };
+                account = Some(value.clone());
+                index += 2;
+            }
+            "--limit" => {
+                let Some(value) = args.get(index + 1) else {
+                    return usage_error(
+                        "catalog search",
+                        "<关键词> [--account <云盘>] [--limit <N>]",
+                        "catalog search report --limit 20",
+                    );
+                };
+                match value.parse::<usize>() {
+                    Ok(parsed) if parsed > 0 => limit = parsed.min(MAX_LIMIT),
+                    _ => {
+                        eprintln!(
+                            "Olyvo: `--limit` 需要正整数(收到 `{}`)。",
+                            display_text(value)
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                index += 2;
+            }
+            other if other.starts_with("--") => {
+                eprintln!("Olyvo: 未知选项 `{}`。", display_text(other));
+                eprintln!(
+                    "next: 用法 `olyvo-cli catalog search <关键词> [--account <云盘>] [--limit <N>]`。"
+                );
+                return ExitCode::FAILURE;
+            }
+            other => {
+                if query.is_some() {
+                    eprintln!("Olyvo: 一次只能搜索一个关键词。");
+                    return ExitCode::FAILURE;
+                }
+                query = Some(other.to_owned());
+                index += 1;
+            }
+        }
+    }
+
+    let Some(query) = query else {
+        return usage_error(
+            "catalog search",
+            "<关键词> [--account <云盘>] [--limit <N>]",
+            "catalog search 图片",
+        );
+    };
+
+    println!("Olyvo 本地索引搜索(只读;不访问网络或 rclone)");
+    println!(
+        "查询: {} · 账号: {} · 上限: {}",
+        display_text(&query),
+        account
+            .as_deref()
+            .map_or_else(|| "全部".to_owned(), display_text),
+        limit
+    );
+
+    let Some(data_dir) = olyvo_journal::default_data_dir() else {
+        println!("status: 无法定位本地数据目录(HOME / XDG_DATA_HOME / APPDATA 均未设置)。");
+        println!("next: 设置 HOME 后重试;本命令不会创建索引。");
+        return ExitCode::FAILURE;
+    };
+
+    let reader = match CatalogReader::snapshot(&data_dir) {
+        Ok(reader) => reader,
+        Err(error) if error.kind() == CatalogErrorKind::Missing => {
+            println!("status: 数据库不存在(尚未创建)。");
+            println!("next: 先在 Olyvo 中启用本地索引并完成一次扫描;本命令不会创建或迁移索引。");
+            return ExitCode::FAILURE;
+        }
+        Err(error) if error.kind() == CatalogErrorKind::NotOptedIn => {
+            println!("status: 本地索引未启用(默认关闭)。");
+            println!("next: 在 Olyvo 设置里开启「本地索引」后重试;本命令不会修改配置。");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            print_catalog_error(&error);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // An account filter is applied after the query, so ask for the largest
+    // allowed page first; otherwise the filter could hide hits behind the cap.
+    let search_limit = if account.is_some() { MAX_LIMIT } else { limit };
+    let options = SearchOptions {
+        limit: search_limit,
+        ..SearchOptions::default()
+    };
+    let response = match reader.search(&query, &options) {
+        Ok(response) => response,
+        Err(error) => {
+            print_catalog_error(&error);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut hits: Vec<SearchHit> = response.hits;
+    if let Some(key) = account.as_deref() {
+        hits.retain(|hit| hit.account == key);
+    }
+    let filtered_out = hits.len() > limit;
+    hits.truncate(limit);
+
+    if hits.is_empty() {
+        println!("命中: 0 个");
+        if response.partial || response.stale {
+            print_search_warnings(true, response.stale, false);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut order: Vec<&str> = Vec::new();
+    for hit in &hits {
+        if !order.contains(&hit.account.as_str()) {
+            order.push(&hit.account);
+        }
+    }
+    let accounts = order.len();
+    println!("命中: {} 个 · 账号: {} 个", hits.len(), accounts);
+    println!();
+    for account_name in order {
+        let group: Vec<&SearchHit> = hits
+            .iter()
+            .filter(|hit| hit.account == account_name)
+            .collect();
+        println!("[{}] {} 个", display_text(account_name), group.len());
+        for hit in group {
+            println!(
+                "  {} · {} · {}",
+                display_text(&hit.path),
+                bytes_label(hit.size_bytes),
+                timestamp_label(hit.modified_at)
+            );
+        }
+    }
+
+    print_search_warnings(
+        response.partial,
+        response.stale,
+        response.truncated || filtered_out,
+    );
+    ExitCode::SUCCESS
+}
+
+fn print_search_warnings(partial: bool, stale: bool, truncated: bool) {
+    println!();
+    if partial {
+        println!("警告: 有账号的扫描未完成(partial),结果可能不完整。");
+    }
+    if stale {
+        println!("警告: 索引已过期(stale),建议在 Olyvo 中重新扫描。");
+    }
+    if truncated {
+        println!("警告: 结果被截断(truncated),请缩小关键词范围或提高 `--limit`(上限 200)。");
+    }
+    println!("提示: 结果来自本地索引快照;文件名、路径与查询内容只在本机打印。");
+}
+
+fn bytes_label(bytes: Option<u64>) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let Some(bytes) = bytes else {
+        return "大小未知".to_owned();
+    };
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Absolute timestamp in UTC (no local-time dependency, no locale surprises).
+fn timestamp_label(at: Option<i64>) -> String {
+    let Some(seconds) = at.filter(|value| *value > 0) else {
+        return "时间未知".to_owned();
+    };
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rest / 3_600,
+        (rest % 3_600) / 60
+    )
+}
+
+/// Howard Hinnant's civil-from-days: days since 1970-01-01 → (year, month, day).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn print_catalog_status(status: &CatalogStatus) {
@@ -778,6 +1009,9 @@ fn print_help() {
     println!("  olyvo-cli ls <远程名:路径>              列出目录内容(只读)");
     println!("  olyvo-cli plan-copy <源目录> <目标目录>  只读预览目录复制(同名跳过)");
     println!("  olyvo-cli catalog status               查看本地索引状态汇总(只读;不访问云盘)");
+    println!(
+        "  olyvo-cli catalog search <关键词>       搜索本地索引(只读;--account <云盘> --limit <N>)"
+    );
     println!("  olyvo-cli transfers                    查看本地复制记录与中断任务(只读)");
     println!();
     println!(
