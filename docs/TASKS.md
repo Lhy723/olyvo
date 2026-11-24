@@ -485,7 +485,7 @@ These tasks were completed before the direction reset. They are kept for traceab
 
 - **V2-A1 打通 `.app` 内置 rclone 发现 — DONE (2026-11-24).** `discovery.rs` 按「bundle → PATH → 系统目录 → 裸名」解析一次并全局复用；`diagnostics` 只输出闭集来源标签，绝不输出绝对路径。实机：在真实 bundle 内以 Finder 级 `PATH`（`/usr/bin:/bin`）运行，命中 `Contents/Resources/rclone`，`source=内置`。
 - **V2-A2 取消时延插桩与故障注入 — DONE (2026-11-24).** `cancel_reap_ms` 记录「取消请求 → 终态」的墙钟耗时（仅内存，不入 journal）；`cancel_latency.rs` 用真实挂起子进程断言 `< 1000 ms` 且子进程被回收；`fault_injection.rs` 覆盖中途失败、文件/文件夹同名冲突、不可写 journal 三种故障，统一断言 0 覆盖 / 0 删除 / 0 无记录远端写入。**实机一次真实取消的 `cancel_reap_ms` 仍待采集。**
-- **V2-A3 分支清理与 Dock reopen 复测 — TODO**
+- **V2-A3 分支清理与 Dock reopen 复测 — DONE (2026-11-24).** 已合并 `feat/*` 分支删除 56 个（保留 `main` 与两个 worktree 分支）；Dock reopen 实机复测 PASS（关窗后进程存活 → 重建窗口并恢复 OneDrive 路由 → `window.txt` 落盘）；V1 §5 七项已全部勾选并附观察日期。
 - **V2-B1 第二轮文件拆分（3 个 PR）— TODO**
 - **V2-B2 `.dmg` 与干净账户安装 — TODO**
 - **V2-B3 `olyvo-cli catalog search` — TODO**
