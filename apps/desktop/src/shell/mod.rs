@@ -32,7 +32,8 @@ use crate::theme::{
 };
 use crate::thumbnail_service::ThumbnailStore;
 use crate::transfer_service::{
-    self, PollReport, TaskId, TaskSnapshot, TransferCapabilities, TransferRequest, TransferService,
+    self, PollReport, TaskId, TaskSnapshot, TaskState, TransferCapabilities, TransferRequest,
+    TransferService,
 };
 use crate::views::add_cloud::AddCloudView;
 use crate::views::command_search::{
@@ -53,6 +54,7 @@ use crate::views::sheets::preview_sheet;
 use crate::views::sheets::receipt_sheet::{self, RetryHandler};
 use crate::views::sheets::rename_sheet;
 use crate::views::sidebar::SidebarView;
+use crate::views::toast::{ToastHost, ToastKind};
 use crate::views::transfer_pill::TransferPillView;
 use crate::views::transfers::{
     TransferHistory, TransferRetryRecordHandler, TransfersView, retry_preview_items,
@@ -166,6 +168,7 @@ pub(crate) struct OlyvoApp {
     add_cloud_view: Entity<AddCloudView>,
     settings_view: Entity<SettingsView>,
     transfer_pill: Entity<TransferPillView>,
+    toast_host: Entity<ToastHost>,
     command_search: Entity<CommandSearchOverlay>,
     help_sheet: Entity<HelpSheet>,
     service: TransferService,
@@ -217,6 +220,21 @@ impl OlyvoApp {
 
     pub(super) fn active_pane(&self, cx: &App) -> PaneId {
         self.store.read(cx).state().active_pane()
+    }
+
+    /// Shows one transient confirmation toast (`2.5s`, hover pauses it).
+    ///
+    /// Only for a state the shell already verified — a completed copy, a file
+    /// that really reached its temporary path. Errors keep their own surface
+    /// with the full preserved-state/next-step text; a toast only names what
+    /// happened.
+    pub(crate) fn push_toast(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.push_toast_kind(ToastKind::Success, text, cx);
+    }
+
+    fn push_toast_kind(&mut self, kind: ToastKind, text: &str, cx: &mut Context<Self>) {
+        self.toast_host
+            .update(cx, |host, cx| host.push(kind, text, cx));
     }
 
     /// Runs the idle reclaim pass: expired directory listings, the catalog
@@ -385,7 +403,19 @@ impl OlyvoApp {
     }
 
     fn poll_transfers(&mut self, cx: &mut Context<Self>) {
-        let actions = poll_actions(self.service.poll(Instant::now()));
+        let report = self.service.poll(Instant::now());
+        // Report completion only on the honest terminal state: every item
+        // verified and nothing left failed or pending. Anything else keeps its
+        // own dock/sheet surface instead of a cheerful toast.
+        let completed: Vec<(usize, usize)> = report
+            .finished
+            .iter()
+            .filter(|task| {
+                task.state == TaskState::Completed && task.failed == 0 && task.pending == 0
+            })
+            .map(|task| (task.done(), task.total()))
+            .collect();
+        let actions = poll_actions(report);
         if actions.refresh_history {
             self.refresh_history(cx);
             self.store.update(cx, |store, _| {
@@ -403,6 +433,9 @@ impl OlyvoApp {
                 }
             }
         }
+        for (done, total) in completed {
+            self.push_toast(&format!("复制完成 · {done}/{total} 个文件"), cx);
+        }
         self.sync_active_counts_and_ticker(cx);
         if actions.notify {
             cx.notify();
@@ -418,6 +451,23 @@ impl OlyvoApp {
             let finished = report.finished.iter().any(|task| task.id == *id);
             if finished && !self.downloads.tasks().any(|task| task.id == *id) {
                 self.download_sheet = None;
+            }
+        }
+        for task in &report.finished {
+            match &task.state {
+                DownloadState::Finished { .. } => {
+                    self.push_toast(&format!("下载完成 · {}", task.name), cx);
+                }
+                // A cancel is the user's own action, not a failure: it stays in
+                // the download panel instead of turning into an error toast.
+                DownloadState::Failed(failure) if *failure != DownloadFailure::Cancelled => {
+                    self.push_toast_kind(
+                        ToastKind::Error,
+                        &format!("{} · {}", failure.title(), task.name),
+                        cx,
+                    );
+                }
+                DownloadState::Failed(_) | DownloadState::Cancelled | DownloadState::Copying => {}
             }
         }
         self.sync_active_counts_and_ticker(cx);
@@ -964,6 +1014,9 @@ impl Render for OlyvoApp {
                             .when(!sidebar_collapsed, |d| d.pl(px(0.)))
                             .child(self.render_tab_bar(sidebar_collapsed, window, cx))
                             .child(main_surface)
+                            // Transient confirmations sit bottom-centre, above the
+                            // pill's corner; the host renders nothing when idle.
+                            .child(self.toast_host.clone())
                             .when(pill_visible, |this| {
                                 this.child(
                                     div()

@@ -280,7 +280,12 @@ def icon_button_label_offenders():
             window = '\n'.join(lines[index:index + 16])
             if 'accessibility_label' in window:
                 continue
-            has_visible_text = re.search(r'\.(label|child)\(\s*"', window) is not None
+            # `Button::label(...)` always renders text, whatever the expression
+            # shape; `.child(...)` only counts when it is a literal string, since
+            # an icon child would still leave the button unnamed.
+            has_visible_text = (
+                '.label(' in window or re.search(r'\.child\(\s*"', window) is not None
+            )
             if has_visible_text or '.icon(' not in window:
                 continue
             offenders.append(f'{path.relative_to(ROOT)}:{index + 1}')

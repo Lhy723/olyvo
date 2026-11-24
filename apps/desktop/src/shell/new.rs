@@ -294,6 +294,8 @@ impl OlyvoApp {
             )
         });
 
+        let toast_host = cx.new(|_| ToastHost::new());
+
         let command_search = cx.new(|cx| {
             let mut overlay =
                 CommandSearchOverlay::new(store.clone(), search_copy, search_download, window, cx);
@@ -341,6 +343,8 @@ impl OlyvoApp {
                             app.header.update(cx, |h, cx| h.set_motion_pref(pref, cx));
                             app.transfer_pill
                                 .update(cx, |p, cx| p.set_motion_pref(pref, cx));
+                            app.toast_host
+                                .update(cx, |t, cx| t.set_motion_pref(pref, cx));
                             app.command_search
                                 .update(cx, |s, cx| s.set_motion_pref(pref, cx));
                             save_prefs(app, cx);
@@ -568,6 +572,7 @@ impl OlyvoApp {
 
         header.update(cx, |h, cx| h.set_motion_pref(motion_pref, cx));
         transfer_pill.update(cx, |p, cx| p.set_motion_pref(motion_pref, cx));
+        toast_host.update(cx, |t, cx| t.set_motion_pref(motion_pref, cx));
 
         let mut app = Self {
             store,
@@ -582,6 +587,7 @@ impl OlyvoApp {
             add_cloud_view,
             settings_view,
             transfer_pill,
+            toast_host,
             command_search,
             help_sheet,
             service,
