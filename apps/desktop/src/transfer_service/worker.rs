@@ -58,6 +58,7 @@ impl TaskRecord {
             pending: 0,
             bytes_total: None,
             bytes_copied: None,
+            progress: None,
             current_item: None,
             cancelling: false,
             elapsed_secs: 0,
@@ -221,9 +222,20 @@ impl TaskRecord {
             TaskEvent::Phase(phase) => {
                 self.snapshot.phase = Some(phase);
                 self.snapshot.current_item = None;
+                if phase != TransferPhase::Copying {
+                    // A finished copy phase has no live rate: a stale one would
+                    // read as throughput that is not happening any more.
+                    self.snapshot.progress = None;
+                }
             }
             TaskEvent::ItemStarted { path } => {
                 self.snapshot.current_item = Some(path);
+                // The next child has its own byte counters; keeping the previous
+                // child's snapshot would attribute one copy's rate to another.
+                self.snapshot.progress = None;
+            }
+            TaskEvent::Progress(progress) => {
+                self.snapshot.progress = Some(TaskProgress::from_backend(progress));
             }
             TaskEvent::ItemFinished { path, status } => {
                 self.update_item_status(&path, status);
@@ -238,6 +250,7 @@ impl TaskRecord {
                 self.snapshot.state = TaskState::from(outcome.state);
                 self.snapshot.phase = None;
                 self.snapshot.current_item = None;
+                self.snapshot.progress = None;
                 self.snapshot.cancelling = false;
                 self.snapshot.cancel_reap_ms = cancel_reap_ms(self.cancel_requested_at, now);
                 if let Some(value) = self.snapshot.cancel_reap_ms {
@@ -305,6 +318,7 @@ fn bump_status(snapshot: &mut TaskSnapshot, status: CopyItemStatus, add: bool) {
 
 pub(super) enum TaskEvent {
     Phase(TransferPhase),
+    Progress(TransferProgress),
     ItemStarted {
         path: String,
     },
@@ -330,6 +344,15 @@ impl TransferObserver for ServiceObserver {
         let _ = self.sender.send(ServiceEvent {
             task: self.task,
             event: TaskEvent::Phase(phase),
+        });
+    }
+
+    /// Forwards a measured stats snapshot; nothing else about the child's
+    /// stderr ever reaches this layer.
+    fn transfer_progress(&self, progress: TransferProgress) {
+        let _ = self.sender.send(ServiceEvent {
+            task: self.task,
+            event: TaskEvent::Progress(progress),
         });
     }
 

@@ -31,7 +31,10 @@ pub use managed::{
 };
 
 use olyvo_domain::{CloudEntry, CloudPath};
-pub use parse::{MINIMUM_RCLONE_VERSION, RcloneVersion, RemoteListing, parse_remote_listing};
+pub use parse::{
+    MAX_STATS_LINE_BYTES, MINIMUM_RCLONE_VERSION, RcloneVersion, RemoteListing, TransferProgress,
+    parse_remote_listing,
+};
 use std::{
     error::Error,
     ffi::OsString,
@@ -39,7 +42,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::RecvTimeoutError,
+        mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
@@ -51,6 +54,44 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
 
 pub(crate) const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Stats switches shared by both copy paths (one file, one batch).
+///
+/// `--use-json-log` makes rclone write one JSON object per line to stderr, so a
+/// single reader can filter by field instead of trusting human text. Measured
+/// against rclone 1.76.0: the counters live in a nested `stats` object next to
+/// the rendered `msg`, `speed` is a float and `eta` is seconds (or `null`).
+///
+/// `--stats-log-level NOTICE` is required next to `--log-level NOTICE`: rclone
+/// logs stats at INFO by default, so the NOTICE filter would otherwise drop
+/// every stats line and leave a 500 MB copy with no byte rate at all.
+const COPY_STATS_ARGS: [&str; 8] = [
+    "--stats",
+    "1s",
+    "--stats-one-line",
+    "--use-json-log",
+    "--log-level",
+    "NOTICE",
+    "--stats-log-level",
+    "NOTICE",
+];
+
+/// How long the tail of a finished child's stderr may still be read.
+const STATS_TAIL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Poll interval of the copy wait loop.
+const COPY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How one copy child finished.
+enum CopyChildExit {
+    /// Exit status plus the last numeric stats snapshot, if any.
+    Exited {
+        status: std::process::ExitStatus,
+        progress: Option<TransferProgress>,
+    },
+    /// The child was killed and reaped because cancellation was requested.
+    Cancelled,
+}
 
 #[derive(Debug)]
 pub enum RcloneError {
@@ -438,10 +479,29 @@ impl RcloneClient {
     }
 
     /// Copy one item without overwriting. Never deletes or moves anything.
+    ///
+    /// stdin and stdout stay null: rclone's own output may contain paths or
+    /// credentials. stderr is piped only to read the JSON stats stream, and
+    /// [`Self::copy_item_reporting`] surfaces those numbers while the copy runs.
     pub fn copy_item(
         &self,
         request: &CopyRequest,
         cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<CopyOutcome, RcloneError> {
+        self.copy_item_reporting(request, cancel, &mut |_| {})
+    }
+
+    /// [`Self::copy_item`] with live numeric progress.
+    ///
+    /// `on_progress` receives one snapshot per stats line rclone prints (about
+    /// once a second), and the outcome carries the last one. Only `bytes`,
+    /// `totalBytes`, `speed` and `eta` survive: every other line - paths,
+    /// tokens, notices, errors - is dropped without being stored or displayed.
+    pub fn copy_item_reporting(
+        &self,
+        request: &CopyRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<CopyOutcome, RcloneError> {
         if cancel.load(Ordering::Relaxed) {
             return Ok(CopyOutcome::Cancelled);
@@ -449,40 +509,20 @@ impl RcloneClient {
         let subcommand = if request.is_dir { "copy" } else { "copyto" };
         let source = request.source.as_rclone_arg();
         let destination = request.destination.as_rclone_arg();
-        // Output and stdin are null: rclone output may contain paths or credentials.
         if request.source.is_app_owned() != request.destination.is_app_owned() {
             return Err(RcloneError::InvalidResponse);
         }
         let config = self.location_config(&request.source)?;
-        let mut args = vec![
-            subcommand,
-            &source,
-            &destination,
-            "--ignore-existing",
-            "--stats=0",
-        ];
+        let mut args = vec![subcommand, &source, &destination, "--ignore-existing"];
+        args.extend(COPY_STATS_ARGS);
         args.extend(config.as_deref());
-        let mut child = process::spawn_null_stdio(&self.executable, &args, None)?;
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(CopyOutcome::Cancelled);
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    return if status.success() {
-                        Ok(CopyOutcome::Copied)
-                    } else {
-                        Err(RcloneError::CommandFailed(status.code()))
-                    };
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RcloneError::Io(err));
+        match run_copy_child(&self.executable, &args, None, cancel, on_progress)? {
+            CopyChildExit::Cancelled => Ok(CopyOutcome::Cancelled),
+            CopyChildExit::Exited { status, progress } => {
+                if status.success() {
+                    Ok(CopyOutcome::Copied { progress })
+                } else {
+                    Err(RcloneError::CommandFailed(status.code()))
                 }
             }
         }
@@ -494,9 +534,9 @@ impl RcloneClient {
     /// `files` are paths relative to `source`; they are written to a `0600`
     /// list file that the child reads through `--files-from`, so the batch can
     /// only ever see the names it was given. The argv is
-    /// `copy <source> <destination> --ignore-existing --stats=0
-    /// --files-from <list>`: non-overwriting, no shell, null stdin/stdout/
-    /// stderr, and the list file is deleted on every exit path.
+    /// `copy <source> <destination> --ignore-existing <stats flags>
+    /// --files-from <list>`: non-overwriting, no shell, null stdin/stdout,
+    /// stats-only stderr, and the list file is deleted on every exit path.
     ///
     /// A non-zero exit is [`CopyBatchOutcome::Failed`] rather than an error,
     /// because the caller must still inspect the destination to learn which
@@ -508,6 +548,21 @@ impl RcloneClient {
         destination: &CloudPath,
         files: &[String],
         cancel: &AtomicBool,
+    ) -> Result<CopyBatchOutcome, RcloneError> {
+        self.copy_batch_bounded_reporting(source, destination, files, cancel, &mut |_| {})
+    }
+
+    /// [`Self::copy_batch_bounded`] with live numeric progress.
+    ///
+    /// A batch runs one child, so the snapshot covers the whole batch: it is a
+    /// throughput reading, never a per-file result.
+    pub fn copy_batch_bounded_reporting(
+        &self,
+        source: &CloudPath,
+        destination: &CloudPath,
+        files: &[String],
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<CopyBatchOutcome, RcloneError> {
         if cancel.load(Ordering::Relaxed) {
             return Ok(CopyBatchOutcome::Cancelled);
@@ -530,34 +585,18 @@ impl RcloneClient {
             &source_arg,
             &destination_arg,
             "--ignore-existing",
-            "--stats=0",
             "--files-from",
             list_arg,
         ];
+        args.extend(COPY_STATS_ARGS);
         args.extend(config.as_deref());
-        let mut child = process::spawn_null_stdio(&self.executable, &args, None)?;
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(CopyBatchOutcome::Cancelled);
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    return Ok(if status.success() {
-                        CopyBatchOutcome::Completed
-                    } else {
-                        CopyBatchOutcome::Failed(status.code())
-                    });
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RcloneError::Io(err));
-                }
-            }
+        match run_copy_child(&self.executable, &args, None, cancel, on_progress)? {
+            CopyChildExit::Cancelled => Ok(CopyBatchOutcome::Cancelled),
+            CopyChildExit::Exited { status, progress } => Ok(if status.success() {
+                CopyBatchOutcome::Completed { progress }
+            } else {
+                CopyBatchOutcome::Failed(status.code())
+            }),
         }
     }
 
@@ -819,6 +858,118 @@ pub(crate) fn streaming_argv(target: &str, options: StreamingOptions) -> Vec<&st
     args
 }
 
+/// Runs one copy child to completion, forwarding numeric stats and nothing else.
+///
+/// stderr is piped and drained by this waiting thread: rclone writes one JSON
+/// object per line there, and every line is filtered by
+/// [`parse::parse_stats_line_bytes`] so human text, paths and errors never leave
+/// this function. Lines longer than [`MAX_STATS_LINE_BYTES`] are skipped whole,
+/// and a truncated object simply fails to parse. A cancelled child is killed and
+/// reaped before this returns.
+fn run_copy_child(
+    executable: &Path,
+    args: &[&str],
+    env: Option<&[(OsString, OsString)]>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(TransferProgress),
+) -> Result<CopyChildExit, RcloneFailure> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(CopyChildExit::Cancelled);
+    }
+    let mut child = process::spawn_stats_stderr(executable, args, env)?;
+    let Some(stderr) = child.stderr.take() else {
+        process::kill_and_reap(&mut child);
+        return Err(RcloneFailure::InvalidResponse);
+    };
+    let (lines, reader) = process::spawn_line_reader(stderr, MAX_STATS_LINE_BYTES);
+    let mut last: Option<TransferProgress> = None;
+
+    // Drains every line the reader already forwarded, optionally waiting up to
+    // `block_until` for the tail after the child exited.
+    let collect = |lines: &mpsc::Receiver<process::StreamEvent>,
+                   last: &mut Option<TransferProgress>,
+                   on_progress: &mut dyn FnMut(TransferProgress),
+                   block_until: Option<Instant>| {
+        loop {
+            let received = match block_until {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        return;
+                    }
+                    lines.recv_timeout(wait.min(Duration::from_millis(20)))
+                }
+                None => match lines.try_recv() {
+                    Ok(event) => Ok(event),
+                    Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => return,
+                },
+            };
+            match received {
+                Ok(process::StreamEvent::Line(line)) => {
+                    if let Some(snapshot) = parse::parse_stats_line_bytes(&line) {
+                        *last = Some(snapshot);
+                        on_progress(snapshot);
+                    }
+                }
+                // An overlong or unreadable line is dropped whole: neither can
+                // be a stats object this adapter is willing to trust.
+                Ok(process::StreamEvent::TooLong | process::StreamEvent::Failed(_)) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    };
+
+    loop {
+        collect(&lines, &mut last, on_progress, None);
+        if cancel.load(Ordering::Relaxed) {
+            process::kill_and_reap(&mut child);
+            release_reader(lines, reader);
+            return Ok(CopyChildExit::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The child closed stderr at exit; read the tail so the final
+                // snapshot is not lost to the poll interval.
+                collect(
+                    &lines,
+                    &mut last,
+                    on_progress,
+                    Some(Instant::now() + STATS_TAIL_TIMEOUT),
+                );
+                release_reader(lines, reader);
+                return Ok(CopyChildExit::Exited {
+                    status,
+                    progress: last,
+                });
+            }
+            Ok(None) => std::thread::sleep(COPY_POLL_INTERVAL),
+            Err(err) => {
+                process::kill_and_reap(&mut child);
+                release_reader(lines, reader);
+                return Err(RcloneFailure::Io(err));
+            }
+        }
+    }
+}
+
+/// Releases the stderr reader without ever blocking the caller.
+///
+/// Dropping the receiver makes the reader's next `send` fail, so it stops by
+/// itself. It is only joined once it has already finished: a killed child can
+/// leave a descendant holding the pipe open, and joining would then stall the
+/// copy - and the cancellation report - for as long as that descendant lives.
+/// A leftover reader thread exits as soon as the last writer closes the pipe.
+fn release_reader(
+    lines: mpsc::Receiver<process::StreamEvent>,
+    reader: std::thread::JoinHandle<()>,
+) {
+    drop(lines);
+    if reader.is_finished() {
+        let _ = reader.join();
+    }
+}
+
 pub(crate) fn stream_recursive_listing_with_env<F>(
     executable: &Path,
     args: &[&str],
@@ -899,8 +1050,25 @@ pub struct CopyRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyOutcome {
-    Copied,
+    /// The child exited successfully.
+    ///
+    /// `progress` is the last stats snapshot it reported, parsed field by field:
+    /// `None` when rclone never printed one. It is evidence of throughput, never
+    /// of completion - verification decides that.
+    Copied {
+        progress: Option<TransferProgress>,
+    },
     Cancelled,
+}
+
+impl CopyOutcome {
+    /// The last stats snapshot the child reported, if any.
+    pub fn progress(self) -> Option<TransferProgress> {
+        match self {
+            Self::Copied { progress } => progress,
+            Self::Cancelled => None,
+        }
+    }
 }
 
 /// Outcome of one batched, non-overwriting directory copy.
@@ -912,11 +1080,24 @@ pub enum CopyOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyBatchOutcome {
     /// The child exited successfully; per-file results still need confirming.
-    Completed,
+    ///
+    /// `progress` covers the whole batch child (its own byte counters), so it is
+    /// a live throughput reading, not a per-file result.
+    Completed { progress: Option<TransferProgress> },
     /// The child exited non-zero after possibly writing some of the files.
     Failed(Option<i32>),
     /// No child ran, or a running child was killed and reaped.
     Cancelled,
+}
+
+impl CopyBatchOutcome {
+    /// The last stats snapshot the child reported, if any.
+    pub fn progress(self) -> Option<TransferProgress> {
+        match self {
+            Self::Completed { progress } => progress,
+            Self::Failed(_) | Self::Cancelled => None,
+        }
+    }
 }
 
 /// Outcome of one ADR-0014 guarded same-remote rename (`rclone moveto`).
@@ -1342,13 +1523,32 @@ mod tests {
         let outcome = client
             .copy_item(&file_copy_request(), &AtomicBool::new(false))
             .unwrap();
-        assert_eq!(outcome, CopyOutcome::Copied);
+        assert_eq!(outcome, CopyOutcome::Copied { progress: None });
         let recorded = std::fs::read_to_string(&args_file).unwrap();
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines.first(), Some(&"copyto"));
         assert!(lines.contains(&"drive:docs/a.txt"));
         assert!(lines.contains(&"drive:backup/a.txt"));
         assert!(lines.contains(&"--ignore-existing"));
+        // V3-2A: structured stats replace the old `--stats=0`. `--stats-log-level`
+        // is required because rclone logs stats at INFO by default, which the
+        // NOTICE filter would otherwise drop (verified against rclone 1.76.0).
+        for expected in [
+            "--stats",
+            "1s",
+            "--stats-one-line",
+            "--use-json-log",
+            "--log-level",
+            "NOTICE",
+            "--stats-log-level",
+            "NOTICE",
+        ] {
+            assert!(lines.contains(&expected), "missing {expected}: {recorded}");
+        }
+        assert!(
+            !recorded.contains("--stats=0"),
+            "stats must not be disabled any more: {recorded}"
+        );
         let forbidden = vec![
             String::from("sync"),
             String::from("delete"),
@@ -1358,6 +1558,206 @@ mod tests {
             assert!(!recorded.contains(&command));
         }
         cleanup_copy_script(&script, &args_file);
+    }
+
+    /// A fake child that prints `lines` to stderr and exits with `exit_code`.
+    ///
+    /// The here-document keeps JSON quoting out of shell parsing, so the shim
+    /// sees exactly the bytes a real rclone log line would produce.
+    #[cfg(unix)]
+    fn stats_shim(
+        name: &str,
+        lines: &[String],
+        exit_code: i32,
+    ) -> (RcloneClient, std::path::PathBuf, std::path::PathBuf) {
+        let mut body = String::from("cat >&2 <<'OLYVO_STATS'\n");
+        for line in lines {
+            body.push_str(line);
+            body.push('\n');
+        }
+        body.push_str("OLYVO_STATS\n");
+        body.push_str(&format!("exit {exit_code}"));
+        copy_script(name, &body)
+    }
+
+    /// One `--use-json-log --stats-one-line` object in rclone 1.76.0's shape:
+    /// counters nested under `stats`, `speed` a float, `eta` seconds or null.
+    fn stats_json(message: &str, bytes: u64, total: u64, speed: f64, eta: &str) -> String {
+        format!(
+            "{{\"time\":\"2026-11-24T18:43:14.328797+08:00\",\"level\":\"notice\",\
+             \"msg\":\"{message}\",\"stats\":{{\"bytes\":{bytes},\"elapsedTime\":1.0,\"eta\":{eta},\
+             \"speed\":{speed},\"totalBytes\":{total},\"transfers\":1,\
+             \"transferring\":[{{\"bytes\":{bytes},\"name\":\"SENTINEL-PATH/secret.bin\"}}]}},\
+             \"source\":\"accounting/stats.go:554\"}}"
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_item_keeps_only_numeric_stats_and_drops_hostile_lines() {
+        let first = stats_json(
+            "   12.4 MiB / 50.2 MiB, 25%, 4.2 MiB/s, ETA 9s\\n",
+            13_002_342,
+            52_637_696,
+            4_404_019.5,
+            "9",
+        );
+        // Same byte counts, but nothing measured yet: speed 0 and a null ETA.
+        let second = stats_json(
+            "   50.2 MiB / 50.2 MiB, 100%, 0 B/s, ETA -\\n",
+            52_637_696,
+            52_637_696,
+            0.0,
+            "null",
+        );
+        let mut long_line = String::new();
+        long_line.push_str(&"Z".repeat(10 * 1024));
+        long_line.push_str("SENTINEL-PATH/inside-a-10KiB-line");
+        let lines = vec![
+            // Level/notice line a real rclone also prints.
+            "{\"time\":\"2026-11-24T18:43:13+08:00\",\"level\":\"notice\",\
+             \"msg\":\"Config file not found - using defaults\"}"
+                .to_owned(),
+            first,
+            // Human text naming a path and a token: must never be stored.
+            "NOTICE: SENTINEL-PATH/secret.bin: Copied (new) token=ya29.SENTINEL-TOKEN".to_owned(),
+            long_line,
+            // A stats envelope cut mid-object.
+            "{\"level\":\"notice\",\"msg\":\"1 MiB / 2 MiB, 50%, ETA 1s\",\"stats\":{\"bytes\":7,"
+                .to_owned(),
+            second,
+        ];
+        let (client, script, args_file) = stats_shim("stats-mixed", &lines, 0);
+
+        let mut seen = Vec::new();
+        let outcome = client
+            .copy_item_reporting(&file_copy_request(), &AtomicBool::new(false), &mut |p| {
+                seen.push(p)
+            })
+            .unwrap();
+
+        // Only the two well-formed stats lines survived, in order.
+        assert_eq!(
+            seen,
+            vec![
+                TransferProgress {
+                    bytes: 13_002_342,
+                    total_bytes: 52_637_696,
+                    speed_bps: 4_404_019,
+                    eta_secs: Some(9),
+                },
+                TransferProgress {
+                    bytes: 52_637_696,
+                    total_bytes: 52_637_696,
+                    speed_bps: 0,
+                    eta_secs: None,
+                },
+            ]
+        );
+        // The outcome keeps the last snapshot it saw.
+        assert_eq!(outcome.progress(), seen.last().copied());
+        // Nothing derived from the hostile lines exists anywhere in the value.
+        let rendered = format!("{outcome:?}");
+        for leaked in [
+            "SENTINEL",
+            "ya29",
+            "secret.bin",
+            "Config file",
+            "Copied (new)",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked} leaked: {rendered}");
+        }
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_child_never_puts_stderr_text_into_the_error() {
+        let lines = [
+            "NOTICE: SENTINEL-PATH/secret.bin: Failed to copy: token=ya29.SENTINEL-TOKEN"
+                .to_owned(),
+            stats_json(
+                "   1 MiB / 2 MiB, 50%, 1 MiB/s, ETA 1s\\n",
+                1,
+                2,
+                1024.0,
+                "1",
+            ),
+        ];
+        let (client, script, args_file) = stats_shim("stats-failure", &lines, 4);
+        let error = client
+            .copy_item(&file_copy_request(), &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(matches!(error, RcloneError::CommandFailed(Some(4))));
+        for text in [format!("{error:?}"), error.to_string()] {
+            for leaked in ["SENTINEL", "ya29", "secret.bin"] {
+                assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+            }
+        }
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bytes_equal_to_total_bytes_never_reads_as_complete_before_verification() {
+        // rclone reports 100% as soon as the child finished writing, which is
+        // before the destination is verified: the live fraction stays below 1.
+        let (client, script, args_file) = stats_shim(
+            "stats-complete",
+            &[stats_json(
+                "   40 MiB / 40 MiB, 100%, 5 MiB/s, ETA 0s\\n",
+                41_943_040,
+                41_943_040,
+                5_242_880.0,
+                "0",
+            )],
+            0,
+        );
+        let mut fractions = Vec::new();
+        let outcome = client
+            .copy_item_reporting(&file_copy_request(), &AtomicBool::new(false), &mut |p| {
+                fractions.push(p.progress_fraction())
+            })
+            .unwrap();
+        let progress = outcome.progress().expect("a stats line was printed");
+        assert_eq!(progress.bytes, progress.total_bytes);
+        assert_eq!(progress.progress_fraction(), Some(0.99));
+        assert_eq!(fractions, vec![Some(0.99)]);
+        assert!(
+            progress
+                .progress_fraction()
+                .is_some_and(|fraction| fraction < 1.0),
+            "a running copy must never read as 100%"
+        );
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[test]
+    fn a_stats_line_without_a_total_reports_no_fraction() {
+        let line = stats_json("0 B / 0 B, -, 0 B/s, ETA -\\n", 0, 0, 0.0, "null");
+        let progress = parse::parse_stats_line(&line).expect("still a stats line");
+        assert_eq!(progress.total_bytes, 0);
+        assert_eq!(progress.progress_fraction(), None);
+    }
+
+    #[test]
+    fn stats_parsing_rejects_anything_that_is_not_a_numeric_stats_object() {
+        assert!(parse::parse_stats_line("").is_none());
+        assert!(parse::parse_stats_line("SENTINEL-PATH/file.bin").is_none());
+        assert!(parse::parse_stats_line(r#"{"msg":"no numbers here"}"#).is_none());
+        // A stats-shaped message without both byte counts is not a reading.
+        assert!(
+            parse::parse_stats_line(r#"{"msg":"1 MiB / 2 MiB, 50%, ETA 1s","stats":{"bytes":7}}"#)
+                .is_none()
+        );
+        // Over the 4 KiB cap the line is refused before any JSON parsing.
+        let oversized = format!(
+            "{{\"msg\":\"1 MiB / 2 MiB, ETA 1s\",\"stats\":{{\"bytes\":1,\"totalBytes\":2}}{}",
+            " ".repeat(MAX_STATS_LINE_BYTES)
+        );
+        assert!(parse::parse_stats_line(&oversized).is_none());
+        // Invalid UTF-8 never becomes a reading either.
+        assert!(parse::parse_stats_line_bytes(&[0xff, 0xfe, 0x41]).is_none());
     }
 
     #[cfg(unix)]
@@ -1399,7 +1799,7 @@ mod tests {
             is_dir: true,
         };
         let outcome = client.copy_item(&request, &AtomicBool::new(false)).unwrap();
-        assert_eq!(outcome, CopyOutcome::Copied);
+        assert_eq!(outcome, CopyOutcome::Copied { progress: None });
         let recorded = std::fs::read_to_string(&args_file).unwrap();
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines.first(), Some(&"copy"));

@@ -10,9 +10,10 @@
 //! Honesty rules enforced here:
 //!
 //! - Progress is derived from engine callbacks only: per-item completion is
-//!   reported when the item is resolved, and elapsed time is derived from a
-//!   monotonic clock. Byte totals are shown only when every planned size is
-//!   known; unknown sizes stay unknown.
+//!   reported when the item is resolved, live bytes/rate/ETA only when the copy
+//!   child printed a stats line, and elapsed time from a monotonic clock. Byte
+//!   totals are shown only when every planned size is known; unknown sizes stay
+//!   unknown, and a rate that was not measured reads "计算中".
 //! - A cancel request only sets the shared token. The task reports `Cancelled`
 //!   after the engine returns, which happens after the adapter has killed and
 //!   reaped the child.
@@ -38,7 +39,7 @@ use olyvo_rclone::RcloneClient;
 use olyvo_transfer::{
     ApprovedTransfer, CancelToken, CapabilityAvailability, CaseSensitivity, HashKind, IssueReason,
     JournalFailure, PlanError, PlanOptions, RemoteBackend, TransferObserver, TransferOutcome,
-    TransferPhase, TransferPlan, plan,
+    TransferPhase, TransferPlan, TransferProgress, plan,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -411,6 +412,44 @@ pub(crate) struct TaskIssue {
     pub(crate) message: String,
 }
 
+/// Live byte progress of the copy running right now.
+///
+/// Every field is copied from a numeric stats snapshot the rclone child actually
+/// printed: a rate or ETA it did not measure stays `0`/`None` and is rendered as
+/// "计算中", never estimated from elapsed time.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct TaskProgress {
+    /// Bytes the running copy child has transferred.
+    pub(crate) bytes_done: u64,
+    /// Bytes that child planned; `0` when it reported no total.
+    pub(crate) bytes_total: u64,
+    /// Instantaneous rate in bytes per second; `0` until it is measured.
+    pub(crate) speed_bps: u64,
+    /// Remaining seconds as rclone estimated them.
+    pub(crate) eta_secs: Option<u64>,
+    /// Completed fraction, `None` unless `bytes_total > 0`, never `1.0` while
+    /// the task is still running: only verification may claim completion.
+    pub(crate) progress_fraction: Option<f64>,
+}
+
+// `f64` is not `Eq`, but every fraction stored here is finite and clamped to
+// `[0.0, 0.99]`, so reflexivity holds and `TaskSnapshot` can stay `Eq` for the
+// rest of the UI.
+impl Eq for TaskProgress {}
+
+impl TaskProgress {
+    /// Copies a backend snapshot, deriving the fraction from its own numbers.
+    fn from_backend(progress: olyvo_transfer::TransferProgress) -> Self {
+        Self {
+            bytes_done: progress.bytes,
+            bytes_total: progress.total_bytes,
+            speed_bps: progress.speed_bps,
+            eta_secs: progress.eta_secs,
+            progress_fraction: progress.progress_fraction(),
+        }
+    }
+}
+
 /// Read-only view of one task, safe to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskSnapshot {
@@ -430,6 +469,10 @@ pub(crate) struct TaskSnapshot {
     pub(crate) bytes_total: Option<u64>,
     /// Known bytes of files reported copied; a lower bound while running.
     pub(crate) bytes_copied: Option<u64>,
+    /// Live byte progress of the copy child running right now, as that child
+    /// reported it. `None` whenever no stats snapshot has arrived - including
+    /// after the run ends, where a rate would be stale, not live.
+    pub(crate) progress: Option<TaskProgress>,
     pub(crate) current_item: Option<String>,
     pub(crate) cancelling: bool,
     pub(crate) elapsed_secs: u64,

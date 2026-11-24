@@ -1,7 +1,8 @@
 //! Execution and verification of an approved transfer.
 
 use crate::backend::{
-    BackendErrorKind, CancelToken, CopyOutcome, CopyPair, DirectoryOutcome, HashKind, RemoteBackend,
+    BackendErrorKind, CancelToken, CopyOutcome, CopyPair, DirectoryOutcome, HashKind,
+    RemoteBackend, TransferProgress,
 };
 use crate::issue::{IssueReason, TransferIssue};
 use crate::plan::ApprovedTransfer;
@@ -142,10 +143,11 @@ pub enum TransferPhase {
 /// Read-only progress callbacks for one running transfer.
 ///
 /// The engine reports only facts it observed: a phase change, the item it is
-/// about to work on, and the status/verification of a resolved item. There is
-/// deliberately no byte counter or percentage here, because the backend trait
-/// cannot report per-byte progress; a UI must show unknown bytes as unknown
-/// instead of fabricating a rate.
+/// about to work on, the status/verification of a resolved item, and the byte
+/// progress a backend actually measured with
+/// [`RemoteBackend::copy_file_reporting`]. There is no percentage here: a UI
+/// must render unknown bytes and unknown rates as unknown rather than deriving
+/// them from elapsed time.
 ///
 /// Callbacks run on the executing thread, not the UI thread. Implementations
 /// must be cheap and must not call back into the engine.
@@ -159,6 +161,12 @@ pub trait TransferObserver {
         _verification: VerificationLevel,
     ) {
     }
+    /// Byte progress of the copy running right now.
+    ///
+    /// Never fabricated: it is only called when a backend observed a snapshot,
+    /// and one group of files may share a single child, so it describes the copy
+    /// in flight rather than one file.
+    fn transfer_progress(&self, _progress: TransferProgress) {}
 }
 
 /// Observer for callers that only need the final outcome.
@@ -543,7 +551,10 @@ fn copy_files<B: RemoteBackend, O: TransferObserver + ?Sized>(
             let relative_path = manifest.files[index].relative_path.clone();
             observer.item_started(&relative_path, false);
         }
-        let results = backend.copy_batch(&pairs, cancel);
+        // Only the backend can measure bytes; a backend that cannot simply never
+        // calls this, so the UI keeps its item-count text instead of a rate.
+        let mut on_progress = |progress: TransferProgress| observer.transfer_progress(progress);
+        let results = backend.copy_batch_reporting(&pairs, cancel, &mut on_progress);
         for (position, &index) in indices.iter().enumerate() {
             let relative_path = manifest.files[index].relative_path.clone();
             match results.get(position) {

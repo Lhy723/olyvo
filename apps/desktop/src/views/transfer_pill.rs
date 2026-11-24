@@ -217,7 +217,22 @@ impl TransferPillView {
                     running.len()
                 ));
             }
-            return SharedString::from(format!("{chip}{pct} · {}", first.progress_label()));
+            // Live throughput of the one running task: the measured rate, and an
+            // ETA only when rclone estimated one. With several running tasks the
+            // numbers are omitted, because they would belong to an unnamed one.
+            let live = first
+                .progress
+                .map(|progress| {
+                    let mut parts = vec![
+                        crate::views::format::transfer_speed_label(progress.speed_bps).to_string(),
+                    ];
+                    if let Some(eta) = crate::views::format::transfer_eta_label(progress.eta_secs) {
+                        parts.push(eta.to_string());
+                    }
+                    format!(" · {}", parts.join(" · "))
+                })
+                .unwrap_or_default();
+            return SharedString::from(format!("{chip}{pct}{live} · {}", first.progress_label()));
         }
 
         if self.interrupted_journal_count > 0 {
@@ -389,6 +404,24 @@ impl TransferPillView {
                         this.child(SharedString::from(pct_label))
                     }),
             );
+
+        if task.is_running()
+            && let Some(progress) = task.progress
+        {
+            // One compact line from numbers the copy child actually printed.
+            // Tabular figures keep the widths stable while they tick; the text
+            // itself is the accessible name, matching the dismiss/cancel buttons
+            // that carry an explicit label because they are interactive.
+            row = row.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(palette.text_muted)
+                    .child(crate::views::format::transfer_progress_label(&progress)),
+            );
+        }
 
         if let Some(bar) = self.render_progress_bar(task, &palette) {
             row = row.child(bar);
@@ -663,6 +696,7 @@ mod tests {
             pending: 0,
             bytes_total: Some(1_000),
             bytes_copied: Some(1_000),
+            progress: None,
             current_item: None,
             cancelling: false,
             elapsed_secs: 4,

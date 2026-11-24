@@ -16,12 +16,12 @@ use olyvo_rclone::{
     Availability as AdapterAvailability, BackendCapabilities as AdapterCapabilities,
     CaseSensitivity as AdapterCaseSensitivity, CopyBatchOutcome as RcloneCopyBatchOutcome,
     CopyOutcome as RcloneCopyOutcome, CopyRequest, DEFAULT_TIMEOUT, HashKind as AdapterHashKind,
-    MkdirOutcome, RcloneClient, RcloneError,
+    MkdirOutcome, RcloneClient, RcloneError, TransferProgress as RcloneProgress,
 };
 use olyvo_transfer::{
     BackendCapabilities, BackendError, BackendErrorKind, BatchCopyResults, CancelToken,
     CapabilityAvailability, CaseSensitivity, CopyOutcome, CopyPair, DirectoryOutcome, HashKind,
-    RemoteBackend, RemoteObject,
+    RemoteBackend, RemoteObject, TransferProgress,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -166,6 +166,20 @@ fn map_adapter_capabilities(value: AdapterCapabilities) -> BackendCapabilities {
     }
 }
 
+/// Copies only the four numeric stats fields across the adapter boundary.
+///
+/// The adapter already dropped every other part of the stats line; this mapping
+/// exists so the transfer crate never depends on the adapter's types. It is a
+/// free function because both types are foreign to this crate.
+fn transfer_progress(progress: RcloneProgress) -> TransferProgress {
+    TransferProgress {
+        bytes: progress.bytes,
+        total_bytes: progress.total_bytes,
+        speed_bps: progress.speed_bps,
+        eta_secs: progress.eta_secs,
+    }
+}
+
 fn remote_object(entry: &CloudEntry) -> RemoteObject {
     RemoteObject {
         is_dir: entry.is_dir,
@@ -248,6 +262,20 @@ impl RemoteBackend for RcloneBackend {
         destination: &CloudPath,
         cancel: &CancelToken,
     ) -> Result<CopyOutcome, BackendError> {
+        self.copy_file_reporting(source, destination, cancel, &mut |_| {})
+    }
+
+    /// Single-file copy that forwards the adapter's numeric stats snapshots.
+    ///
+    /// The adapter keeps only `bytes`/`totalBytes`/`speed`/`eta`; anything else
+    /// on the child's stderr is dropped there and never reaches this layer.
+    fn copy_file_reporting(
+        &self,
+        source: &CloudPath,
+        destination: &CloudPath,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(TransferProgress),
+    ) -> Result<CopyOutcome, BackendError> {
         if cancel.is_cancelled() {
             return Ok(CopyOutcome::Cancelled);
         }
@@ -256,13 +284,16 @@ impl RemoteBackend for RcloneBackend {
             destination: destination.clone(),
             is_dir: false,
         };
-        let outcome = self.client.copy_item(&request, cancel.flag());
+        let mut report = |progress: RcloneProgress| on_progress(transfer_progress(progress));
+        let outcome = self
+            .client
+            .copy_item_reporting(&request, cancel.flag(), &mut report);
         self.invalidate_parent(destination);
         match outcome.map_err(backend_error)? {
             // `--ignore-existing` exits successfully without writing when the
             // destination appeared after planning. The engine verifies the
             // destination next, so that race is reported, never hidden.
-            RcloneCopyOutcome::Copied => Ok(CopyOutcome::Copied),
+            RcloneCopyOutcome::Copied { .. } => Ok(CopyOutcome::Copied),
             RcloneCopyOutcome::Cancelled => Ok(CopyOutcome::Cancelled),
         }
     }
@@ -276,10 +307,25 @@ impl RemoteBackend for RcloneBackend {
     /// is confirmed against one fresh destination listing: a file this listing
     /// does not contain is a failure, never a success.
     fn copy_batch(&self, pairs: &[CopyPair], cancel: &CancelToken) -> BatchCopyResults {
+        self.copy_batch_reporting(pairs, cancel, &mut |_| {})
+    }
+
+    /// Batched copy that forwards the batch child's numeric stats snapshots.
+    ///
+    /// A group runs as one child, so a snapshot describes the whole group; the
+    /// per-file results below still come from the destination listing only.
+    fn copy_batch_reporting(
+        &self,
+        pairs: &[CopyPair],
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(TransferProgress),
+    ) -> BatchCopyResults {
         if pairs.len() <= 1 {
             return pairs
                 .iter()
-                .map(|pair| self.copy_file(&pair.source, &pair.destination, cancel))
+                .map(|pair| {
+                    self.copy_file_reporting(&pair.source, &pair.destination, cancel, on_progress)
+                })
                 .collect();
         }
         let source_parent = pairs[0].source.parent();
@@ -301,11 +347,13 @@ impl RemoteBackend for RcloneBackend {
             }
         }
 
-        let outcome = self.client.copy_batch_bounded(
+        let mut report = |progress: RcloneProgress| on_progress(transfer_progress(progress));
+        let outcome = self.client.copy_batch_bounded_reporting(
             &source_parent,
             &destination_parent,
             &names,
             cancel.flag(),
+            &mut report,
         );
         // The batch wrote into this directory (or may have): a cached index of
         // it is stale, and verification must re-list instead of reusing it.

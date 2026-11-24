@@ -111,7 +111,11 @@ fn one_batch_spawns_one_child_and_passes_exactly_the_listed_names() {
             &AtomicBool::new(false),
         )
         .unwrap();
-    assert_eq!(outcome, CopyBatchOutcome::Completed);
+    assert_eq!(
+        outcome,
+        CopyBatchOutcome::Completed { progress: None },
+        "this shim prints no stats line, so no progress may be invented"
+    );
 
     let runs = fs::read_to_string(dir.join("runs.log")).unwrap();
     assert_eq!(
@@ -132,7 +136,26 @@ fn one_batch_spawns_one_child_and_passes_exactly_the_listed_names() {
         args.iter().any(|arg| arg == "--ignore-existing"),
         "the batch must never overwrite: {args:?}"
     );
-    assert!(args.iter().any(|arg| arg == "--stats=0"));
+    // V3-2A: stats are structured JSON on stderr, never the human form.
+    for expected in [
+        "--stats",
+        "1s",
+        "--stats-one-line",
+        "--use-json-log",
+        "--log-level",
+        "NOTICE",
+        "--stats-log-level",
+        "NOTICE",
+    ] {
+        assert!(
+            args.iter().any(|arg| arg == expected),
+            "the batch argv must carry {expected}: {args:?}"
+        );
+    }
+    assert!(
+        !args.iter().any(|arg| arg == "--stats=0"),
+        "stats must not be disabled any more: {args:?}"
+    );
     for forbidden in ["sync", "delete", "purge", "move", "moveto", "copyto"] {
         assert!(
             !args.iter().any(|arg| arg == forbidden),

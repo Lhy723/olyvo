@@ -655,7 +655,7 @@ impl ManagedRclone {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     return if status.success() {
-                        Ok(CopyOutcome::Copied)
+                        Ok(CopyOutcome::Copied { progress: None })
                     } else {
                         Err(ManagedError::Rclone(RcloneFailure::CommandFailed(
                             status.code(),
@@ -1928,7 +1928,7 @@ exit 0
         let outcome = managed
             .copy_item(&copy_request(false), &AtomicBool::new(false))
             .unwrap();
-        assert_eq!(outcome, CopyOutcome::Copied);
+        assert_eq!(outcome, CopyOutcome::Copied { progress: None });
         assert_eq!(
             shim.args(),
             vec![
@@ -1961,7 +1961,7 @@ exit 0
         let outcome = managed
             .copy_item(&copy_request(true), &AtomicBool::new(false))
             .unwrap();
-        assert_eq!(outcome, CopyOutcome::Copied);
+        assert_eq!(outcome, CopyOutcome::Copied { progress: None });
         let args = shim.args();
         assert_eq!(
             args,
@@ -2083,7 +2083,7 @@ exit 0
         let outcome = managed
             .copy_item(&request, &AtomicBool::new(false))
             .unwrap();
-        assert_eq!(outcome, CopyOutcome::Copied);
+        assert_eq!(outcome, CopyOutcome::Copied { progress: None });
 
         let mut expected = expected_names(
             "olyvo_google_acct_1",
@@ -2148,7 +2148,7 @@ exit 0
         let outcome = managed
             .copy_item(&copy_request(false), &AtomicBool::new(false))
             .unwrap();
-        assert_eq!(outcome, CopyOutcome::Copied);
+        assert_eq!(outcome, CopyOutcome::Copied { progress: None });
         assert_eq!(shim.calls(), ["copyto"]);
         assert_token_payload(
             &shim.env(),

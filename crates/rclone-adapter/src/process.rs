@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, BufReader, Read},
     path::Path,
-    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -98,6 +98,33 @@ pub(crate) fn spawn_null_stdio(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    isolate_config_environment(&mut command, args);
+    if let Some(env) = env {
+        command
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (name, value)));
+    }
+    command.spawn().map_err(spawn_error)
+}
+
+/// Spawn with null stdin/stdout and a piped stderr.
+///
+/// Only the copy paths use this: with `--use-json-log` rclone writes one JSON
+/// object per line to stderr, which is the single source of byte progress. The
+/// caller must read that pipe line by line and keep numeric fields only, so no
+/// human text, path or error message can reach a caller, a log or a screen.
+/// stdout stays null because rclone's own messages may contain paths.
+pub(crate) fn spawn_stats_stderr(
+    executable: &Path,
+    args: &[&str],
+    env: Option<&[(OsString, OsString)]>,
+) -> Result<Child, RcloneFailure> {
+    let mut command = Command::new(executable);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     isolate_config_environment(&mut command, args);
     if let Some(env) = env {
         command
@@ -363,14 +390,17 @@ pub(crate) fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::
     }
 }
 
-/// Start a thread that forwards every stdout line (or overlong-line marker).
-pub(crate) fn spawn_line_reader(
-    stdout: ChildStdout,
+/// Start a thread that forwards every line (or overlong-line marker).
+///
+/// The stream is generic so the copy paths can pass their piped stderr, which
+/// carries the JSON stats line, instead of stdout.
+pub(crate) fn spawn_line_reader<R: Read + Send + 'static>(
+    stream: R,
     limit: usize,
 ) -> (mpsc::Receiver<StreamEvent>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel(1);
     let handle = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
+        let mut reader = BufReader::new(stream);
         loop {
             match read_bounded_line(&mut reader, limit) {
                 Ok(LineRead::Eof) => break,

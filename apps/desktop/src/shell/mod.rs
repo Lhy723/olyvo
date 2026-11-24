@@ -1021,6 +1021,7 @@ mod tests {
                 pending: 0,
                 bytes_total: Some(5),
                 bytes_copied: Some(5),
+                progress: None,
                 current_item: None,
                 cancelling: false,
                 elapsed_secs: 1,

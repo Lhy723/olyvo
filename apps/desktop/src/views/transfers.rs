@@ -349,6 +349,14 @@ impl TransfersView {
             );
         }
 
+        // Live byte line for the running copy, built only from numbers the rclone
+        // child printed: no rate or ETA is ever derived from elapsed time.
+        let live_progress = task
+            .is_running()
+            .then_some(task.progress)
+            .flatten()
+            .map(|progress| crate::views::format::transfer_progress_label(&progress));
+
         let summary_counts = task
             .receipt()
             .map(|r| summary_label(r.summary()))
@@ -402,6 +410,21 @@ impl TransfersView {
                         )
                     }),
             )
+            .when_some(live_progress, |this, line| {
+                // Tabular figures keep the numbers from shifting as they tick;
+                // the visible text is the accessible name, like the buttons here
+                // that carry an explicit `accessibility_label` because they are
+                // interactive.
+                this.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_xs()
+                        .font_features(tabular_figures())
+                        .text_color(palette.text_muted)
+                        .child(line),
+                )
+            })
             .child(
                 div()
                     .text_xs()
@@ -986,6 +1009,7 @@ mod tests {
             pending: 0,
             bytes_total: Some(128),
             bytes_copied: Some(128),
+            progress: None,
             current_item: None,
             cancelling: false,
             elapsed_secs: 1,

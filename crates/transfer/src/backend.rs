@@ -47,6 +47,43 @@ pub struct RemoteObject {
     pub bytes: Option<u64>,
 }
 
+/// Highest completed fraction a still-running copy may report.
+///
+/// A provider's own accounting can reach 100% before the destination is
+/// verified, and only verification may claim completion.
+const RUNNING_FRACTION_CAP: f64 = 0.99;
+
+/// Live byte progress one backend observed while its copy ran.
+///
+/// The numbers are what the provider's transfer process measured, passed
+/// through unchanged. A field it could not measure stays `0`/`None`: callers
+/// must render those as unknown instead of estimating from elapsed time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransferProgress {
+    /// Bytes transferred so far by the running copy.
+    pub bytes: u64,
+    /// Bytes that copy planned; `0` when the provider reported no total.
+    pub total_bytes: u64,
+    /// Instantaneous rate in bytes per second; `0` when not measured yet.
+    pub speed_bps: u64,
+    /// Remaining seconds as the provider estimated them; `None` when unknown.
+    pub eta_secs: Option<u64>,
+}
+
+impl TransferProgress {
+    /// Completed fraction, or `None` when no total was reported.
+    ///
+    /// Clamped to at most `0.99`: `bytes == total_bytes` merely means the copy
+    /// child finished writing, which is not the same as a verified transfer.
+    pub fn progress_fraction(&self) -> Option<f64> {
+        if self.total_bytes == 0 {
+            return None;
+        }
+        let done = self.bytes.min(self.total_bytes) as f64;
+        Some((done / self.total_bytes as f64).min(RUNNING_FRACTION_CAP))
+    }
+}
+
 /// Outcome of one file copy. The trait intentionally has no overwrite variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyOutcome {
@@ -218,6 +255,37 @@ pub trait RemoteBackend {
             .collect()
     }
 
+    /// [`Self::copy_file`] that also reports live byte progress.
+    ///
+    /// `on_progress` is called with each snapshot the backend observes while the
+    /// copy runs, so a caller can show a rate and an ETA instead of only elapsed
+    /// time. Progress is advisory: it never changes the outcome, and a backend
+    /// that cannot measure bytes simply never calls it.
+    fn copy_file_reporting(
+        &self,
+        source: &CloudPath,
+        destination: &CloudPath,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(TransferProgress),
+    ) -> Result<CopyOutcome, BackendError> {
+        let _ = on_progress;
+        self.copy_file(source, destination, cancel)
+    }
+
+    /// [`Self::copy_batch`] that also reports live byte progress.
+    ///
+    /// One group may run as a single provider child, so a snapshot can cover the
+    /// whole group: it is a throughput reading and never a per-file result.
+    fn copy_batch_reporting(
+        &self,
+        pairs: &[CopyPair],
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(TransferProgress),
+    ) -> BatchCopyResults {
+        let _ = on_progress;
+        self.copy_batch(pairs, cancel)
+    }
+
     /// Creates one directory without replacing anything.
     ///
     /// Returns [`DirectoryOutcome::Existing`] when the path is already a
@@ -232,5 +300,33 @@ pub trait RemoteBackend {
     fn hash(&self, path: &CloudPath, cancel: &CancelToken) -> Result<Option<String>, BackendError> {
         let _ = (path, cancel);
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransferProgress;
+
+    fn progress(bytes: u64, total_bytes: u64) -> TransferProgress {
+        TransferProgress {
+            bytes,
+            total_bytes,
+            speed_bps: 1_000,
+            eta_secs: Some(3),
+        }
+    }
+
+    #[test]
+    fn a_missing_total_never_yields_a_fraction() {
+        assert_eq!(progress(5, 0).progress_fraction(), None);
+    }
+
+    #[test]
+    fn a_running_copy_never_reports_completion() {
+        assert_eq!(progress(50, 100).progress_fraction(), Some(0.5));
+        // The child can report `bytes == total` while it is still writing, and a
+        // retry can even overshoot; only verification may claim completion.
+        assert_eq!(progress(100, 100).progress_fraction(), Some(0.99));
+        assert_eq!(progress(200, 100).progress_fraction(), Some(0.99));
     }
 }

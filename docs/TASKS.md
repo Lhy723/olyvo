@@ -503,3 +503,14 @@ These tasks were completed before the direction reset. They are kept for traceab
 | F-A 按目录批量复制 | DONE（61 文件：2 个子进程 / 364 s，原 61 子进程 / ~2440 s） |
 | V2-C1 无障碍审计 | 静态部分 DONE（36 个图标按钮补名 + 门禁校验 + `docs/A11Y_AUDIT.md`）；VoiceOver 听测与对话框焦点回归需人类 |
 | V2-C2 G5 演练 / 品牌决策 | 压测按同协议缩放到 210 MiB 完成（`docs/BENCHMARK_MIXED_COPY.md`）：20 MB 文件 40.7 s/个、1 KB 文件 40 s/个、取消 96 ms、强杀重试跳过 3 项零覆盖；1 GiB 原尺寸与可用性测试需人类 |
+
+### V3 进度
+
+| 任务 | 状态 |
+| --- | --- |
+| V3-1A Release 瘦身 + Lite 变体 + 许可证 | DONE（21.2 MB / 106 MB / 42 MB / lite 8.8 MB；1M p95 75.6 ms） |
+| V3-1B 缩略图降采样与预算 | DONE（sips 512px，64 MiB + 96 项双上限，cancel_outside） |
+| V3-1C 目录缓存预算与常驻回收 | DONE（5 万条目预算；关窗后 prune + shrink_memory） |
+| V3-2A 实时速率与 ETA | DONE（结构化 stats，仅数值字段；0.99 封顶） |
+| V3-2B 浏览即刷新索引 | TODO |
+| Wave 3 / 4 / 5A | TODO |
