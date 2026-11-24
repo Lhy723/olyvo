@@ -209,6 +209,9 @@ pub(crate) struct OlyvoApp {
         crate::settings::BrowseViewMode,
     ),
     last_workspace_view: WorkspaceView,
+    /// Last sheet seen by the store subscription, used to restore keyboard
+    /// focus when the command palette closes.
+    last_sheet: ActiveSheet,
     _subscriptions: Vec<Subscription>,
     _async_tasks: Vec<Task<()>>,
 }
@@ -637,8 +640,17 @@ impl OlyvoApp {
         let store_sub = cx.subscribe_in(
             &store,
             window,
-            |this, store, _ev: &StoreEvent, _window, cx| {
+            |this, store, _ev: &StoreEvent, window, cx| {
                 store.update(cx, |s, cx| s.auto_open_initial_remote(cx));
+                // Closing the palette removes the only focused element; without
+                // returning focus to the pane, global shortcuts (⌘K, Space, F2,
+                // ⌘T…) stop dispatching until the user clicks somewhere.
+                let sheet = store.read(cx).state().active_sheet();
+                if this.last_sheet == ActiveSheet::CommandSearch && sheet == ActiveSheet::None {
+                    let pane = store.read(cx).state().active_pane();
+                    this.focus_pane(pane, window, cx);
+                }
+                this.last_sheet = sheet;
                 let (route, next_view, ready_unprobed) = {
                     let state = store.read(cx).state();
                     (
@@ -796,10 +808,14 @@ impl OlyvoApp {
             last_persisted_route: initial_route,
             last_persisted_tabs_sig: (0, 1, None, prefs.browse_view_mode),
             last_workspace_view: initial_view,
+            last_sheet: ActiveSheet::None,
             _subscriptions: vec![store_sub, appearance_sub, bounds_sub, quit_sub],
             _async_tasks: vec![transfer_task, download_task, catalog_task],
         };
         app.refresh_history(cx);
+        // A fresh window has no focused element; without this, global
+        // shortcuts (⌘K first of all) are dropped until the user clicks.
+        app.focus_pane(app.store.read(cx).state().active_pane(), window, cx);
         app
     }
 

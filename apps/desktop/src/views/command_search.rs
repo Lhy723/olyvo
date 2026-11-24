@@ -1247,7 +1247,8 @@ impl CommandSearchOverlay {
             .py_2p5()
             .border_t_1()
             .border_color(palette.border)
-            .bg(palette.elevated_bg)
+            // Same reason as the header: no full-bleed tint over the radius.
+            .bg(palette.card_bg)
             .child(
                 h_flex()
                     .min_w_0()
@@ -1448,7 +1449,9 @@ impl Render for CommandSearchOverlay {
                     .py_3()
                     .border_b_1()
                     .border_color(palette.border)
-                    .bg(palette.elevated_bg)
+                    // Keep the card background: a full-bleed tinted strip paints
+                    // square corners over the card's 12 px radius.
+                    .bg(palette.card_bg)
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.search_input).cleanable(true).prefix(
