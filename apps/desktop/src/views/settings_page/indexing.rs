@@ -1,0 +1,426 @@
+//! `本地索引与隐私` settings page (`SettingsView::index_and_privacy_page`).
+
+use super::*;
+
+impl SettingsView {
+    pub(super) fn index_and_privacy_page(&self) -> SettingPage {
+        let bridge = self.bridge.clone();
+        let store = self.store.clone();
+
+        let s_idx_get = store.clone();
+        let b_idx_set = bridge.clone();
+        let global_switch_item = SettingItem::new(
+            "启用本机文件名索引（Cmd+K 快速搜索）",
+            SettingField::switch(
+                move |cx| s_idx_get.read(cx).state().index_snapshot().enabled,
+                move |next, cx| {
+                    let s = b_idx_set.read(cx).store.clone();
+                    s.update(cx, |store, cx| {
+                        if !next {
+                            store.cancel_index_scan(cx);
+                        }
+                        store.set_indexing_enabled(next, cx);
+                    });
+                },
+            )
+            .default_value(false),
+        )
+        .description(
+            "默认关闭（Opt-in）。仅在启用后扫描已勾选云盘的目录树并建立本机 FTS5 文件名索引",
+        )
+        .keywords(["索引", "搜索", "Cmd+K", "fts5", "index"]);
+
+        let b_status = bridge.clone();
+        let index_status_item = SettingItem::render(move |_options, _window, cx| {
+            let palette = Palette::current(cx);
+            let confirming = b_status.read(cx).confirming_clear_index;
+            let (snapshot, phase, scanning, last_scan, index_failure) = {
+                let s = b_status.read(cx).store.clone();
+                let st = s.read(cx).state();
+                (
+                    st.index_snapshot().clone(),
+                    st.index_phase(),
+                    st.scanning().cloned(),
+                    st.last_scan()
+                        .map(|(remote, outcome)| (remote.to_owned(), outcome)),
+                    st.index_failure(),
+                )
+            };
+
+            let mut panel = v_flex().w_full().gap_2p5();
+
+            if let Some((action, failure)) = index_failure {
+                let b_dismiss = b_status.clone();
+                panel = panel.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Alert::error(
+                                    "settings-index-failure",
+                                    SharedString::from(action.message(failure)),
+                                )
+                                .title("索引操作未成功"),
+                            ),
+                        )
+                        .child(
+                            Button::new("settings-index-failure-dismiss")
+                                .ghost()
+                                .small()
+                                .label("知道了")
+                                .on_click(move |_, _, cx| {
+                                    let s = b_dismiss.read(cx).store.clone();
+                                    s.update(cx, |st, cx| {
+                                        st.dispatch(Command::DismissIndexFailure, cx);
+                                    });
+                                }),
+                        ),
+                );
+            }
+
+            let summary_text = format!(
+                "当前状态：{} · 已收录 {} 个文件 · {} 个云盘已开启索引",
+                phase.label(),
+                snapshot.entries,
+                snapshot.enabled_count()
+            );
+
+            let can_scan = snapshot.enabled && snapshot.enabled_count() > 0 && scanning.is_none();
+            let b_scan = b_status.clone();
+            let b_ask_clear = b_status.clone();
+
+            panel = panel.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_features(tabular_figures())
+                            .text_color(palette.text)
+                            .child(summary_text),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-index-start-scan")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("立即扫描已启用账号")
+                                    .disabled(!can_scan)
+                                    .on_click(move |_, _, cx| {
+                                        let s = b_scan.read(cx).store.clone();
+                                        s.update(cx, |st, cx| st.start_index_scan(cx));
+                                    }),
+                            )
+                            .child(
+                                Button::new("settings-index-ask-clear")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Trash)
+                                    .label("清除本地索引库…")
+                                    .on_click(move |_, _, cx| {
+                                        b_ask_clear.update(cx, |b, cx| {
+                                            b.confirming_clear_index = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    ),
+            );
+
+            if let Some(scan) = &scanning {
+                let b_cancel = b_status.clone();
+                panel = panel.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .bg(palette.card_bg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(Spinner::new().small())
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_features(tabular_figures())
+                                        .text_xs()
+                                        .text_color(palette.text)
+                                        .child(format!(
+                                            "正在扫描 {}（已读取 {} 个文件）…",
+                                            scan.remote, scan.entries
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Button::new("settings-index-cancel-scan")
+                                .small()
+                                .danger()
+                                .icon(IconName::X)
+                                .label("停止扫描")
+                                .on_click(move |_, _, cx| {
+                                    let s = b_cancel.read(cx).store.clone();
+                                    s.update(cx, |st, cx| st.cancel_index_scan(cx));
+                                }),
+                        ),
+                );
+            } else if let Some((remote, outcome)) = &last_scan {
+                let detail = outcome
+                    .failure_message()
+                    .map(|msg| format!(" · {msg}"))
+                    .unwrap_or_default();
+                panel = panel.child(
+                    div()
+                        .font_features(tabular_figures())
+                        .text_xs()
+                        .text_color(if outcome.is_complete() {
+                            palette.text_muted
+                        } else {
+                            palette.amber
+                        })
+                        .child(format!("最近扫描：{remote} · {}{detail}", outcome.label())),
+                );
+            }
+
+            if snapshot.any_stale() {
+                panel = panel.child(
+                    Alert::warning(
+                        "settings-index-stale",
+                        "部分云盘的索引已超过 7 天未完整更新，建议点击「立即扫描」刷新快照。",
+                    )
+                    .title("索引已过时"),
+                );
+            }
+
+            if confirming {
+                let b_confirm = b_status.clone();
+                let b_abort = b_status.clone();
+                panel = panel.child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(palette.danger_soft)
+                        .border_1()
+                        .border_color(palette.danger)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child("确认物理删除本机索引数据库？"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("这将停止当前扫描、关闭索引并物理删除本机 SQLite 索引库（含 DB / WAL / SHM 文件）。云端账号中的任何文件都不会被修改或删除。"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("settings-index-confirm-clear")
+                                        .small()
+                                        .danger()
+                                        .icon(IconName::Trash)
+                                        .label("确认物理删除索引")
+                                        .on_click(move |_, _, cx| {
+                                            let s = b_confirm.update(cx, |b, cx| {
+                                                b.confirming_clear_index = false;
+                                                cx.notify();
+                                                b.store.clone()
+                                            });
+                                            s.update(cx, |st, cx| {
+                                                st.cancel_index_scan(cx);
+                                                st.clear_index(cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("settings-index-cancel-clear")
+                                        .ghost()
+                                        .small()
+                                        .label("取消")
+                                        .on_click(move |_, _, cx| {
+                                            b_abort.update(cx, |b, cx| {
+                                                b.confirming_clear_index = false;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
+                );
+            }
+
+            panel
+        })
+        .keywords(["扫描", "清除索引", "删除", "状态", "scan", "clear"]);
+
+        let b_accounts = bridge;
+        let per_account_item = SettingItem::render(move |_options, _window, cx| {
+            let palette = Palette::current(cx);
+            let (snapshot, scanning, sidebar_remotes) = {
+                let s = b_accounts.read(cx).store.clone();
+                let st = s.read(cx).state();
+                (
+                    st.index_snapshot().clone(),
+                    st.scanning().cloned(),
+                    st.sidebar_remotes(),
+                )
+            };
+
+            let mut list = v_flex().w_full().gap_2();
+            if sidebar_remotes.is_empty() {
+                list = list.child(div().text_xs().text_color(palette.text_muted).child(
+                    "尚未配置任何云盘；在「添加网盘」中连接云盘后，可在此按账号独立开关索引。",
+                ));
+            } else {
+                for remote in &sidebar_remotes {
+                    let raw_name = remote.raw_name.clone();
+                    let account = snapshot.account_or_default(&raw_name);
+                    let account_enabled = account.enabled;
+                    let allow_toggle = snapshot.enabled && scanning.is_none();
+                    let toggle_raw = raw_name.clone();
+                    let b_row = b_accounts.clone();
+
+                    list = list.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(palette.card_bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(Icon::new(IconName::Cloud).small().text_color(
+                                                if account_enabled {
+                                                    palette.accent_text
+                                                } else {
+                                                    palette.text_subtle
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(13.))
+                                                    .font_medium()
+                                                    .text_color(palette.text)
+                                                    .child(SharedString::from(
+                                                        remote.display_name.clone(),
+                                                    )),
+                                            )
+                                            .when(remote.display_name != remote.raw_name, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.text_subtle)
+                                                        .child(format!("({})", remote.raw_name)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_features(tabular_figures())
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child(SharedString::from(account.detail_label())),
+                                    ),
+                            )
+                            .child(
+                                Switch::new(SharedString::from(format!(
+                                    "settings-account-index-{raw_name}"
+                                )))
+                                .checked(account_enabled)
+                                .disabled(!allow_toggle)
+                                .on_click(
+                                    move |next: &bool, _, cx| {
+                                        let next = *next;
+                                        let target = toggle_raw.clone();
+                                        let s = b_row.read(cx).store.clone();
+                                        s.update(cx, |store, cx| {
+                                            store.set_account_indexing(target.clone(), next, cx);
+                                            store.dispatch(
+                                                Command::Accounts(AccountsCommand::SetIndexing {
+                                                    remote: target,
+                                                    enabled: next,
+                                                }),
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
+                            ),
+                    );
+                }
+            }
+            list
+        })
+        .keywords(["账号", "云盘", "范围", "per-account"]);
+
+        let privacy_item = SettingItem::render(|_options, _window, cx| {
+            let palette = Palette::current(cx);
+            div()
+                .w_full()
+                .p_3()
+                .rounded(px(8.))
+                .bg(palette.card_bg)
+                .border_1()
+                .border_color(palette.border)
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(INDEX_PRIVACY_SUMMARY)
+        })
+        .keywords(["隐私", "0700", "0600", "FTS5", "privacy"]);
+
+        SettingPage::new("本地索引与隐私")
+            .icon(IconName::Database)
+            .description("管理 Cmd+K 本机文件名索引开关、分账号索引范围及彻底清除机制")
+            .default_open(true)
+            .group(
+                SettingGroup::new()
+                    .title("索引总开关与维护")
+                    .item(global_switch_item)
+                    .item(index_status_item),
+            )
+            .group(
+                SettingGroup::new()
+                    .title("按云盘控制索引范围")
+                    .item(per_account_item),
+            )
+            .group(SettingGroup::new().title("隐私边界说明").item(privacy_item))
+    }
+}
