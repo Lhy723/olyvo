@@ -22,6 +22,8 @@
 #   OLYVO_CODESIGN_IDENTITY  Developer ID Application: … (default: unsigned)
 #   OLYVO_NOTARY_PROFILE     notarytool keychain profile (default: skip)
 #   OLYVO_SKIP_BUILD     1 to reuse an existing release binary
+#   OLYVO_BUILD_DMG      1 to also build Olyvo-<version>-<arch>.dmg (+ .sha256)
+#                        with an /Applications shortcut inside
 #
 # Honesty contract: without a signing identity the script produces an
 # UNSIGNED local test bundle and says so. It never claims GUI verification —
@@ -266,4 +268,34 @@ if [[ "$SIGNED" == "1" ]]; then
 else
   note "signature: NONE — local test bundle only; Gatekeeper will block a double-click"
 fi
+# --- optional disk image (R3 distribution) -------------------------------
+if [[ "${OLYVO_BUILD_DMG:-0}" == "1" ]]; then
+  ARCH="$(uname -m)"
+  DMG="$OUT_DIR/$APP_NAME-$VERSION-$ARCH.dmg"
+  STAGE="$(mktemp -d "${TMPDIR:-/tmp}/olyvo-dmg.XXXXXX")"
+  trap 'rm -rf "$STAGE"' EXIT
+  cp -R "$APP" "$STAGE/"
+  ln -s /Applications "$STAGE/Applications"
+  rm -f "$DMG" "$DMG.sha256"
+  note "building disk image (this copies the bundle twice)…"
+  hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null \
+    || fail "hdiutil could not create $DMG"
+  shasum -a 256 "$DMG" > "$DMG.sha256" || fail "could not checksum $DMG"
+  if [[ "$SIGNED" == "1" ]]; then
+    codesign --force --timestamp --sign "$OLYVO_CODESIGN_IDENTITY" "$DMG" \
+      || fail "codesign failed for $DMG"
+    if [[ -n "${OLYVO_NOTARY_PROFILE:-}" ]]; then
+      note "submitting $DMG for notarization (profile ${OLYVO_NOTARY_PROFILE})…"
+      xcrun notarytool submit "$DMG" --keychain-profile "${OLYVO_NOTARY_PROFILE}" --wait \
+        || fail "notarization failed for $DMG"
+      xcrun stapler staple "$DMG" || fail "stapling failed for $DMG"
+    fi
+    note "dmg: $DMG (signed)"
+  else
+    note "dmg: $DMG (unsigned — Gatekeeper will block it on another Mac)"
+  fi
+  note "sha256: $(cut -d' ' -f1 "$DMG.sha256")"
+  note "dmg mount + drag-to-/Applications is a HUMAN step and is NOT verified by this script"
+fi
+
 note "GUI launch (double-click / multi-view / IME) is a HUMAN step and is NOT verified by this script"

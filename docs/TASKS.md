@@ -487,5 +487,5 @@ These tasks were completed before the direction reset. They are kept for traceab
 - **V2-A2 取消时延插桩与故障注入 — DONE (2026-11-24).** `cancel_reap_ms` 记录「取消请求 → 终态」的墙钟耗时（仅内存，不入 journal）；`cancel_latency.rs` 用真实挂起子进程断言 `< 1000 ms` 且子进程被回收；`fault_injection.rs` 覆盖中途失败、文件/文件夹同名冲突、不可写 journal 三种故障，统一断言 0 覆盖 / 0 删除 / 0 无记录远端写入。**实机一次真实取消的 `cancel_reap_ms` 仍待采集。**
 - **V2-A3 分支清理与 Dock reopen 复测 — DONE (2026-11-24).** 已合并 `feat/*` 分支删除 56 个（保留 `main` 与两个 worktree 分支）；Dock reopen 实机复测 PASS（关窗后进程存活 → 重建窗口并恢复 OneDrive 路由 → `window.txt` 落盘）；V1 §5 七项已全部勾选并附观察日期。
 - **V2-B1 第二轮文件拆分（3 个 PR）— TODO**
-- **V2-B2 `.dmg` 与干净账户安装 — TODO**
+- **V2-B2 `.dmg` 与干净账户安装 — 部分完成 (2026-11-24).** `OLYVO_BUILD_DMG=1` 产出 `.dmg` + `.sha256`（已验证可挂载、含 `/Applications` 软链与内置 rclone），签名/公证路径已接好但无证书；`docs/DEVELOPMENT.md` 增加干净账户安装/首启/卸载/残留检查。**「新建干净 macOS 账户并安装」仍需人类执行。**
 - **V2-B3 `olyvo-cli catalog search` — DONE (2026-11-24).** 只读搜索（默认 50、上限 200、`--account` 过滤），复用 `CatalogReader::snapshot`；顺手修掉它比 `catalog status` 宽松的打开方式（会重建 `-wal`/`-shm`）。CLI 测试 4 个新增；实机 `catalog search 微信 --limit 3` 命中 2 个账号并给出 partial/stale/truncated 警告。

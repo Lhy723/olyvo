@@ -164,10 +164,25 @@ Credentials are **not files**: `olyvo-credentials` stores the refresh token and 
 - Catalog `UnsupportedVersion`/`Schema`: the file was written by a newer schema or is not an Olyvo catalog. Do not delete a user’s file automatically; report the path and ask.
 - Credentials `UnsupportedSchema`: a newer or older schema number was found; the store rejects it instead of guessing. Do not delete the Keychain item automatically; report it and require an explicit migration.
 
-## Signing and packaging (planned, R3)
+## Signing, packaging and distribution (R3)
 
-- `.app` bundle with `Info.plist`, icons and the Keychain entitlement.
-- Developer ID signing + notarization + staple (or the approved App Store path); `codesign --verify --deep --strict`.
-- Bundle a signed rclone ≥1.76.0; verify the version at startup; do not rely on `PATH` in release.
-- Reproducible script in CI; no credentials in the artifact; license inventory/SBOM; upgrade/rollback test.
-- Human approval is required before distribution (see `docs/DECISIONS.md`).
+`scripts/package_macos.sh` assembles the bundle; `OLYVO_BUILD_DMG=1` adds a disk image.
+
+| Artefact | How | Notes |
+| --- | --- | --- |
+| `Olyvo.app` | `scripts/package_macos.sh` | ~120 MiB with the bundled rclone; `Info.plist`, optional icon, SBOM |
+| `Olyvo-<version>-<arch>.dmg` | `OLYVO_BUILD_DMG=1 scripts/package_macos.sh` | contains `Olyvo.app` and an `/Applications` symlink; a `.dmg.sha256` is written next to it |
+| signed build | `OLYVO_CODESIGN_IDENTITY="Developer ID Application: …"` | app and DMG are signed; with `OLYVO_NOTARY_PROFILE` the DMG is notarized and stapled |
+| unsigned build | default | the script prints `signature: NONE` and says Gatekeeper will block a double-click; local testing only |
+
+- The bundled `rclone` lives at `Contents/Resources/rclone` and is resolved first at runtime (`crates/rclone-adapter/src/discovery.rs`), so a Finder launch with the minimal `PATH` still works. The `>= 1.76.0` floor is checked both at packaging time and at startup.
+- `hdiutil` prints deprecation warnings on recent macOS; the image is still created, mounts and contains the symlink. Re-verify after a macOS update.
+- Human approval is required before distributing a signed build (see `docs/DECISIONS.md`).
+
+### Clean macOS account: install, first run, uninstall
+
+1. **Install** — copy the `.dmg` over, double-click it (signed build) or `hdiutil attach <file.dmg>` for a local test build, then drag `Olyvo.app` into `/Applications`. Never run it from the mounted volume: it disappears on eject.
+2. **First run** — the account has no Homebrew and no `rclone` on `PATH`. The app must still find its bundled copy: `诊断导出` should print `来源: 内置`, and adding an account must reach the live probe. This is the G5 #8 check.
+3. **Smoke test** — connect one account, browse one folder, run `⌘K`, quit with `⌘Q`. `window.txt` in the data directory must record the last route.
+4. **Uninstall** — quit the app, then `disconnect` each account from inside the app *before* deleting it (Keychain items survive deleting the bundle), remove `/Applications/Olyvo.app`, then delete `~/Library/Application Support/olyvo` (journal, settings, index, app-owned `rclone.conf`).
+5. **Residue check** — `ls "~/Library/Application Support/olyvo"` must fail, and `security find-generic-password -s com.olyvo.credentials` (metadata only, no `-w`) must find nothing. Deleting any of this never touches a remote; it only forgets local history.
