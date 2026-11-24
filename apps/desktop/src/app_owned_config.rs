@@ -543,8 +543,12 @@ impl ConfigSink {
         &self,
         path: &olyvo_domain::CloudPath,
     ) -> Result<Vec<olyvo_domain::CloudEntry>, ConfigSinkError> {
+        // App-owned remotes include providers whose *cold* root listing can take
+        // 20–40 s (Google Drive on a fresh connection). Interactive browsing and
+        // the copy destination picker share this path, so it gets a longer
+        // budget than the adapter default; a dead remote still fails in 60 s.
         self.client()?
-            .list_directory_fast(path, &self.cancel)
+            .list_directory_fast_bounded(path, std::time::Duration::from_secs(60), &self.cancel)
             .map_err(map_adapter_error)
     }
 

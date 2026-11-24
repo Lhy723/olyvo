@@ -104,9 +104,10 @@ fn main() {
     diagnostics::mark_process_start();
     let application = application().with_assets(assets::AllAssets);
     // Closing the last window keeps the process alive (macOS document-style);
-    // the Dock icon must bring a window back.
+    // the Dock icon must bring a window back. `cx.windows()` can still list a
+    // window that is closing, so count live windows explicitly.
     application.on_reopen(|cx| {
-        if cx.windows().is_empty() {
+        if LIVE_WINDOWS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             open_main_window(cx);
         } else {
             cx.activate(true);
@@ -191,6 +192,11 @@ fn main() {
         // window, so the quit path must also exist as an application menu
         // item; the platform derives the shortcut from the binding above.
         cx.set_menus([Menu::new("Olyvo").items([MenuItem::action("退出 Olyvo", QuitApp)])]);
+        let closed = cx.on_window_closed(|_cx, _id| {
+            LIVE_WINDOWS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        // App-lifetime subscription: dropping it would stop the count.
+        std::mem::forget(closed);
         open_main_window(cx);
     });
 }
@@ -219,8 +225,13 @@ fn open_main_window(cx: &mut App) {
         cx.new(|cx| OlyvoApp::new(window, cx, prefs))
     })
     .expect("Failed to create Olyvo window");
+    LIVE_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     cx.activate(true);
 }
+
+/// Windows this process has open. Closed windows may linger briefly in
+/// `App::windows()`, so the Dock-reopen handler uses this counter instead.
+static LIVE_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 type ShellKeystrokes = (
     &'static str,

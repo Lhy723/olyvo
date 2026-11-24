@@ -71,6 +71,12 @@ impl PaneState {
         self.listing == Listing::Loading
     }
 
+    /// Honest label while the rows shown came from a cache/index snapshot and
+    /// the live listing has not arrived yet. `None` once the live listing wins.
+    pub fn prefill_notice(&self) -> Option<&'static str> {
+        self.prefilled_from.map(PrefillSource::status_suffix)
+    }
+
     #[allow(dead_code)]
     pub fn pending_request(&self) -> Option<RequestId> {
         self.request

@@ -23,11 +23,16 @@ use olyvo_transfer::{
 };
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, atomic::AtomicBool},
+    time::Duration,
 };
 
 pub(crate) struct RcloneBackend {
     client: RcloneClient,
+    /// Timeout for one directory listing. Interactive browsing keeps the
+    /// adapter default; transfer planning uses a longer budget because a cold
+    /// provider listing (Google Drive root, for example) can take 20–40 s.
+    list_timeout: Duration,
     /// Name→entry indexes of parent directories used by `stat`, invalidated on
     /// every write so verification never reads a pre-copy view. Indexing by
     /// name keeps `stat` O(1) instead of cloning a whole directory per file.
@@ -64,9 +69,20 @@ pub(crate) fn probe_location_capabilities(
     if cancel.is_cancelled() {
         return None;
     }
+    // A cold provider often misses the first short probe; one bounded retry
+    // with a doubled budget avoids reporting "未探测到哈希能力" for a remote
+    // that does advertise hashes.
     client
         .probe_capabilities_for_path(path, timeout, cancel.flag())
         .ok()
+        .or_else(|| {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            client
+                .probe_capabilities_for_path(path, timeout.saturating_mul(2), cancel.flag())
+                .ok()
+        })
 }
 
 impl RcloneBackend {
@@ -86,11 +102,24 @@ impl RcloneBackend {
     ) -> Self {
         Self {
             client,
+            list_timeout: DEFAULT_TIMEOUT,
             listings: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(Some(
                 probed.map(map_adapter_capabilities).unwrap_or_default(),
             )),
         }
+    }
+
+    /// Overrides the per-listing timeout (planning uses a longer budget).
+    pub(crate) fn with_list_timeout(mut self, timeout: Duration) -> Self {
+        self.list_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    fn list_dir(&self, path: &CloudPath) -> Result<Vec<CloudEntry>, BackendError> {
+        self.client
+            .list_directory_bounded(path, self.list_timeout, &AtomicBool::new(false))
+            .map_err(|failure| backend_error(RcloneError::from(failure)))
     }
 
     pub(crate) fn capabilities(&self) -> BackendCapabilities {
@@ -167,7 +196,7 @@ impl RemoteBackend for RcloneBackend {
         }
         // A listing is a read; it is not cached because planning walks the
         // source and the destination at different times.
-        self.client.list_directory(path).map_err(backend_error)
+        self.list_dir(path)
     }
 
     fn stat(
@@ -190,7 +219,7 @@ impl RemoteBackend for RcloneBackend {
         if let Some(entries) = self.listings().get(&key) {
             return Ok(entries.get(name).map(remote_object));
         }
-        let entries = self.client.list_directory(&parent).map_err(backend_error)?;
+        let entries = self.list_dir(&parent)?;
         let index: HashMap<String, CloudEntry> = entries
             .into_iter()
             .map(|entry| (entry.name.clone(), entry))

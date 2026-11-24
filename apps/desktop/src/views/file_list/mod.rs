@@ -649,7 +649,7 @@ impl Render for FileListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.recompute_rows_if_needed(cx);
         let p = Palette::current(cx);
-        let (has_location, error, is_loading, filter_empty, view_mode) = {
+        let (has_location, error, is_loading, filter_empty, view_mode, prefill) = {
             let state = self.store.read(cx).state();
             let pane = state.pane(self.pane);
             (
@@ -658,6 +658,7 @@ impl Render for FileListView {
                 pane.is_loading(),
                 pane.filter().is_empty(),
                 state.browse_view_mode(),
+                pane.prefill_notice(),
             )
         };
 
@@ -948,6 +949,28 @@ impl Render for FileListView {
                 }),
             )
             .when_some(header, |this, h| this.child(h))
+            .when_some(prefill, |this, notice| {
+                this.child(
+                    h_flex()
+                        .id("file-list-prefill-notice")
+                        .w_full()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .bg(p.accent_soft)
+                        .child(Spinner::new().xsmall())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.accent_text)
+                                .child(SharedString::from(notice)),
+                        ),
+                )
+            })
             .child(body)
             .when_some(clipboard_bar, |this, bar| this.child(bar))
             .when_some(context_overlay, |this, menu| this.child(menu))

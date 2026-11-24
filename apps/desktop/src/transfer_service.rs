@@ -47,6 +47,9 @@ use std::{
 
 /// Bounded timeout for destination capability probing during transfer planning.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Listing budget while planning a copy. A cold provider listing can take
+/// 20–40 s, so planning gets more headroom than interactive browsing.
+pub(crate) const PLAN_LIST_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Task rows kept in the dock. Older terminal rows fall off first.
 const MAX_TASKS: usize = 16;
@@ -142,7 +145,8 @@ fn backend_message(kind: olyvo_transfer::BackendErrorKind) -> String {
     match kind {
         BackendErrorKind::NotFound => "云端找不到要复制的项目。请刷新源文件夹后重试。".to_owned(),
         BackendErrorKind::Failed => {
-            "rclone 无法读取云端目录。请检查网络连接与账号授权后重试。".to_owned()
+            "rclone 无法读取云端目录（首次连接或目录较大时可能需要更久）。请再试一次；若持续失败，请检查网络连接与账号授权。"
+                .to_owned()
         }
         BackendErrorKind::InvalidResponse => {
             "rclone 返回了无法识别的数据。请确认 rclone 版本 >= 1.76.0 后重试。".to_owned()
@@ -244,7 +248,8 @@ pub(crate) fn plan_remote_with_options(
     if cancel.is_cancelled() {
         return Err(PlanFailure::Cancelled);
     }
-    let backend = RcloneBackend::with_client_and_capabilities(client, probed);
+    let backend = RcloneBackend::with_client_and_capabilities(client, probed)
+        .with_list_timeout(PLAN_LIST_TIMEOUT);
     let plan = plan_with_backend(&backend, request, cancel)?;
     Ok(PlanOutcome {
         plan,

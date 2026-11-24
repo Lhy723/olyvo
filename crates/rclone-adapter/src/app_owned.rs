@@ -359,7 +359,7 @@ impl AppOwnedRclone {
         path: &CloudPath,
         cancel: &AtomicBool,
     ) -> Result<Vec<CloudEntry>, AppOwnedConfigError> {
-        self.list_directory_with_options(path, false, cancel)
+        self.list_directory_with_options(path, false, DEFAULT_TIMEOUT, cancel)
     }
 
     /// Fast one-directory listing passing `--no-mimetype` for interactive Browse.
@@ -368,13 +368,25 @@ impl AppOwnedRclone {
         path: &CloudPath,
         cancel: &AtomicBool,
     ) -> Result<Vec<CloudEntry>, AppOwnedConfigError> {
-        self.list_directory_with_options(path, true, cancel)
+        self.list_directory_with_options(path, true, DEFAULT_TIMEOUT, cancel)
+    }
+
+    /// Fast one-directory listing with an explicit timeout. Read-only: it never
+    /// writes the config and never mutates the remote.
+    pub fn list_directory_fast_bounded(
+        &self,
+        path: &CloudPath,
+        timeout: std::time::Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CloudEntry>, AppOwnedConfigError> {
+        self.list_directory_with_options(path, true, timeout, cancel)
     }
 
     fn list_directory_with_options(
         &self,
         path: &CloudPath,
         no_mimetype: bool,
+        timeout: std::time::Duration,
         cancel: &AtomicBool,
     ) -> Result<Vec<CloudEntry>, AppOwnedConfigError> {
         if !valid_token(path.remote_name()) {
@@ -394,7 +406,7 @@ impl AppOwnedRclone {
                 .absolute_executable()
                 .map_err(map_rclone_failure)?,
             &args,
-            DEFAULT_TIMEOUT,
+            timeout,
             cancel,
             MAX_CAPTURE_BYTES,
         )
