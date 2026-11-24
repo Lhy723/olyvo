@@ -102,6 +102,18 @@ impl From<PlanError> for PlanFailure {
     }
 }
 
+/// Elapsed milliseconds from a cancel request to the terminal event, i.e.
+/// until the child was killed and reaped. `None` when the run was not cancelled.
+fn cancel_reap_ms(requested: Option<Instant>, finished_at: Instant) -> Option<u64> {
+    requested.map(|requested| {
+        finished_at
+            .saturating_duration_since(requested)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    })
+}
+
 fn plan_error_message(error: &PlanError) -> String {
     match error {
         PlanError::EmptySelection => "没有选中要复制的项目。".to_owned(),
@@ -396,6 +408,9 @@ pub(crate) struct TaskSnapshot {
     /// Capability-aware per-item evidence, built once at the terminal event.
     /// `None` while the run is live: a receipt is evidence, not a progress bar.
     pub(crate) receipt: Option<TransferReceipt>,
+    /// Wall time from the cancel request to the terminal event, i.e. until the
+    /// child was killed and reaped. Runtime metric only: never journaled.
+    pub(crate) cancel_reap_ms: Option<u64>,
 }
 
 impl TaskSnapshot {
@@ -562,6 +577,9 @@ struct TaskRecord {
     started: Instant,
     finished_at: Option<Instant>,
     cancel: CancelToken,
+    /// Set when the user cancels; the terminal event turns it into
+    /// `snapshot.cancel_reap_ms`.
+    cancel_requested_at: Option<Instant>,
     #[cfg(test)]
     aggregate_recomputations: usize,
 }
@@ -600,6 +618,7 @@ impl TaskRecord {
             capabilities,
             roots: approved.manifest().roots.clone(),
             receipt: None,
+            cancel_reap_ms: None,
         };
         let mut record = Self {
             snapshot,
@@ -612,6 +631,7 @@ impl TaskRecord {
             started: Instant::now(),
             finished_at: None,
             cancel: CancelToken::new(),
+            cancel_requested_at: None,
             #[cfg(test)]
             aggregate_recomputations: 0,
         };
@@ -762,6 +782,7 @@ impl TaskRecord {
                 self.snapshot.phase = None;
                 self.snapshot.current_item = None;
                 self.snapshot.cancelling = false;
+                self.snapshot.cancel_reap_ms = cancel_reap_ms(self.cancel_requested_at, now);
                 self.snapshot.verification = outcome.verification_level();
                 self.snapshot.checkpoint_failures = outcome.checkpoint_failures;
                 // A `started` append fails before any remote call, so no item
@@ -1009,7 +1030,18 @@ impl TransferService {
         }
         record.cancel.cancel();
         record.snapshot.cancelling = true;
+        record.cancel_requested_at = Some(Instant::now());
         true
+    }
+
+    /// Cancel → reaped wall time of the most recent cancelled run, if any.
+    /// Runtime metric only (never journaled); used by tests and diagnostics.
+    #[allow(dead_code)]
+    pub(crate) fn last_cancel_reap_ms(&self) -> Option<u64> {
+        self.tasks
+            .iter()
+            .rev()
+            .find_map(|record| record.snapshot.cancel_reap_ms)
     }
 
     /// Drains worker events and refreshes elapsed time. Call at ~2 Hz; the
@@ -1206,6 +1238,24 @@ fn issue_message(reason: &IssueReason) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_reap_time_is_measured_only_for_cancelled_runs() {
+        let start = Instant::now();
+        assert_eq!(
+            cancel_reap_ms(None, start + Duration::from_millis(40)),
+            None
+        );
+        assert_eq!(
+            cancel_reap_ms(Some(start), start + Duration::from_millis(250)),
+            Some(250)
+        );
+        // A terminal event that somehow precedes the request must not wrap.
+        assert_eq!(
+            cancel_reap_ms(Some(start + Duration::from_millis(10)), start),
+            Some(0)
+        );
+    }
     use olyvo_domain::CloudEntry;
     use olyvo_transfer::{
         BackendCapabilities, BackendError, BackendErrorKind, CopyOutcome, DirectoryOutcome,

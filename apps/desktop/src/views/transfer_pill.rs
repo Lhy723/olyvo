@@ -666,6 +666,7 @@ mod tests {
             capabilities: TransferCapabilities::default(),
             roots: Vec::new(),
             receipt: None,
+            cancel_reap_ms: None,
         }
     }
 
