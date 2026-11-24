@@ -1,0 +1,415 @@
+//! Modal sheet routing and lifecycle (`OlyvoApp`).
+//!
+//! `render_sheet_overlay` decides which sheet is on screen; the handlers
+//! here open and close the copy / receipt / download / rename / preview
+//! sheets and own the transfer-approval bridge they all share.
+
+use super::*;
+
+fn retry_request_from_task(task: &TaskSnapshot) -> Option<TransferRequest> {
+    if !task.retry_affordance() {
+        return None;
+    }
+    Some(TransferRequest {
+        source: task.source.clone(),
+        destination: task.destination.clone(),
+        items: task.roots.clone(),
+    })
+}
+
+impl OlyvoApp {
+    pub(super) fn browse_download(
+        &mut self,
+        parent: CloudPath,
+        entry: CloudEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match download_from_selection(&parent, &entry) {
+            Ok(plan) => self.start_download(plan, window, cx),
+            Err(failure) => self.show_download_failure(failure, window, cx),
+        }
+    }
+
+    fn refresh_after_remote_mutation(&mut self, parent: &CloudPath, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.invalidate_listing_cache_path(parent);
+            let active_pane = store.state().active_pane();
+            let refresh_primary = store.state().pane(PaneId::Primary).location() == Some(parent);
+            let refresh_secondary =
+                store.state().pane(PaneId::Secondary).location() == Some(parent);
+            if refresh_primary {
+                store.dispatch(
+                    Command::Refresh {
+                        pane: PaneId::Primary,
+                    },
+                    cx,
+                );
+            }
+            if refresh_secondary {
+                store.dispatch(
+                    Command::Refresh {
+                        pane: PaneId::Secondary,
+                    },
+                    cx,
+                );
+            }
+            if !refresh_primary && !refresh_secondary {
+                store.dispatch(Command::Refresh { pane: active_pane }, cx);
+            }
+        });
+        self.refresh_history(cx);
+    }
+
+    pub(super) fn browse_rename(
+        &mut self,
+        parent: CloudPath,
+        entry: CloudEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let on_renamed: rename_sheet::RenameCompletedHandler =
+            Rc::new(move |mut_parent, _updated, _window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_after_remote_mutation(&mut_parent, cx);
+                });
+            });
+        rename_sheet::open_rename_sheet(parent, entry, on_renamed, window, cx);
+    }
+
+    pub(super) fn browse_preview(
+        &mut self,
+        parent: CloudPath,
+        entry: CloudEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.is_dir {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let on_download: preview_sheet::PreviewDownloadHandler = {
+            let this = this.clone();
+            Rc::new(move |dl_parent, dl_entry, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.browse_download(dl_parent, dl_entry, window, cx);
+                });
+            })
+        };
+        let on_written: preview_sheet::PreviewWrittenHandler =
+            Rc::new(move |mut_parent, _updated, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.refresh_after_remote_mutation(&mut_parent, cx);
+                });
+            });
+        preview_sheet::open_preview_sheet(
+            parent,
+            entry,
+            self.thumbnails.clone(),
+            on_download,
+            Some(on_written),
+            window,
+            cx,
+        );
+    }
+
+    fn start_download(&mut self, plan: DownloadPlan, window: &mut Window, cx: &mut Context<Self>) {
+        match self.downloads.start(plan) {
+            Ok(id) => {
+                let snapshot = self
+                    .downloads
+                    .tasks()
+                    .find(|task| task.id == id)
+                    .expect("started download has a snapshot")
+                    .clone();
+                self.open_download_panel(id, snapshot, window, cx);
+                self.sync_active_counts_and_ticker(cx);
+            }
+            Err(failure) => self.show_download_failure(failure, window, cx),
+        }
+    }
+
+    fn open_download_panel(
+        &mut self,
+        id: DownloadId,
+        snapshot: DownloadSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel_owner = cx.entity().downgrade();
+        let handle = download_sheet::open_download_sheet(
+            snapshot,
+            Rc::new(move |download_id, cx: &mut App| {
+                let _ = cancel_owner.update(cx, |app, cx| {
+                    app.downloads.cancel(download_id);
+                    app.sync_active_counts_and_ticker(cx);
+                    cx.notify();
+                });
+            }),
+            window,
+            cx,
+        );
+        self.download_sheet = Some((id, handle));
+    }
+
+    fn show_download_failure(
+        &self,
+        failure: DownloadFailure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = DownloadSnapshot {
+            id: 0,
+            name: String::new(),
+            state: DownloadState::Failed(failure),
+            run_dir: std::path::PathBuf::new(),
+            path: std::path::PathBuf::new(),
+            bytes: None,
+            copied_bytes: None,
+            cancelling: false,
+            elapsed_secs: 0,
+            started: Instant::now(),
+        };
+        let _ = download_sheet::open_download_sheet(snapshot, Rc::new(|_, _| {}), window, cx);
+    }
+
+    fn approve_transfer_handler(&self, cx: &Context<Self>) -> ApproveTransferHandler {
+        let this = cx.entity().downgrade();
+        Rc::new(
+            move |approved: ApprovedTransfer,
+                  capabilities: TransferCapabilities,
+                  _window: &mut Window,
+                  cx: &mut App| {
+                let Some(app) = this.upgrade() else {
+                    return Err(SharedString::from("窗口正在关闭，未开始复制。"));
+                };
+                app.update(cx, |app, cx| {
+                    let result = app
+                        .service
+                        .start_with_capabilities(approved, RcloneBackend::new(), Some(capabilities))
+                        .map(|_| ())
+                        .map_err(|failure| SharedString::from(failure.message()));
+                    app.sync_active_counts_and_ticker(cx);
+                    cx.notify();
+                    result
+                })
+            },
+        )
+    }
+
+    pub(super) fn open_copy_to_other_or_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.store.read(cx).state();
+        let Ok(selection) = state.copy_selection() else {
+            return;
+        };
+        let prefill = if state.pane_layout() == PaneLayout::TwoPane {
+            state.copy_destination().cloned()
+        } else {
+            None
+        };
+        let remotes = state.configured_remote_names();
+        let journal_available = self.service.journal_available();
+        let on_approve = self.approve_transfer_handler(cx);
+        copy_sheet::open_copy_sheet(
+            selection.source,
+            selection.items,
+            remotes,
+            prefill,
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.store.read(cx).state();
+        let Ok(selection) = state.copy_selection() else {
+            return;
+        };
+        let remotes = state.configured_remote_names();
+        let prefill = if state.pane_layout() == PaneLayout::TwoPane {
+            state.copy_destination().cloned()
+        } else {
+            None
+        };
+        let journal_available = self.service.journal_available();
+        let on_approve = self.approve_transfer_handler(cx);
+        copy_sheet::open_copy_sheet(
+            selection.source,
+            selection.items,
+            remotes,
+            prefill,
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_copy_for_entry(
+        &mut self,
+        source: CloudPath,
+        entry: CloudEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.store.read(cx).state();
+        let remotes = state.configured_remote_names();
+        let journal_available = self.service.journal_available();
+        let on_approve = self.approve_transfer_handler(cx);
+        let item = CopyPreviewItem {
+            name: entry.name,
+            is_dir: entry.is_dir,
+            bytes: entry.bytes,
+        };
+        copy_sheet::open_copy_sheet(
+            source,
+            vec![item],
+            remotes,
+            None,
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn paste_clipboard_into_pane(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (clip, destination, remotes) = {
+            let store = self.store.read(cx);
+            let Some((clip, destination)) = store.paste_target_for_pane(pane) else {
+                return;
+            };
+            (clip, destination, store.state().configured_remote_names())
+        };
+        let journal_available = self.service.journal_available();
+        let on_approve = self.approve_transfer_handler(cx);
+        copy_sheet::open_copy_sheet(
+            clip.source,
+            clip.items,
+            remotes,
+            Some(destination),
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_copy_plan(
+        &mut self,
+        request: TransferRequest,
+        journal_available: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remotes = self.store.read(cx).state().configured_remote_names();
+        let on_approve = self.approve_transfer_handler(cx);
+        copy_sheet::open_copy_sheet(
+            request.source,
+            request.items,
+            remotes,
+            Some(request.destination),
+            journal_available,
+            on_approve,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn retry_task(
+        &mut self,
+        task: TaskSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = retry_request_from_task(&task) else {
+            return;
+        };
+        let journal_available = self.service.journal_available();
+        self.open_copy_plan(request, journal_available, window, cx);
+    }
+
+    pub(super) fn open_task_receipt(
+        &mut self,
+        task: TaskSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let retry = retry_request_from_task(&task).map(|request| {
+            let this = cx.entity().downgrade();
+            let journal_available = self.service.journal_available();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_copy_plan(request.clone(), journal_available, window, cx);
+                });
+            }) as RetryHandler
+        });
+        receipt_sheet::open_receipt_sheet(task, retry, window, cx);
+    }
+
+    pub(super) fn render_sheet_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let active_sheet = self.store.read(cx).state().active_sheet();
+        let content: AnyElement = match active_sheet {
+            ActiveSheet::Help => self.help_sheet.clone().into_any_element(),
+            ActiveSheet::None | ActiveSheet::CommandSearch => return None,
+        };
+        let palette = Palette::current(cx);
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        let modal_dur = effective_duration_ms(OVERLAY_MS, reduce_motion);
+        let store_backdrop = self.store.clone();
+        let store_esc = self.store.clone();
+        let host = div()
+            .id("arc-sheet-modal-host")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(content);
+        let modal_el: AnyElement = if modal_dur > Duration::ZERO {
+            host.with_animation(
+                "arc-sheet-modal-enter",
+                gpui_kit::Animation::new(modal_dur).with_easing(gpui_kit::ease_out_quint()),
+                |el, delta| {
+                    let d = delta.clamp(0.0, 1.0);
+                    el.opacity(d).mt(px((1.0 - d) * 10.0))
+                },
+            )
+            .into_any_element()
+        } else {
+            host.into_any_element()
+        };
+
+        Some(
+            div()
+                .id("arc-sheet-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(palette.scrim)
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    store_backdrop.update(cx, |s, cx| s.dispatch(Command::CloseSheet, cx));
+                })
+                .on_key_down(move |ev: &KeyDownEvent, _window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        store_esc.update(cx, |s, cx| s.dispatch(Command::CloseSheet, cx));
+                    }
+                })
+                .child(modal_el)
+                .into_any_element(),
+        )
+    }
+}

@@ -1,0 +1,617 @@
+//! `OlyvoApp` construction (`OlyvoApp::new`).
+//!
+//! Opens the `SessionStore` from `UiPrefs` (restoring the persisted tab
+//! snapshot), starts `TransferService` / `DownloadService` with their wakeup
+//! signals, builds every child view entity and the callbacks that route back
+//! into the shell, then wires the store/appearance/bounds/quit subscriptions
+//! and the transfer/download/catalog pollers. Finishes by handing keyboard
+//! focus to the active pane so global shortcuts work on a fresh window.
+
+use super::*;
+
+impl OlyvoApp {
+    /// `pub(crate)` rather than `pub(super)`: the only caller is
+    /// `main.rs`, which sits at the crate root — above this module — so a
+    /// `pub(super)` (visible in `shell`) constructor is unreachable (E0624).
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, prefs: UiPrefs) -> Self {
+        let theme_pref = settings::load_theme_pref();
+        sync_theme_for_window(theme_pref, window, cx);
+
+        let initial_route = prefs.initial_route();
+        let initial_view = initial_route.to_arc_state().0;
+        let row_density = prefs.row_density;
+        let motion_pref = prefs.motion_pref;
+        let startup_page = prefs.startup_page;
+        let default_layout = prefs.default_layout;
+        let probe_capabilities = prefs.probe_capabilities;
+        let capability_timeout_ms = normalize_capability_timeout_ms(prefs.capability_timeout_ms);
+        let store = cx.new(|_| SessionStore::from_prefs(&prefs));
+
+        for (ix, tab_snap) in prefs.tabs.iter().take(crate::session::MAX_TABS).enumerate() {
+            if tab_snap.route == Route::Browse
+                && let Some(path) = tab_snap
+                    .browse_path
+                    .as_deref()
+                    .and_then(|raw| CloudPath::parse(raw).ok())
+            {
+                let tab_id = crate::session::TabId(ix as u64);
+                store.update(cx, |s, cx| {
+                    s.dispatch_in_tab(
+                        tab_id,
+                        Command::Navigate {
+                            pane: PaneId::Primary,
+                            path,
+                        },
+                        cx,
+                    );
+                });
+            }
+        }
+
+        store.update(cx, |s, cx| {
+            s.dispatch(Command::Probe, cx);
+            s.dispatch(Command::Config(ConfigCommand::RefreshManagedRemotes), cx);
+        });
+
+        let (transfer_tx, mut transfer_rx) = AsyncSignal::pair();
+        let (download_tx, mut download_rx) = AsyncSignal::pair();
+        let (catalog_tx, mut catalog_rx) = AsyncSignal::pair();
+        store.read(cx).set_catalog_notifier(catalog_tx);
+
+        let service = TransferService::open_default_with_signal(transfer_tx);
+        let downloads = DownloadService::new_with_signal(download_tx);
+
+        let sidebar = cx.new(|cx| SidebarView::new(store.clone(), cx));
+        let weak_app = cx.entity().downgrade();
+
+        let on_copy_to_other = {
+            let this = weak_app.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| app.open_copy_to_other_or_picker(window, cx));
+            })
+        };
+        let header = cx
+            .new(|cx| WorkspaceHeaderView::new(store.clone(), Some(on_copy_to_other), window, cx));
+
+        let make_open_file = || -> OpenFileHandler {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_download(parent, entry, window, cx));
+            })
+        };
+        let make_preview_file = || -> OpenFileHandler {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_preview(parent, entry, window, cx));
+            })
+        };
+        let make_rename_file = || -> OpenFileHandler {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_rename(parent, entry, window, cx));
+            })
+        };
+        let make_copy_selected = || -> CopyRequestHandler {
+            let this = weak_app.clone();
+            Rc::new(move |pane, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.dispatch(Command::SetActivePane(pane), cx);
+                    app.open_copy(window, cx);
+                });
+            })
+        };
+        let make_inspect_selected = || -> InspectRequestHandler {
+            let store = store.clone();
+            Rc::new(move |pane, _window, cx| {
+                store.update(cx, |s, cx| {
+                    s.dispatch(Command::SetActivePane(pane), cx);
+                    s.dispatch(Command::SetInspector(true), cx);
+                });
+            })
+        };
+        let make_paste_here = || -> PasteRequestHandler {
+            let this = weak_app.clone();
+            Rc::new(move |pane, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.dispatch(Command::SetActivePane(pane), cx);
+                    app.paste_clipboard_into_pane(pane, window, cx);
+                });
+            })
+        };
+
+        let thumbnails = cx.new(|_| ThumbnailStore::new());
+
+        let file_lists = [
+            cx.new(|cx| {
+                FileListView::new(
+                    PaneId::Primary,
+                    store.clone(),
+                    thumbnails.clone(),
+                    row_density,
+                    make_open_file(),
+                    make_preview_file(),
+                    make_rename_file(),
+                    make_copy_selected(),
+                    make_inspect_selected(),
+                    make_paste_here(),
+                    cx,
+                )
+            }),
+            cx.new(|cx| {
+                FileListView::new(
+                    PaneId::Secondary,
+                    store.clone(),
+                    thumbnails.clone(),
+                    row_density,
+                    make_open_file(),
+                    make_preview_file(),
+                    make_rename_file(),
+                    make_copy_selected(),
+                    make_inspect_selected(),
+                    make_paste_here(),
+                    cx,
+                )
+            }),
+        ];
+
+        let inspector = {
+            let on_preview = make_preview_file();
+            let on_dl = make_open_file();
+            let on_rename = make_rename_file();
+            let on_cp = {
+                let this = weak_app.clone();
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |app, cx| app.open_copy(window, cx));
+                })
+            };
+            let thumbs = thumbnails.clone();
+            cx.new(|cx| {
+                InspectorView::new(
+                    store.clone(),
+                    thumbs,
+                    on_preview,
+                    on_dl,
+                    on_rename,
+                    on_cp,
+                    cx,
+                )
+            })
+        };
+
+        let search_copy: SearchCopyHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_copy_for_entry(parent, entry, window, cx)
+                });
+            })
+        };
+        let search_download: SearchDownloadHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |parent, entry, window, cx| {
+                let _ = this.update(cx, |app, cx| app.browse_download(parent, entry, window, cx));
+            })
+        };
+        let retry_record_for_recent: RecentRetryRecordHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |record, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let request = TransferRequest {
+                        source: record.source.clone(),
+                        destination: record.destination.clone(),
+                        items: retry_preview_items(&record),
+                    };
+                    app.open_copy_plan(request, app.service.journal_available(), window, cx);
+                });
+            })
+        };
+        let retry_record_for_transfers: TransferRetryRecordHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |record, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let request = TransferRequest {
+                        source: record.source.clone(),
+                        destination: record.destination.clone(),
+                        items: retry_preview_items(&record),
+                    };
+                    app.open_copy_plan(request, app.service.journal_available(), window, cx);
+                });
+            })
+        };
+
+        let recent_view = cx.new(|cx| {
+            RecentView::new(
+                store.clone(),
+                search_copy.clone(),
+                search_download.clone(),
+                retry_record_for_recent,
+                cx,
+            )
+        });
+
+        let make_cancel = || {
+            let this = weak_app.clone();
+            Rc::new(move |id: TaskId, cx: &mut App| {
+                // The cancel button lives inside a child view entity
+                // (`TransfersView` / `TransferPill`). Its listener still holds
+                // that entity borrowed, and `sync_transfer_views` updates the
+                // same entity, so doing it synchronously re-enters the borrow
+                // and aborts the process. Defer one turn: the task is marked
+                // cancelling first, then the views refresh with the entity free.
+                let this = this.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        app.service.cancel(id);
+                        app.sync_transfer_views(cx);
+                        cx.notify();
+                    });
+                });
+            })
+        };
+        let make_retry_task = || {
+            let this = weak_app.clone();
+            Rc::new(move |id: TaskId, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| {
+                    let task = app.service.tasks().find(|t| t.id == id).cloned();
+                    if let Some(task) = task {
+                        app.retry_task(task, window, cx);
+                    }
+                });
+            })
+        };
+        let make_open_receipt = || {
+            let this = weak_app.clone();
+            Rc::new(
+                move |task: TaskSnapshot, window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |app, cx| app.open_task_receipt(task, window, cx));
+                },
+            )
+        };
+
+        let transfers_view = cx.new(|_| {
+            TransfersView::new(
+                make_cancel(),
+                make_retry_task(),
+                make_open_receipt(),
+                retry_record_for_transfers,
+            )
+        });
+
+        let transfer_pill = cx.new(|_| {
+            let open_history = {
+                let store = store.clone();
+                Rc::new(move |_window: &mut Window, cx: &mut App| {
+                    store.update(cx, |s, cx| {
+                        s.dispatch(Command::SetWorkspaceView(WorkspaceView::Transfers), cx);
+                    });
+                })
+            };
+            TransferPillView::new(
+                make_cancel(),
+                make_retry_task(),
+                make_open_receipt(),
+                open_history,
+            )
+        });
+
+        let command_search = cx.new(|cx| {
+            let mut overlay =
+                CommandSearchOverlay::new(store.clone(), search_copy, search_download, window, cx);
+            overlay.set_motion_pref(motion_pref, cx);
+            overlay
+        });
+        let home_view = cx.new(|cx| HomeView::new(store.clone(), cx));
+        let add_cloud_view = cx.new(|cx| AddCloudView::new(store.clone(), window, cx));
+        let active_download_dirs = Arc::new(Mutex::new(BTreeSet::new()));
+        let settings_view = {
+            let save_prefs = |app: &OlyvoApp, cx: &mut App| {
+                let prefs = app.snapshot_prefs(cx);
+                settings::save_ui_prefs_async(prefs, cx.background_executor());
+            };
+            let callbacks = SettingsCallbacks {
+                on_change_theme: {
+                    let this = weak_app.clone();
+                    Rc::new(move |pref: ThemePreference, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.theme_pref = pref;
+                            settings::save_theme_pref_async(pref, cx.background_executor());
+                            match pref {
+                                ThemePreference::Dark => {
+                                    Theme::change(ThemeMode::Dark, None, cx);
+                                    apply_theme_tuning(cx);
+                                    settings::save_theme_mode(ThemeMode::Dark);
+                                }
+                                ThemePreference::Light => {
+                                    Theme::change(ThemeMode::Light, None, cx);
+                                    apply_theme_tuning(cx);
+                                    settings::save_theme_mode(ThemeMode::Light);
+                                }
+                                ThemePreference::System => {}
+                            }
+                            cx.refresh_windows();
+                            cx.notify();
+                        });
+                    })
+                },
+                on_change_motion: {
+                    let this = weak_app.clone();
+                    Rc::new(move |pref: MotionPreference, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.motion_pref = pref;
+                            app.header.update(cx, |h, cx| h.set_motion_pref(pref, cx));
+                            app.transfer_pill
+                                .update(cx, |p, cx| p.set_motion_pref(pref, cx));
+                            app.command_search
+                                .update(cx, |s, cx| s.set_motion_pref(pref, cx));
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_change_density: {
+                    let this = weak_app.clone();
+                    Rc::new(move |density: RowDensity, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.row_density = density;
+                            for list in &app.file_lists {
+                                list.update(cx, |v, cx| v.set_row_density(density, cx));
+                            }
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_change_default_layout: {
+                    let this = weak_app.clone();
+                    let store = store.clone();
+                    Rc::new(move |layout: PaneLayout, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.default_layout = layout;
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                        store.update(cx, |s, cx| s.dispatch(Command::SetPaneLayout(layout), cx));
+                    })
+                },
+                on_change_startup_page: {
+                    let this = weak_app.clone();
+                    Rc::new(move |page: StartupPage, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.startup_page = page;
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_browse_defaults_changed: {
+                    let this = weak_app.clone();
+                    Rc::new(move |cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                on_change_capability_probe: {
+                    let this = weak_app.clone();
+                    Rc::new(move |enabled: bool, timeout_ms: u64, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.probe_capabilities = enabled;
+                            app.capability_timeout_ms = normalize_capability_timeout_ms(timeout_ms);
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                    })
+                },
+                active_download_dirs: {
+                    let dirs = Arc::clone(&active_download_dirs);
+                    Rc::new(move |_cx: &App| -> BTreeSet<PathBuf> {
+                        dirs.lock().map(|g| g.clone()).unwrap_or_default()
+                    })
+                },
+            };
+            cx.new(|cx| {
+                let mut view = SettingsView::new(
+                    store.clone(),
+                    SettingsInitialPrefs {
+                        theme_pref,
+                        row_density,
+                        motion_pref,
+                        startup_page,
+                        default_layout,
+                        probe_capabilities,
+                        capability_timeout_ms,
+                    },
+                    callbacks,
+                    cx,
+                );
+                if initial_view == WorkspaceView::Settings {
+                    view.refresh_storage_stats(cx);
+                }
+                view
+            })
+        };
+        let help_sheet = cx.new(|_| HelpSheet::new(store.clone()));
+
+        let store_sub = cx.subscribe_in(
+            &store,
+            window,
+            |this, store, _ev: &StoreEvent, window, cx| {
+                store.update(cx, |s, cx| s.auto_open_initial_remote(cx));
+                // Closing the palette removes the only focused element; without
+                // returning focus to the pane, global shortcuts (⌘K, Space, F2,
+                // ⌘T…) stop dispatching until the user clicks somewhere.
+                let sheet = store.read(cx).state().active_sheet();
+                if this.last_sheet == ActiveSheet::CommandSearch && sheet == ActiveSheet::None {
+                    let pane = store.read(cx).state().active_pane();
+                    this.focus_pane(pane, window, cx);
+                }
+                this.last_sheet = sheet;
+                let (route, next_view, ready_unprobed) = {
+                    let state = store.read(cx).state();
+                    (
+                        state.route(),
+                        state.workspace_view(),
+                        matches!(state.connection(), Connection::Ready)
+                            && state.has_unprobed_quotas(),
+                    )
+                };
+                if this.last_workspace_view == WorkspaceView::AddCloud
+                    && next_view != WorkspaceView::AddCloud
+                {
+                    this.add_cloud_view
+                        .update(cx, |v, _| v.clear_sensitive_transient_state());
+                }
+                if next_view != this.last_workspace_view && next_view == WorkspaceView::Settings {
+                    this.settings_view
+                        .update(cx, |v, cx| v.refresh_storage_stats(cx));
+                }
+                if next_view == WorkspaceView::Home && ready_unprobed {
+                    store.update(cx, |s, cx| {
+                        s.dispatch(
+                            Command::RefreshQuotas {
+                                only_unprobed: true,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                this.last_workspace_view = next_view;
+                let tabs_sig = {
+                    let s = store.read(cx);
+                    (
+                        s.active_tab_index(),
+                        s.tabs().len(),
+                        s.state()
+                            .pane(PaneId::Primary)
+                            .location()
+                            .map(ToString::to_string),
+                        s.state().browse_view_mode(),
+                    )
+                };
+                if route != this.last_persisted_route || tabs_sig != this.last_persisted_tabs_sig {
+                    this.last_persisted_route = route;
+                    this.last_persisted_tabs_sig = tabs_sig;
+                    let prefs = this.snapshot_prefs(cx);
+                    settings::save_ui_prefs_async(prefs, cx.background_executor());
+                }
+                cx.notify();
+            },
+        );
+
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.theme_pref == ThemePreference::System {
+                sync_theme_for_window(this.theme_pref, window, cx);
+                cx.notify();
+            }
+        });
+
+        let weak_close = weak_app;
+        let close_store = store.clone();
+        let close_density = row_density;
+        window.on_window_should_close(cx, move |window, cx| {
+            let bounds = window.bounds();
+            let prefs = weak_close
+                .read_with(cx, |app, cx| {
+                    let mut p = app.snapshot_prefs(cx);
+                    p.width = f32::from(bounds.size.width);
+                    p.height = f32::from(bounds.size.height);
+                    p
+                })
+                .unwrap_or_else(|_| {
+                    Self::prefs_from_bounds_and_store(
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                        close_density,
+                        close_store.read(cx),
+                    )
+                });
+            settings::save_ui_prefs(&prefs);
+            true
+        });
+
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, _cx| {
+            this.last_bounds = window.bounds();
+        });
+
+        let quit_sub = cx.on_app_quit(|this, cx| {
+            let prefs = this.snapshot_prefs(cx);
+            settings::save_ui_prefs(&prefs);
+            async {}
+        });
+
+        let transfer_task = cx.spawn(async move |this, cx| {
+            loop {
+                transfer_rx.notified().await;
+                if this.update(cx, |app, cx| app.poll_transfers(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let download_task = cx.spawn(async move |this, cx| {
+            loop {
+                download_rx.notified().await;
+                if this.update(cx, |app, cx| app.poll_downloads(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let catalog_task = cx.spawn(async move |this, cx| {
+            loop {
+                catalog_rx.notified().await;
+                if this.update(cx, |app, cx| app.poll_catalog(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        header.update(cx, |h, cx| h.set_motion_pref(motion_pref, cx));
+        transfer_pill.update(cx, |p, cx| p.set_motion_pref(motion_pref, cx));
+
+        let mut app = Self {
+            store,
+            sidebar,
+            header,
+            file_lists,
+            inspector,
+            thumbnails,
+            home_view,
+            recent_view,
+            transfers_view,
+            add_cloud_view,
+            settings_view,
+            transfer_pill,
+            command_search,
+            help_sheet,
+            service,
+            downloads,
+            active_download_dirs,
+            download_sheet: None,
+            history: TransferHistory::default(),
+            history_generation: 0,
+            theme_pref,
+            row_density,
+            motion_pref,
+            startup_page,
+            default_layout,
+            probe_capabilities,
+            capability_timeout_ms,
+            drag: WindowDragHandle::new(),
+            elapsed_ticker_running: false,
+            pill_expanded: false,
+            split_dragging: false,
+            last_bounds: window.bounds(),
+            last_persisted_route: initial_route,
+            last_persisted_tabs_sig: (0, 1, None, prefs.browse_view_mode),
+            last_workspace_view: initial_view,
+            last_sheet: ActiveSheet::None,
+            _subscriptions: vec![store_sub, appearance_sub, bounds_sub, quit_sub],
+            _async_tasks: vec![transfer_task, download_task, catalog_task],
+        };
+        app.refresh_history(cx);
+        // A fresh window has no focused element; without this, global
+        // shortcuts (⌘K first of all) are dropped until the user clicks.
+        app.focus_pane(app.store.read(cx).state().active_pane(), window, cx);
+        app
+    }
+}

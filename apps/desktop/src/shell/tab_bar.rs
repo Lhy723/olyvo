@@ -1,0 +1,186 @@
+//! Integrated title bar and `TabBar` (`OlyvoApp::render_tab_bar`).
+//!
+//! Owns the traffic-light clearance strip, the per-tab pill (icon, title,
+//! close button, enter animation), the `+` button guarded by
+//! `crate::session::MAX_TABS`, and the window-drag spacer that lets the
+//! window be moved by the empty part of the bar.
+
+use super::*;
+
+impl OlyvoApp {
+    pub(super) fn render_tab_bar(
+        &self,
+        sidebar_collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::current(cx);
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        let tab_anim_dur = effective_duration_ms(MICRO_MS, reduce_motion);
+        let (tabs, active_id): (Vec<(crate::session::TabId, SharedString, IconName)>, _) = {
+            let store = self.store.read(cx);
+            let active_id = store.active_tab_id();
+            let list = store
+                .tabs()
+                .iter()
+                .map(|tab| {
+                    let state = tab.state();
+                    let icon = match state.workspace_view() {
+                        WorkspaceView::Home => IconName::LayoutDashboard,
+                        WorkspaceView::Browse => {
+                            if state.active().location().is_some_and(|p| !p.is_root()) {
+                                IconName::FolderOpen
+                            } else {
+                                IconName::Cloud
+                            }
+                        }
+                        WorkspaceView::Recent => IconName::Clock,
+                        WorkspaceView::Transfers => IconName::ListChecks,
+                        WorkspaceView::AddCloud => IconName::Plus,
+                        WorkspaceView::Settings => IconName::Settings,
+                    };
+                    (tab.id(), SharedString::from(tab.title()), icon)
+                })
+                .collect();
+            (list, active_id)
+        };
+        let can_close = tabs.len() > 1;
+        let can_add = tabs.len() < crate::session::MAX_TABS;
+        let store_sidebar = self.store.clone();
+        let store_new = self.store.clone();
+
+        h_flex()
+            .id("workspace-tab-bar")
+            .w_full()
+            .h(px(36.))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1p5()
+            .when(sidebar_collapsed, |this| {
+                this.child(
+                    div()
+                        .id("tabbar-traffic-light-clearance")
+                        .w(px(68.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(
+                    SidebarToggleButton::new()
+                        .collapsed(true)
+                        .accessibility_label("展开侧边栏")
+                        .on_click(move |_, _, cx| {
+                            store_sidebar.update(cx, |s, cx| {
+                                s.dispatch(Command::ToggleSidebar, cx);
+                            });
+                        }),
+                )
+            })
+            .children(tabs.into_iter().map(|(tab_id, title, icon)| {
+                let selected = tab_id == active_id;
+                let store_select = self.store.clone();
+                let store_close = self.store.clone();
+                let store_mid = self.store.clone();
+                let pill = h_flex()
+                    .id(("workspace-tab", tab_id.0))
+                    .h(px(28.))
+                    .max_w(px(184.))
+                    .min_w(px(84.))
+                    .pl_2p5()
+                    .pr_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if selected {
+                        palette.border_strong
+                    } else {
+                        palette.border
+                    })
+                    .bg(if selected {
+                        palette.card_bg
+                    } else {
+                        palette.hover_bg
+                    })
+                    .when(!selected, |pill| pill.hover(|s| s.bg(palette.selected_bg)))
+                    .on_click(move |_, _, cx| {
+                        store_select.update(cx, |s, cx| {
+                            s.dispatch(Command::SelectTab { id: tab_id }, cx);
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                        if can_close {
+                            store_mid.update(cx, |s, cx| {
+                                s.dispatch(Command::CloseTab { id: tab_id }, cx);
+                            });
+                        }
+                    })
+                    .child(Icon::new(icon).xsmall().text_color(if selected {
+                        palette.accent_text
+                    } else {
+                        palette.text_muted
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_medium()
+                            .truncate()
+                            .text_color(if selected {
+                                palette.text
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(title),
+                    )
+                    .when(can_close, |pill| {
+                        pill.child(
+                            Button::new(("workspace-tab-close", tab_id.0))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    store_close.update(cx, |s, cx| {
+                                        s.dispatch(Command::CloseTab { id: tab_id }, cx);
+                                    });
+                                }),
+                        )
+                    });
+                if tab_anim_dur > Duration::ZERO {
+                    pill.with_animation(
+                        SharedString::from(format!("tab-enter-{}", tab_id.0)),
+                        gpui_kit::Animation::new(tab_anim_dur)
+                            .with_easing(gpui_kit::ease_out_quint()),
+                        |el, d| el.opacity(d.clamp(0.0, 1.0)),
+                    )
+                    .into_any_element()
+                } else {
+                    pill.into_any_element()
+                }
+            }))
+            .child(
+                Button::new("workspace-new-tab-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .disabled(!can_add)
+                    .on_click(move |_, _, cx| {
+                        store_new.update(cx, |s, cx| {
+                            s.dispatch(Command::NewTab, cx);
+                        });
+                    }),
+            )
+            .child(
+                self.drag.attach(
+                    div()
+                        .id("workspace-tabbar-drag-spacer")
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                ),
+            )
+            .into_any_element()
+    }
+}
