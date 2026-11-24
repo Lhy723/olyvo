@@ -22,6 +22,9 @@
 //!   an empty `0600` database;
 //! - [`Catalog::read_status`] opens an existing database read-only, never
 //!   creates, migrates or repairs it, and returns aggregate counts only;
+//! - [`Catalog::upsert_directory`] applies one browse listing to the index
+//!   without creating, migrating or rescanning anything, and only for an
+//!   account that opted in and is not mid-scan;
 //! - [`Catalog::recent_files`] reads the newest indexed rows through the
 //!   `query_only` connection, never scans or writes, and reports freshness
 //!   flags so a partial/stale index is never presented as a complete history.
@@ -47,8 +50,8 @@ pub use listing::{
 };
 pub use recent::{MAX_RECENT_FILES, RecentFile, RecentFilesResponse};
 pub use scan::{
-    AccountSnapshot, AccountStatus, IndexStats, IndexedEntry, PruneReport, RefreshOptions,
-    RefreshReport, ScanLimit, ScanReport, ScanStatus,
+    AccountSnapshot, AccountStatus, DirectoryUpsert, IndexStats, IndexedEntry, PruneReport,
+    RefreshOptions, RefreshReport, ScanLimit, ScanReport, ScanStatus, UpsertSkip,
 };
 pub use search::{
     MAX_RESULTS, RankTier, STALE_ACCOUNT_AGE_SECS, SearchHit, SearchOptions, SearchResponse,

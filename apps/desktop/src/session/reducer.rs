@@ -316,6 +316,27 @@ impl SessionState {
         &self.index
     }
 
+    /// Whether a successful live listing of one account's directory may be
+    /// written back into the local index (G5 #2).
+    ///
+    /// Both opt-in switches must be on — a user who never enabled indexing (or
+    /// only enabled it for other accounts) is never written to — and no full
+    /// scan may be running for this account, because a browse write must not
+    /// compete with the generation the scan is building.
+    pub fn accepts_browse_upsert(&self, remote: &str) -> bool {
+        if self
+            .scanning
+            .as_ref()
+            .is_some_and(|scan| scan.remote == remote)
+        {
+            return false;
+        }
+        self.index.enabled
+            && self.index.account(remote).is_some_and(|account| {
+                account.enabled && account.status != olyvo_catalog::AccountStatus::Running
+            })
+    }
+
     pub fn index_phase(&self) -> IndexPhase {
         index_phase(&self.index, self.scanning.is_some())
     }

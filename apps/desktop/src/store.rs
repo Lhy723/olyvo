@@ -1428,6 +1428,9 @@ impl SessionStore {
         cx: &mut Context<Self>,
     ) {
         if let Ok(entries) = &result {
+            // G5 #2: hand the listing to the index worker before the rows are
+            // moved into the cache.
+            self.dispatch_browse_upsert(&path, entries);
             self.listing_cache
                 .insert(path, entries.clone(), std::time::Instant::now());
         } else {
@@ -1441,6 +1444,34 @@ impl SessionStore {
         self.run_effects(effects, cx);
         self.changed(cx);
     }
+
+    /// G5 #2: keeps the local index fresh for the directory the user is
+    /// actually looking at.
+    ///
+    /// The listing that just painted the pane is handed to the catalog worker
+    /// as a dropped command — browsing never waits for SQLite — and only when
+    /// both opt-ins are on and no full scan is running for this account. The
+    /// worker re-checks the switches against the database before writing, so a
+    /// stale snapshot can only cause a skipped write, never an unwanted one.
+    fn dispatch_browse_upsert(&self, path: &olyvo_domain::CloudPath, entries: &[CloudEntry]) {
+        if !self.state().accepts_browse_upsert(path.remote()) {
+            return;
+        }
+        self.catalog.upsert_directory(
+            path.remote().to_owned(),
+            path.relative_path().to_owned(),
+            entries.to_vec(),
+            now_unix_seconds(),
+        );
+    }
+}
+
+/// Wall-clock seconds for the catalog's `indexed_at`/`last_listed_at`: the
+/// moment the browse listing was obtained, not the moment it is written.
+fn now_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
 }
 
 /// Map rollback state to UI availability. Only an actually restorable

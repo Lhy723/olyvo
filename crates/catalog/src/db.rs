@@ -214,6 +214,34 @@ fn open_connection(database: &Path) -> Result<Connection, CatalogError> {
     Connection::open_with_flags(database, flags).map_err(CatalogError::from)
 }
 
+/// Opens an **existing** catalog database for writing.
+///
+/// [`Catalog::open`] is the only path that creates the data directory, lets
+/// SQLite create the file and runs migrations. This opener deliberately does
+/// none of that, so a best-effort background write can never bring an index
+/// into being: a missing file is [`CatalogErrorKind::Missing`], and an older or
+/// newer schema is rejected instead of being migrated (or backed up) behind the
+/// owning worker's back.
+///
+/// The pragmas match [`configure_write`] except `journal_mode`: the database is
+/// already in WAL mode and switching it is a write this short-lived connection
+/// has no business performing.
+pub(crate) fn open_existing_for_write(database: &Path) -> Result<Connection, CatalogError> {
+    if !database.try_exists()? {
+        return Err(CatalogError::new(CatalogErrorKind::Missing));
+    }
+    let connection = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    connection.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA secure_delete = ON;",
+    )?;
+    Ok(connection)
+}
+
 fn configure_write(connection: &Connection) -> Result<(), CatalogError> {
     connection.execute_batch(
         "PRAGMA busy_timeout = 5000;

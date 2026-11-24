@@ -982,6 +982,74 @@ fn index_snapshot_and_scan_events_drive_the_phase() {
 }
 
 #[test]
+fn a_browse_upsert_needs_both_opt_ins_and_no_running_scan() {
+    // Nothing opted in: a listing must never be written back.
+    let mut session = SessionState::new(Route::Browse);
+    assert!(!session.accepts_browse_upsert("drive"));
+
+    // Global switch off, this account enabled.
+    session.apply_event(Event::IndexSnapshot(index_snapshot(
+        false,
+        vec![index_account("drive", true, AccountStatus::Complete, 10)],
+    )));
+    assert!(!session.accepts_browse_upsert("drive"));
+
+    // Global on, this account enabled, another account disabled.
+    session.apply_event(Event::IndexSnapshot(index_snapshot(
+        true,
+        vec![
+            index_account("drive", true, AccountStatus::Complete, 10),
+            index_account("archive", false, AccountStatus::Complete, 5),
+        ],
+    )));
+    assert!(session.accepts_browse_upsert("drive"));
+    assert!(!session.accepts_browse_upsert("archive"));
+    assert!(
+        !session.accepts_browse_upsert("unknown"),
+        "an account the index never heard of has not opted in"
+    );
+
+    // A scan in flight for this account blocks the write, even before the
+    // persisted status catches up.
+    session.apply_event(Event::ScanStarted {
+        remote: "drive".to_owned(),
+    });
+    assert!(!session.accepts_browse_upsert("drive"));
+
+    // A scan for a different account does not block this one.
+    session.apply_event(Event::ScanFinished {
+        remote: "drive".to_owned(),
+        outcome: ScanOutcome {
+            status: ScanStatus::Complete,
+            entries: 10,
+            limit_hit: false,
+            failure: None,
+        },
+    });
+    session.apply_event(Event::ScanStarted {
+        remote: "archive".to_owned(),
+    });
+    assert!(session.accepts_browse_upsert("drive"));
+
+    // A persisted `running` status is honoured too, because a browse write
+    // must not race a scan it cannot see.
+    session.apply_event(Event::ScanFinished {
+        remote: "archive".to_owned(),
+        outcome: ScanOutcome {
+            status: ScanStatus::Cancelled,
+            entries: 0,
+            limit_hit: false,
+            failure: None,
+        },
+    });
+    session.apply_event(Event::IndexSnapshot(index_snapshot(
+        true,
+        vec![index_account("drive", true, AccountStatus::Running, 10)],
+    )));
+    assert!(!session.accepts_browse_upsert("drive"));
+}
+
+#[test]
 fn clear_resets_the_index_and_search_state() {
     let mut session = enabled_session();
     session.apply(Command::SetSearchQuery("report".to_owned()));

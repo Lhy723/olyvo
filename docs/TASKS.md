@@ -512,5 +512,5 @@ These tasks were completed before the direction reset. They are kept for traceab
 | V3-1B 缩略图降采样与预算 | DONE（sips 512px，64 MiB + 96 项双上限，cancel_outside） |
 | V3-1C 目录缓存预算与常驻回收 | DONE（5 万条目预算；关窗后 prune + shrink_memory） |
 | V3-2A 实时速率与 ETA | DONE（结构化 stats，仅数值字段；0.99 封顶） |
-| V3-2B 浏览即刷新索引 | TODO |
+| V3-2B 浏览即刷新索引 | DONE（`Catalog::upsert_directory` + 丢弃式 `UpsertDirectory`；不建库、不迁移、扫描中跳过、只改直接子项；实机 5 分钟新鲜度观察待人类） |
 | Wave 3 / 4 / 5A | TODO |

@@ -346,6 +346,29 @@ fn listed_child(directory: &str, entry: CloudEntry) -> Result<ListedEntry, Catal
     })
 }
 
+/// Converts a **live Browse listing** into the catalog's direct-child entries.
+///
+/// The desktop already holds the rows it rendered, so it does not re-list to
+/// keep the index fresh (G5 #2); this is the one place that turns them back
+/// into catalog entries with account-relative paths and Unix-second
+/// modification times, matching [`ListingSource::list_directory`].
+///
+/// Rows with an unusable name (a separator, a control character, `.`/`..`) are
+/// **dropped** rather than failing the call: this feeds a best-effort freshness
+/// write, and one unusable row must not discard the whole directory's update.
+/// A caller that ends up with an empty vector after a non-empty input must
+/// treat the conversion as failed instead of writing "this directory is now
+/// empty".
+pub fn listed_children(
+    directory: &str,
+    entries: impl IntoIterator<Item = CloudEntry>,
+) -> Vec<ListedEntry> {
+    entries
+        .into_iter()
+        .filter_map(|entry| listed_child(directory, entry).ok())
+        .collect()
+}
+
 fn join_relative(directory: &str, name: &str) -> String {
     if directory.is_empty() {
         name.to_owned()
@@ -442,6 +465,72 @@ mod tests {
         assert_eq!(join_relative("", "a.txt"), "a.txt");
         assert_eq!(join_relative("docs", "a.txt"), "docs/a.txt");
         assert_eq!(join_relative("docs/2024", "a b.txt"), "docs/2024/a b.txt");
+    }
+
+    #[test]
+    fn browse_listings_convert_to_direct_child_entries_and_drop_bad_names() {
+        let listed = listed_children(
+            "docs",
+            vec![
+                CloudEntry {
+                    name: "report.pdf".to_owned(),
+                    is_dir: false,
+                    bytes: Some(2_048),
+                    mime_type: None,
+                    modified_at: Some("2023-11-14T22:13:20Z".to_owned()),
+                },
+                CloudEntry {
+                    name: "2026".to_owned(),
+                    is_dir: true,
+                    bytes: Some(0),
+                    mime_type: Some("inode/directory".to_owned()),
+                    modified_at: None,
+                },
+                // Unusable names are dropped, not fatal: one bad row must not
+                // discard the rest of the directory's freshness write.
+                CloudEntry {
+                    name: "nested/child.txt".to_owned(),
+                    is_dir: false,
+                    bytes: None,
+                    mime_type: None,
+                    modified_at: None,
+                },
+                CloudEntry {
+                    name: "..".to_owned(),
+                    is_dir: true,
+                    bytes: None,
+                    mime_type: None,
+                    modified_at: None,
+                },
+            ],
+        );
+
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].path, "docs/report.pdf");
+        assert!(!listed[0].is_dir);
+        assert_eq!(listed[0].size_bytes, Some(2_048));
+        assert_eq!(listed[0].modified_at, Some(1_700_000_000));
+        // A directory never carries a size, whatever the provider sent.
+        assert_eq!(listed[1].path, "docs/2026");
+        assert!(listed[1].is_dir);
+        assert_eq!(listed[1].size_bytes, None);
+        assert_eq!(listed[1].modified_at, None);
+
+        assert_eq!(
+            listed_children(
+                "",
+                vec![CloudEntry {
+                    name: "top.txt".to_owned(),
+                    is_dir: false,
+                    bytes: None,
+                    mime_type: None,
+                    modified_at: None,
+                }]
+            )
+            .remove(0)
+            .path,
+            "top.txt"
+        );
     }
 
     #[test]

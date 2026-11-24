@@ -10,6 +10,9 @@
 //! - a directory refresh deletes rows only after a successful listing, and only
 //!   the direct children that were not returned (plus the subtree of a removed
 //!   child directory);
+//! - a browse-driven directory upsert writes only that directory's direct
+//!   children, never creates a database, never migrates and never changes the
+//!   account's scan status or generation;
 //! - a failed refresh changes `last_status` to `error` and deletes nothing;
 //! - disconnect cleanup needs a successful `Missing` probe; a probe error or a
 //!   missing rclone keeps every row;
@@ -17,18 +20,20 @@
 //!   automatically.
 
 use crate::{
-    Catalog, CatalogError, CatalogErrorKind,
-    db::now_unix,
+    Catalog, CatalogError, CatalogErrorKind, DATABASE_FILE_NAME,
+    db::{now_unix, open_existing_for_write},
     grams::NameGrams,
     listing::{
         CancelToken, EntryFlow, ListedEntry, ListingSource, ProbeOutcome, ScanLimits, ScanRequest,
         ancestor_dirs, depth, direct_child_name, entry_name, validate_entry_path, validated_child,
     },
+    status::validate_schema,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::HashSet,
     fmt,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -139,6 +144,25 @@ pub struct IndexStats {
     pub entries: u64,
     pub dirs: u64,
     pub indexing_enabled: bool,
+}
+
+/// Outcome of one browse-driven directory upsert. Counts and enum tokens only,
+/// so it is safe to log without names, paths or queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryUpsert {
+    /// The listing replaced `dir_path`'s direct children.
+    Applied { upserted: u64, removed: u64 },
+    /// Nothing was written and nothing was created.
+    Skipped(UpsertSkip),
+}
+
+/// Why a browse listing was not applied to the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertSkip {
+    /// No index database exists, or the global/account opt-in is off.
+    NotOptedIn,
+    /// A full scan currently owns this account's rows.
+    ScanRunning,
 }
 
 /// Result of a disconnect probe sweep.
@@ -594,39 +618,73 @@ impl Catalog {
         Ok(report)
     }
 
-    /// Event-driven freshness for a normal browse listing. No-op unless global
-    /// and account indexing are both enabled. Uses the same safe path as
-    /// `refresh`: only a successful, complete listing updates or deletes rows.
-    pub fn record_directory(
-        &mut self,
-        remote: &str,
-        directory: &str,
+    /// Applies one successful live **browse** listing to an existing index.
+    ///
+    /// This is the event-driven freshness path (G5 #2): browsing a directory
+    /// makes that directory's own entries fresh without waiting for a scan. It
+    /// is deliberately not a scan:
+    ///
+    /// - nothing is created — a missing database, an older/newer schema or a
+    ///   switched-off opt-in is reported as [`DirectoryUpsert::Skipped`] and
+    ///   leaves no file behind;
+    /// - nothing is written unless the global opt-in and the account opt-in are
+    ///   both on;
+    /// - an account that a full scan currently owns is skipped, so a browse
+    ///   write never competes with the generation the scan is building;
+    /// - only `dir_path`'s **direct children** change: the listed entries are
+    ///   inserted or replaced with `listed_at` as their indexed time, direct
+    ///   children that were not listed are deleted, and nothing below a
+    ///   subdirectory is touched (a removed child directory takes its subtree
+    ///   with it, exactly like `refresh`);
+    /// - the account's `scan_status`, `generation` and `last_scan_finished_at`
+    ///   are untouched: a browse write never starts, finishes or rescans
+    ///   anything, so it can never present a partial index as complete.
+    ///
+    /// `listed_at` is the moment the live listing was obtained; it becomes the
+    /// rows' `indexed_at` and the directory's `last_listed_at`.
+    pub fn upsert_directory(
+        data_dir: impl AsRef<Path>,
+        account: &str,
+        dir_path: &str,
         entries: &[ListedEntry],
-    ) -> Result<bool, CatalogError> {
-        if !self.indexing_enabled()? {
-            return Ok(false);
+        listed_at: i64,
+    ) -> Result<DirectoryUpsert, CatalogError> {
+        let database = data_dir.as_ref().join(DATABASE_FILE_NAME);
+        if !database.try_exists()? {
+            return Ok(DirectoryUpsert::Skipped(UpsertSkip::NotOptedIn));
         }
-        let account = self.account_row(remote)?;
-        if !account.enabled {
-            return Ok(false);
+        let mut connection = open_existing_for_write(&database)?;
+        validate_schema(&connection)?;
+        if read_meta(&connection, "indexing_enabled")?.as_deref() != Some("1") {
+            return Ok(DirectoryUpsert::Skipped(UpsertSkip::NotOptedIn));
         }
-        if !directory.is_empty() {
-            validate_entry_path(directory)
+        let Some(target) = browse_target(&connection, account)? else {
+            // Never registered means never opted in: nothing to write to.
+            return Ok(DirectoryUpsert::Skipped(UpsertSkip::NotOptedIn));
+        };
+        if !target.enabled {
+            return Ok(DirectoryUpsert::Skipped(UpsertSkip::NotOptedIn));
+        }
+        if target.scanning {
+            return Ok(DirectoryUpsert::Skipped(UpsertSkip::ScanRunning));
+        }
+        if !dir_path.is_empty() {
+            validate_entry_path(dir_path)
                 .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidEntry))?;
         }
         for entry in entries {
-            validated_child(entry, directory)
+            validated_child(entry, dir_path)
                 .map_err(|_| CatalogError::new(CatalogErrorKind::InvalidResponse))?;
         }
-        apply_directory_listing(
-            self.write_mut(),
-            account.id,
-            account.generation,
-            directory,
+        let (upserted, removed) = apply_directory_listing(
+            &mut connection,
+            target.account_id,
+            target.generation,
+            dir_path,
             entries,
-            now_unix(),
+            listed_at,
         )?;
-        Ok(true)
+        Ok(DirectoryUpsert::Applied { upserted, removed })
     }
 
     /// Removes disconnected accounts only after a successful `Missing` probe.
@@ -833,6 +891,37 @@ impl Catalog {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// What a browse write needs from one account row: identity, the generation to
+/// stamp rows with, the account opt-in and whether a scan owns the rows.
+struct BrowseTarget {
+    account_id: i64,
+    generation: i64,
+    enabled: bool,
+    scanning: bool,
+}
+
+fn browse_target(
+    connection: &Connection,
+    remote: &str,
+) -> Result<Option<BrowseTarget>, CatalogError> {
+    connection
+        .query_row(
+            "SELECT id, generation, enabled, scan_status
+             FROM accounts WHERE rclone_name = ?1",
+            params![remote],
+            |row| {
+                Ok(BrowseTarget {
+                    account_id: row.get(0)?,
+                    generation: row.get(1)?,
+                    enabled: row.get::<_, i64>(2)? != 0,
+                    scanning: row.get::<_, String>(3)? == AccountStatus::Running.as_str(),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
 }
 
 fn map_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountSnapshot> {

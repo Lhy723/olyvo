@@ -510,17 +510,20 @@ mod tests {
         catalog.set_indexing_enabled(true).unwrap();
         catalog.register_account("drive").unwrap();
         catalog.set_account_enabled("drive", true).unwrap();
-        let _ = catalog
-            .record_directory(
-                "drive",
-                "Photos",
-                &[
-                    crate::ListedEntry::file("Photos/PRIVATE-SENTINEL.jpg", Some(42), Some(100)),
-                    crate::ListedEntry::directory("Photos/2026"),
-                ],
-            )
-            .unwrap();
         drop(catalog);
+
+        // The browse upsert writes through its own short-lived connection.
+        Catalog::upsert_directory(
+            &dir,
+            "drive",
+            "Photos",
+            &[
+                crate::ListedEntry::file("Photos/PRIVATE-SENTINEL.jpg", Some(42), Some(100)),
+                crate::ListedEntry::directory("Photos/2026"),
+            ],
+            1_700_000_000,
+        )
+        .expect("recorded directory");
 
         let rows = Catalog::read_directory_snapshot(&dir, "drive", "Photos")
             .unwrap()

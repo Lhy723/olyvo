@@ -33,7 +33,13 @@
 //!   [`CancelToken`] (the catalog checks it every few milliseconds) and never
 //!   claims completeness for a cancelled/limited/error run;
 //! - search results and scan reports are never logged; their `Debug` output is
-//!   counts and enum tokens only.
+//!   counts and enum tokens only;
+//! - a successful live browse listing is written back through
+//!   [`CatalogService::upsert_directory`] as a dropped command: the worker
+//!   re-checks both opt-ins without opening (and therefore without creating)
+//!   the database, applies only that directory's direct children and reports
+//!   nothing, so browsing neither waits nor shows an error for a write it did
+//!   not need.
 //!
 //! A first build is still incomplete until its scan commits: the UI keeps the
 //! honest "正在索引（结果可能不完整）" badge and offers cancel, and a query
@@ -52,6 +58,7 @@ use olyvo_catalog::{
     SearchOptions, SearchResponse,
 };
 use olyvo_catalog_rclone::RcloneListingSource;
+use olyvo_domain::CloudEntry;
 use std::{
     fmt,
     path::PathBuf,
@@ -70,12 +77,27 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Commands the UI sends to the index worker.
 enum CatalogCommand {
-    RefreshStatus { remotes: Vec<String> },
+    RefreshStatus {
+        remotes: Vec<String>,
+    },
     SetKnownRemotes(Vec<String>),
-    SetIndexingEnabled { enabled: bool },
-    SetAccountEnabled { remote: String, enabled: bool },
+    SetIndexingEnabled {
+        enabled: bool,
+    },
+    SetAccountEnabled {
+        remote: String,
+        enabled: bool,
+    },
     StartScan,
     ClearIndex,
+    /// Apply one successful live browse listing to an existing index (G5 #2).
+    /// Fire-and-forget: the worker answers with nothing, not even a failure.
+    UpsertDirectory {
+        remote: String,
+        directory: String,
+        entries: Vec<CloudEntry>,
+        listed_at: i64,
+    },
     // Release the page cache of the idle read-only connection.
     ShrinkMemory,
     Shutdown,
@@ -394,6 +416,29 @@ impl CatalogService {
         let _ = self.commands.send(CatalogCommand::ClearIndex);
     }
 
+    /// Hands one successful live listing to the index worker (G5 #2).
+    ///
+    /// Browsing never waits for it: the command is dropped into the worker's
+    /// queue and the caller keeps rendering. The worker re-checks the opt-ins
+    /// against the database and refuses to create one, so a session that never
+    /// enabled indexing pays a channel send and nothing else. A failed write is
+    /// silent by design — no event, no dialog, no log line with a name or a
+    /// path.
+    pub(crate) fn upsert_directory(
+        &self,
+        remote: String,
+        directory: String,
+        entries: Vec<CloudEntry>,
+        listed_at: i64,
+    ) {
+        let _ = self.commands.send(CatalogCommand::UpsertDirectory {
+            remote,
+            directory,
+            entries,
+            listed_at,
+        });
+    }
+
     /// Asks the catalog worker to run `PRAGMA shrink_memory` on the read-only
     /// connection it keeps open between scans and queries, releasing SQLite's
     /// page cache while the app is idle.
@@ -504,9 +549,46 @@ impl Worker {
             }
             CatalogCommand::StartScan => self.start_scan(),
             CatalogCommand::ClearIndex => self.clear_index(),
+            CatalogCommand::UpsertDirectory {
+                remote,
+                directory,
+                entries,
+                listed_at,
+            } => self.upsert_directory(&remote, &directory, entries, listed_at),
             CatalogCommand::ShrinkMemory => self.shrink_memory(),
         }
         false
+    }
+
+    /// Applies one browse listing to the local index. Never creates it, never
+    /// reports anything, and never opens the writable handle first: the opt-in
+    /// state comes from the read-only path, which reports "no database" without
+    /// creating one, so a disabled or not-yet-created index stays that way.
+    fn upsert_directory(
+        &mut self,
+        remote: &str,
+        directory: &str,
+        entries: Vec<CloudEntry>,
+        listed_at: i64,
+    ) {
+        let Some(data_dir) = self.data_dir.clone() else {
+            return;
+        };
+        match self.index_state_readonly() {
+            Ok(Some((true, _))) => {}
+            // Off, missing, or unreadable: nothing to keep fresh, and nothing
+            // to say about it.
+            _ => return,
+        }
+        // A listing whose every row was unusable must not be applied as an
+        // empty directory: that would delete a directory's children instead of
+        // doing nothing.
+        let raw_rows = entries.len();
+        let listed = olyvo_catalog_rclone::listed_children(directory, entries);
+        if listed.is_empty() && raw_rows > 0 {
+            return;
+        }
+        let _ = Catalog::upsert_directory(&data_dir, remote, directory, &listed, listed_at);
     }
 
     /// Runs the shrink pragma on the idle read-only connection, if this worker
@@ -1841,6 +1923,113 @@ mod tests {
                 .to_string(),
             "user+work@corp:报告.pdf"
         );
+    }
+
+    fn cloud_file(name: &str) -> olyvo_domain::CloudEntry {
+        olyvo_domain::CloudEntry {
+            name: name.to_owned(),
+            is_dir: false,
+            bytes: Some(10),
+            mime_type: None,
+            modified_at: Some("2023-11-14T22:13:20Z".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_browse_upsert_reaches_the_index_without_a_scan() {
+        let (_dir, mut service) = scan_ready_service("browse-upsert", FakeSource::new(Vec::new()));
+
+        // The account is enabled but has never been scanned: a browse listing
+        // is the only thing that ever writes a row here.
+        service.upsert_directory(
+            "drive".to_owned(),
+            "Photos".to_owned(),
+            vec![cloud_file("keep.jpg"), cloud_file("removed.jpg")],
+            1_700_000_100,
+        );
+        // A later listing of the same directory no longer contains the file.
+        service.upsert_directory(
+            "drive".to_owned(),
+            "Photos".to_owned(),
+            vec![cloud_file("keep.jpg")],
+            1_700_000_200,
+        );
+        // Commands share one channel, so this snapshot can only be emitted
+        // after both writes were attempted.
+        service.refresh_status(vec!["drive".to_owned()]);
+        let events = wait_for(
+            &mut service,
+            Duration::from_secs(10),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.entries == 1),
+        );
+        let snapshot = last_snapshot(&events);
+        assert!(snapshot.enabled);
+        let account = snapshot.account("drive").expect("account row");
+        assert_eq!(
+            account.status,
+            AccountStatus::Never,
+            "a browse upsert is not a scan"
+        );
+        assert_eq!(account.entry_count, 1);
+
+        service.search(31, "keep".to_owned(), CancelToken::new());
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::SearchFinished { request: 31, .. })
+        });
+        let hits = events.iter().find_map(|event| match event {
+            CatalogEvent::SearchFinished {
+                request: 31,
+                result: Ok(response),
+            } => Some(response.hits.clone()),
+            _ => None,
+        });
+        let hits = hits.expect("a search response");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "Photos/keep.jpg");
+
+        service.search(32, "removed".to_owned(), CancelToken::new());
+        let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::SearchFinished { request: 32, .. })
+        });
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CatalogEvent::SearchFinished {
+                request: 32,
+                result: Ok(response)
+            } if response.hits.is_empty()
+        )));
+        service.shutdown();
+    }
+
+    #[test]
+    fn a_browse_upsert_never_creates_the_database() {
+        let dir = TempDir::new("browse-upsert-no-db");
+        let mut service =
+            CatalogService::with_source(Some(dir.path()), Box::new(FakeSource::new(Vec::new())));
+        wait_for(&mut service, Duration::from_secs(5), |event| {
+            matches!(event, CatalogEvent::Snapshot(_))
+        });
+
+        service.upsert_directory(
+            "drive".to_owned(),
+            String::new(),
+            vec![cloud_file("x.txt")],
+            1_700_000_100,
+        );
+        // Ordered behind the upsert: seeing this snapshot proves the write was
+        // already attempted (and refused).
+        service.refresh_status(vec!["drive".to_owned()]);
+        let events = wait_for(
+            &mut service,
+            Duration::from_secs(5),
+            |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.len() == 1),
+        );
+        assert!(!last_snapshot(&events).available);
+        assert!(
+            !dir.path().join(olyvo_catalog::DATABASE_FILE_NAME).exists(),
+            "a browse write must never create the index"
+        );
+        service.shutdown();
     }
 
     #[test]

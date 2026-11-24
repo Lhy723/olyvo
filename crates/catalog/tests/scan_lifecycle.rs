@@ -1,8 +1,8 @@
 mod support;
 
 use olyvo_catalog::{
-    AccountStatus, CancelToken, Catalog, CatalogErrorKind, IndexedEntry, ListedEntry,
-    RefreshOptions, ScanLimit, ScanLimits, ScanStatus,
+    AccountStatus, CancelToken, Catalog, CatalogErrorKind, DirectoryUpsert, IndexedEntry,
+    ListedEntry, RefreshOptions, ScanLimit, ScanLimits, ScanStatus, UpsertSkip,
 };
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -97,10 +97,10 @@ fn no_listing_before_both_opt_ins() {
         .expect_err("must not refresh");
     assert_eq!(refresh_error.kind(), CatalogErrorKind::NotOptedIn);
     assert_eq!(source.list_calls, 0);
-    assert!(
-        !catalog
-            .record_directory("drive", "", &[file("secret-file.txt")])
-            .expect("record")
+    assert_eq!(
+        Catalog::upsert_directory(dir.path(), "drive", "", &[file("secret-file.txt")], 1)
+            .expect("browse upsert stays silent"),
+        DirectoryUpsert::Skipped(UpsertSkip::NotOptedIn)
     );
     assert!(catalog.index_stats().expect("stats").entries == 0);
 }
@@ -502,27 +502,38 @@ fn browse_freshness_is_a_noop_until_enabled_then_uses_the_same_safe_path() {
     let dir = TempDir::new("lifecycle-browse");
     let mut catalog = Catalog::open(dir.path()).expect("open");
     catalog.register_account("drive").expect("register");
-    assert!(
-        !catalog
-            .record_directory("drive", "", &[file("root.txt")])
-            .expect("record disabled")
+    assert_eq!(
+        Catalog::upsert_directory(dir.path(), "drive", "", &[file("root.txt")], 1_700_000_100)
+            .expect("record disabled"),
+        DirectoryUpsert::Skipped(UpsertSkip::NotOptedIn)
     );
     assert_eq!(catalog.index_stats().expect("stats").entries, 0);
 
     enable_account(&mut catalog, "drive");
-    assert!(
-        catalog
-            .record_directory("drive", "", &[file("root.txt")])
-            .expect("record enabled")
+    assert_eq!(
+        Catalog::upsert_directory(dir.path(), "drive", "", &[file("root.txt")], 1_700_000_100)
+            .expect("record enabled"),
+        DirectoryUpsert::Applied {
+            upserted: 1,
+            removed: 0
+        }
     );
-    assert!(
-        catalog
-            .record_directory("drive", "a", &[file("a/x.txt")])
-            .expect("record subdir")
+    assert_eq!(
+        Catalog::upsert_directory(dir.path(), "drive", "a", &[file("a/x.txt")], 1_700_000_200)
+            .expect("record subdir"),
+        DirectoryUpsert::Applied {
+            upserted: 1,
+            removed: 0
+        }
     );
     assert_eq!(index_paths(&catalog, "drive"), ["a/x.txt", "root.txt"]);
     let account = catalog.account("drive").expect("account");
     assert_eq!(account.entry_count, 2, "browse upserts update the snapshot");
+    assert_eq!(
+        account.status,
+        AccountStatus::Never,
+        "a browse upsert never turns into a completed scan"
+    );
     let response = catalog.search("root", &Default::default()).expect("search");
     assert!(
         response.stale,
@@ -530,9 +541,14 @@ fn browse_freshness_is_a_noop_until_enabled_then_uses_the_same_safe_path() {
     );
     assert!(!response.partial, "a never-scanned account is not partial");
 
-    catalog
-        .record_directory("drive", "a", &[])
-        .expect("record empty");
+    assert_eq!(
+        Catalog::upsert_directory(dir.path(), "drive", "a", &[], 1_700_000_300)
+            .expect("record empty"),
+        DirectoryUpsert::Applied {
+            upserted: 0,
+            removed: 1
+        }
+    );
     assert_eq!(index_paths(&catalog, "drive"), ["root.txt"]);
     assert_eq!(
         catalog.account("drive").expect("account").entry_count,
