@@ -3,6 +3,11 @@
 //! Operates strictly over small bounded head slices (`<= 64 KiB` from
 //! `rclone cat --offset 0 --count 65536`) without downloading entire files or
 //! adding unapproved third-party crates.
+//!
+//! Every field is evidence from those bytes and nothing else: a container or
+//! codec is only ever filled in from a magic number, an ISO-BMFF brand or an
+//! index/`stsd` fourcc that was actually read. The preview card prints `未知`
+//! for `None`; nothing here guesses from a file extension alone.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewKind {
@@ -27,11 +32,36 @@ pub(crate) struct MediaMetadata {
     pub audio_artist: Option<String>,
     pub audio_album: Option<String>,
     pub duration_secs: Option<u64>,
+    /// Container proven by the magic bytes / ISO-BMFF `ftyp` brand
+    /// (`PNG`, `JPEG`, `WebP`, `WAV`, `MP4`, `QuickTime`, …).
+    pub container: Option<String>,
+    /// Video codec proven by an `stsd` sample-description fourcc.
+    pub video_codec: Option<String>,
+    /// Audio codec proven by an `stsd` fourcc or a RIFF `fmt ` tag.
+    pub audio_codec: Option<String>,
 }
 
 impl MediaMetadata {
+    /// Whether the card would show anything beyond the container/codec hints.
+    ///
+    /// A container or codec on its own is not "metadata worth a card": the
+    /// preview already names the media kind, and the info card is rendered for
+    /// images/audio/video regardless, so treating hints as emptiness would only
+    /// flip unrelated call sites.
     pub(crate) fn is_empty(&self) -> bool {
-        self == &Self::default()
+        self.dimensions.is_none()
+            && self.camera_make.is_none()
+            && self.camera_model.is_none()
+            && self.taken_at.is_none()
+            && self.exposure.is_none()
+            && self.aperture.is_none()
+            && self.iso.is_none()
+            && self.focal_length.is_none()
+            && self.gps_coords.is_none()
+            && self.audio_title.is_none()
+            && self.audio_artist.is_none()
+            && self.audio_album.is_none()
+            && self.duration_secs.is_none()
     }
 
     pub(crate) fn resolution_label(&self) -> Option<String> {
@@ -87,11 +117,67 @@ impl MediaMetadata {
     }
 }
 
+/// What the preview card prints for a field the header could not prove.
+pub(crate) const UNKNOWN_MEDIA_VALUE: &str = "未知";
+
+/// Which media card (if any) applies to a file, decided by extension so a
+/// video and its poster frame never share the same row set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaInfoKind {
+    Image,
+    Video,
+    Audio,
+    Other,
+}
+
+pub(crate) fn media_info_kind(name: &str) -> MediaInfoKind {
+    let ext = file_extension(name);
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif" | "heic"
+        | "heif" => MediaInfoKind::Image,
+        "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "wmv" | "flv" | "mpg" | "mpeg" => {
+            MediaInfoKind::Video
+        }
+        "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "aiff" | "aif"
+        | "wma" => MediaInfoKind::Audio,
+        _ => MediaInfoKind::Other,
+    }
+}
+
+/// The preview sheet's media card as display rows.
+///
+/// Only rows that mean something for the kind are listed, and *every* row is
+/// rendered: an unproven value becomes [`UNKNOWN_MEDIA_VALUE`] rather than a
+/// silently dropped row or a plausible-looking guess.
+pub(crate) fn media_info_rows(name: &str, meta: &MediaMetadata) -> Vec<(&'static str, String)> {
+    fn known(value: Option<String>) -> String {
+        value.unwrap_or_else(|| UNKNOWN_MEDIA_VALUE.to_owned())
+    }
+    let mut rows = Vec::new();
+    match media_info_kind(name) {
+        MediaInfoKind::Image => {
+            rows.push(("分辨率", known(meta.resolution_label())));
+            rows.push(("编码", known(meta.container.clone())));
+        }
+        MediaInfoKind::Video => {
+            rows.push(("分辨率", known(meta.resolution_label())));
+            rows.push(("时长", known(meta.duration_label())));
+            rows.push(("容器", known(meta.container.clone())));
+            rows.push(("视频编码", known(meta.video_codec.clone())));
+            rows.push(("音频编码", known(meta.audio_codec.clone())));
+        }
+        MediaInfoKind::Audio => {
+            rows.push(("时长", known(meta.duration_label())));
+            rows.push(("容器", known(meta.container.clone())));
+            rows.push(("音频编码", known(meta.audio_codec.clone())));
+        }
+        MediaInfoKind::Other => {}
+    }
+    rows
+}
+
 pub(crate) fn classify_preview_kind(name: &str) -> PreviewKind {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = file_extension(name);
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif" => {
             PreviewKind::Image
@@ -111,40 +197,85 @@ pub(crate) fn classify_preview_kind(name: &str) -> PreviewKind {
 }
 
 pub(crate) fn supports_header_metadata_probe(name: &str) -> bool {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = file_extension(name);
     matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "mp3" | "mp4" | "mov" | "m4a"
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "mp3" | "mp4" | "mov" | "m4a" | "wav"
     )
 }
 
-pub(crate) fn parse_media_metadata(name: &str, bytes: &[u8]) -> MediaMetadata {
-    let ext = name
-        .rsplit_once('.')
+fn file_extension(name: &str) -> String {
+    name.rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Parses a bounded head slice into evidence-only metadata.
+///
+/// Branches are magic-number driven; the extension only decides which parser
+/// may *look* at the bytes, and every parser re-checks the magic itself. A file
+/// whose header is missing therefore yields `None` (rendered `未知`) instead of
+/// an extension-derived claim.
+pub(crate) fn parse_media_metadata(name: &str, bytes: &[u8]) -> MediaMetadata {
+    let ext = file_extension(name);
     let mut meta = MediaMetadata::default();
 
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") || ext == "png" {
+        meta.container = magic_container(bytes);
         parse_png_ihdr(bytes, &mut meta);
     } else if bytes.starts_with(&[0xFF, 0xD8]) || matches!(ext.as_str(), "jpg" | "jpeg") {
+        meta.container = magic_container(bytes);
         parse_jpeg(bytes, &mut meta);
     } else if bytes.starts_with(b"GIF8") || ext == "gif" {
+        meta.container = magic_container(bytes);
         parse_gif(bytes, &mut meta);
     } else if bytes.starts_with(b"RIFF") || ext == "webp" {
-        parse_webp(bytes, &mut meta);
+        meta.container = magic_container(bytes);
+        if bytes.get(8..12) == Some(b"WEBP") {
+            parse_webp(bytes, &mut meta);
+        } else {
+            parse_wav(bytes, &mut meta);
+        }
     } else if bytes.starts_with(b"BM") || ext == "bmp" {
+        meta.container = magic_container(bytes);
         parse_bmp(bytes, &mut meta);
     } else if bytes.starts_with(b"ID3") || ext == "mp3" {
         parse_id3v2(bytes, &mut meta);
-    } else if matches!(ext.as_str(), "mp4" | "mov" | "m4a") {
-        parse_mp4_mvhd(bytes, &mut meta);
+    } else if bytes.get(4..8) == Some(b"ftyp") || matches!(ext.as_str(), "mp4" | "mov" | "m4a") {
+        parse_iso_bmff(bytes, &mut meta);
+    } else {
+        meta.container = magic_container(bytes);
     }
 
     meta
+}
+
+/// Container named by the magic bytes alone, or `None` when they are not
+/// recognised. Extensions never contribute here.
+fn magic_container(bytes: &[u8]) -> Option<String> {
+    let label = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "PNG"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "JPEG"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "GIF"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "WebP"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        "WAV"
+    } else if bytes.starts_with(b"BM") {
+        "BMP"
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        "TIFF"
+    } else if bytes.get(4..8) == Some(b"ftyp") {
+        return bytes
+            .get(8..12)
+            .and_then(iso_bmff_brand_label)
+            .map(str::to_owned);
+    } else {
+        return None;
+    };
+    Some(label.to_owned())
 }
 
 fn read_u16(bytes: &[u8], offset: usize, le: bool) -> Option<u16> {
@@ -562,9 +693,167 @@ fn parse_mp4_mvhd(bytes: &[u8], meta: &mut MediaMetadata) {
     }
 }
 
+/// Largest number of `stsd` boxes one head slice is allowed to contribute.
+const ISO_BMFF_MAX_STSD: usize = 8;
+
+/// ISO base media files (`mp4`/`mov`/`m4a`/`heic`): container from `ftyp`,
+/// duration from `mvhd`, and codec hints from the first sample descriptions.
+fn parse_iso_bmff(bytes: &[u8], meta: &mut MediaMetadata) {
+    // The container needs the `ftyp` magic; the extension alone never names it.
+    if bytes.get(4..8) == Some(b"ftyp") {
+        meta.container = Some(
+            bytes
+                .get(8..12)
+                .and_then(iso_bmff_brand_label)
+                .unwrap_or("ISO-BMFF")
+                .to_owned(),
+        );
+    }
+    parse_mp4_mvhd(bytes, meta);
+    parse_iso_bmff_codecs(bytes, meta);
+}
+
+/// Brand → human container name. Unknown brands fall back to `ISO-BMFF`.
+fn iso_bmff_brand_label(brand: &[u8]) -> Option<&'static str> {
+    match brand {
+        b"isom" | b"iso2" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"dash" | b"MSNV"
+        | b"M4V " | b"avc1" => Some("MP4"),
+        b"qt  " => Some("QuickTime"),
+        b"M4A " | b"M4B " | b"M4P " => Some("M4A"),
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => Some("HEIF/HEIC"),
+        _ => None,
+    }
+}
+
+/// Codec kind named by one sample-description fourcc.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodecKind {
+    Video,
+    Audio,
+}
+
+/// `stsd` sample-description fourcc → what that fourcc actually means.
+///
+/// The fourcc is quoted next to the friendly name so the card stays verifiable:
+/// an entry that is not in this table is reported as `未知`, never mapped by
+/// guesswork (a `.mp4` is not assumed to be H.264, and `mp4a` stays the generic
+/// MPEG-4 audio entry rather than a confident "AAC").
+fn codec_label(fourcc: &[u8; 4]) -> Option<(CodecKind, &'static str)> {
+    match fourcc {
+        b"avc1" | b"avc3" => Some((CodecKind::Video, "H.264 (avc)")),
+        b"hvc1" | b"hev1" => Some((CodecKind::Video, "H.265 (hevc)")),
+        b"av01" => Some((CodecKind::Video, "AV1 (av01)")),
+        b"vp09" => Some((CodecKind::Video, "VP9 (vp09)")),
+        b"vp08" => Some((CodecKind::Video, "VP8 (vp08)")),
+        b"mp4v" => Some((CodecKind::Video, "MPEG-4 Visual (mp4v)")),
+        b"mp4a" => Some((CodecKind::Audio, "MPEG-4 Audio (mp4a)")),
+        b"ac-3" => Some((CodecKind::Audio, "AC-3")),
+        b"ec-3" => Some((CodecKind::Audio, "E-AC-3")),
+        b"alac" => Some((CodecKind::Audio, "ALAC")),
+        b"Opus" => Some((CodecKind::Audio, "Opus")),
+        b"fLaC" => Some((CodecKind::Audio, "FLAC")),
+        b"twos" | b"sowt" => Some((CodecKind::Audio, "PCM")),
+        b"samr" => Some((CodecKind::Audio, "AMR (samr)")),
+        _ => None,
+    }
+}
+
+/// Walks the head slice for `stsd` boxes and records the first video/audio
+/// sample description of each kind. Bounded by [`ISO_BMFF_MAX_STSD`] and by the
+/// 64 KiB slice the caller already trimmed.
+fn parse_iso_bmff_codecs(bytes: &[u8], meta: &mut MediaMetadata) {
+    let mut search_from = 0_usize;
+    let mut seen = 0_usize;
+    while seen < ISO_BMFF_MAX_STSD {
+        let Some(rel) = bytes
+            .get(search_from..)
+            .and_then(|slice| slice.windows(4).position(|w| w == b"stsd"))
+        else {
+            return;
+        };
+        let idx = search_from + rel;
+        // `[size:4][stsd:4][version+flags:4][entry_count:4][entry_size:4][format:4]`
+        if let Some(fourcc) = bytes
+            .get(idx + 16..idx + 20)
+            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+            && let Some((kind, label)) = codec_label(&fourcc)
+        {
+            match kind {
+                CodecKind::Video if meta.video_codec.is_none() => {
+                    meta.video_codec = Some(label.to_owned());
+                }
+                CodecKind::Audio if meta.audio_codec.is_none() => {
+                    meta.audio_codec = Some(label.to_owned());
+                }
+                _ => {}
+            }
+        }
+        search_from = idx + 4;
+        seen += 1;
+    }
+}
+
+/// Longest chunk count a RIFF `WAVE` header may walk before giving up.
+const WAV_MAX_CHUNKS: usize = 64;
+
+/// RIFF `WAVE`: audio codec from the `fmt ` tag, duration from
+/// `data bytes / byte rate`. Both need real header evidence; a truncated head
+/// leaves the field `None` so the card prints `未知`.
+fn parse_wav(bytes: &[u8], meta: &mut MediaMetadata) {
+    if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
+        return;
+    }
+    let mut byte_rate = None;
+    let mut data_bytes = None;
+    let mut pos = 12_usize;
+    for _ in 0..WAV_MAX_CHUNKS {
+        if pos + 8 > bytes.len() {
+            break;
+        }
+        let id = &bytes[pos..pos + 4];
+        let Some(size) = read_u32(bytes, pos + 4, true).map(|v| v as usize) else {
+            break;
+        };
+        let body = pos + 8;
+        match id {
+            b"fmt " => {
+                if let Some(tag) = read_u16(bytes, body, true) {
+                    meta.audio_codec = wav_format_label(tag);
+                }
+                byte_rate = read_u32(bytes, body + 8, true).filter(|rate| *rate > 0);
+            }
+            b"data" => data_bytes = Some(size as u64),
+            _ => {}
+        }
+        // Chunks are word-aligned; `size` is the payload length, not the header.
+        pos = body + size + (size & 1);
+    }
+    if let (Some(rate), Some(len)) = (byte_rate, data_bytes) {
+        meta.duration_secs = Some(len / u64::from(rate));
+    }
+}
+
+/// RIFF `fmt ` format tag → codec name. Unknown tags stay `None`.
+fn wav_format_label(tag: u16) -> Option<String> {
+    let label = match tag {
+        0x0001 => "PCM",
+        0x0003 => "IEEE float PCM",
+        0x0006 => "A-law",
+        0x0007 => "µ-law",
+        0x0011 => "IMA ADPCM",
+        0x0055 => "MPEG audio",
+        0xFFFE => "WAVE_FORMAT_EXTENSIBLE",
+        _ => return None,
+    };
+    Some(format!("{label} (fmt {tag:#06x})"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PreviewKind, classify_preview_kind, parse_media_metadata};
+    use super::{
+        MediaMetadata, PreviewKind, UNKNOWN_MEDIA_VALUE, classify_preview_kind, media_info_rows,
+        parse_media_metadata,
+    };
 
     #[test]
     fn classifies_preview_kinds_by_extension() {
@@ -671,5 +960,111 @@ mod tests {
         assert!(parse_media_metadata("bad.jpg", b"\xFF\xD8\xFF\xE1\x00\x02Exif").is_empty());
         assert!(parse_media_metadata("bad.png", b"\x89PNG").is_empty());
         assert!(parse_media_metadata("bad.mp4", b"ftypisom\x00\x00mvhd").is_empty());
+    }
+
+    /// `[size][type][version+flags][entry_count][entry_size][format]` — the
+    /// fourcc lands 16 bytes after the `stsd` type field.
+    fn push_stsd(bytes: &mut Vec<u8>, fourcc: &[u8; 4]) {
+        bytes.extend_from_slice(&28u32.to_be_bytes());
+        bytes.extend_from_slice(b"stsd");
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&24u32.to_be_bytes());
+        bytes.extend_from_slice(fourcc);
+    }
+
+    fn mp4_head(timescale: u32, duration: u32, fourccs: &[&[u8; 4]]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&16u32.to_be_bytes());
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(b"isom");
+        bytes.extend_from_slice(b"isom");
+        // `mvhd` v0: version+flags, created, modified, timescale, duration.
+        bytes.extend_from_slice(&108u32.to_be_bytes());
+        bytes.extend_from_slice(b"mvhd");
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&timescale.to_be_bytes());
+        bytes.extend_from_slice(&duration.to_be_bytes());
+        for fourcc in fourccs {
+            push_stsd(&mut bytes, fourcc);
+        }
+        bytes
+    }
+
+    #[test]
+    fn reports_container_codec_and_duration_from_real_headers() {
+        let video = mp4_head(600, 1200, &[b"avc1", b"mp4a"]);
+        let meta = parse_media_metadata("clip.mp4", &video);
+        assert_eq!(meta.container.as_deref(), Some("MP4"));
+        assert_eq!(meta.duration_label().as_deref(), Some("00:02"));
+        assert_eq!(meta.video_codec.as_deref(), Some("H.264 (avc)"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("MPEG-4 Audio (mp4a)"));
+
+        let mut wav = Vec::from(*b"RIFF");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // channels
+        wav.extend_from_slice(&44_100u32.to_le_bytes()); // sample rate
+        wav.extend_from_slice(&176_400u32.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&352_800u32.to_le_bytes());
+        let meta = parse_media_metadata("voice.WAV", &wav);
+        assert_eq!(meta.container.as_deref(), Some("WAV"));
+        assert_eq!(meta.duration_label().as_deref(), Some("00:02"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("PCM (fmt 0x0001)"));
+        assert_eq!(meta.video_codec, None);
+    }
+
+    #[test]
+    fn unmapped_or_missing_headers_stay_unknown_never_guessed() {
+        // A fourcc the table does not know is reported as nothing at all.
+        let mut bytes = mp4_head(600, 1200, &[b"zzzz"]);
+        let meta = parse_media_metadata("clip.mp4", &bytes);
+        assert_eq!(meta.video_codec, None);
+        assert_eq!(meta.audio_codec, None);
+        // Truncating the head to the `ftyp` brand keeps the container but drops
+        // every value that needed bytes we no longer have.
+        bytes.truncate(12);
+        let meta = parse_media_metadata("clip.mp4", &bytes);
+        assert_eq!(meta.container.as_deref(), Some("MP4"));
+        assert_eq!(meta.duration_secs, None);
+        // An extension alone never invents a container or codec.
+        assert_eq!(parse_media_metadata("clip.mp4", b"").container, None);
+        assert_eq!(parse_media_metadata("photo.png", b"").container, None);
+    }
+
+    #[test]
+    fn media_info_rows_name_every_unknown_value() {
+        let empty = MediaMetadata::default();
+        let rows = media_info_rows("photo.png", &empty);
+        assert_eq!(
+            rows,
+            vec![
+                ("分辨率", UNKNOWN_MEDIA_VALUE.to_owned()),
+                ("编码", UNKNOWN_MEDIA_VALUE.to_owned()),
+            ]
+        );
+        let rows = media_info_rows("clip.mp4", &empty);
+        assert_eq!(
+            rows.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            vec!["分辨率", "时长", "容器", "视频编码", "音频编码"]
+        );
+        assert!(rows.iter().all(|(_, value)| value == UNKNOWN_MEDIA_VALUE));
+
+        let meta = MediaMetadata {
+            container: Some("MP4".to_owned()),
+            ..MediaMetadata::default()
+        };
+        let rows = media_info_rows("clip.mp4", &meta);
+        assert_eq!(rows[2], ("容器", "MP4".to_owned()));
+        assert_eq!(rows[1], ("时长", UNKNOWN_MEDIA_VALUE.to_owned()));
+        assert!(media_info_rows("archive.tar.gz", &meta).is_empty());
     }
 }

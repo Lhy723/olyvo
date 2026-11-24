@@ -513,4 +513,10 @@ These tasks were completed before the direction reset. They are kept for traceab
 | V3-1C 目录缓存预算与常驻回收 | DONE（5 万条目预算；关窗后 prune + shrink_memory） |
 | V3-2A 实时速率与 ETA | DONE（结构化 stats，仅数值字段；0.99 封顶） |
 | V3-2B 浏览即刷新索引 | DONE（`Catalog::upsert_directory` + 丢弃式 `UpsertDirectory`；不建库、不迁移、扫描中跳过、只改直接子项；实机 5 分钟新鲜度观察待人类） |
-| Wave 3 / 4 / 5A | TODO |
+| V3-3A 动效接入 | DONE（零 dead_code，Reduce Motion 单帧） |
+| V3-3B Toast / 骨架屏 / 筛选芯片 / 图标 | DONE（图标为占位，需人类定稿） |
+| V3-5A 多维度搜索过滤 | DONE（SQL 绑定参数 + 调色板芯片 + CLI 参数） |
+| V3-5B 空间洞察 | DONE（类型占比 / Top20 / 重复候选，纯只读） |
+| V3-5C 预览 2.0 | 部分（媒体元数据完成；缩放/旋转/←→/Markdown/JSON 视图待做） |
+| V3-4A 二维键盘导航 / 面包屑快切 / 弹窗焦点回归 | TODO |
+| V3-4B 置顶文件夹 | TODO |
