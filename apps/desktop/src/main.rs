@@ -25,6 +25,7 @@ mod index_model;
 mod listing_cache;
 #[allow(dead_code)]
 mod media_meta;
+mod memory_reclaim;
 mod motion;
 mod onboarding_service;
 mod orphan_sweep;
@@ -197,8 +198,17 @@ fn main() {
         // window, so the quit path must also exist as an application menu
         // item; the platform derives the shortcut from the binding above.
         cx.set_menus([Menu::new("Olyvo").items([MenuItem::action("退出 Olyvo", QuitApp)])]);
-        let closed = cx.on_window_closed(|_cx, _id| {
-            LIVE_WINDOWS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let closed = cx.on_window_closed(|cx, _id| {
+            // `fetch_sub` hands back the pre-decrement value, so this is the
+            // count of windows still alive.
+            let remaining = LIVE_WINDOWS
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_sub(1);
+            // Dock-only: nothing is on screen, so the main thread is the one
+            // safe place to hand the window's caches back to the system.
+            if remaining == 0 {
+                memory_reclaim::reclaim_idle_memory(cx);
+            }
         });
         // App-lifetime subscription: dropping it would stop the count.
         std::mem::forget(closed);
@@ -227,7 +237,11 @@ fn open_main_window(cx: &mut App) {
         ..Default::default()
     };
     open_window(options, cx, move |window, cx| {
-        cx.new(|cx| OlyvoApp::new(window, cx, prefs))
+        let root = cx.new(|cx| OlyvoApp::new(window, cx, prefs));
+        // The Dock-only reclaim pass needs a way back to this window's caches;
+        // the handle stays weak so it never keeps a closing window alive.
+        memory_reclaim::register_window(root.downgrade());
+        root
     })
     .expect("Failed to create Olyvo window");
     LIVE_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -20,8 +20,8 @@ use crate::session::{
     WorkspaceView,
 };
 use crate::settings::{
-    self, MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference, UiPrefs,
-    normalize_capability_timeout_ms,
+    self, BrowseViewMode, MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference,
+    UiPrefs, normalize_capability_timeout_ms,
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
@@ -191,6 +191,9 @@ pub(crate) struct OlyvoApp {
         crate::settings::BrowseViewMode,
     ),
     last_workspace_view: WorkspaceView,
+    /// Last `(active pane location, view mode)` the thumbnail queue was pruned
+    /// for, so a store notification only cancels when that scope really moved.
+    thumb_scope: Option<(Option<CloudPath>, BrowseViewMode)>,
     /// Last sheet seen by the store subscription, used to restore keyboard
     /// focus when the command palette closes.
     last_sheet: ActiveSheet,
@@ -211,6 +214,54 @@ impl OlyvoApp {
 
     pub(super) fn active_pane(&self, cx: &App) -> PaneId {
         self.store.read(cx).state().active_pane()
+    }
+
+    /// Runs the idle reclaim pass: expired directory listings, the catalog
+    /// reader's SQLite page cache, and every cached thumbnail that is neither
+    /// in the active directory nor worth retrying.
+    ///
+    /// `main.rs` calls this from the window-closed callback once `LIVE_WINDOWS`
+    /// reaches zero: nothing is on screen, so the only state worth keeping is
+    /// what the window would show first when it reopens. Nothing is logged and
+    /// nothing is scheduled — the pass only drops state and hands memory back.
+    pub(crate) fn reclaim_idle_memory(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
+        let active = self
+            .store
+            .update(cx, |store, _| store.reclaim_idle_memory(now));
+        self.thumbnails
+            .update(cx, |thumbs, _| thumbs.clear_inactive(active.as_ref()));
+    }
+
+    /// Prunes queued thumbnail fetches that no longer belong to what is on
+    /// screen: a directory change keeps only the newly active directory's
+    /// queued fetches, and leaving Grid/Gallery drops the queue entirely.
+    ///
+    /// Runs from the store sync path and only when the scope actually moved, so
+    /// repeated notifications cost one comparison. In-flight fetches are left
+    /// alone (killing a mid-transfer child buys nothing) and both LRU caps keep
+    /// applying to anything already cached. No file I/O happens on the UI thread.
+    pub(super) fn sync_thumbnail_queue(&mut self, cx: &mut Context<Self>) {
+        let scope = {
+            let state = self.store.read(cx).state();
+            (
+                state.pane(state.active_pane()).location().cloned(),
+                state.browse_view_mode(),
+            )
+        };
+        if self.thumb_scope.as_ref() == Some(&scope) {
+            return;
+        }
+        self.thumb_scope = Some(scope.clone());
+        let (location, mode) = scope;
+        let active_parent = matches!(
+            mode,
+            BrowseViewMode::CompactGrid | BrowseViewMode::LargeGrid | BrowseViewMode::Gallery
+        )
+        .then_some(location)
+        .flatten();
+        self.thumbnails.update(cx, |thumbs, _| {
+            thumbs.cancel_outside(active_parent.as_ref());
+        });
     }
 
     pub(super) fn focus_pane(&self, pane: PaneId, window: &mut Window, cx: &mut App) {

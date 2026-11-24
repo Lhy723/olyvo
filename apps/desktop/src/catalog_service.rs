@@ -76,6 +76,8 @@ enum CatalogCommand {
     SetAccountEnabled { remote: String, enabled: bool },
     StartScan,
     ClearIndex,
+    // Release the page cache of the idle read-only connection.
+    ShrinkMemory,
     Shutdown,
 }
 
@@ -392,6 +394,18 @@ impl CatalogService {
         let _ = self.commands.send(CatalogCommand::ClearIndex);
     }
 
+    /// Asks the catalog worker to run `PRAGMA shrink_memory` on the read-only
+    /// connection it keeps open between scans and queries, releasing SQLite's
+    /// page cache while the app is idle.
+    ///
+    /// Nothing is opened, created or migrated: a worker that never opened a
+    /// catalog (indexing off, or no index yet) simply has nothing to shrink and
+    /// treats the request as a no-op. The request is fire-and-forget so the
+    /// closing window never waits on the worker.
+    pub(crate) fn shrink_memory(&self) {
+        let _ = self.commands.send(CatalogCommand::ShrinkMemory);
+    }
+
     pub(crate) fn search(&self, request: u64, query: String, cancel: CancelToken) {
         let _ = self.queries.send(Query::Search {
             request,
@@ -490,8 +504,18 @@ impl Worker {
             }
             CatalogCommand::StartScan => self.start_scan(),
             CatalogCommand::ClearIndex => self.clear_index(),
+            CatalogCommand::ShrinkMemory => self.shrink_memory(),
         }
         false
+    }
+
+    /// Runs the shrink pragma on the idle read-only connection, if this worker
+    /// has one open. A failure is ignored on purpose: reclaiming memory is a
+    /// best-effort idle pass and must never surface a dialog or a log line.
+    fn shrink_memory(&self) {
+        if let Some(catalog) = &self.catalog {
+            let _ = catalog.shrink_memory();
+        }
     }
 
     fn fail(&self, action: IndexAction, failure: IndexFailure) {

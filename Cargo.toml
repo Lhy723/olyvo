@@ -42,3 +42,14 @@ unicode-normalization = "=0.1.26"
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 url = "=2.5.8"
 zeroize = "1"
+
+# Release tuning (V3-1A). No `panic = "abort"`: GPUI and the SQLite binding both
+# unwind in tests, and an abort profile would change that behaviour for a modest
+# size win. LTO + one codegen unit + stripped symbols cut the desktop binary
+# without touching runtime characteristics; see docs/DEVELOPMENT.md for the
+# measured before/after.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"

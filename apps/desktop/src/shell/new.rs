@@ -477,6 +477,7 @@ impl OlyvoApp {
                     });
                 }
                 this.last_workspace_view = next_view;
+                this.sync_thumbnail_queue(cx);
                 let tabs_sig = {
                     let s = store.read(cx);
                     (
@@ -604,6 +605,7 @@ impl OlyvoApp {
             last_persisted_route: initial_route,
             last_persisted_tabs_sig: (0, 1, None, prefs.browse_view_mode),
             last_workspace_view: initial_view,
+            thumb_scope: None,
             last_sheet: ActiveSheet::None,
             _subscriptions: vec![store_sub, appearance_sub, bounds_sub, quit_sub],
             _async_tasks: vec![transfer_task, download_task, catalog_task],

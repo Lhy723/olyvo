@@ -172,8 +172,25 @@ Credentials are **not files**: `olyvo-credentials` stores the refresh token and 
 | --- | --- | --- |
 | `Olyvo.app` | `scripts/package_macos.sh` | ~120 MiB with the bundled rclone; `Info.plist`, optional icon, SBOM |
 | `Olyvo-<version>-<arch>.dmg` | `OLYVO_BUILD_DMG=1 scripts/package_macos.sh` | contains `Olyvo.app` and an `/Applications` symlink; a `.dmg.sha256` is written next to it |
+| lite bundle | `OLYVO_VARIANT=lite OLYVO_BUILD_DMG=1 scripts/package_macos.sh` | no bundled rclone; artefacts carry `-lite`; needs `rclone` on `PATH` |
 | signed build | `OLYVO_CODESIGN_IDENTITY="Developer ID Application: …"` | app and DMG are signed; with `OLYVO_NOTARY_PROFILE` the DMG is notarized and stapled |
 | unsigned build | default | the script prints `signature: NONE` and says Gatekeeper will block a double-click; local testing only |
+
+Measured on this machine (release profile `lto = "thin"`, `codegen-units = 1`,
+`strip = "symbols"`, `opt-level = "s"`; the 1M-row benchmark still reports
+p95 75.6 ms, under the 120 ms budget, with ~8% slower scanning than the
+`opt-level = 3` build):
+
+| Artefact | Before V3 | After V3 |
+| --- | --- | --- |
+| `olyvo-desktop` | 35.2 MB | **21.2 MB** |
+| `Olyvo.app` (full) | 120 MB | **106 MB** |
+| `.dmg` (full) | 47 MB | **42 MB** |
+| `.dmg` (lite) | — | **8.8 MB** |
+
+`Contents/Resources/licenses/rclone-LICENSE` is now populated from Homebrew's
+`Cellar` copy; the script used to look only next to the linked binary, which is
+why the directory was empty.
 
 - The bundled `rclone` lives at `Contents/Resources/rclone` and is resolved first at runtime (`crates/rclone-adapter/src/discovery.rs`), so a Finder launch with the minimal `PATH` still works. The `>= 1.76.0` floor is checked both at packaging time and at startup.
 - `hdiutil` prints deprecation warnings on recent macOS; the image is still created, mounts and contains the symlink. Re-verify after a macOS update.

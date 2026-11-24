@@ -62,6 +62,35 @@ impl CatalogReader {
     pub(crate) fn read(&self) -> &Connection {
         &self.0
     }
+
+    /// Releases SQLite's per-connection page cache and lookaside memory.
+    ///
+    /// `PRAGMA shrink_memory` touches no file and writes no row, so it is legal
+    /// on this `query_only` snapshot; it is exactly the pragma and nothing else,
+    /// which makes it safe to run on an idle connection between queries. A
+    /// connection that holds nothing (an empty or already closed index) pays a
+    /// single pragma call and reports success.
+    pub fn shrink_memory(&self) -> Result<(), CatalogError> {
+        self.0.execute_batch("PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+
+    /// [`CatalogReader::shrink_memory`] for a caller that does not already own a
+    /// connection: opens the existing read-only connection, shrinks it and drops
+    /// it. Nothing is created, migrated, validated or queried.
+    ///
+    /// When the index does not exist yet there is nothing to reclaim, and the
+    /// caller gets [`CatalogErrorKind::Missing`] back instead of a panic or a
+    /// freshly created database.
+    pub fn shrink_memory_at(data_dir: &Path) -> Result<(), CatalogError> {
+        let path = data_dir.join(DATABASE_FILE_NAME);
+        if !path.try_exists()? {
+            return Err(CatalogError::new(CatalogErrorKind::Missing));
+        }
+        let connection = crate::status::open_read_only(&path)?;
+        configure_read(&connection)?;
+        Self(connection).shrink_memory()
+    }
 }
 
 impl Catalog {
@@ -167,6 +196,14 @@ impl Catalog {
         // A reader may make TRUNCATE a no-op; the WAL is still bounded by the
         // autocheckpoint setting. Never fail a completed scan for this.
         let _ = self.write.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    /// Runs `PRAGMA shrink_memory` on the read-only connection this handle keeps
+    /// open between queries: the one that sits idle whenever no search, recent
+    /// read or scan is running. Nothing is opened, created or migrated here, so
+    /// calling it for an app that never opted in costs nothing.
+    pub fn shrink_memory(&self) -> Result<(), CatalogError> {
+        self.reader.shrink_memory()
     }
 }
 
@@ -398,6 +435,58 @@ mod tests {
             assert_ne!(column, "name", "raw display name must not be duplicated");
         }
         assert!(sql.contains("normalized_name text"));
+    }
+
+    fn scratch_data_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!(
+            "olyvo-catalog-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn shrink_memory_is_a_no_op_on_an_empty_reader() {
+        // The reclaim pass runs the pragma unconditionally, so a connection that
+        // holds nothing at all (no schema, no cached pages) must report success
+        // and stay usable.
+        let reader = CatalogReader(Connection::open_in_memory().expect("in-memory catalog"));
+        reader.shrink_memory().expect("shrink an empty reader");
+        reader.shrink_memory().expect("shrink is repeatable");
+        let open: i64 = reader
+            .read()
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .expect("connection still answers");
+        assert_eq!(open, 0);
+    }
+
+    #[test]
+    fn shrink_memory_succeeds_on_an_empty_catalog() {
+        let dir = scratch_data_dir("shrink-empty");
+        let catalog = Catalog::open(&dir).expect("open catalog");
+        catalog.shrink_memory().expect("shrink an empty catalog");
+        catalog
+            .shrink_memory()
+            .expect("a second idle pass is harmless");
+        drop(catalog);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shrink_memory_at_reports_a_missing_database_instead_of_panicking() {
+        let dir = scratch_data_dir("shrink-missing");
+        let error = CatalogReader::shrink_memory_at(&dir).expect_err("no database yet");
+        assert_eq!(error.kind(), CatalogErrorKind::Missing);
+        // The typed error must be actionable and must not leak the path.
+        assert!(!error.to_string().contains(&dir.display().to_string()));
+        // And it must not have created anything on the way.
+        assert!(!dir.join(DATABASE_FILE_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

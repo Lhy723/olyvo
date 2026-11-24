@@ -1380,6 +1380,23 @@ impl SessionStore {
         self.listing_cache.invalidate_remote(remote_key);
     }
 
+    /// One idle reclaim pass over the state this store owns: listings whose TTL
+    /// ran out, and the catalog reader's SQLite page cache.
+    ///
+    /// Runs when the last window closed and the main thread is idle. Nothing is
+    /// logged: this is memory hygiene, not an event the user asked for. Returns
+    /// the directory the focused pane was showing, so the caller can keep that
+    /// directory's thumbnails and drop the rest.
+    pub(crate) fn reclaim_idle_memory(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<olyvo_domain::CloudPath> {
+        self.listing_cache.prune_expired(now);
+        self.catalog.shrink_memory();
+        let state = self.state();
+        state.pane(state.active_pane()).location().cloned()
+    }
+
     fn finish_listing_prefill(
         &mut self,
         owner: crate::session::TabId,

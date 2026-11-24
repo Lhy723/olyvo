@@ -18,6 +18,9 @@
 #   OLYVO_BUNDLE_ID      CFBundleIdentifier             (default: app.olyvo.desktop)
 #   OLYVO_RCLONE_BIN     rclone to embed                (default: rclone on PATH)
 #   OLYVO_BUNDLE_RCLONE  1 to copy rclone into the app  (default: 1)
+#   OLYVO_VARIANT        full | lite  (default: full). "lite" omits the bundled
+#                        rclone and names the artefacts -lite, for users who
+#                        already have rclone on PATH
 #   OLYVO_ICON           .icns or 1024px .png           (default: none)
 #   OLYVO_CODESIGN_IDENTITY  Developer ID Application: … (default: unsigned)
 #   OLYVO_NOTARY_PROFILE     notarytool keychain profile (default: skip)
@@ -102,6 +105,15 @@ print(match.group(1) if match else "0.0.0")
 PY
 )}"
 BUNDLE_ID="${OLYVO_BUNDLE_ID:-app.olyvo.desktop}"
+VARIANT="${OLYVO_VARIANT:-full}"
+case "$VARIANT" in
+  full | lite) ;;
+  *) fail "OLYVO_VARIANT must be full or lite (got '$VARIANT')" ;;
+esac
+if [[ "$VARIANT" == "lite" ]]; then
+  OLYVO_BUNDLE_RCLONE=0
+  note "lite variant: rclone will NOT be bundled; the app needs one on PATH"
+fi
 
 # --- bundle skeleton ------------------------------------------------------
 rm -rf "$APP"
@@ -207,7 +219,14 @@ PY
 
 if [[ "${OLYVO_BUNDLE_RCLONE:-1}" == "1" ]]; then
   RCLONE_PREFIX="$(dirname "$(dirname "$RCLONE_BIN")")"
-  for candidate in "$RCLONE_PREFIX/LICENSE" "$RCLONE_PREFIX/COPYING" "/usr/local/share/doc/rclone/COPYING"; do
+  # Homebrew keeps the licence in the Cellar, not next to the linked binary, so
+  # a plain `dirname` walk never finds it.
+  CELLAR_COPYING="$(ls -1d /opt/homebrew/Cellar/rclone/*/COPYING 2>/dev/null | tail -n 1 || true)"
+  for candidate in \
+    "$RCLONE_PREFIX/LICENSE" "$RCLONE_PREFIX/COPYING" \
+    "/opt/homebrew/opt/rclone/COPYING" "/usr/local/opt/rclone/COPYING" \
+    "${CELLAR_COPYING:-}" "/usr/local/share/doc/rclone/COPYING"; do
+    [[ -n "$candidate" ]] || continue
     if [[ -f "$candidate" ]]; then
       install -m 0644 "$candidate" "$APP/Contents/Resources/licenses/rclone-LICENSE"
       break
@@ -261,7 +280,7 @@ PY
   note "bundled rclone self-check: $BUNDLED_VERSION"
 fi
 
-note "bundle: $APP"
+note "bundle: $APP ($VARIANT)"
 note "size: $(du -sh "$APP" | cut -f1)"
 if [[ "$SIGNED" == "1" ]]; then
   note "signature: Developer ID (${OLYVO_CODESIGN_IDENTITY})"
@@ -271,7 +290,11 @@ fi
 # --- optional disk image (R3 distribution) -------------------------------
 if [[ "${OLYVO_BUILD_DMG:-0}" == "1" ]]; then
   ARCH="$(uname -m)"
-  DMG="$OUT_DIR/$APP_NAME-$VERSION-$ARCH.dmg"
+  if [[ "$VARIANT" == "lite" ]]; then
+    DMG="$OUT_DIR/$APP_NAME-$VERSION-$ARCH-lite.dmg"
+  else
+    DMG="$OUT_DIR/$APP_NAME-$VERSION-$ARCH.dmg"
+  fi
   STAGE="$(mktemp -d "${TMPDIR:-/tmp}/olyvo-dmg.XXXXXX")"
   trap 'rm -rf "$STAGE"' EXIT
   cp -R "$APP" "$STAGE/"
