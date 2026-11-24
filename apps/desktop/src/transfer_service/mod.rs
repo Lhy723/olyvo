@@ -1,0 +1,851 @@
+//! Application-level transfer service: ownership of copy tasks, progress,
+//! cancellation and the durable journal.
+//!
+//! Views never own a running task and never call rclone or the journal through
+//! this module's backends. A dialog produces an approved [`ApprovedTransfer`]
+//! and hands it to [`TransferService::start`]; from then on the task lives in
+//! this service, runs on its own thread and survives the dialog, route changes
+//! and dock toggles.
+//!
+//! Honesty rules enforced here:
+//!
+//! - Progress is derived from engine callbacks only: per-item completion is
+//!   reported when the item is resolved, and elapsed time is derived from a
+//!   monotonic clock. Byte totals are shown only when every planned size is
+//!   known; unknown sizes stay unknown.
+//! - A cancel request only sets the shared token. The task reports `Cancelled`
+//!   after the engine returns, which happens after the adapter has killed and
+//!   reaped the child.
+//! - A failed journal write before the first remote write ends the task as
+//!   failed with zero backend calls; nothing is copied without a local record.
+//!
+//! Split out of the former 2.7k-line `transfer_service.rs` without behaviour
+//! changes: `worker` owns the per-run state machine and the events its thread
+//! sends back, this file the queue-facing surface and the planning/history
+//! helpers. Private items stay reachable because every submodule is a descendant.
+
+use crate::{
+    async_signal::{NotifySender, SignalSender},
+    rclone_backend::{RcloneBackend, location_client, probe_location_capabilities},
+};
+use olyvo_domain::{
+    CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, FailureCause,
+    HashCapability, ReceiptState, TransferManifest, TransferReceipt, TransferState,
+    VerificationLevel,
+};
+use olyvo_journal::TransferJournal;
+use olyvo_rclone::RcloneClient;
+use olyvo_transfer::{
+    ApprovedTransfer, CancelToken, CapabilityAvailability, CaseSensitivity, HashKind, IssueReason,
+    JournalFailure, PlanError, PlanOptions, RemoteBackend, TransferObserver, TransferOutcome,
+    TransferPhase, TransferPlan, plan,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(test)]
+use worker::journal_error_message;
+use worker::{ServiceEvent, ServiceObserver, TaskEvent, TaskRecord};
+
+mod worker;
+
+#[cfg(test)]
+mod tests;
+
+/// Bounded timeout for destination capability probing during transfer planning.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Listing budget while planning a copy. A cold provider listing can take
+/// 20–40 s, so planning gets more headroom than interactive browsing.
+pub(crate) const PLAN_LIST_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Task rows kept in the dock. Older terminal rows fall off first.
+const MAX_TASKS: usize = 16;
+
+/// UI-neutral capability snapshot consumed by preview, dock and receipt text.
+/// Every field is copied only from an explicit probe result; a failed probe
+/// keeps the conservative defaults and shows no capability as supported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TransferCapabilities {
+    pub(crate) hash: HashCapability,
+    pub(crate) server_side_copy: CapabilityAvailability,
+    pub(crate) case_sensitivity: Option<CaseSensitivity>,
+    pub(crate) mod_time: CapabilityAvailability,
+    pub(crate) versioning: CapabilityAvailability,
+}
+
+pub(crate) type TaskId = u64;
+
+/// One approved copy request, before planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransferRequest {
+    pub source: CloudPath,
+    pub destination: CloudPath,
+    pub items: Vec<CopyPreviewItem>,
+}
+
+/// User-facing planning failure. No raw stderr or backend detail is included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanFailure {
+    Cancelled,
+    Message(String),
+}
+
+impl PlanFailure {
+    #[cfg(test)]
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Cancelled => "已取消读取，未开始复制。",
+            Self::Message(message) => message,
+        }
+    }
+}
+
+impl From<PlanError> for PlanFailure {
+    fn from(error: PlanError) -> Self {
+        if matches!(error, PlanError::Cancelled) {
+            return Self::Cancelled;
+        }
+        Self::Message(plan_error_message(&error))
+    }
+}
+
+/// Elapsed milliseconds from a cancel request to the terminal event, i.e.
+/// until the child was killed and reaped. `None` when the run was not cancelled.
+fn cancel_reap_ms(requested: Option<Instant>, finished_at: Instant) -> Option<u64> {
+    requested.map(|requested| {
+        finished_at
+            .saturating_duration_since(requested)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    })
+}
+
+fn plan_error_message(error: &PlanError) -> String {
+    match error {
+        PlanError::EmptySelection => "没有选中要复制的项目。".to_owned(),
+        PlanError::DuplicateSelection => "选择中包含重复项目，请重新选择。".to_owned(),
+        PlanError::Cancelled => "已取消读取，未开始复制。".to_owned(),
+        PlanError::ScanLimit { max_entries } => format!(
+            "文件夹包含超过 {max_entries} 个项目，已停止扫描（没有写入任何文件）。请分多次复制。"
+        ),
+        PlanError::DepthLimit { max_depth } => format!(
+            "文件夹层级超过 {max_depth} 层，已停止扫描（没有写入任何文件）。请分开复制子文件夹。"
+        ),
+        PlanError::InvalidListing => {
+            "云端返回了无法识别的文件名。请重试或换一个文件夹。".to_owned()
+        }
+        PlanError::SourceMissing { name } => {
+            format!("源位置找不到「{name}」。请刷新源文件夹后重试。")
+        }
+        PlanError::SourceKindMismatch { name } => {
+            format!("「{name}」在列表之后改变了类型。请刷新后重试。")
+        }
+        PlanError::DestinationKindMismatch { name } => {
+            format!("目标位置已有同名但类型不同的「{name}」，不会覆盖。请换一个目标文件夹。")
+        }
+        PlanError::NotRetryable => "这条记录没有可重试的项目。".to_owned(),
+        PlanError::Domain(error) => match error {
+            DomainError::SameSourceAndDestination => {
+                "源与目标是同一个位置。请把目标栏切换到其他文件夹。".to_owned()
+            }
+            DomainError::RecursiveCopy => "不能把文件夹复制到它自己的子文件夹。".to_owned(),
+            DomainError::InvalidRemote | DomainError::InvalidPath => {
+                "路径无效。请返回上一级后重试。".to_owned()
+            }
+            DomainError::InvalidTransition => "当前状态不允许复制。请关闭后重试。".to_owned(),
+        },
+        PlanError::Backend(error) => backend_message(error.kind),
+    }
+}
+
+fn backend_message(kind: olyvo_transfer::BackendErrorKind) -> String {
+    use olyvo_transfer::BackendErrorKind;
+    match kind {
+        BackendErrorKind::NotFound => "云端找不到要复制的项目。请刷新源文件夹后重试。".to_owned(),
+        BackendErrorKind::Failed => {
+            "rclone 无法读取云端目录（首次连接或目录较大时可能需要更久）。请再试一次；若持续失败，请检查网络连接与账号授权。"
+                .to_owned()
+        }
+        BackendErrorKind::InvalidResponse => {
+            "rclone 返回了无法识别的数据。请确认 rclone 版本 >= 1.76.0 后重试。".to_owned()
+        }
+        BackendErrorKind::Io => {
+            "无法启动 rclone。请确认 rclone 已正确安装（rclone version 可用）后重试。".to_owned()
+        }
+        BackendErrorKind::Cancelled => "已取消读取，未开始复制。".to_owned(),
+    }
+}
+
+/// Runs the read-only planning pass. Call this off the UI thread.
+pub(crate) fn plan_with_backend<B: RemoteBackend>(
+    backend: &B,
+    request: &TransferRequest,
+    cancel: &CancelToken,
+) -> Result<TransferPlan, PlanFailure> {
+    plan(
+        backend,
+        request.source.clone(),
+        request.destination.clone(),
+        request.items.clone(),
+        cancel,
+        PlanOptions::default(),
+    )
+    .map_err(PlanFailure::from)
+}
+
+pub(crate) struct PlanOutcome {
+    pub(crate) plan: TransferPlan,
+    pub(crate) capabilities: TransferCapabilities,
+}
+
+/// Controls whether pre-copy planning runs `rclone backend features`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapabilityProbeConfig {
+    pub enabled: bool,
+    pub timeout: Duration,
+}
+
+impl Default for CapabilityProbeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout: PROBE_TIMEOUT,
+        }
+    }
+}
+
+/// Planning against the real rclone backend. The dialog only sees this
+/// function, never the adapter. Capabilities are captured from the same
+/// backend so the preview, the dock and the receipt use one observed snapshot.
+pub(crate) fn plan_remote(
+    request: &TransferRequest,
+    cancel: &CancelToken,
+) -> Result<PlanOutcome, PlanFailure> {
+    let prefs = crate::settings::load_ui_prefs();
+    let cfg = CapabilityProbeConfig {
+        enabled: prefs.probe_capabilities,
+        timeout: Duration::from_millis(prefs.capability_timeout_ms),
+    };
+    plan_remote_with_options(location_client(RcloneClient::new()), request, cfg, cancel)
+}
+
+/// Planning against a specific rclone client, allowing probe injection and
+/// testing without subprocess side effects.
+#[allow(dead_code)]
+pub(crate) fn plan_remote_with_client(
+    client: RcloneClient,
+    request: &TransferRequest,
+    cancel: &CancelToken,
+) -> Result<PlanOutcome, PlanFailure> {
+    plan_remote_with_options(client, request, CapabilityProbeConfig::default(), cancel)
+}
+
+/// Planning against a specific rclone client with explicit capability probe
+/// enablement and timeout settings.
+pub(crate) fn plan_remote_with_options(
+    client: RcloneClient,
+    request: &TransferRequest,
+    probe: CapabilityProbeConfig,
+    cancel: &CancelToken,
+) -> Result<PlanOutcome, PlanFailure> {
+    if cancel.is_cancelled() {
+        return Err(PlanFailure::Cancelled);
+    }
+    if request.source.is_app_owned() != request.destination.is_app_owned() {
+        return Err(PlanFailure::Message(
+            "这两个账号使用不同的配置，尚未复制任何文件。请选择同一配置来源中的目标账号。".into(),
+        ));
+    }
+    // M35: Probe destination backend capabilities when enabled in Settings.
+    // Disabled probes or failures keep conservative defaults without blocking.
+    let probed = if probe.enabled {
+        probe_location_capabilities(&client, &request.destination, probe.timeout, cancel)
+    } else {
+        None
+    };
+    if cancel.is_cancelled() {
+        return Err(PlanFailure::Cancelled);
+    }
+    let backend = RcloneBackend::with_client_and_capabilities(client, probed)
+        .with_list_timeout(PLAN_LIST_TIMEOUT);
+    let plan = plan_with_backend(&backend, request, cancel)?;
+    Ok(PlanOutcome {
+        plan,
+        capabilities: capability_snapshot(backend.capabilities()),
+    })
+}
+
+/// Journal history shown by the transfer dialog and the dock counters.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TransferHistory {
+    pub(crate) records: Vec<CopyRecord>,
+    pub(crate) load_error: Option<String>,
+    pub(crate) skipped_lines: usize,
+    /// Parsed events that could not be folded into a trustworthy record.
+    pub(crate) ignored_events: usize,
+    pub(crate) journal_path: Option<String>,
+}
+
+impl TransferHistory {
+    pub(crate) fn load(journal: Option<&TransferJournal>) -> Self {
+        let Some(journal) = journal else {
+            return Self {
+                load_error: Some(
+                    "无法定位本地数据目录，复制记录暂不可用。请检查 HOME 环境变量。".to_owned(),
+                ),
+                ..Self::default()
+            };
+        };
+        let journal_path = journal.path().display().to_string();
+        match journal.load() {
+            Ok(loaded) => Self {
+                skipped_lines: loaded.stats.skipped_lines,
+                ignored_events: loaded.ignored_events(),
+                records: loaded.records(),
+                load_error: None,
+                journal_path: Some(journal_path),
+            },
+            Err(error) => Self {
+                load_error: Some(format!(
+                    "无法读取本地传输记录（{error}）。请检查磁盘权限后重试。"
+                )),
+                journal_path: Some(journal_path),
+                ..Self::default()
+            },
+        }
+    }
+
+    pub(crate) fn interrupted_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.is_interrupted())
+            .count()
+    }
+
+    pub(crate) fn resumable_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.is_resumable())
+            .count()
+    }
+}
+
+/// Loads history from a journal handle, for a background executor.
+pub(crate) fn load_history(journal: Option<Arc<TransferJournal>>) -> TransferHistory {
+    TransferHistory::load(journal.as_deref())
+}
+
+/// Lifecycle of one owned task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Running => "进行中",
+            Self::Completed => "已完成",
+            Self::Failed => "未完成",
+            Self::Cancelled => "已取消",
+        }
+    }
+
+    pub(crate) fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+impl From<TransferState> for TaskState {
+    fn from(state: TransferState) -> Self {
+        match state {
+            TransferState::Completed => Self::Completed,
+            TransferState::Failed => Self::Failed,
+            TransferState::Cancelled => Self::Cancelled,
+            // Draft/AwaitingApproval/Queued/Running/Verifying never reach the
+            // service as a terminal outcome.
+            _ => Self::Running,
+        }
+    }
+}
+
+/// One issue with a short, user-facing explanation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskIssue {
+    pub(crate) path: String,
+    pub(crate) message: String,
+}
+
+/// Read-only view of one task, safe to render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskSnapshot {
+    pub(crate) id: TaskId,
+    pub(crate) run_id: String,
+    pub(crate) source: CloudPath,
+    pub(crate) destination: CloudPath,
+    pub(crate) state: TaskState,
+    pub(crate) phase: Option<TransferPhase>,
+    pub(crate) files_total: usize,
+    pub(crate) dirs_total: usize,
+    pub(crate) copied: usize,
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
+    pub(crate) pending: usize,
+    /// `None` when any planned file size is unknown.
+    pub(crate) bytes_total: Option<u64>,
+    /// Known bytes of files reported copied; a lower bound while running.
+    pub(crate) bytes_copied: Option<u64>,
+    pub(crate) current_item: Option<String>,
+    pub(crate) cancelling: bool,
+    pub(crate) elapsed_secs: u64,
+    pub(crate) issues: Vec<TaskIssue>,
+    pub(crate) journal_error: Option<String>,
+    pub(crate) checkpoint_failures: usize,
+    pub(crate) verification: VerificationLevel,
+    /// Capabilities the destination backend actually reported before this run.
+    /// All fields are conservative defaults when the probe failed.
+    pub(crate) capabilities: TransferCapabilities,
+    /// The roots the user approved; a retry re-lists and re-expands them, so a
+    /// whole folder is never the retry unit.
+    pub(crate) roots: Vec<CopyPreviewItem>,
+    /// Capability-aware per-item evidence, built once at the terminal event.
+    /// `None` while the run is live: a receipt is evidence, not a progress bar.
+    pub(crate) receipt: Option<TransferReceipt>,
+    /// Wall time from the cancel request to the terminal event, i.e. until the
+    /// child was killed and reaped. Runtime metric only: never journaled.
+    pub(crate) cancel_reap_ms: Option<u64>,
+}
+
+impl TaskSnapshot {
+    pub(crate) fn is_running(&self) -> bool {
+        self.state == TaskState::Running
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.state.is_terminal()
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.files_total + self.dirs_total
+    }
+
+    pub(crate) fn done(&self) -> usize {
+        self.copied + self.skipped + self.failed
+    }
+
+    pub(crate) fn progress_label(&self) -> String {
+        format!("已处理 {}/{}", self.done(), self.total())
+    }
+
+    pub(crate) fn phase_label(&self) -> &'static str {
+        match self.phase {
+            Some(TransferPhase::CreatingDirectories) => "正在创建文件夹",
+            Some(TransferPhase::Copying) => "正在复制",
+            Some(TransferPhase::Verifying) => "正在校验",
+            None if self.is_running() => "正在准备",
+            None => "已结束",
+        }
+    }
+
+    pub(crate) fn bytes_label(&self) -> String {
+        match (self.bytes_copied, self.bytes_total) {
+            (Some(copied), Some(total)) => {
+                format!(
+                    "{} / {}",
+                    crate::views::format::human_bytes(copied),
+                    crate::views::format::human_bytes(total)
+                )
+            }
+            _ => "大小未知".to_owned(),
+        }
+    }
+
+    /// Effective verification for display. `VerificationLevel::Hash` is the
+    /// engine's observed level, but only a receipt whose backend advertised
+    /// SHA-256 may call it content verification; MD5-only and hash-less
+    /// backends are shown as size verification, matching the receipt rows.
+    fn effective_verification(&self) -> VerificationLevel {
+        match self.verification {
+            VerificationLevel::Hash => self
+                .receipt()
+                .map(|receipt| receipt.hash_capability().strongest_verification())
+                // Without a receipt there is no capability evidence; never
+                // upgrade an unbacked Hash level into a content-hash claim.
+                .unwrap_or(VerificationLevel::Size),
+            level => level,
+        }
+    }
+
+    pub(crate) fn verification_label(&self) -> &'static str {
+        match self.effective_verification() {
+            VerificationLevel::None => "未校验",
+            VerificationLevel::Presence => "已确认存在",
+            VerificationLevel::Size => "已校验大小",
+            VerificationLevel::Hash => "已校验内容哈希",
+        }
+    }
+
+    /// Informational probe summary. It never changes the copy path or a
+    /// verification claim; it only says what the destination reported.
+    pub(crate) fn capability_note(&self) -> String {
+        capability_note(&self.capabilities)
+    }
+
+    /// True when a local journal failure is the only terminal explanation: the
+    /// receipt has no failed items, so its `Unknown` provider fallback would
+    /// misattribute the cause. The journal message itself states whether any
+    /// file was written.
+    pub(crate) fn journal_failure_is_primary(&self) -> bool {
+        self.journal_error.is_some()
+            && self
+                .receipt()
+                .is_some_and(|receipt| receipt.summary().failed == 0)
+    }
+
+    /// Whether a retry may be offered. A completed run has nothing to retry;
+    /// failed, cancelled and interrupted runs always re-open the approval
+    /// dialog and re-list the destination, so nothing is retried without
+    /// consent.
+    pub(crate) fn retryable(&self) -> bool {
+        !self.is_running() && self.state != TaskState::Completed && !self.roots.is_empty()
+    }
+
+    /// Retry affordance driven by the receipt's error template: when the
+    /// primary next step is re-authorize, refresh or choose another
+    /// destination, repeating the same copy is not the useful action. Runs
+    /// without an error template (cancel/partial) or with an unknown/network
+    /// failure still offer retry.
+    pub(crate) fn retry_affordance(&self) -> bool {
+        self.retryable()
+            && self
+                .receipt()
+                .and_then(TransferReceipt::error_template)
+                .is_none_or(|template| {
+                    template.next_step == olyvo_domain::NextStep::RetryUnfinished
+                })
+    }
+
+    /// Per-item receipt evidence, only after the run reached a terminal state.
+    pub(crate) fn receipt(&self) -> Option<&TransferReceipt> {
+        self.receipt.as_ref()
+    }
+}
+
+/// Why a task could not be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartFailure {
+    NoJournal,
+    WorkerUnavailable,
+}
+
+impl StartFailure {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::NoJournal => {
+                "无法定位本地数据目录，复制不可用：没有本地记录就不会写入云端。请检查 HOME 环境变量后重启应用。"
+            }
+            Self::WorkerUnavailable => {
+                "无法启动后台复制线程。请重启应用后重试；本次没有写入任何云端文件。"
+            }
+        }
+    }
+}
+
+/// Result of one poll: whether anything repainted and which tasks ended.
+#[derive(Debug, Default)]
+pub(crate) struct PollReport {
+    pub(crate) changed: bool,
+    pub(crate) finished: Vec<TaskSnapshot>,
+}
+
+/// Owns every copy task that was approved in this app session.
+pub(crate) struct TransferService {
+    journal: Option<Arc<TransferJournal>>,
+    tasks: Vec<TaskRecord>,
+    events: Receiver<ServiceEvent>,
+    sender: NotifySender<ServiceEvent>,
+    next_task: TaskId,
+}
+
+impl TransferService {
+    pub(crate) fn open_default() -> Self {
+        Self::with_journal(TransferJournal::open_default().map(Arc::new))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_default_with_signal(signal: SignalSender) -> Self {
+        Self::open_default().with_notifier(signal)
+    }
+
+    /// Journal-backed service. `None` makes `start` refuse to run: no copy is
+    /// ever written without a local record.
+    pub(crate) fn with_journal(journal: Option<Arc<TransferJournal>>) -> Self {
+        let (sender, events) = mpsc::channel();
+        Self {
+            journal,
+            tasks: Vec::new(),
+            events,
+            sender: NotifySender::new(sender),
+            next_task: 1,
+        }
+    }
+
+    /// Attaches an async wakeup notifier fired whenever a transfer worker
+    /// emits a [`ServiceEvent`].
+    #[allow(dead_code)]
+    pub(crate) fn set_notifier(&self, signal: SignalSender) {
+        self.sender.set_notifier(signal);
+    }
+
+    /// Builder helper attaching an async wakeup notifier.
+    #[allow(dead_code)]
+    pub(crate) fn with_notifier(self, signal: SignalSender) -> Self {
+        self.set_notifier(signal);
+        self
+    }
+
+    pub(crate) fn journal_available(&self) -> bool {
+        self.journal.is_some()
+    }
+
+    pub(crate) fn journal_handle(&self) -> Option<Arc<TransferJournal>> {
+        self.journal.clone()
+    }
+
+    /// Starts an approved transfer. The task is owned here from now on; the
+    /// caller may drop every view that produced it.
+    #[cfg(test)]
+    pub(crate) fn start<B: RemoteBackend + Send + 'static>(
+        &mut self,
+        approved: ApprovedTransfer,
+        backend: B,
+    ) -> Result<TaskId, StartFailure> {
+        self.start_with_capabilities(approved, backend, None)
+    }
+
+    /// Starts with a capability snapshot captured by the approval preview. The
+    /// backend's own capabilities are a fallback for callers without a preview.
+    pub(crate) fn start_with_capabilities<B: RemoteBackend + Send + 'static>(
+        &mut self,
+        approved: ApprovedTransfer,
+        backend: B,
+        capabilities: Option<TransferCapabilities>,
+    ) -> Result<TaskId, StartFailure> {
+        let Some(journal) = self.journal.clone() else {
+            return Err(StartFailure::NoJournal);
+        };
+        let id = self.next_task;
+        self.next_task = self.next_task.wrapping_add(1);
+        // Read the probed capability before the backend moves to the worker
+        // thread. Only an explicitly observed SHA-256 can support that receipt.
+        let capabilities =
+            capabilities.unwrap_or_else(|| capability_snapshot(backend.capabilities()));
+        let record = TaskRecord::begin(id, &approved, capabilities);
+        let cancel = record.cancel.clone();
+        self.tasks.push(record);
+        let sender = self.sender.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("olyvo-transfer-{id}"))
+            .spawn(move || {
+                let observer = ServiceObserver {
+                    task: id,
+                    sender: sender.clone(),
+                };
+                let outcome =
+                    approved.execute_with_observer(&backend, journal.as_ref(), &cancel, &observer);
+                let _ = sender.send(ServiceEvent {
+                    task: id,
+                    event: TaskEvent::Finished(Box::new(outcome)),
+                });
+            });
+        if let Err(error) = spawned {
+            if let Some(record) = self
+                .tasks
+                .iter_mut()
+                .find(|record| record.snapshot.id == id)
+            {
+                record.snapshot.state = TaskState::Failed;
+                record.snapshot.journal_error = Some(format!(
+                    "{}（{error}）",
+                    StartFailure::WorkerUnavailable.message()
+                ));
+            }
+            return Err(StartFailure::WorkerUnavailable);
+        }
+        Ok(id)
+    }
+
+    /// Requests cancellation. The task reports `Cancelled` only after the
+    /// engine returns, which is after the child process was killed and reaped.
+    pub(crate) fn cancel(&mut self, id: TaskId) -> bool {
+        let Some(record) = self
+            .tasks
+            .iter_mut()
+            .find(|record| record.snapshot.id == id)
+        else {
+            return false;
+        };
+        if !record.snapshot.is_running() || record.snapshot.cancelling {
+            return false;
+        }
+        record.cancel.cancel();
+        record.snapshot.cancelling = true;
+        record.cancel_requested_at = Some(Instant::now());
+        true
+    }
+
+    /// Cancel → reaped wall time of the most recent cancelled run, if any.
+    /// Runtime metric only (never journaled); used by tests and diagnostics.
+    #[allow(dead_code)]
+    pub(crate) fn last_cancel_reap_ms(&self) -> Option<u64> {
+        self.tasks
+            .iter()
+            .rev()
+            .find_map(|record| record.snapshot.cancel_reap_ms)
+    }
+
+    /// Drains worker events and refreshes elapsed time. Call at ~2 Hz; the
+    /// elapsed second changes at 1 Hz, so the dock repaints at least that often
+    /// while a task runs.
+    pub(crate) fn poll(&mut self, now: Instant) -> PollReport {
+        let mut report = PollReport::default();
+        while let Ok(event) = self.events.try_recv() {
+            report.changed = true;
+            if let Some(record) = self
+                .tasks
+                .iter_mut()
+                .find(|record| record.snapshot.id == event.task)
+                && let Some(snapshot) = record.apply(event.event, now)
+            {
+                report.finished.push(snapshot);
+            }
+        }
+        for record in &mut self.tasks {
+            // A terminal task froze its elapsed time at the terminal event; a
+            // running task advances once per second on every poll.
+            let end = record.finished_at.unwrap_or(now);
+            let elapsed = end.saturating_duration_since(record.started).as_secs();
+            if record.snapshot.elapsed_secs != elapsed {
+                record.snapshot.elapsed_secs = elapsed;
+                report.changed = true;
+            }
+        }
+        self.prune();
+        report
+    }
+
+    pub(crate) fn tasks(&self) -> impl Iterator<Item = &TaskSnapshot> {
+        self.tasks.iter().map(|record| &record.snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task(&self, id: TaskId) -> Option<&TaskSnapshot> {
+        self.tasks
+            .iter()
+            .find(|record| record.snapshot.id == id)
+            .map(|record| &record.snapshot)
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|record| record.snapshot.is_running())
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history(&self) -> TransferHistory {
+        TransferHistory::load(self.journal.as_deref())
+    }
+
+    fn prune(&mut self) {
+        while self.tasks.len() > MAX_TASKS {
+            let Some(index) = self
+                .tasks
+                .iter()
+                .position(|record| record.snapshot.state.is_terminal())
+            else {
+                break;
+            };
+            self.tasks.remove(index);
+        }
+    }
+}
+
+impl Drop for TransferService {
+    fn drop(&mut self) {
+        // Best effort only: ask every running child to stop, but do not join.
+        // The adapter polls cancellation every 100 ms and kills+reaps the
+        // child; a process that exits first can leave rclone running. The
+        // journal already has `started`, so such a run is reported as
+        // interrupted on the next launch and is never presented as completed.
+        // The UI cancel path is unaffected: it waits for the engine outcome.
+        for record in &self.tasks {
+            if record.snapshot.is_running() {
+                record.cancel.cancel();
+            }
+        }
+    }
+}
+
+/// Maps a backend's explicitly observed capabilities into UI-safe evidence.
+///
+/// MD5 is a capability flag, never a receipt level; only SHA-256 can upgrade an
+/// item beyond `verified — size`. Unknown values stay unsupported/hidden.
+fn capability_snapshot(capabilities: olyvo_transfer::BackendCapabilities) -> TransferCapabilities {
+    let hash = match capabilities.hash {
+        HashKind::None => HashCapability::Unavailable,
+        HashKind::Md5 => HashCapability::Md5Only,
+        HashKind::Sha256 => HashCapability::Sha256,
+    };
+    TransferCapabilities {
+        hash,
+        server_side_copy: capabilities.server_side_copy,
+        case_sensitivity: capabilities.case_sensitivity,
+        mod_time: capabilities.mod_time,
+        versioning: capabilities.versioning,
+    }
+}
+
+/// One shared wording for preview, dock and receipt capability hints.
+/// SHA-256 is described as a capability only; an actual content-hash claim is
+/// made from manifest evidence in the receipt, never from this string.
+pub(crate) fn capability_note(capabilities: &TransferCapabilities) -> String {
+    let hash = match capabilities.hash {
+        HashCapability::Unavailable => "未探测到哈希能力：仅按大小或存在性校验",
+        HashCapability::Md5Only => "仅探测到 MD5：不是回执校验级别，仍按大小校验",
+        HashCapability::Sha256 => "探测到 SHA-256：仅实际哈希校验成功的项目显示内容哈希",
+    };
+    let server_copy = match capabilities.server_side_copy {
+        CapabilityAvailability::Supported => "支持服务端复制（仅提示，复制方式不变）",
+        CapabilityAvailability::Unsupported => "不支持服务端复制（复制方式不变）",
+        CapabilityAvailability::Unknown => "服务端复制能力未知（复制方式不变）",
+    };
+    let case = match capabilities.case_sensitivity {
+        Some(CaseSensitivity::Sensitive) => "区分大小写",
+        Some(CaseSensitivity::Insensitive) => "不区分大小写",
+        None => "大小写规则未知",
+    };
+    let mod_time = match capabilities.mod_time {
+        CapabilityAvailability::Supported => "支持修改时间",
+        CapabilityAvailability::Unsupported => "不支持修改时间",
+        CapabilityAvailability::Unknown => "修改时间能力未知",
+    };
+    let versioning = match capabilities.versioning {
+        CapabilityAvailability::Supported => "支持版本历史",
+        CapabilityAvailability::Unsupported => "不支持版本历史",
+        CapabilityAvailability::Unknown => "版本历史能力未知",
+    };
+    format!("已探测能力：{hash}；{server_copy}；{case}；{mod_time}；{versioning}。")
+}
