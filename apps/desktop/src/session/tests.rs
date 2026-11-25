@@ -1940,3 +1940,86 @@ fn prefill_applies_only_while_loading_and_memory_cache_beats_catalog_index() {
         vec!["live.txt".to_owned()]
     );
 }
+
+#[test]
+fn a_grid_steps_a_whole_row_while_a_list_steps_one_tile() {
+    let (mut session, _) = loaded_session(synthetic_entries(12));
+    session.apply(Command::SortBy {
+        pane: PaneId::Primary,
+        column: SortColumn::Name,
+    });
+
+    // List: one row per step, exactly as before.
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Home,
+        extend: false,
+    });
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Down,
+        extend: false,
+    });
+    assert_eq!(session.pane(PaneId::Primary).focus_position(), Some(1));
+
+    // Grid with four tiles per row: Down lands on the tile below, not the next
+    // one to the right.
+    session.apply(Command::SetGridColumns {
+        pane: PaneId::Primary,
+        columns: 4,
+    });
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Home,
+        extend: false,
+    });
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Down,
+        extend: false,
+    });
+    assert_eq!(session.pane(PaneId::Primary).focus_position(), Some(4));
+
+    // Right/Left stay one tile even in a grid, and clamp at the edges.
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Right,
+        extend: false,
+    });
+    assert_eq!(session.pane(PaneId::Primary).focus_position(), Some(5));
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Left,
+        extend: false,
+    });
+    assert_eq!(session.pane(PaneId::Primary).focus_position(), Some(4));
+
+    // Shift+Right extends the selection instead of moving the anchor away.
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Right,
+        extend: true,
+    });
+    assert_eq!(session.pane(PaneId::Primary).selection().len(), 2);
+
+    // Up steps a whole row from wherever the focus is (5 - 4 = 1).
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Up,
+        extend: false,
+    });
+    assert_eq!(session.pane(PaneId::Primary).focus_position(), Some(1));
+
+    // Switching back to a list resets the step, otherwise one arrow press would
+    // jump four rows for the rest of the session.
+    session.apply(Command::SetGridColumns {
+        pane: PaneId::Primary,
+        columns: 1,
+    });
+    session.apply(Command::MoveFocus {
+        pane: PaneId::Primary,
+        movement: FocusMovement::Down,
+        extend: false,
+    });
+    assert_eq!(session.pane(PaneId::Primary).focus_position(), Some(2));
+}

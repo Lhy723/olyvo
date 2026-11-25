@@ -918,6 +918,16 @@ impl Render for FileListView {
                 crate::motion::effective_duration_ms(crate::motion::MICRO_MS, reduce_motion);
             let mode_content: AnyElement = match view_mode {
                 BrowseViewMode::List => {
+                    // Only a grid steps by row; every other view is one per step.
+                    if self.store.read(cx).state().pane(self.pane).grid_columns() != 1 {
+                        let store = self.store.clone();
+                        let pane = self.pane;
+                        cx.defer(move |cx| {
+                            store.update(cx, |s, cx| {
+                                s.dispatch(Command::SetGridColumns { pane, columns: 1 }, cx);
+                            });
+                        });
+                    }
                     let count = self.display_len();
                     let list_id =
                         SharedString::from(format!("uniform-file-list-{}", pane_id.key()));
@@ -930,6 +940,25 @@ impl Render for FileListView {
                 BrowseViewMode::CompactGrid | BrowseViewMode::LargeGrid => {
                     let is_large = view_mode == BrowseViewMode::LargeGrid;
                     let cols = self.grid_columns_count(is_large, window, cx);
+                    // The grid owns the tiles-per-row maths; the session needs
+                    // it so Up/Down step a whole row. Deferred, because a
+                    // dispatch during render would notify into the frame being
+                    // built; the inequality keeps it to one extra pass.
+                    if self.store.read(cx).state().pane(self.pane).grid_columns() != cols {
+                        let store = self.store.clone();
+                        let pane = self.pane;
+                        cx.defer(move |cx| {
+                            store.update(cx, |s, cx| {
+                                s.dispatch(
+                                    Command::SetGridColumns {
+                                        pane,
+                                        columns: cols,
+                                    },
+                                    cx,
+                                );
+                            });
+                        });
+                    }
                     let grid_rows = self.display_len().div_ceil(cols);
                     let list_id = SharedString::from(format!(
                         "uniform-file-grid-{}-{}",
@@ -948,8 +977,32 @@ impl Render for FileListView {
                     .w_full()
                     .into_any_element()
                 }
-                BrowseViewMode::MillerColumns => self.render_miller_columns(cx),
-                BrowseViewMode::Gallery => self.render_gallery(cx),
+                BrowseViewMode::MillerColumns => {
+                    // Only a grid steps by row; every other view is one per step.
+                    if self.store.read(cx).state().pane(self.pane).grid_columns() != 1 {
+                        let store = self.store.clone();
+                        let pane = self.pane;
+                        cx.defer(move |cx| {
+                            store.update(cx, |s, cx| {
+                                s.dispatch(Command::SetGridColumns { pane, columns: 1 }, cx);
+                            });
+                        });
+                    }
+                    self.render_miller_columns(cx)
+                }
+                BrowseViewMode::Gallery => {
+                    // Only a grid steps by row; every other view is one per step.
+                    if self.store.read(cx).state().pane(self.pane).grid_columns() != 1 {
+                        let store = self.store.clone();
+                        let pane = self.pane;
+                        cx.defer(move |cx| {
+                            store.update(cx, |s, cx| {
+                                s.dispatch(Command::SetGridColumns { pane, columns: 1 }, cx);
+                            });
+                        });
+                    }
+                    self.render_gallery(cx)
+                }
             };
             let stage = div()
                 .id(SharedString::from(format!(

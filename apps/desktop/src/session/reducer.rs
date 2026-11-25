@@ -754,6 +754,10 @@ impl SessionState {
                 self.panes[pane.index()].move_focus(movement, extend);
                 Vec::new()
             }
+            Command::SetGridColumns { pane, columns } => {
+                self.panes[pane.index()].set_grid_columns(columns);
+                Vec::new()
+            }
             Command::SelectAll { pane } => {
                 self.activate_pane(pane);
                 self.panes[pane.index()].select_all();

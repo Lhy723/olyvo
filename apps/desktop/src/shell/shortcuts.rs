@@ -379,6 +379,74 @@ impl OlyvoApp {
         );
     }
 
+    pub(super) fn on_action_select_left(
+        &mut self,
+        _: &crate::SelectLeft,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane(cx);
+        self.dispatch(
+            Command::MoveFocus {
+                pane,
+                movement: FocusMovement::Left,
+                extend: false,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn on_action_select_right(
+        &mut self,
+        _: &crate::SelectRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane(cx);
+        self.dispatch(
+            Command::MoveFocus {
+                pane,
+                movement: FocusMovement::Right,
+                extend: false,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn on_action_extend_left(
+        &mut self,
+        _: &crate::ExtendSelectionLeft,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane(cx);
+        self.dispatch(
+            Command::MoveFocus {
+                pane,
+                movement: FocusMovement::Left,
+                extend: true,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn on_action_extend_right(
+        &mut self,
+        _: &crate::ExtendSelectionRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.active_pane(cx);
+        self.dispatch(
+            Command::MoveFocus {
+                pane,
+                movement: FocusMovement::Right,
+                extend: true,
+            },
+            cx,
+        );
+    }
+
     pub(super) fn on_action_extend_down(
         &mut self,
         _: &crate::ExtendSelectionDown,

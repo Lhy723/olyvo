@@ -330,6 +330,11 @@ pub struct ClickModifiers {
 pub enum FocusMovement {
     Up,
     Down,
+    /// One row left. In a grid this is one tile; in a list it is the same as
+    /// `Up`, because there is no second axis.
+    Left,
+    /// One row right.
+    Right,
     Home,
     End,
     PageUp,

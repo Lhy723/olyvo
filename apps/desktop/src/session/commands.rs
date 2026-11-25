@@ -61,6 +61,11 @@ pub enum Command {
         movement: FocusMovement,
         extend: bool,
     },
+    /// Grid views report their tiles-per-row so `Up`/`Down` step a whole row.
+    SetGridColumns {
+        pane: PaneId,
+        columns: usize,
+    },
     SelectAll {
         pane: PaneId,
     },

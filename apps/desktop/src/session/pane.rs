@@ -24,6 +24,8 @@ pub struct PaneState {
     pub(super) forward: Vec<CloudPath>,
     pub(super) listing: Listing,
     pub(super) prefilled_from: Option<PrefillSource>,
+    /// Tiles per row in the current grid view; `1` for list/miller.
+    pub(super) grid_columns: usize,
     pub(super) entries: Vec<CloudEntry>,
     pub(super) visible: Vec<usize>,
     pub(super) filter: String,
@@ -43,6 +45,7 @@ impl PaneState {
             forward: Vec::new(),
             listing: Listing::Idle,
             prefilled_from: None,
+            grid_columns: 1,
             entries: Vec::new(),
             visible: Vec::new(),
             filter: String::new(),
@@ -383,20 +386,40 @@ impl PaneState {
         self.status = selection_status(&self.selection);
     }
 
+    /// Grid views report how many tiles share a row so `Up`/`Down` can step a
+    /// whole row instead of one tile. A list keeps `1`, which makes vertical
+    /// movement identical to before.
+    pub(crate) fn grid_columns(&self) -> usize {
+        self.grid_columns
+    }
+
+    pub(crate) fn set_grid_columns(&mut self, columns: usize) {
+        self.grid_columns = columns.max(1);
+    }
+
+    fn focus_step(&self) -> usize {
+        self.grid_columns.max(1)
+    }
+
     pub(super) fn move_focus(&mut self, movement: FocusMovement, extend: bool) {
         if self.visible.is_empty() {
             return;
         }
         let last = self.visible.len() - 1;
+        let step = self.focus_step();
         let current = self
             .selection
             .focus()
             .and_then(|name| self.visible_position_of(name));
         let target = match (movement, current) {
-            (FocusMovement::Down, Some(row)) => (row + 1).min(last),
+            (FocusMovement::Down, Some(row)) => (row + step).min(last),
             (FocusMovement::Down, None) => 0,
-            (FocusMovement::Up, Some(row)) => row.saturating_sub(1),
+            (FocusMovement::Up, Some(row)) => row.saturating_sub(step),
             (FocusMovement::Up, None) => last,
+            (FocusMovement::Left, Some(row)) => row.saturating_sub(1),
+            (FocusMovement::Left, None) => last,
+            (FocusMovement::Right, Some(row)) => (row + 1).min(last),
+            (FocusMovement::Right, None) => 0,
             (FocusMovement::Home, _) => 0,
             (FocusMovement::End, _) => last,
             (FocusMovement::PageDown, Some(row)) => (row + PAGE_ROWS).min(last),

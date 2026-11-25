@@ -518,7 +518,7 @@ These tasks were completed before the direction reset. They are kept for traceab
 | V3-5A 多维度搜索过滤 | DONE（SQL 绑定参数 + 调色板芯片 + CLI 参数） |
 | V3-5B 空间洞察 | DONE（类型占比 / Top20 / 重复候选，纯只读） |
 | V3-5C 预览 2.0 | 部分（媒体元数据完成；缩放/旋转/←→/Markdown/JSON 视图待做） |
-| V3-4A 二维键盘导航 / 面包屑快切 / 弹窗焦点回归 | TODO |
+| V3-4A 键盘与焦点 | 部分：二维方向键 ✅、弹窗焦点回归（kit 自带，F4 关闭）；面包屑快切 TODO |
 | V3-4B 置顶文件夹 | DONE（0600 JSON、上限 20、损坏降级、侧边栏常用位置） |
 
 ### 下次接续：V3 剩余两项（2026-11-25 交接）
