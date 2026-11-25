@@ -5,6 +5,7 @@
 
 pub(crate) mod palette;
 pub(crate) mod root_plugin;
+pub(crate) mod tokens;
 
 #[allow(unused_imports)]
 pub(crate) use palette::{

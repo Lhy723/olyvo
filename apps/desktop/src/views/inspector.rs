@@ -12,7 +12,9 @@ use crate::services::thumbnail_service::{
 };
 use crate::session::{Command, ConfigScope};
 use crate::store::{SessionStore, StoreEvent};
+use crate::theme::tokens::{SPACE_MD, SPACE_SM};
 use crate::theme::{INSPECTOR_WIDTH, Palette, tabular_figures};
+use crate::views::components::compact_section_card;
 use crate::views::format::{format_modified, human_bytes, kind_icon_and_label};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -283,55 +285,45 @@ impl Render for InspectorView {
                 // Summary card
                 panel = panel
                     .child(
-                        v_flex()
-                            .w_full()
-                            .p_3()
-                            .gap_2()
-                            .rounded(px(10.))
-                            .bg(palette.elevated_bg)
-                            .border_1()
-                            .border_color(palette.border)
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .size(px(34.))
-                                            .rounded(px(8.))
-                                            .bg(palette.accent_soft)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .flex_shrink_0()
-                                            .child(
-                                                Icon::new(icon)
-                                                    .small()
-                                                    .text_color(palette.accent_text),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(palette.text)
-                                                    .truncate()
-                                                    .child(entry.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.text_muted)
-                                                    .child(kind_label),
-                                            ),
-                                    ),
-                            ),
+                        compact_section_card(&palette, SPACE_MD, SPACE_SM).child(
+                            h_flex()
+                                .items_center()
+                                .gap_2p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .size(px(34.))
+                                        .rounded(px(8.))
+                                        .bg(palette.accent_soft)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Icon::new(icon).small().text_color(palette.accent_text),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(palette.text)
+                                                .truncate()
+                                                .child(entry.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(kind_label),
+                                        ),
+                                ),
+                        ),
                     )
                     .child(
                         v_flex()
@@ -467,14 +459,7 @@ impl Render for InspectorView {
                 copy_path_target = Some(path.to_string());
                 panel = panel
                     .child(
-                        v_flex()
-                            .w_full()
-                            .p_3()
-                            .gap_1()
-                            .rounded(px(10.))
-                            .bg(palette.elevated_bg)
-                            .border_1()
-                            .border_color(palette.border)
+                        compact_section_card(&palette, SPACE_MD, px(4.))
                             .child(
                                 div()
                                     .text_sm()

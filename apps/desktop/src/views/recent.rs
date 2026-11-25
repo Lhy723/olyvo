@@ -25,6 +25,9 @@ use crate::views::command_search::{
     SearchCopyHandler, SearchDownloadHandler, format_bytes_label, format_epoch_utc,
     resolve_account_display,
 };
+use crate::views::components::{
+    BadgeTone, inline_status_panel, outlined_section_card, record_card, status_badge,
+};
 use crate::views::transfers::{
     counts_label, paths_label, record_age_label, record_state_presentation,
 };
@@ -218,42 +221,23 @@ impl RecentView {
             .detach();
     }
 
-    fn render_badge(&self, text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
-        div()
-            .px_2()
-            .py_0p5()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(fg.opacity(0.35))
-            .bg(bg)
-            .text_xs()
-            .font_features(tabular_figures())
-            .text_color(fg)
-            .child(text.into())
-    }
-
     fn render_index_flags(&self, results: &RecentResults, cx: &App) -> Option<Div> {
         if !results.stale && !results.partial && !results.truncated {
             return None;
         }
-        let palette = Palette::current(cx);
         let mut flags = v_flex().w_full().gap_2();
         let mut chips = h_flex().w_full().flex_wrap().items_center().gap_2();
         if results.stale {
-            chips = chips.child(self.render_badge(
-                "索引已过时 (>7天)",
-                palette.amber,
-                palette.amber_soft,
-            ));
+            chips = chips.child(status_badge("索引已过时 (>7天)", BadgeTone::Warning, cx));
         }
         if results.partial {
-            chips = chips.child(self.render_badge("索引不完整", palette.amber, palette.amber_soft));
+            chips = chips.child(status_badge("索引不完整", BadgeTone::Warning, cx));
         }
         if results.truncated {
-            chips = chips.child(self.render_badge(
+            chips = chips.child(status_badge(
                 format!("快照仅展示前 {RECENT_UI_LIMIT} 项"),
-                palette.accent_text,
-                palette.accent_soft,
+                BadgeTone::Accent,
+                cx,
             ));
         }
         flags = flags.child(chips);
@@ -480,55 +464,43 @@ impl RecentView {
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = Palette::current(cx);
-        let mut card = v_flex()
-            .w_full()
-            .gap_3()
-            .p_4()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.card_bg)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::Clock)
-                                    .small()
-                                    .text_color(palette.accent_text),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text)
-                                    .child("索引快照 · 最近修改的文件"),
-                            )
-                            .child(self.render_badge(
-                                "仅来自本地只读索引",
-                                palette.text_muted,
-                                palette.elevated_bg,
-                            )),
-                    )
-                    .when(snapshot.enabled, |this| {
-                        this.child(
-                            Button::new("recent-refresh-snapshot")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::RefreshCw)
-                                .label("刷新快照")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_recent_snapshot(cx);
-                                })),
+        let mut card = outlined_section_card(&palette).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Clock)
+                                .small()
+                                .text_color(palette.accent_text),
                         )
-                    }),
-            );
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child("索引快照 · 最近修改的文件"),
+                        )
+                        .child(status_badge("仅来自本地只读索引", BadgeTone::Neutral, cx)),
+                )
+                .when(snapshot.enabled, |this| {
+                    this.child(
+                        Button::new("recent-refresh-snapshot")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label("刷新快照")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_recent_snapshot(cx);
+                            })),
+                    )
+                }),
+        );
 
         if !snapshot.enabled {
             return card
@@ -558,25 +530,10 @@ impl RecentView {
         }
 
         if self.revalidating {
-            card = card.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.elevated_bg)
-                    .child(Spinner::new().small())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child("正在实时列举云端父文件夹以验证该文件…"),
-                    ),
-            );
+            card = card.child(inline_status_panel(
+                "正在实时列举云端父文件夹以验证该文件…",
+                &palette,
+            ));
         }
 
         if let Some(notice) = self.notice
@@ -643,53 +600,45 @@ impl RecentView {
     fn render_journal_section(&self, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let theme = cx.theme();
-        let mut card = v_flex()
-            .w_full()
-            .gap_3()
-            .p_4()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.card_bg)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::ListChecks)
-                                    .small()
-                                    .text_color(palette.accent_text),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text)
-                                    .child("本地复制记录 · transfers.jsonl"),
-                            )
-                            .child(self.render_badge(
-                                "独立来源 · 绝不与索引混合",
-                                palette.text_muted,
-                                palette.elevated_bg,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_features(tabular_figures())
-                            .text_color(palette.text_muted)
-                            .child(SharedString::from(format!(
-                                "共 {} 条记录",
-                                self.history.records.len()
-                            ))),
-                    ),
-            );
+        let mut card = outlined_section_card(&palette).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::ListChecks)
+                                .small()
+                                .text_color(palette.accent_text),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child("本地复制记录 · transfers.jsonl"),
+                        )
+                        .child(status_badge(
+                            "独立来源 · 绝不与索引混合",
+                            BadgeTone::Neutral,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_features(tabular_figures())
+                        .text_color(palette.text_muted)
+                        .child(SharedString::from(format!(
+                            "共 {} 条记录",
+                            self.history.records.len()
+                        ))),
+                ),
+        );
 
         if let Some(error) = &self.history.load_error {
             card = card.child(
@@ -734,15 +683,8 @@ impl RecentView {
             };
             let retry_record = record.clone();
             list = list.child(
-                v_flex()
-                    .w_full()
+                record_card(&palette, px(10.), px(4.))
                     .min_w_0()
-                    .gap_1()
-                    .p_2p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.elevated_bg)
                     .child(
                         h_flex()
                             .w_full()

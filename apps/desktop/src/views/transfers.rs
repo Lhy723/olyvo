@@ -14,6 +14,7 @@
 use crate::models::feedback::{receipt_failure, summary_label};
 use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use crate::theme::palette::{Palette, empty_state, tabular_figures};
+use crate::views::components::{BadgeTone, outlined_section_card, record_card, status_badge};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
@@ -240,20 +241,6 @@ impl TransfersView {
         cx.notify();
     }
 
-    fn render_badge(&self, text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
-        div()
-            .px_2()
-            .py_0p5()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(fg.opacity(0.35))
-            .bg(bg)
-            .text_xs()
-            .font_features(tabular_figures())
-            .text_color(fg)
-            .child(text.into())
-    }
-
     fn render_session_task(&self, task: &TaskSnapshot, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let mono_font_family = cx.theme().mono_font_family.clone();
@@ -365,15 +352,8 @@ impl TransfersView {
                 )
             });
 
-        let mut row = v_flex()
-            .w_full()
+        let mut row = record_card(&palette, px(12.), px(6.))
             .min_w_0()
-            .gap_1p5()
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.elevated_bg)
             .child(header)
             .child(
                 h_flex()
@@ -497,15 +477,8 @@ impl TransfersView {
         let retry_record = record.clone();
 
         let mut row =
-            v_flex()
-                .w_full()
+            record_card(&palette, px(12.), px(6.))
                 .min_w_0()
-                .gap_1p5()
-                .p_3()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.elevated_bg)
                 .child(
                     h_flex()
                         .w_full()
@@ -620,70 +593,58 @@ impl Render for TransfersView {
                         }))
                 }));
 
-        let mut unified_card = v_flex()
-            .w_full()
-            .gap_3()
-            .p_4()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.card_bg)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::ListChecks)
-                                    .small()
-                                    .text_color(palette.accent_text),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text)
-                                    .child("全部传输记录"),
-                            )
-                            .when(active_count > 0, |this| {
-                                this.child(self.render_badge(
-                                    format!("{active_count} 个进行中"),
-                                    palette.accent_text,
-                                    palette.accent_soft,
-                                ))
-                            })
-                            .when(interrupted_count > 0, |this| {
-                                this.child(self.render_badge(
-                                    format!("{interrupted_count} 条中断"),
-                                    palette.amber,
-                                    palette.amber_soft,
-                                ))
-                            }),
-                    )
-                    .child(
-                        h_flex().items_center().gap_3().child(filter_pills).child(
+        let mut unified_card = outlined_section_card(&palette).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::ListChecks)
+                                .small()
+                                .text_color(palette.accent_text),
+                        )
+                        .child(
                             div()
-                                .text_xs()
-                                .font_features(tabular_figures())
-                                .text_color(palette.text_muted)
-                                .child(SharedString::from(if resumable_count > 0 {
-                                    format!(
-                                        "共 {} 条 · {} 条可重试",
-                                        timeline.len(),
-                                        resumable_count
-                                    )
-                                } else {
-                                    format!("共 {} 条", timeline.len())
-                                })),
-                        ),
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child("全部传输记录"),
+                        )
+                        .when(active_count > 0, |this| {
+                            this.child(status_badge(
+                                format!("{active_count} 个进行中"),
+                                BadgeTone::Accent,
+                                cx,
+                            ))
+                        })
+                        .when(interrupted_count > 0, |this| {
+                            this.child(status_badge(
+                                format!("{interrupted_count} 条中断"),
+                                BadgeTone::Warning,
+                                cx,
+                            ))
+                        }),
+                )
+                .child(
+                    h_flex().items_center().gap_3().child(filter_pills).child(
+                        div()
+                            .text_xs()
+                            .font_features(tabular_figures())
+                            .text_color(palette.text_muted)
+                            .child(SharedString::from(if resumable_count > 0 {
+                                format!("共 {} 条 · {} 条可重试", timeline.len(), resumable_count)
+                            } else {
+                                format!("共 {} 条", timeline.len())
+                            })),
                     ),
-            );
+                ),
+        );
 
         if let Some(error) = &self.history.load_error {
             unified_card = unified_card.child(

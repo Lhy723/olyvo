@@ -21,6 +21,7 @@ use crate::motion::{OVERLAY_MS, effective_reduce_motion, overlay_transition};
 use crate::session::{ActiveSheet, Command, SidebarRemote};
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, SEARCH_MODAL_WIDTH, tabular_figures};
+use crate::views::components::workspace_card;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::transition;
 use gpui_kit::component::{
@@ -245,15 +246,7 @@ impl CommandSearchOverlay {
     ) -> Div {
         let palette = Palette::current(cx);
         if !snapshot.enabled {
-            return v_flex()
-                .w_full()
-                .gap_3()
-                .p_5()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.elevated_bg)
-                .child(
+            return workspace_card(&palette, px(20.)).child(
                     h_flex()
                         .w_full()
                         .items_center()
@@ -306,14 +299,7 @@ impl CommandSearchOverlay {
         }
 
         // Index global switch is ON, but 0 accounts are enabled for indexing yet.
-        let mut card = v_flex()
-            .w_full()
-            .gap_3()
-            .p_4()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.elevated_bg)
+        let mut card = workspace_card(&palette, px(16.))
             .child(
                 h_flex()
                     .w_full()

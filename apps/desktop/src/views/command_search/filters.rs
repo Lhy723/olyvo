@@ -3,6 +3,7 @@ use crate::models::index_model::IndexSnapshot;
 use crate::models::search_model::SearchResults;
 use crate::session::SidebarRemote;
 use crate::theme::palette::Palette;
+use crate::views::components::filter_pill;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Sizable as _,
@@ -486,66 +487,28 @@ impl CommandSearchOverlay {
         for (index, token) in tokens.iter().enumerate() {
             let label = filter_pill_label(token, remotes);
             let raw = token.raw.clone();
-            pills = pills.child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .pl_2()
-                    .pr_1()
-                    .py_0p5()
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.accent_soft)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.accent_text)
-                            .child(SharedString::from(label)),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("cmd-search-pill-{index}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::X)
-                            .accessibility_label("移除该筛选")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove_filter_token(raw.clone(), window, cx);
-                            })),
-                    ),
-            );
+            pills = pills.child(filter_pill(
+                SharedString::from(format!("cmd-search-pill-{index}")),
+                SharedString::from(label),
+                "移除该筛选",
+                cx.listener(move |this, _, window, cx| {
+                    this.remove_filter_token(raw.clone(), window, cx);
+                }),
+                &palette,
+            ));
         }
         if self.folder_only {
-            pills = pills.child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .pl_2()
-                    .pr_1()
-                    .py_0p5()
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.accent_soft)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.accent_text)
-                            .child("类型: 文件夹(仅本地视图)"),
-                    )
-                    .child(
-                        Button::new("cmd-search-pill-folder")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::X)
-                            .accessibility_label("移除文件夹筛选")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.folder_only = false;
-                                this.focus_input(window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            );
+            pills = pills.child(filter_pill(
+                "cmd-search-pill-folder",
+                "类型: 文件夹(仅本地视图)",
+                "移除文件夹筛选",
+                cx.listener(move |this, _, window, cx| {
+                    this.folder_only = false;
+                    this.focus_input(window, cx);
+                    cx.notify();
+                }),
+                &palette,
+            ));
         }
         row = row.child(
             h_flex()

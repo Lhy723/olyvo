@@ -542,3 +542,19 @@ These tasks were completed before the direction reset. They are kept for traceab
 - `cargo test --workspace` 首跑偶发 1 个失败（多为 `olyvo-catalog-rclone` 的 shim 时序），重跑即过；判断回归前先跑两次。
 - 子 agent 容易撞步数上限留半成品：每个任务做完必须自己跑 5 条门禁，**不留编译不过的树**。
 - `check_scaffold.py` 的图标按钮规则：`.label(...)` 任意形态算可见文字，`.child(...)` 仅字符串字面量算；新控件照此加 `accessibility_label`。
+
+### V4 Wave 1/2 进度（2026-11-26）
+
+| 任务 | 状态 |
+| --- | --- |
+| Step 0 — V3-4A Part 2 基线 | DONE（`ef07477`，工作区干净后开工） |
+| V4-1A 桌面模块分层 | DONE（`c3fdb7b`；根级条目 36 → 10） |
+| V4-1B 三个热点文件拆分 | DONE（`2351134`；command_search/home/catalog_service 拆为目录模块，三个热点最大实现 2302 → 886 行） |
+| V4-2A 跨 Crate 工具去重 | DONE（`ce97a1a`；`civil_from_days` 7 → 1，桌面字节格式化统一 `views::format`，`ensure_private_dir` 3 → 1） |
+| V4-2B 共享 UI 原语与 Token | DONE（`theme/tokens.rs` + `views/components/`；Home、CommandSearch、Inspector、Transfers、Recent 复用；视图总行数 24448 → 24447，净 −1） |
+
+**量化边界与未完成项**
+- 桌面端全局最大实现文件仍为 `store.rs` 1862 行；V4-1B 只拆分指定的三个 2000+ 行热点，因此“全桌面任意实现文件 ≤1200 行”的记分卡目标尚未达成，不能标为已完成。
+- `oauth-spike` 为复用 `olyvo-domain` 的纯 std 格式化模块新增一条 workspace path 依赖；未新增第三方依赖。
+- 最终门禁：scaffold / fmt / workspace clippy 全绿；workspace tests **976 passed / 3 ignored**；默认 desktop **373 passed / 2 ignored**；`--features keychain-oauth` desktop **390 passed / 2 ignored**。
+- 本轮为纯结构与复用性重构，未做 GUI 屏幕观察；不声称视觉或交互已实机验收。

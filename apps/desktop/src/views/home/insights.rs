@@ -5,6 +5,7 @@ use crate::models::search_model::hit_cloud_path;
 use crate::session::{Command, WorkspaceView};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::command_search::format_epoch_utc;
+use crate::views::components::{compact_empty_box, section_card};
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -319,23 +320,7 @@ impl HomeView {
 
     /// A compact honest empty/failure box for an insights panel.
     fn insight_empty_box(palette: &Palette, message: impl Into<SharedString>) -> Div {
-        v_flex()
-            .w_full()
-            .items_center()
-            .justify_center()
-            .py_6()
-            .rounded(px(8.))
-            .bg(palette.card_bg)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                div()
-                    .max_w(px(520.))
-                    .text_center()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(message.into()),
-            )
+        compact_empty_box(message, palette)
     }
 
     fn render_insights_header(
@@ -395,16 +380,7 @@ impl HomeView {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut card = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2p5()
-            .p_4()
-            .rounded(px(12.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
-            .child(self.render_insights_header(
+        let mut card = section_card(palette).child(self.render_insights_header(
                 "全云盘最大文件 Top 20",
                 SharedString::from(
                     "点选任意一行会在浏览中定位到所在目录并选中该文件，按空格即可预览；只列出本地索引中报告过大小的文件",
@@ -465,16 +441,7 @@ impl HomeView {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let card = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2p5()
-            .p_4()
-            .rounded(px(12.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
-            .child(self.render_insights_header(
+        let card = section_card(palette).child(self.render_insights_header(
                 "跨云同名同大小文件（只读检视）",
                 SharedString::from(
                     "按规范化文件名与大小聚合得到的候选副本；Olyvo 不提供删除或自动去重，请自行确认后再处理",

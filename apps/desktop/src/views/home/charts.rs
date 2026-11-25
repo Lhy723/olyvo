@@ -2,6 +2,7 @@ use super::HomeView;
 use super::overview::HomeSummaryViewModel;
 use crate::session::Command;
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::views::components::section_card;
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::chart::{BarChart, PieChart};
@@ -127,59 +128,49 @@ impl HomeView {
         cx: &mut Context<Self>,
     ) -> Div {
         let unit_suffix = vm.bar_unit.suffix();
-        let card = v_flex()
-            .w_full()
-            .h_full()
-            .min_w_0()
-            .gap_2p5()
-            .p_4()
-            .rounded(px(12.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_h(px(38.))
-                    .items_start()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
+        let card = section_card(palette).h_full().child(
+            h_flex()
+                .w_full()
+                .min_h(px(38.))
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child(format!("云盘已用空间对比 ({unit_suffix})")),
+                        )
+                        .child(div().text_xs().text_color(palette.text_muted).child(
+                            if vm.quota_reported_count > 0 {
+                                format!(
+                                    "仅统计已通过 rclone about 实测返回容量数据的 {} 个云盘",
+                                    vm.quota_reported_count
+                                )
+                            } else {
+                                "仅展示真实探测到的云盘容量，绝不猜测或凑数".to_owned()
+                            },
+                        )),
+                )
+                .when(vm.quota_probing_count > 0, |row| {
+                    row.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(Spinner::new().small())
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text)
-                                    .child(format!("云盘已用空间对比 ({unit_suffix})")),
-                            )
-                            .child(div().text_xs().text_color(palette.text_muted).child(
-                                if vm.quota_reported_count > 0 {
-                                    format!(
-                                        "仅统计已通过 rclone about 实测返回容量数据的 {} 个云盘",
-                                        vm.quota_reported_count
-                                    )
-                                } else {
-                                    "仅展示真实探测到的云盘容量，绝不猜测或凑数".to_owned()
-                                },
-                            )),
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("探测中…"),
+                            ),
                     )
-                    .when(vm.quota_probing_count > 0, |row| {
-                        row.child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(Spinner::new().small())
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child("探测中…"),
-                                ),
-                        )
-                    }),
-            );
+                }),
+        );
 
         if vm.quota_bars.is_empty() {
             return card.child(
@@ -297,45 +288,35 @@ impl HomeView {
             );
         }
 
-        let card = v_flex()
-            .w_full()
-            .h_full()
-            .min_w_0()
-            .gap_2p5()
-            .p_4()
-            .rounded(px(12.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_h(px(38.))
-                    .items_start()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text)
-                                    .child("空间与状态分布"),
-                            )
-                            .child(div().text_xs().text_color(palette.text_muted).child(
-                                if active_metric == HomePieMetric::FileTypes {
-                                    vm.file_type_total.clone()
-                                } else {
-                                    SharedString::from(
-                                        "按已用空间、索引文件数、文件类型或连通状态占比展示",
-                                    )
-                                },
-                            )),
-                    )
-                    .child(metric_tabs),
-            );
+        let card = section_card(palette).h_full().child(
+            h_flex()
+                .w_full()
+                .min_h(px(38.))
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child("空间与状态分布"),
+                        )
+                        .child(div().text_xs().text_color(palette.text_muted).child(
+                            if active_metric == HomePieMetric::FileTypes {
+                                vm.file_type_total.clone()
+                            } else {
+                                SharedString::from(
+                                    "按已用空间、索引文件数、文件类型或连通状态占比展示",
+                                )
+                            },
+                        )),
+                )
+                .child(metric_tabs),
+        );
 
         if slices.is_empty() {
             return card.child(

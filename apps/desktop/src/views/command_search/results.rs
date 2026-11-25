@@ -7,15 +7,15 @@ use crate::models::search_model::{
 };
 use crate::session::{Command, SidebarRemote, WorkspaceView};
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::views::components::{
+    BadgeTone, empty_or_error_panel, empty_panel, inline_status_panel, status_badge,
+};
 use crate::views::format::{format_epoch_utc, human_bytes};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
-    alert::Alert,
     button::{Button, ButtonVariants as _},
-    h_flex,
-    spinner::Spinner,
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -399,40 +399,22 @@ impl CommandSearchOverlay {
             );
 
         if results.stale {
-            bar = bar.child(self.render_badge(
-                "索引已过时 (>7天)",
-                palette.amber,
-                palette.amber_soft,
-            ));
+            bar = bar.child(status_badge("索引已过时 (>7天)", BadgeTone::Warning, cx));
         }
         if results.partial {
-            bar = bar.child(self.render_badge("索引不完整", palette.amber, palette.amber_soft));
+            bar = bar.child(status_badge("索引不完整", BadgeTone::Warning, cx));
         }
         if results.truncated {
-            bar = bar.child(self.render_badge(
-                &format!("已截断（上限 {MAX_RESULTS} / 单盘 {SEARCH_GROUP_CAP}）"),
-                palette.accent_text,
-                palette.accent_soft,
+            bar = bar.child(status_badge(
+                format!("已截断（上限 {MAX_RESULTS} / 单盘 {SEARCH_GROUP_CAP}）"),
+                BadgeTone::Accent,
+                cx,
             ));
         }
         if results.fallback_used {
-            bar = bar.child(self.render_badge("子串匹配", palette.text_muted, palette.elevated_bg));
+            bar = bar.child(status_badge("子串匹配", BadgeTone::Neutral, cx));
         }
         Some(bar)
-    }
-
-    fn render_badge(&self, text: &str, fg: Hsla, bg: Hsla) -> Div {
-        div()
-            .px_2()
-            .py_0p5()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(fg.opacity(0.35))
-            .bg(bg)
-            .text_xs()
-            .font_features(tabular_figures())
-            .text_color(fg)
-            .child(SharedString::from(text.to_owned()))
     }
 
     fn render_highlighted_name(&self, name: &str, query: &str, cx: &App) -> Div {
@@ -644,10 +626,10 @@ impl CommandSearchOverlay {
                         ),
                 )
                 .when(group.truncated, |this| {
-                    this.child(self.render_badge(
-                        &format!("单盘仅显示前 {SEARCH_GROUP_CAP} 项"),
-                        palette.amber,
-                        palette.amber_soft,
+                    this.child(status_badge(
+                        format!("单盘仅显示前 {SEARCH_GROUP_CAP} 项"),
+                        BadgeTone::Warning,
+                        cx,
                     ))
                 }),
         );
@@ -690,35 +672,20 @@ impl CommandSearchOverlay {
         };
 
         if visible.iter().all(|group| group.hits.is_empty()) {
-            return v_flex()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .py_8()
-                .child(
-                    Icon::new(IconName::Search)
-                        .large()
-                        .text_color(palette.text_subtle),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(palette.text)
-                        .child(if folder_only {
-                            "本地索引里还没有文件夹"
-                        } else {
-                            "没有匹配的文件名"
-                        }),
-                )
-                .child(div().text_xs().text_color(palette.text_muted).child(
-                    if folder_only {
-                        "本地索引目前只记录文件，文件夹未收录：取消「文件夹」筛选即可看到文件结果。"
-                    } else {
-                        "试试文件名的一部分；中文两个字符即可检索，结果仅覆盖已开启索引的云盘。"
-                    },
-                ));
+            return empty_panel(
+                IconName::Search,
+                if folder_only {
+                    "本地索引里还没有文件夹"
+                } else {
+                    "没有匹配的文件名"
+                },
+                if folder_only {
+                    "本地索引目前只记录文件，文件夹未收录：取消「文件夹」筛选即可看到文件结果。"
+                } else {
+                    "试试文件名的一部分；中文两个字符即可检索，结果仅覆盖已开启索引的云盘。"
+                },
+                &palette,
+            );
         }
 
         let mut list = v_flex().w_full().gap_3();
@@ -733,48 +700,39 @@ impl CommandSearchOverlay {
 
     pub(super) fn render_search_error(&self, failure: IndexFailure, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
-        v_flex()
+        let action = h_flex()
             .w_full()
+            .items_center()
+            .justify_between()
             .gap_2()
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(palette.danger.opacity(0.4))
-            .bg(palette.danger_soft)
-            .child(
-                Alert::error("cmd-search-query-error", failure.message())
-                    .title("本地索引检索未完成"),
-            )
             .child(
                 div()
                     .text_xs()
                     .text_color(palette.text_muted)
-                    .child("已保留状态：检索仅访问本地只读索引，未向云端发起任何写入或修改。"),
+                    .child("下一步：可点击重试，或在设置中检查本地索引状态。"),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child("下一步：可点击重试，或在设置中检查本地索引状态。"),
-                    )
-                    .child(
-                        Button::new("cmd-search-retry-query")
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label("重试检索")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.store.update(cx, |s, cx| {
-                                    s.dispatch(Command::RetrySearch, cx);
-                                });
-                            })),
-                    ),
+                Button::new("cmd-search-retry-query")
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label("重试检索")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            s.dispatch(Command::RetrySearch, cx);
+                        });
+                    })),
             )
+            .into_any_element();
+        empty_or_error_panel(
+            "cmd-search-query-error",
+            "本地索引检索未完成",
+            failure.message(),
+            Some(SharedString::from(
+                "已保留状态：检索仅访问本地只读索引，未向云端发起任何写入或修改。",
+            )),
+            Some(action),
+            &palette,
+        )
     }
 
     pub(super) fn render_notice_bar(
@@ -786,23 +744,7 @@ impl CommandSearchOverlay {
         if let Some(revalidating) = &self.revalidating_key {
             let _ = revalidating;
             return Some(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.elevated_bg)
-                    .child(Spinner::new().small())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child("正在实时列举云端父文件夹以核对文件状态…"),
-                    )
+                inline_status_panel("正在实时列举云端父文件夹以核对文件状态…", &palette)
                     .into_any_element(),
             );
         }
