@@ -14,16 +14,16 @@
 //! and labels every panel "仅基于当前本地索引快照" while the index is partial or
 //! stale.
 
-use crate::catalog_service::{InsightsAnswer, InsightsService};
-use crate::index_model::{IndexFailure, index_phase};
-use crate::search_model::hit_cloud_path;
+use crate::models::index_model::{IndexFailure, index_phase};
+use crate::models::search_model::hit_cloud_path;
+use crate::services::catalog_service::{InsightsAnswer, InsightsService};
+use crate::services::transfer_service::TransferHistory;
 use crate::session::{
     Command, Connection, ProbeStatus, RemoteQuotaState, RemoteSource, SessionState, SidebarRemote,
     WorkspaceView,
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::palette::{Palette, tabular_figures};
-use crate::transfer_service::TransferHistory;
 use crate::views::command_search::format_epoch_utc;
 use crate::views::format::human_bytes;
 use crate::views::sidebar::remote_icon;
@@ -2136,10 +2136,10 @@ impl Render for HomeView {
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob shadows `#[test]`.
     use super::{HomePieMetric, HomeSummaryViewModel};
+    use crate::services::transfer_service::TransferHistory;
     use crate::session::{
         Command, Connection, Effect, Event, RemoteQuotaState, Route, SessionState,
     };
-    use crate::transfer_service::TransferHistory;
     use olyvo_rclone::StorageQuota;
 
     #[test]

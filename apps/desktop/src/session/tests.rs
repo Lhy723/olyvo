@@ -2,16 +2,18 @@
 
 use super::*;
 
-use crate::accounts_model::{AccountsCommand, AccountsEffect};
-use crate::app_owned_meta::RemoteMeta;
-use crate::index_model::{IndexAction, IndexFailure, IndexPhase, IndexSnapshot, ScanOutcome};
-use crate::recent_model::{RECENT_UI_LIMIT, RecentResults, group_recent_files};
-use crate::search_model::{SearchRequestId, SearchResults, SearchStatus};
+use crate::infra::app_owned_meta::RemoteMeta;
+use crate::models::accounts_model::{AccountsCommand, AccountsEffect};
+use crate::models::index_model::{
+    IndexAction, IndexFailure, IndexPhase, IndexSnapshot, ScanOutcome,
+};
+use crate::models::recent_model::{RECENT_UI_LIMIT, RecentResults, group_recent_files};
+use crate::models::search_model::{SearchRequestId, SearchResults, SearchStatus};
 use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath};
 use std::collections::BTreeMap;
 
-use crate::index_model::IndexAccount;
+use crate::models::index_model::IndexAccount;
 use olyvo_catalog::{AccountStatus, RankTier, RecentFilesResponse, ScanStatus};
 
 fn entry(name: &str, is_dir: bool, bytes: Option<u64>) -> CloudEntry {
@@ -747,7 +749,7 @@ fn search_hit(account: &str, path: &str) -> SearchHit {
 }
 
 fn search_results(hits: Vec<SearchHit>) -> SearchResults {
-    crate::search_model::group_search_hits(olyvo_catalog::SearchResponse {
+    crate::models::search_model::group_search_hits(olyvo_catalog::SearchResponse {
         hits,
         truncated: false,
         fallback_used: false,

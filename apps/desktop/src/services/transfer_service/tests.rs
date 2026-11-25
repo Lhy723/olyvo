@@ -1400,7 +1400,7 @@ fn receipts_generated_from_planned_outcomes_reflect_capabilities() {
 
 #[test]
 fn notifier_signal_wakes_on_transfer_worker_events() {
-    use crate::async_signal::AsyncSignal;
+    use crate::infra::async_signal::AsyncSignal;
     use std::{
         future::Future,
         pin::Pin,

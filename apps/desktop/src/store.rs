@@ -8,11 +8,11 @@
 //! events. A search is sent only after the 150 ms debounce, and a new query
 //! cancels the in-flight [`CancelToken`] before it starts another one.
 
-use crate::accounts_model::AccountsCommand;
-use crate::backend_config_model::{CatalogFailure, CatalogView, ConfigCommand};
-use crate::catalog_service::{CatalogEvent, CatalogService};
-use crate::recent_model::RECENT_UI_LIMIT;
-use crate::search_model::{SEARCH_DEBOUNCE, SearchRequestId, group_search_hits};
+use crate::models::accounts_model::AccountsCommand;
+use crate::models::backend_config_model::{CatalogFailure, CatalogView, ConfigCommand};
+use crate::models::recent_model::RECENT_UI_LIMIT;
+use crate::models::search_model::{SEARCH_DEBOUNCE, SearchRequestId, group_search_hits};
+use crate::services::catalog_service::{CatalogEvent, CatalogService};
 use crate::session::{
     Command, Connection, Effect, Event, ListError, PaneId, RecentRequestId, RemoteProbeTarget,
     RemoteQuotaState, Route, SessionState, TabState, WorkspaceView,
@@ -51,7 +51,7 @@ pub(crate) struct SessionStore {
     recent_tokens: BTreeMap<u64, CancelToken>,
     /// The real OAuth/credential/managed-rclone gateway. All calls are blocking
     /// and run on the background executor; no token enters this store.
-    accounts: Arc<dyn crate::accounts_contract::AccountGateway>,
+    accounts: Arc<dyn crate::models::accounts_contract::AccountGateway>,
     /// The one debounce timer alive for the current query generation.
     scheduled_search: Option<SearchRequestId>,
     /// Active cancellation flag for the running `rclone authorize` Quick OAuth
@@ -60,7 +60,7 @@ pub(crate) struct SessionStore {
     quick_oauth_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Short-lived in-memory SWR cache for folder listings, always reconciled
     /// by background `--no-mimetype` listings.
-    listing_cache: crate::listing_cache::DirListingCache,
+    listing_cache: crate::infra::listing_cache::DirListingCache,
     /// Cross-tab / cross-pane session copy clipboard for `⌘C` / `⌘V` workflows.
     clipboard: Option<CopyClipboard>,
 }
@@ -78,7 +78,7 @@ impl EventEmitter<StoreEvent> for SessionStore {}
 impl SessionStore {
     #[allow(dead_code)]
     pub(crate) fn new(initial_route: Route) -> Self {
-        let prefs = crate::settings::load_ui_prefs();
+        let prefs = crate::infra::settings::load_ui_prefs();
         let mut tab = TabState::with_id(crate::session::TabId(0), initial_route);
         tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
         Self {
@@ -90,15 +90,15 @@ impl SessionStore {
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
             search_tokens: BTreeMap::new(),
             recent_tokens: BTreeMap::new(),
-            accounts: crate::accounts_contract::production_gateway(),
+            accounts: crate::models::accounts_contract::production_gateway(),
             scheduled_search: None,
             quick_oauth_cancel: None,
-            listing_cache: crate::listing_cache::DirListingCache::default(),
+            listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
         }
     }
 
-    pub(crate) fn from_prefs(prefs: &crate::settings::UiPrefs) -> Self {
+    pub(crate) fn from_prefs(prefs: &crate::infra::settings::UiPrefs) -> Self {
         let mut tabs = Vec::new();
         for (ix, snap) in prefs.tabs.iter().take(crate::session::MAX_TABS).enumerate() {
             let mut tab = TabState::with_id(crate::session::TabId(ix as u64), snap.route);
@@ -121,15 +121,15 @@ impl SessionStore {
             catalog: CatalogService::new(olyvo_journal::default_data_dir()),
             search_tokens: BTreeMap::new(),
             recent_tokens: BTreeMap::new(),
-            accounts: crate::accounts_contract::production_gateway(),
+            accounts: crate::models::accounts_contract::production_gateway(),
             scheduled_search: None,
             quick_oauth_cancel: None,
-            listing_cache: crate::listing_cache::DirListingCache::default(),
+            listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
         }
     }
 
-    fn configure_tab_from_prefs(tab: &mut TabState, prefs: &crate::settings::UiPrefs) {
+    fn configure_tab_from_prefs(tab: &mut TabState, prefs: &crate::infra::settings::UiPrefs) {
         tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
         let _ = tab.apply(Command::SetPaneLayout(prefs.default_layout));
         let _ = tab.apply(Command::SetDefaultSort(prefs.default_sort()));
@@ -348,7 +348,7 @@ impl SessionStore {
 
     /// Attaches an async wakeup notifier fired whenever the background catalog
     /// emits a scan/search/recent event.
-    pub(crate) fn set_catalog_notifier(&self, signal: crate::async_signal::SignalSender) {
+    pub(crate) fn set_catalog_notifier(&self, signal: crate::infra::async_signal::SignalSender) {
         self.catalog.set_notifier(signal);
     }
 
@@ -543,9 +543,11 @@ impl SessionStore {
                             )
                             .ok()
                             .flatten()?;
-                            Some(crate::listing_cache::snapshot_entries_to_cloud_entries(
-                                items,
-                            ))
+                            Some(
+                                crate::infra::listing_cache::snapshot_entries_to_cloud_entries(
+                                    items,
+                                ),
+                            )
                         });
                         cx.spawn(async move |this, cx| {
                             if let Some(entries) = prefill_work.await {
@@ -579,7 +581,7 @@ impl SessionStore {
                                         "无法确定应用数据目录",
                                     ));
                                 };
-                                let sink = crate::app_owned_config::ConfigSink::new(
+                                let sink = crate::infra::app_owned_config::ConfigSink::new(
                                     dir,
                                     RcloneClient::new(),
                                 );
@@ -630,10 +632,10 @@ impl SessionStore {
     /// authorization may start unless a fresh credential-gate pass occurred.
     fn run_accounts_effect(
         &mut self,
-        effect: crate::accounts_model::AccountsEffect,
+        effect: crate::models::accounts_model::AccountsEffect,
         cx: &mut Context<Self>,
     ) {
-        use crate::accounts_model::AccountsEffect;
+        use crate::models::accounts_model::AccountsEffect;
         match effect {
             AccountsEffect::CheckCredentialStore => {
                 let accounts = self.accounts.clone();
@@ -641,7 +643,8 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
-                        let command = crate::onboarding_service::credential_gate_command(result);
+                        let command =
+                            crate::services::onboarding_service::credential_gate_command(result);
                         let effects = store.apply_command_global(Command::Accounts(command));
                         store.run_effects(effects, cx);
                         store.changed(cx);
@@ -656,7 +659,7 @@ impl SessionStore {
                 if !self.state().accounts().browser_permitted() {
                     let effects = self.apply_command_global(Command::Accounts(
                         AccountsCommand::CredentialGateFailed(
-                            crate::accounts_model::OnboardingFailure::CredentialUnavailable,
+                            crate::models::accounts_model::OnboardingFailure::CredentialUnavailable,
                         ),
                     ));
                     self.run_effects(effects, cx);
@@ -672,8 +675,9 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let outcome = work.await;
                     let _ = this.update(cx, |store, cx| {
-                        let commands =
-                            crate::onboarding_service::authorize_commands(outcome, is_reauth);
+                        let commands = crate::services::onboarding_service::authorize_commands(
+                            outcome, is_reauth,
+                        );
                         for command in commands {
                             let effects = store.apply_command_global(Command::Accounts(command));
                             store.run_effects(effects, cx);
@@ -688,7 +692,8 @@ impl SessionStore {
                 // Remember which identity the fresh authorization must reuse.
                 // No old-credential probe runs here: the new authorization's
                 // own live probe is the only state-changing evidence.
-                let identity = crate::accounts_contract::AccountIdentity::new(account_id, remote);
+                let identity =
+                    crate::models::accounts_contract::AccountIdentity::new(account_id, remote);
                 for tab in &mut self.tabs {
                     tab.state.set_reauth_identity(identity.clone());
                 }
@@ -706,7 +711,8 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let outcome = work.await;
                     let _ = this.update(cx, |store, cx| {
-                        let commands = crate::onboarding_service::disconnect_commands(outcome);
+                        let commands =
+                            crate::services::onboarding_service::disconnect_commands(outcome);
                         for command in commands {
                             let effects = store.apply_command_global(Command::Accounts(command));
                             store.run_effects(effects, cx);
@@ -724,10 +730,10 @@ impl SessionStore {
     fn run_config_effect(
         &mut self,
         owner: crate::session::TabId,
-        effect: crate::backend_config_model::ConfigEffect,
+        effect: crate::models::backend_config_model::ConfigEffect,
         cx: &mut Context<Self>,
     ) {
-        use crate::backend_config_model::ConfigEffect;
+        use crate::models::backend_config_model::ConfigEffect;
         let ConfigEffect::LoadCatalog { generation } = effect else {
             let ConfigEffect::Sink(effect) = effect else {
                 unreachable!();
@@ -768,10 +774,10 @@ impl SessionStore {
     fn run_config_sink_effect(
         &mut self,
         owner: crate::session::TabId,
-        effect: crate::backend_config_model::ConfigSinkEffect,
+        effect: crate::models::backend_config_model::ConfigSinkEffect,
         cx: &mut Context<Self>,
     ) {
-        use crate::backend_config_model::{ConfigSinkEffect, ConfigSinkFailure};
+        use crate::models::backend_config_model::{ConfigSinkEffect, ConfigSinkFailure};
 
         if matches!(effect, ConfigSinkEffect::CancelQuickOAuth) {
             if let Some(cancel) = self.quick_oauth_cancel.take() {
@@ -784,12 +790,12 @@ impl SessionStore {
         let Some(directory) = dir else {
             let command = match effect {
                 ConfigSinkEffect::AuthorizeQuickOAuth { provider, .. } => {
-                    crate::backend_config_model::ConfigCommand::QuickOAuthFinished {
+                    crate::models::backend_config_model::ConfigCommand::QuickOAuthFinished {
                         provider,
                         result: Err(ConfigSinkFailure::PermissionDenied),
                     }
                 }
-                _ => crate::backend_config_model::ConfigCommand::SinkFinished {
+                _ => crate::models::backend_config_model::ConfigCommand::SinkFinished {
                     remote: String::new(),
                     result: Err(ConfigSinkFailure::PermissionDenied),
                 },
@@ -802,7 +808,7 @@ impl SessionStore {
         match effect {
             ConfigSinkEffect::Rollback => {
                 let work = cx.background_spawn(async move {
-                    crate::app_owned_config::ConfigSink::new(
+                    crate::infra::app_owned_config::ConfigSink::new(
                         directory,
                         olyvo_rclone::RcloneClient::new(),
                     )
@@ -812,10 +818,10 @@ impl SessionStore {
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
                     let _ = this.update(cx, |store, cx| {
-                        store.listing_cache = crate::listing_cache::DirListingCache::default();
+                        store.listing_cache = crate::infra::listing_cache::DirListingCache::default();
                         let command = Command::ConfigResult {
                             owner,
-                            command: crate::backend_config_model::ConfigCommand::SinkFinished {
+                            command: crate::models::backend_config_model::ConfigCommand::SinkFinished {
                                 remote: String::new(),
                                 result,
                             },
@@ -826,7 +832,7 @@ impl SessionStore {
                         let refresh = store.apply_command_in_tab(
                             owner_idx,
                             crate::session::Command::Config(
-                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                                crate::models::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                             ),
                         );
                         store.run_effects(refresh, cx);
@@ -837,13 +843,13 @@ impl SessionStore {
             }
             ConfigSinkEffect::RefreshRemotes => {
                 let work = cx.background_spawn(async move {
-                    let sink = crate::app_owned_config::ConfigSink::new(
+                    let sink = crate::infra::app_owned_config::ConfigSink::new(
                         directory.clone(),
                         olyvo_rclone::RcloneClient::new(),
                     );
                     let remotes = sink.list_remotes().unwrap_or_default();
                     let rollback = sink.rollback_state();
-                    let meta = crate::app_owned_meta::load_remotes_meta(&directory);
+                    let meta = crate::infra::app_owned_meta::load_remotes_meta(&directory);
                     (remotes, rollback, meta)
                 });
                 cx.spawn(async move |this, cx| {
@@ -853,7 +859,7 @@ impl SessionStore {
                         let _ = store.apply_command_global(Command::AppOwnedMetaLoaded(meta));
                         let owner_idx = store.tab_index_by_id(owner).unwrap_or(store.active_tab);
                         let command = crate::session::Command::Config(
-                            crate::backend_config_model::ConfigCommand::SinkRemotesLoaded {
+                            crate::models::backend_config_model::ConfigCommand::SinkRemotesLoaded {
                                 remotes: remotes.clone(),
                                 rollback_available,
                                 rollback_reason,
@@ -880,7 +886,7 @@ impl SessionStore {
             } => {
                 let work_remote = remote.clone();
                 let work = cx.background_spawn(async move {
-                    let sink = crate::app_owned_config::ConfigSink::new(
+                    let sink = crate::infra::app_owned_config::ConfigSink::new(
                         directory,
                         olyvo_rclone::RcloneClient::new(),
                     );
@@ -888,8 +894,8 @@ impl SessionStore {
                     for (id, value) in secrets {
                         secret_map.insert(id, value);
                     }
-                    sink.write_and_probe(&crate::app_owned_config::WriteRequest {
-                        confirmation: crate::backend_config_model::ConfigConfirmResult {
+                    sink.write_and_probe(&crate::infra::app_owned_config::WriteRequest {
+                        confirmation: crate::models::backend_config_model::ConfigConfirmResult {
                             backend,
                             remote: work_remote,
                             values,
@@ -907,7 +913,7 @@ impl SessionStore {
                         store.invalidate_listing_cache_remote(&verified_remote);
                         let command = Command::ConfigResult {
                             owner,
-                            command: crate::backend_config_model::ConfigCommand::SinkFinished {
+                            command: crate::models::backend_config_model::ConfigCommand::SinkFinished {
                                 remote,
                                 result,
                             },
@@ -918,7 +924,7 @@ impl SessionStore {
                         let refresh = store.apply_command_in_tab(
                             owner_idx,
                             crate::session::Command::Config(
-                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                                crate::models::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                             ),
                         );
                         store.run_effects(refresh, cx);
@@ -942,7 +948,7 @@ impl SessionStore {
             ConfigSinkEffect::Delete { remote } => {
                 let work_remote = remote.clone();
                 let work = cx.background_spawn(async move {
-                    crate::app_owned_config::ConfigSink::new(
+                    crate::infra::app_owned_config::ConfigSink::new(
                         directory,
                         olyvo_rclone::RcloneClient::new(),
                     )
@@ -959,7 +965,7 @@ impl SessionStore {
                         }
                         let command = Command::ConfigResult {
                             owner,
-                            command: crate::backend_config_model::ConfigCommand::SinkFinished {
+                            command: crate::models::backend_config_model::ConfigCommand::SinkFinished {
                                 remote,
                                 result,
                             },
@@ -970,7 +976,7 @@ impl SessionStore {
                         let refresh = store.apply_command_in_tab(
                             owner_idx,
                             crate::session::Command::Config(
-                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                                crate::models::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                             ),
                         );
                         store.run_effects(refresh, cx);
@@ -991,16 +997,20 @@ impl SessionStore {
             } => {
                 let work_remote = remote.clone();
                 let work = cx.background_spawn(async move {
-                    let meta = crate::app_owned_meta::RemoteMeta { backend, label };
-                    crate::app_owned_meta::upsert_remote_meta(&directory, &work_remote, meta)
-                        .map_err(|err| match err.kind() {
-                            std::io::ErrorKind::InvalidInput => ConfigSinkFailure::InvalidDraft,
-                            std::io::ErrorKind::PermissionDenied => {
-                                ConfigSinkFailure::PermissionDenied
-                            }
-                            _ => ConfigSinkFailure::WriteFailed,
-                        })?;
-                    Ok::<_, ConfigSinkFailure>(crate::app_owned_meta::load_remotes_meta(&directory))
+                    let meta = crate::infra::app_owned_meta::RemoteMeta { backend, label };
+                    crate::infra::app_owned_meta::upsert_remote_meta(
+                        &directory,
+                        &work_remote,
+                        meta,
+                    )
+                    .map_err(|err| match err.kind() {
+                        std::io::ErrorKind::InvalidInput => ConfigSinkFailure::InvalidDraft,
+                        std::io::ErrorKind::PermissionDenied => ConfigSinkFailure::PermissionDenied,
+                        _ => ConfigSinkFailure::WriteFailed,
+                    })?;
+                    Ok::<_, ConfigSinkFailure>(crate::infra::app_owned_meta::load_remotes_meta(
+                        &directory,
+                    ))
                 });
                 cx.spawn(async move |this, cx| {
                     let result = work.await;
@@ -1015,10 +1025,11 @@ impl SessionStore {
                         };
                         let command = Command::ConfigResult {
                             owner,
-                            command: crate::backend_config_model::ConfigCommand::SinkFinished {
-                                remote,
-                                result: finish_result,
-                            },
+                            command:
+                                crate::models::backend_config_model::ConfigCommand::SinkFinished {
+                                    remote,
+                                    result: finish_result,
+                                },
                         };
                         let effects = store.apply_store_command(command);
                         store.run_effects(effects, cx);
@@ -1043,18 +1054,19 @@ impl SessionStore {
                 self.quick_oauth_cancel = Some(cancel.clone());
                 let task_cancel = cancel.clone();
                 let backend =
-                    crate::backend_config_model::oauth_backend_for_provider(provider).to_owned();
+                    crate::models::backend_config_model::oauth_backend_for_provider(provider)
+                        .to_owned();
                 let scope = scope.or_else(|| {
-                    crate::backend_config_model::oauth_scope_for_provider(provider)
+                    crate::models::backend_config_model::oauth_scope_for_provider(provider)
                         .map(str::to_owned)
                 });
                 let reauth_target = if reauth { remote.clone() } else { None };
                 let work = cx.background_spawn(async move {
-                    let sink = crate::app_owned_config::ConfigSink::new(
+                    let sink = crate::infra::app_owned_config::ConfigSink::new(
                         directory,
                         olyvo_rclone::RcloneClient::new(),
                     );
-                    let request = crate::app_owned_config::QuickOAuthWriteRequest {
+                    let request = crate::infra::app_owned_config::QuickOAuthWriteRequest {
                         backend,
                         remote,
                         scope,
@@ -1085,7 +1097,7 @@ impl SessionStore {
                         let command = Command::ConfigResult {
                             owner,
                             command:
-                                crate::backend_config_model::ConfigCommand::QuickOAuthFinished {
+                                crate::models::backend_config_model::ConfigCommand::QuickOAuthFinished {
                                     provider,
                                     result,
                                 },
@@ -1096,7 +1108,7 @@ impl SessionStore {
                         let refresh = store.apply_command_in_tab(
                             owner_idx,
                             crate::session::Command::Config(
-                                crate::backend_config_model::ConfigCommand::RefreshManagedRemotes,
+                                crate::models::backend_config_model::ConfigCommand::RefreshManagedRemotes,
                             ),
                         );
                         store.run_effects(refresh, cx);
@@ -1216,7 +1228,7 @@ impl SessionStore {
         cx.spawn(async move |this, cx| {
             let outcome = work.await;
             let _ = this.update(cx, |store, cx| {
-                let command = crate::onboarding_service::probe_command(outcome);
+                let command = crate::services::onboarding_service::probe_command(outcome);
                 let effects = store.apply_command_global(Command::Accounts(command));
                 store.run_effects(effects, cx);
                 store.changed(cx);
@@ -1230,10 +1242,10 @@ impl SessionStore {
     fn run_setup_effect(
         &mut self,
         owner: crate::session::TabId,
-        effect: crate::setup_model::SetupEffect,
+        effect: crate::models::setup_model::SetupEffect,
         cx: &mut Context<Self>,
     ) {
-        use crate::setup_model::{ProbeFailure, SetupCommand, SetupEffect};
+        use crate::models::setup_model::{ProbeFailure, SetupCommand, SetupEffect};
         match effect {
             SetupEffect::Refresh => {
                 // Reuse the shell's canonical probe/effect path; its result
@@ -1478,9 +1490,9 @@ fn now_unix_seconds() -> i64 {
 /// snapshot enables rollback; an `Unavailable` state yields a fixed,
 /// secret-free reason token that the UI can show.
 fn rollback_availability(
-    state: crate::app_owned_config::RollbackState,
+    state: crate::infra::app_owned_config::RollbackState,
 ) -> (bool, Option<&'static str>) {
-    use crate::app_owned_config::RollbackState;
+    use crate::infra::app_owned_config::RollbackState;
     match state {
         RollbackState::Available { .. } => (true, None),
         RollbackState::NoBackup => (false, None),
@@ -1550,12 +1562,15 @@ fn probe_single_reachability(target: &RemoteProbeTarget) -> (bool, bool) {
         let Some(dir) = olyvo_journal::default_data_dir() else {
             return (false, false);
         };
-        let sink = crate::app_owned_config::ConfigSink::new(dir, RcloneClient::new());
+        let sink = crate::infra::app_owned_config::ConfigSink::new(dir, RcloneClient::new());
         match sink.list_directory(&path.in_app_config()) {
             Ok(_) => (true, false),
             Err(err) => (
                 false,
-                matches!(err, crate::app_owned_config::ConfigSinkError::RcloneMissing),
+                matches!(
+                    err,
+                    crate::infra::app_owned_config::ConfigSinkError::RcloneMissing
+                ),
             ),
         }
     } else {
@@ -1672,7 +1687,7 @@ mod tests {
     #[test]
     fn rollback_availability_maps_all_three_states() {
         use super::rollback_availability;
-        use crate::app_owned_config::RollbackState;
+        use crate::infra::app_owned_config::RollbackState;
 
         let available = RollbackState::Available {
             path: std::path::PathBuf::from("/tmp/Olyvo/rclone.conf.olyvo-backup.1"),
@@ -1730,10 +1745,10 @@ mod tests {
     #[test]
     fn multi_tab_lifecycle_caps_at_max_preserves_last_tab_and_isolates_owner_lists() {
         use crate::session::Route;
-        let prefs = crate::settings::UiPrefs {
+        let prefs = crate::infra::settings::UiPrefs {
             tabs: vec![
-                crate::settings::TabSnapshot::from_route(Route::Browse),
-                crate::settings::TabSnapshot::from_route(Route::Transfers),
+                crate::infra::settings::TabSnapshot::from_route(Route::Browse),
+                crate::infra::settings::TabSnapshot::from_route(Route::Transfers),
             ],
             active_tab: 1,
             ..Default::default()

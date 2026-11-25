@@ -7,11 +7,11 @@
 //! ([`DocFilter`]), bounded-spin `⌘R` refresh button, single/dual-pane switcher,
 //! and `⌘I` inspector toggle.
 
+use crate::infra::settings::{BrowseViewMode, MotionPreference};
 use crate::motion::{
     arc_ease_out, effective_duration_ms, effective_reduce_motion, overlay_duration,
 };
 use crate::session::{Command, PaneId, PaneLayout, SidebarRemote, WorkspaceView};
-use crate::settings::{BrowseViewMode, MotionPreference};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, TOOLBAR_HEIGHT};
 use crate::views::format::kind_icon_and_label;

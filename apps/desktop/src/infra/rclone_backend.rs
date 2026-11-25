@@ -463,7 +463,7 @@ fn backend_error(error: RcloneError) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfer_service::{TaskState, TransferRequest, plan_with_backend};
+    use crate::services::transfer_service::{TaskState, TransferRequest, plan_with_backend};
     use olyvo_journal::TransferJournal;
     use olyvo_transfer::{CapabilityAvailability, CaseSensitivity, HashKind};
     use std::{
@@ -550,9 +550,9 @@ mod tests {
     }
 
     fn run_until_terminal(
-        service: &mut crate::transfer_service::TransferService,
+        service: &mut crate::services::transfer_service::TransferService,
         timeout: Duration,
-    ) -> crate::transfer_service::TaskSnapshot {
+    ) -> crate::services::transfer_service::TaskSnapshot {
         let deadline = Instant::now() + timeout;
         loop {
             let report = service.poll(Instant::now());
@@ -582,9 +582,9 @@ mod tests {
         let approved = plan_with_backend(&backend, &request, &CancelToken::new())
             .unwrap()
             .approve();
-        let mut service = crate::transfer_service::TransferService::with_journal(Some(Arc::new(
-            TransferJournal::new(&journal_path),
-        )));
+        let mut service = crate::services::transfer_service::TransferService::with_journal(Some(
+            Arc::new(TransferJournal::new(&journal_path)),
+        ));
         service.start(approved, backend).unwrap();
 
         let finished = run_until_terminal(&mut service, Duration::from_secs(10));
@@ -915,9 +915,9 @@ mod tests {
         let approved = plan_with_backend(&backend, &request, &CancelToken::new())
             .unwrap()
             .approve();
-        let mut service = crate::transfer_service::TransferService::with_journal(Some(Arc::new(
-            TransferJournal::new(&journal_path),
-        )));
+        let mut service = crate::services::transfer_service::TransferService::with_journal(Some(
+            Arc::new(TransferJournal::new(&journal_path)),
+        ));
         service.start(approved, backend).unwrap();
         let finished = run_until_terminal(&mut service, Duration::from_secs(30));
 

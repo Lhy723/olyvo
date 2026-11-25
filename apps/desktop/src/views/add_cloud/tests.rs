@@ -7,8 +7,8 @@ use super::{
     ConfirmationViewModel, next_expanded_scope_provider, valid_app_owned_remote_input,
     validate_friendly_label,
 };
-use crate::accounts_model::AccountProvider;
-use crate::backend_config_model::{CatalogView, ConfigDraft, OptionId};
+use crate::models::accounts_model::AccountProvider;
+use crate::models::backend_config_model::{CatalogView, ConfigDraft, OptionId};
 use olyvo_rclone::{BackendOption, BackendOptionType, BackendSpec};
 use std::collections::BTreeMap;
 

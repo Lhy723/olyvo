@@ -521,7 +521,7 @@ use super::{
     ConfigCommand, ConfigEffect, ConfigPageState, ConfigSinkEffect, ConfigSinkFailure,
     GoogleDriveScope, QuickOAuthPhase,
 };
-use crate::accounts_model::AccountProvider;
+use crate::models::accounts_model::AccountProvider;
 
 #[test]
 fn rollback_is_offered_only_for_available_state_with_a_reason_token() {

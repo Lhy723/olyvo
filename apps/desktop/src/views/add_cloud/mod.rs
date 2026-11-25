@@ -13,10 +13,12 @@
 //!    with honest `ProbeStatus` badges, OAuth re-auth/disconnect, app-owned remote
 //!    deletion, and user-confirmed `0600` config rollback (`RollbackState`).
 
-use crate::accounts_model::{AccountProvider, AccountsCommand, NO_DELETE_NOTICE, approved_scopes};
-use crate::app_owned_config::suggest_oauth_remote_name;
-use crate::app_owned_meta::{RemoteMeta, load_remotes_meta, upsert_remote_meta};
-use crate::backend_config_model::{
+use crate::infra::app_owned_config::suggest_oauth_remote_name;
+use crate::infra::app_owned_meta::{RemoteMeta, load_remotes_meta, upsert_remote_meta};
+use crate::models::accounts_model::{
+    AccountProvider, AccountsCommand, NO_DELETE_NOTICE, approved_scopes,
+};
+use crate::models::backend_config_model::{
     COMMON_TEMPLATES, CONFIG_PATH_NOTICE, CatalogView, ConfigCommand, ConfigDraft, ConfigStatus,
     EXPOSURE_STORAGE_NOTICE, EXPOSURE_WARNING, FieldSection, OAUTH_APP_OWNED_NOTICE,
     OAUTH_DISK_ENCRYPTION_NOTICE, OptionId, QuickOAuthPhase, WRITE_ACTION_NOTICE,

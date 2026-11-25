@@ -288,7 +288,7 @@ impl FileListView {
     ) -> Vec<AnyElement> {
         let p = Palette::current(cx);
         let reduce_motion = crate::motion::effective_reduce_motion(
-            crate::settings::MotionPreference::System,
+            crate::infra::settings::MotionPreference::System,
             cx.reduce_motion(),
         );
         let pane_id = self.pane;

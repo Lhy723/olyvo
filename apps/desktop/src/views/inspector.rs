@@ -4,13 +4,15 @@
 //! (honestly conservative when unprobed), primary actions (Open/Download,
 //! Copy to..., Copy Path), and a collapsible "技术信息" disclosure section.
 
-use crate::media_meta::{MediaMetadata, parse_media_metadata, supports_header_metadata_probe};
+use crate::infra::media_meta::{
+    MediaMetadata, parse_media_metadata, supports_header_metadata_probe,
+};
+use crate::services::thumbnail_service::{
+    ThumbnailEvent, ThumbnailState, ThumbnailStore, is_eligible_for_thumbnail,
+};
 use crate::session::{Command, ConfigScope};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{INSPECTOR_WIDTH, Palette, tabular_figures};
-use crate::thumbnail_service::{
-    ThumbnailEvent, ThumbnailState, ThumbnailStore, is_eligible_for_thumbnail,
-};
 use crate::views::format::{format_modified, human_bytes, kind_icon_and_label};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};

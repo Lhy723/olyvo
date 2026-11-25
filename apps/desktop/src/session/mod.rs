@@ -10,12 +10,14 @@
 //! `SessionState::apply`/`apply_event` implementation. Private fields stay
 //! reachable because every submodule is a descendant of this one.
 
-use crate::accounts_model::AccountsState;
-use crate::app_owned_meta::RemoteMeta;
-use crate::backend_config_model::ConfigPageState;
-use crate::index_model::{IndexAction, IndexFailure, IndexScan, IndexSnapshot, ScanOutcome};
-use crate::settings::BrowseViewMode;
-use crate::setup_model::SetupState;
+use crate::infra::app_owned_meta::RemoteMeta;
+use crate::infra::settings::BrowseViewMode;
+use crate::models::accounts_model::AccountsState;
+use crate::models::backend_config_model::ConfigPageState;
+use crate::models::index_model::{
+    IndexAction, IndexFailure, IndexScan, IndexSnapshot, ScanOutcome,
+};
+use crate::models::setup_model::SetupState;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod commands;

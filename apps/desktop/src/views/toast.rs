@@ -13,8 +13,8 @@
 //! Toasts are transient by design: nothing here is journaled, logged or
 //! persisted, and the transfer pill keeps its own corner of the window.
 
+use crate::infra::settings::MotionPreference;
 use crate::motion::{effective_reduce_motion, micro_transition};
-use crate::settings::MotionPreference;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TransitionState;

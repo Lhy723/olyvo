@@ -7,8 +7,8 @@
 
 #![allow(dead_code)]
 
-use crate::download_model::{CLEANUP_NOTICE, DownloadFailure, DownloadResult};
-use crate::download_service::{DownloadId, DownloadSnapshot, DownloadState};
+use crate::models::download_model::{CLEANUP_NOTICE, DownloadFailure, DownloadResult};
+use crate::services::download_service::{DownloadId, DownloadSnapshot, DownloadState};
 use crate::theme::palette::{Palette, tabular_figures};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -82,10 +82,9 @@ impl DownloadSheet {
         self.open_failure = None;
         cx.notify();
 
-        let work =
-            cx.background_spawn(
-                async move { crate::download_service::open_with_default_app(&result) },
-            );
+        let work = cx.background_spawn(async move {
+            crate::services::download_service::open_with_default_app(&result)
+        });
         cx.spawn(async move |this, cx| {
             let outcome = work.await;
             let _ = this.update(cx, |sheet, cx| {
@@ -441,8 +440,10 @@ pub(crate) fn open_download_sheet(
 mod tests {
     // Explicit imports only: parent glob-imports `gpui_kit::*`.
     use super::{DownloadSheet, build_download_result, progress_status_label};
-    use crate::download_model::DownloadFailure;
-    use crate::download_service::{DownloadSnapshot, DownloadState, open_with_default_app};
+    use crate::models::download_model::DownloadFailure;
+    use crate::services::download_service::{
+        DownloadSnapshot, DownloadState, open_with_default_app,
+    };
     use std::path::PathBuf;
     use std::time::Instant;
 

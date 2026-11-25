@@ -46,7 +46,7 @@ pub(crate) struct SidebarView {
     active_tasks_count: usize,
     /// Folders the user pinned. The shell owns the store; this view only shows
     /// a snapshot and reports intents back through `on_pin_intent`.
-    pinned: Vec<crate::pinned::PinnedFolder>,
+    pinned: Vec<crate::infra::pinned::PinnedFolder>,
     on_pin_intent: PinIntentHandler,
     _subscriptions: Vec<Subscription>,
 }
@@ -65,7 +65,7 @@ impl SidebarView {
     /// The shell pushes the current list after every change.
     pub(crate) fn set_pinned(
         &mut self,
-        pinned: Vec<crate::pinned::PinnedFolder>,
+        pinned: Vec<crate::infra::pinned::PinnedFolder>,
         cx: &mut Context<Self>,
     ) {
         self.pinned = pinned;

@@ -7,13 +7,13 @@
 //! 3. `本地索引与隐私` — opt-in SQLite FTS5 filename index, per-account toggles, scan/cancel/physical clear
 //! 4. `存储配置与诊断` — reclaimable download cache scan/confirm-delete, data dir breakdown, rclone & rollback diagnostics
 
-use crate::accounts_model::AccountsCommand;
-use crate::backend_config_model::ConfigCommand;
-use crate::diagnostics::{self, EXCLUDED_ITEMS, INCLUDED_ITEMS};
-use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
-use crate::settings::{
+use crate::infra::diagnostics::{self, EXCLUDED_ITEMS, INCLUDED_ITEMS};
+use crate::infra::settings::{
     MotionPreference, RowDensity, StartupPage, ThemePreference, normalize_capability_timeout_ms,
 };
+use crate::models::accounts_model::AccountsCommand;
+use crate::models::backend_config_model::ConfigCommand;
+use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
 use crate::store::{SessionStore, connection_label, connection_status_token};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::format::human_bytes;

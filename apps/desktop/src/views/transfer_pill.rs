@@ -16,10 +16,10 @@
 
 #![allow(dead_code)]
 
+use crate::infra::settings::MotionPreference;
 use crate::motion::{effective_reduce_motion, micro_transition};
-use crate::settings::MotionPreference;
+use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use crate::theme::palette::{DOCK_MAX_HEIGHT, Palette, tabular_figures};
-use crate::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TransitionState;
 use gpui_kit::component::{
@@ -684,7 +684,7 @@ mod tests {
     use super::{
         display_progress_percent, should_show_pill, status_chip_label, status_chip_label_for_task,
     };
-    use crate::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
+    use crate::services::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
     use olyvo_domain::{CloudPath, VerificationLevel};
     use olyvo_transfer::TransferPhase;
 

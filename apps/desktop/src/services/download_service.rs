@@ -10,8 +10,8 @@
 //! only after the `copyto` child has been killed and reaped.
 
 use crate::{
-    async_signal::{NotifySender, SignalSender},
-    download_model::{
+    infra::async_signal::{NotifySender, SignalSender},
+    models::download_model::{
         DownloadFailure, DownloadPlan, DownloadResult, create_run_dir, destination_in,
     },
 };
@@ -121,7 +121,7 @@ impl DownloadCommand {
         cancel: &CancelToken,
         on_progress: impl Fn(u64),
     ) -> Result<CopyStatus, DownloadFailure> {
-        let client = crate::rclone_backend::location_client(
+        let client = crate::infra::rclone_backend::location_client(
             olyvo_rclone::RcloneClient::with_executable(self.executable.clone()),
         );
         let mut child = client
@@ -491,7 +491,7 @@ fn open_with_command(result: &DownloadResult, command: &str) -> Result<(), Downl
 #[cfg(test)]
 mod tests {
     use super::{DownloadService, DownloadState};
-    use crate::download_model::{DownloadFailure, DownloadPlan};
+    use crate::models::download_model::{DownloadFailure, DownloadPlan};
     use olyvo_domain::CloudPath;
     use std::{fs, path::PathBuf, time::Duration};
 
@@ -686,7 +686,7 @@ mod tests {
         let id = service.start(plan("report.pdf")).unwrap();
         let path = service.task(id).unwrap().path.clone();
         fs::write(&path, b"data").unwrap();
-        let result = crate::download_model::DownloadResult {
+        let result = crate::models::download_model::DownloadResult {
             name: "report.pdf".to_owned(),
             path: path.clone(),
             bytes: Some(4),
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn notifier_signal_wakes_on_download_worker_events() {
-        use crate::async_signal::AsyncSignal;
+        use crate::infra::async_signal::AsyncSignal;
         use std::{
             future::Future,
             pin::Pin,

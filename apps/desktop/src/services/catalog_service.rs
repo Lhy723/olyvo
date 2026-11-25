@@ -47,8 +47,8 @@
 //! The UI thread itself never opens the database.
 
 use crate::{
-    async_signal::{AsyncSignal, NotifierSlot, NotifySender, SignalSender},
-    index_model::{
+    infra::async_signal::{AsyncSignal, NotifierSlot, NotifySender, SignalSender},
+    models::index_model::{
         IndexAccount, IndexAction, IndexFailure, IndexSnapshot, ScanOutcome, scan_error_from_token,
     },
 };
@@ -255,7 +255,7 @@ impl CatalogService {
         Self::spawn(
             data_dir,
             Box::new(RcloneListingSource::with_client(
-                crate::rclone_backend::location_client(olyvo_rclone::RcloneClient::new()),
+                crate::infra::rclone_backend::location_client(olyvo_rclone::RcloneClient::new()),
             )),
             NotifierSlot::new(),
         )
@@ -266,7 +266,7 @@ impl CatalogService {
         Self::spawn(
             data_dir,
             Box::new(RcloneListingSource::with_client(
-                crate::rclone_backend::location_client(olyvo_rclone::RcloneClient::new()),
+                crate::infra::rclone_backend::location_client(olyvo_rclone::RcloneClient::new()),
             )),
             NotifierSlot::with_signal(signal),
         )
@@ -1067,7 +1067,7 @@ fn now_secs() -> i64 {
 mod tests {
     // Explicit imports only: sibling GPUI modules must not shadow `#[test]`.
     use super::{CatalogEvent, CatalogService};
-    use crate::index_model::{IndexAction, IndexFailure, IndexSnapshot};
+    use crate::models::index_model::{IndexAction, IndexFailure, IndexSnapshot};
     use olyvo_catalog::{
         AccountStatus, CancelToken, CatalogError, CatalogErrorKind, EntryFlow, ListedEntry,
         ListingSource, ProbeOutcome, RecentFilesResponse, ScanRequest, ScanStatus, SearchResponse,
@@ -1966,21 +1966,24 @@ mod tests {
         ];
         for (name, source) in [
             ("catalog_service.rs", include_str!("catalog_service.rs")),
-            ("search_model.rs", include_str!("search_model.rs")),
-            ("index_model.rs", include_str!("index_model.rs")),
+            ("search_model.rs", include_str!("../models/search_model.rs")),
+            ("index_model.rs", include_str!("../models/index_model.rs")),
             (
                 "views/command_search.rs",
-                include_str!("views/command_search.rs"),
+                include_str!("../views/command_search.rs"),
             ),
-            ("views/recent.rs", include_str!("views/recent.rs")),
-            ("shell/mod.rs", include_str!("shell/mod.rs")),
-            ("store.rs", include_str!("store.rs")),
-            ("session/mod.rs", include_str!("session/mod.rs")),
-            ("session/types.rs", include_str!("session/types.rs")),
-            ("session/pane.rs", include_str!("session/pane.rs")),
-            ("session/commands.rs", include_str!("session/commands.rs")),
-            ("session/reducer.rs", include_str!("session/reducer.rs")),
-            ("session/tests.rs", include_str!("session/tests.rs")),
+            ("views/recent.rs", include_str!("../views/recent.rs")),
+            ("shell/mod.rs", include_str!("../shell/mod.rs")),
+            ("store.rs", include_str!("../store.rs")),
+            ("session/mod.rs", include_str!("../session/mod.rs")),
+            ("session/types.rs", include_str!("../session/types.rs")),
+            ("session/pane.rs", include_str!("../session/pane.rs")),
+            (
+                "session/commands.rs",
+                include_str!("../session/commands.rs"),
+            ),
+            ("session/reducer.rs", include_str!("../session/reducer.rs")),
+            ("session/tests.rs", include_str!("../session/tests.rs")),
         ] {
             for needle in &needles {
                 assert!(
@@ -2118,7 +2121,7 @@ mod tests {
 
     #[test]
     fn notifier_signal_wakes_on_catalog_worker_and_query_events() {
-        use crate::async_signal::AsyncSignal;
+        use crate::infra::async_signal::AsyncSignal;
         use std::{
             future::Future,
             pin::Pin,

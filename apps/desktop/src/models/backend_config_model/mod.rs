@@ -18,7 +18,7 @@
 //! Quick OAuth phase machine and `universal` the form + sink state machines.
 //! Private items stay reachable because every submodule is a descendant.
 
-use crate::accounts_model::AccountProvider;
+use crate::models::accounts_model::AccountProvider;
 use olyvo_rclone::{BackendCatalog, BackendOption, BackendSpec};
 use std::{collections::BTreeMap, fmt};
 
@@ -1079,9 +1079,9 @@ impl ConfigSinkFailure {
     }
 }
 
-impl From<crate::app_owned_config::ConfigSinkError> for ConfigSinkFailure {
-    fn from(error: crate::app_owned_config::ConfigSinkError) -> Self {
-        use crate::app_owned_config::ConfigSinkError as E;
+impl From<crate::infra::app_owned_config::ConfigSinkError> for ConfigSinkFailure {
+    fn from(error: crate::infra::app_owned_config::ConfigSinkError) -> Self {
+        use crate::infra::app_owned_config::ConfigSinkError as E;
         match error {
             E::InvalidDraft => Self::InvalidDraft,
             E::RemoteConflict => Self::RemoteConflict,

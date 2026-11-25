@@ -3,17 +3,17 @@
 //! Pre-computes [`RowDisplayData`] whenever the pane's listing snapshot, sort,
 //! or filter changes so paint frames perform zero string or timestamp formatting.
 
+use crate::infra::settings::{BrowseViewMode, RowDensity};
+use crate::services::thumbnail_service::{
+    ThumbnailEvent, ThumbnailState, ThumbnailStore, is_eligible_for_thumbnail,
+};
 use crate::session::{
     ClickModifiers, Command, FocusMovement, PaneId, PaneLayout, Sort, SortColumn, SortDirection,
 };
-use crate::settings::{BrowseViewMode, RowDensity};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
     INSPECTOR_WIDTH, SIDEBAR_WIDTH,
     palette::{Palette, empty_state, tabular_figures},
-};
-use crate::thumbnail_service::{
-    ThumbnailEvent, ThumbnailState, ThumbnailStore, is_eligible_for_thumbnail,
 };
 use crate::views::format::{
     format_modified, format_modified_short, human_bytes, kind_icon_and_label,
@@ -911,7 +911,7 @@ impl Render for FileListView {
             }
         } else {
             let reduce_motion = crate::motion::effective_reduce_motion(
-                crate::settings::MotionPreference::System,
+                crate::infra::settings::MotionPreference::System,
                 cx.reduce_motion(),
             );
             let anim_dur =

@@ -1,8 +1,8 @@
 //! Session value types shared by the pane state, the reducer and the views.
 
-use crate::index_model::IndexFailure;
-use crate::recent_model::RecentResults;
-use crate::search_model::{SearchNotice, SearchRequestId, SearchResults, SearchStatus};
+use crate::models::index_model::IndexFailure;
+use crate::models::recent_model::RecentResults;
+use crate::models::search_model::{SearchNotice, SearchRequestId, SearchResults, SearchStatus};
 use olyvo_domain::{CloudPath, CopyPreviewItem};
 use std::collections::BTreeSet;
 use std::fmt;

@@ -5,8 +5,10 @@
 //! background task by `SessionStore`.
 
 use crate::{
-    accounts_contract::{AuthorizeOutcome, DisconnectOutcome, GatewayFailure, ProbeOutcome},
-    accounts_model::{AccountsCommand, OnboardingFailure},
+    models::accounts_contract::{
+        AuthorizeOutcome, DisconnectOutcome, GatewayFailure, ProbeOutcome,
+    },
+    models::accounts_model::{AccountsCommand, OnboardingFailure},
 };
 
 /// Result of the credential-store gate that runs before any browser flow.
@@ -85,13 +87,13 @@ pub fn disconnect_commands(outcome: DisconnectOutcome) -> Vec<AccountsCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts_contract::ConfigurationFailure;
+    use crate::models::accounts_contract::ConfigurationFailure;
 
     #[test]
     fn missing_client_id_maps_to_a_configuration_error_without_a_browser() {
         let commands = authorize_commands(
             AuthorizeOutcome::Failed {
-                step: crate::accounts_contract::GatewayStep::Browser,
+                step: crate::models::accounts_contract::GatewayStep::Browser,
                 failure: GatewayFailure::Configuration(ConfigurationFailure::MissingClientId),
             },
             false,

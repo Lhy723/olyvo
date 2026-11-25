@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-use crate::safe_write::{
+use crate::infra::safe_write::{
     RenamePreflight, execute_rename, preflight_rename, validate_new_entry_name,
 };
 use crate::theme::palette::Palette;

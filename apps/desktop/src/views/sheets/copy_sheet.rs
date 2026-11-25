@@ -16,8 +16,8 @@
 
 #![allow(dead_code)]
 
+use crate::services::transfer_service::{self, PlanFailure, TransferCapabilities, TransferRequest};
 use crate::theme::palette::{Palette, tabular_figures};
-use crate::transfer_service::{self, PlanFailure, TransferCapabilities, TransferRequest};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
@@ -206,7 +206,7 @@ impl CopySheet {
 
         let target = path.clone();
         let work = cx.background_spawn(async move {
-            crate::rclone_backend::list_location(&target).map(|rows| {
+            crate::infra::rclone_backend::list_location(&target).map(|rows| {
                 rows.into_iter()
                     .filter(|row| row.is_dir)
                     .filter_map(|row| target.join(&row.name).ok())

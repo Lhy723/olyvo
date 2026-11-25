@@ -14,7 +14,7 @@
 //! single 60 fps frame, and search grouping must stay far below the 150 ms
 //! debounce window it sits behind.
 
-use crate::search_model::group_search_hits;
+use crate::models::search_model::group_search_hits;
 use crate::views::file_list::{RowDisplayData, build_row_display_data};
 use olyvo_catalog::{RankTier, SearchHit, SearchResponse};
 use olyvo_domain::CloudEntry;

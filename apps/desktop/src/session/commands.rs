@@ -2,13 +2,13 @@
 
 use super::*;
 
-use crate::accounts_model::{AccountsCommand, AccountsEffect, ManagedAccount};
-use crate::app_owned_meta::RemoteMeta;
-use crate::backend_config_model::{ConfigCommand, ConfigEffect};
-use crate::index_model::{IndexAction, IndexFailure, IndexSnapshot, ScanOutcome};
-use crate::search_model::{SearchNotice, SearchRequestId, SearchResults};
-use crate::settings::BrowseViewMode;
-use crate::setup_model::{SetupCommand, SetupEffect};
+use crate::infra::app_owned_meta::RemoteMeta;
+use crate::infra::settings::BrowseViewMode;
+use crate::models::accounts_model::{AccountsCommand, AccountsEffect, ManagedAccount};
+use crate::models::backend_config_model::{ConfigCommand, ConfigEffect};
+use crate::models::index_model::{IndexAction, IndexFailure, IndexSnapshot, ScanOutcome};
+use crate::models::search_model::{SearchNotice, SearchRequestId, SearchResults};
+use crate::models::setup_model::{SetupCommand, SetupEffect};
 use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath};
 use std::collections::BTreeMap;

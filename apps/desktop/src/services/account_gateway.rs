@@ -24,8 +24,8 @@ use olyvo_rclone::{
     ManagedAccount, ManagedError, ManagedProvider, ManagedRclone, RcloneClient, RcloneFailure,
 };
 
-pub(crate) use crate::accounts_contract::*;
-use crate::accounts_model::{AccountProvider, OnboardingFailure};
+pub(crate) use crate::models::accounts_contract::*;
+use crate::models::accounts_model::{AccountProvider, OnboardingFailure};
 
 const CLIENT_ID_ENV: &str = "OLYVO_OAUTH_{PROVIDER}_CLIENT_ID";
 const REDIRECT_URI_ENV: &str = "OLYVO_OAUTH_{PROVIDER}_REDIRECT_URI";

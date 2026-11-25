@@ -11,9 +11,9 @@
 
 #![allow(dead_code)]
 
-use crate::feedback::{receipt_failure, summary_label};
+use crate::models::feedback::{receipt_failure, summary_label};
+use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use crate::theme::palette::{Palette, empty_state, tabular_figures};
-use crate::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
@@ -26,7 +26,7 @@ use gpui_kit::*;
 use olyvo_domain::{CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState};
 use std::rc::Rc;
 
-pub(crate) use crate::transfer_service::TransferHistory;
+pub(crate) use crate::services::transfer_service::TransferHistory;
 
 /// Maximum historical journal rows rendered in `TransfersView`.
 const MAX_VISIBLE_RECORDS: usize = 60;
@@ -818,7 +818,7 @@ mod tests {
         TransferFilter, TransferHistory, UnifiedTransferItem, counts_label,
         merge_transfer_timeline, paths_label, record_age_label, retry_preview_items,
     };
-    use crate::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
+    use crate::services::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
     use gpui_kit::SharedString;
     use olyvo_domain::{
         CloudPath, CopyItemStatus, CopyRecord, JournalEvent, TransferState, fold_journal,

@@ -11,9 +11,9 @@
 
 #![allow(dead_code)]
 
-use crate::feedback::{FailurePanel, cause_explanation, receipt_failure};
+use crate::models::feedback::{FailurePanel, cause_explanation, receipt_failure};
+use crate::services::transfer_service::{TaskSnapshot, TaskState};
 use crate::theme::palette::{Palette, tabular_figures};
-use crate::transfer_service::{TaskSnapshot, TaskState};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
@@ -335,7 +335,7 @@ impl Render for ReceiptSheet {
                         SharedString::from(capability_note(receipt.hash_capability())),
                     ))
                     .child(div().text_xs().text_color(palette.text_muted).child(
-                        SharedString::from(crate::transfer_service::capability_note(
+                        SharedString::from(crate::services::transfer_service::capability_note(
                             &self.snapshot.capabilities,
                         )),
                     )),

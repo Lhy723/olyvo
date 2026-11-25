@@ -8,7 +8,7 @@
 //! Nothing here reads a path from the index or treats history as proof of a
 //! write; the transfer side is derived from domain `TransferReceipt` evidence.
 
-use crate::search_model::SearchNotice;
+use crate::models::search_model::SearchNotice;
 use gpui_kit::component::{ActiveTheme as _, alert::Alert, h_flex, v_flex};
 use gpui_kit::*;
 use olyvo_domain::{ErrorObject, FailureCause, NextStep, ReceiptSummary, TransferReceipt};
@@ -74,8 +74,10 @@ pub(crate) fn search_failure(notice: SearchNotice) -> Option<FailurePanel> {
     }
 }
 
-pub(crate) fn action_next_step(failure: crate::search_model::SearchActionFailure) -> &'static str {
-    use crate::search_model::SearchActionFailure;
+pub(crate) fn action_next_step(
+    failure: crate::models::search_model::SearchActionFailure,
+) -> &'static str {
+    use crate::models::search_model::SearchActionFailure;
     match failure {
         SearchActionFailure::UnsupportedAccount => {
             "暂时在 rclone 中直接操作该账号，或换一个账号搜索。"
@@ -168,7 +170,7 @@ mod tests {
     // Explicit imports only: the parent glob imports GPUI's `test` macro,
     // which would shadow the standard `#[test]` attribute.
     use super::{next_step_label, receipt_failure, search_failure, summary_label};
-    use crate::search_model::{SearchActionFailure, SearchNotice};
+    use crate::models::search_model::{SearchActionFailure, SearchNotice};
     use olyvo_domain::{
         CloudPath, CopyItemStatus, CopyPreviewItem, FailureCause, HashCapability, ReceiptState,
         ReceiptSummary, TransferFile, TransferManifest, TransferReceipt, VerificationLevel,

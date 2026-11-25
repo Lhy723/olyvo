@@ -14,15 +14,15 @@
 
 #![allow(dead_code)]
 
-use crate::feedback::{render_failure_panel, search_failure};
-use crate::index_model::{IndexFailure, IndexPhase, IndexScan, IndexSnapshot};
-use crate::motion::{OVERLAY_MS, effective_reduce_motion, overlay_transition};
-use crate::search_model::{
+use crate::infra::settings::MotionPreference;
+use crate::models::feedback::{render_failure_panel, search_failure};
+use crate::models::index_model::{IndexFailure, IndexPhase, IndexScan, IndexSnapshot};
+use crate::models::search_model::{
     LiveEntry, SEARCH_GROUP_CAP, SearchActionFailure, SearchGroup, SearchNotice, SearchResults,
     SearchStatus, find_live_entry, hit_cloud_path, hit_parent_path,
 };
+use crate::motion::{OVERLAY_MS, effective_reduce_motion, overlay_transition};
 use crate::session::{ActiveSheet, Command, SidebarRemote, WorkspaceView};
-use crate::settings::MotionPreference;
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, SEARCH_MODAL_WIDTH, tabular_figures};
 use gpui_kit::assets::IconName;
@@ -1026,10 +1026,9 @@ impl CommandSearchOverlay {
 
         let parent_for_list = parent.clone();
         let this = cx.entity().downgrade();
-        let work =
-            cx.background_spawn(
-                async move { crate::rclone_backend::list_location(&parent_for_list) },
-            );
+        let work = cx.background_spawn(async move {
+            crate::infra::rclone_backend::list_location(&parent_for_list)
+        });
         window
             .spawn(cx, async move |cx| {
                 let result = work.await;
@@ -1111,10 +1110,9 @@ impl CommandSearchOverlay {
 
         let parent_for_list = parent.clone();
         let this = cx.entity().downgrade();
-        let work =
-            cx.background_spawn(
-                async move { crate::rclone_backend::list_location(&parent_for_list) },
-            );
+        let work = cx.background_spawn(async move {
+            crate::infra::rclone_backend::list_location(&parent_for_list)
+        });
         window
             .spawn(cx, async move |cx| {
                 let result = work.await;
@@ -2159,8 +2157,8 @@ mod tests {
         SearchFocusGuard, SearchRowViewModel, format_bytes_label, format_epoch_utc,
         format_hit_parent_label, split_highlighted_segments,
     };
-    use crate::index_model::IndexFailure;
-    use crate::search_model::{SearchActionFailure, SearchNotice};
+    use crate::models::index_model::IndexFailure;
+    use crate::models::search_model::{SearchActionFailure, SearchNotice};
     use crate::session::{
         ActiveSheet, Command, ProbeStatus, RemoteSource, Route, SessionState, SidebarRemote,
     };

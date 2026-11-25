@@ -9,31 +9,33 @@
 //! background service wakeups, conditional 1s elapsed ticker, window appearance
 //! observation, and clean preference persistence.
 
-use crate::async_signal::AsyncSignal;
-use crate::backend_config_model::ConfigCommand;
-use crate::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
-use crate::download_service::{DownloadId, DownloadService, DownloadSnapshot, DownloadState};
+use crate::infra::async_signal::AsyncSignal;
+use crate::infra::rclone_backend::RcloneBackend;
+use crate::infra::settings::{
+    self, BrowseViewMode, MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference,
+    UiPrefs, normalize_capability_timeout_ms,
+};
+use crate::models::backend_config_model::ConfigCommand;
+use crate::models::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
 use crate::motion::{
     OVERLAY_MS, effective_duration_ms, effective_reduce_motion, effective_spring,
     overlay_transition,
 };
-use crate::rclone_backend::RcloneBackend;
+use crate::services::download_service::{
+    DownloadId, DownloadService, DownloadSnapshot, DownloadState,
+};
+use crate::services::thumbnail_service::ThumbnailStore;
+use crate::services::transfer_service::{
+    self, PollReport, TaskId, TaskSnapshot, TaskState, TransferCapabilities, TransferRequest,
+    TransferService,
+};
 use crate::session::{
     ActiveSheet, Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
     WorkspaceView,
 };
-use crate::settings::{
-    self, BrowseViewMode, MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference,
-    UiPrefs, normalize_capability_timeout_ms,
-};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
     INSPECTOR_WIDTH, MIN_PANE_WIDTH, Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, apply_theme_tuning,
-};
-use crate::thumbnail_service::ThumbnailStore;
-use crate::transfer_service::{
-    self, PollReport, TaskId, TaskSnapshot, TaskState, TransferCapabilities, TransferRequest,
-    TransferService,
 };
 use crate::views::add_cloud::AddCloudView;
 use crate::views::command_search::{
@@ -194,7 +196,7 @@ pub(crate) struct OlyvoApp {
         usize,
         usize,
         Option<String>,
-        crate::settings::BrowseViewMode,
+        crate::infra::settings::BrowseViewMode,
     ),
     last_workspace_view: WorkspaceView,
     /// Last `(active pane location, view mode)` the thumbnail queue was pruned
@@ -1040,8 +1042,10 @@ impl Render for OlyvoApp {
 #[cfg(test)]
 mod tests {
     use super::{PollActions, compute_split_ratio, needs_elapsed_ticker, poll_actions};
+    use crate::services::transfer_service::{
+        PollReport, TaskSnapshot, TaskState, TransferCapabilities,
+    };
     use crate::theme::MIN_PANE_WIDTH;
-    use crate::transfer_service::{PollReport, TaskSnapshot, TaskState, TransferCapabilities};
     use olyvo_domain::{CloudPath, VerificationLevel};
 
     #[test]

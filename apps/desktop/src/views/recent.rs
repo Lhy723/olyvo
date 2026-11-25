@@ -11,16 +11,16 @@
 
 #![allow(dead_code)]
 
-use crate::feedback::{render_failure_panel, search_failure};
-use crate::index_model::IndexSnapshot;
-use crate::recent_model::{RECENT_UI_LIMIT, RecentDay, RecentResults, RecentRow};
-use crate::search_model::{
+use crate::models::feedback::{render_failure_panel, search_failure};
+use crate::models::index_model::IndexSnapshot;
+use crate::models::recent_model::{RECENT_UI_LIMIT, RecentDay, RecentResults, RecentRow};
+use crate::models::search_model::{
     LiveEntry, SearchActionFailure, SearchNotice, find_live_entry, hit_parent_path,
 };
+use crate::services::transfer_service::TransferHistory;
 use crate::session::{Command, RecentStatus, SidebarRemote, WorkspaceView};
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, empty_state, tabular_figures};
-use crate::transfer_service::TransferHistory;
 use crate::views::command_search::{
     SearchCopyHandler, SearchDownloadHandler, format_bytes_label, format_epoch_utc,
     resolve_account_display,
@@ -124,10 +124,9 @@ impl RecentView {
 
         let parent_for_list = parent.clone();
         let this = cx.entity().downgrade();
-        let work =
-            cx.background_spawn(
-                async move { crate::rclone_backend::list_location(&parent_for_list) },
-            );
+        let work = cx.background_spawn(async move {
+            crate::infra::rclone_backend::list_location(&parent_for_list)
+        });
         window
             .spawn(cx, async move |cx| {
                 let result = work.await;
@@ -179,10 +178,9 @@ impl RecentView {
 
         let parent_for_list = parent.clone();
         let this = cx.entity().downgrade();
-        let work =
-            cx.background_spawn(
-                async move { crate::rclone_backend::list_location(&parent_for_list) },
-            );
+        let work = cx.background_spawn(async move {
+            crate::infra::rclone_backend::list_location(&parent_for_list)
+        });
         window
             .spawn(cx, async move |cx| {
                 let result = work.await;
@@ -477,7 +475,7 @@ impl RecentView {
         snapshot: &IndexSnapshot,
         status: RecentStatus,
         results: Option<&RecentResults>,
-        error: Option<crate::index_model::IndexFailure>,
+        error: Option<crate::models::index_model::IndexFailure>,
         remotes: &[SidebarRemote],
         cx: &mut Context<Self>,
     ) -> Div {
@@ -895,7 +893,7 @@ impl Render for RecentView {
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
     use super::RecentView;
-    use crate::recent_model::{RECENT_UI_LIMIT, group_recent_files};
+    use crate::models::recent_model::{RECENT_UI_LIMIT, group_recent_files};
     use gpui_kit::{Context, Entity};
     use olyvo_catalog::RecentFilesResponse;
 

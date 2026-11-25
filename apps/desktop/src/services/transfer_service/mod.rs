@@ -26,8 +26,8 @@
 //! helpers. Private items stay reachable because every submodule is a descendant.
 
 use crate::{
-    async_signal::{NotifySender, SignalSender},
-    rclone_backend::{RcloneBackend, location_client, probe_location_capabilities},
+    infra::async_signal::{NotifySender, SignalSender},
+    infra::rclone_backend::{RcloneBackend, location_client, probe_location_capabilities},
 };
 use olyvo_domain::{
     CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, FailureCause,
@@ -254,7 +254,7 @@ pub(crate) fn plan_remote(
     request: &TransferRequest,
     cancel: &CancelToken,
 ) -> Result<PlanOutcome, PlanFailure> {
-    let prefs = crate::settings::load_ui_prefs();
+    let prefs = crate::infra::settings::load_ui_prefs();
     let cfg = CapabilityProbeConfig {
         enabled: prefs.probe_capabilities,
         timeout: Duration::from_millis(prefs.capability_timeout_ms),

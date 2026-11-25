@@ -40,13 +40,13 @@ pub(crate) const fn panel_spring() -> SpringConfig {
 /// Returns `true` when reduced motion should be applied given the user's
 /// persisted `MotionPreference` and the OS accessibility setting.
 pub(crate) const fn effective_reduce_motion(
-    pref: crate::settings::MotionPreference,
+    pref: crate::infra::settings::MotionPreference,
     system_reduced: bool,
 ) -> bool {
     match pref {
-        crate::settings::MotionPreference::System => system_reduced,
-        crate::settings::MotionPreference::Enabled => false,
-        crate::settings::MotionPreference::Reduced => true,
+        crate::infra::settings::MotionPreference::System => system_reduced,
+        crate::infra::settings::MotionPreference::Enabled => false,
+        crate::infra::settings::MotionPreference::Reduced => true,
     }
 }
 
@@ -118,7 +118,7 @@ mod tests {
         HOVER_DWELL_MS, MICRO_MS, OVERLAY_MS, SPINNER_DELAY_MS, effective_duration_ms,
         effective_reduce_motion, effective_spring, micro_duration, overlay_duration, panel_spring,
     };
-    use crate::settings::MotionPreference;
+    use crate::infra::settings::MotionPreference;
     use gpui_kit::{SpringConfig, SpringState};
     use std::time::Duration;
 

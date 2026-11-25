@@ -10,8 +10,8 @@
 //! A receipt is in-memory evidence for one run. It is not the journal, not a
 //! permission to retry and not proof that a partial run completed.
 
-use crate::feedback::{cause_explanation, receipt_failure, render_failure_panel};
-use crate::transfer_service::{TaskSnapshot, TaskState};
+use crate::models::feedback::{cause_explanation, receipt_failure, render_failure_panel};
+use crate::services::transfer_service::{TaskSnapshot, TaskState};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
@@ -144,7 +144,9 @@ impl ReceiptView {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(SharedString::from(
-                        crate::transfer_service::capability_note(&self.snapshot.capabilities),
+                        crate::services::transfer_service::capability_note(
+                            &self.snapshot.capabilities,
+                        ),
                     )),
             );
 

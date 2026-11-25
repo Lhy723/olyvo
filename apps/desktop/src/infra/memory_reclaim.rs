@@ -66,8 +66,8 @@ pub(crate) fn reclaim_idle_memory(cx: &mut App) {
 mod tests {
     // Explicit imports only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
-    use crate::listing_cache::{DirListingCache, MAX_CACHE_ENTRIES};
-    use crate::thumbnail_service::{ThumbnailState, ThumbnailStore};
+    use crate::infra::listing_cache::{DirListingCache, MAX_CACHE_ENTRIES};
+    use crate::services::thumbnail_service::{ThumbnailState, ThumbnailStore};
     use olyvo_domain::{CloudEntry, CloudPath};
     use std::fs;
     use std::time::{Duration, Instant};

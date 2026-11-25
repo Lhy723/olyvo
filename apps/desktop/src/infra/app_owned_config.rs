@@ -9,7 +9,7 @@
 //! the request passed to the adapter's argv. They are never formatted into an
 //! error message, `Debug` output, a log line or a session event.
 
-use crate::backend_config_model::ConfigConfirmResult;
+use crate::models::backend_config_model::ConfigConfirmResult;
 use olyvo_rclone::{
     AUTHORIZE_TIMEOUT, AppOwnedConfigError, AppOwnedConfigPath, AppOwnedConfigRequest,
     AppOwnedOAuthCreateRequest, AppOwnedRclone, OAuthAuthorizeRequest, RcloneClient, RcloneFailure,
@@ -106,7 +106,7 @@ impl Error for ConfigSinkError {}
 /// of the explicit "写入并连接" action. `Debug` never prints secret values.
 pub struct WriteRequest {
     pub confirmation: ConfigConfirmResult,
-    pub secrets: BTreeMap<crate::backend_config_model::OptionId, String>,
+    pub secrets: BTreeMap<crate::models::backend_config_model::OptionId, String>,
 }
 
 impl fmt::Debug for WriteRequest {
@@ -332,10 +332,10 @@ impl ConfigSink {
         client
             .probe(&request.confirmation.remote, &self.cancel)
             .map_err(|_| fail(ConfigSinkError::ProbeFailed))?;
-        let _ = crate::app_owned_meta::upsert_remote_meta(
+        let _ = crate::infra::app_owned_meta::upsert_remote_meta(
             &self.directory,
             &request.confirmation.remote,
-            crate::app_owned_meta::RemoteMeta {
+            crate::infra::app_owned_meta::RemoteMeta {
                 backend: request.confirmation.backend.clone(),
                 label: None,
             },
@@ -470,17 +470,17 @@ impl ConfigSink {
             .map_err(|_| fail(ConfigSinkError::ProbeFailed))?;
 
         let existing_label = if request.reauth {
-            crate::app_owned_meta::load_remotes_meta(&self.directory)
+            crate::infra::app_owned_meta::load_remotes_meta(&self.directory)
                 .get(&remote)
                 .and_then(|meta| meta.label.clone())
         } else {
             None
         };
         let label = request.label.clone().or(existing_label);
-        let _ = crate::app_owned_meta::upsert_remote_meta(
+        let _ = crate::infra::app_owned_meta::upsert_remote_meta(
             &self.directory,
             &remote,
-            crate::app_owned_meta::RemoteMeta {
+            crate::infra::app_owned_meta::RemoteMeta {
                 backend: request.backend.clone(),
                 label,
             },
@@ -520,7 +520,7 @@ impl ConfigSink {
         if after.as_deref() == before.as_deref() {
             return Err(fail(ConfigSinkError::UnexpectedChange));
         }
-        let _ = crate::app_owned_meta::remove_remote_meta(&self.directory, remote);
+        let _ = crate::infra::app_owned_meta::remove_remote_meta(&self.directory, remote);
         Ok(WriteOutcome::Applied {
             backup: backup.clone(),
         })
@@ -558,7 +558,7 @@ impl ConfigSink {
             .client()?
             .list_remotes(&self.cancel)
             .map_err(map_adapter_error)?;
-        let _ = crate::app_owned_meta::sync_with_active_remotes(&self.directory, &remotes);
+        let _ = crate::infra::app_owned_meta::sync_with_active_remotes(&self.directory, &remotes);
         Ok(remotes)
     }
 
@@ -570,8 +570,10 @@ impl ConfigSink {
                 self.restore_from(&path)?;
                 if let Ok(snapshot) = read_snapshot(&self.config_path()) {
                     let active = section_headers(snapshot.as_deref());
-                    let _ =
-                        crate::app_owned_meta::sync_with_active_remotes(&self.directory, &active);
+                    let _ = crate::infra::app_owned_meta::sync_with_active_remotes(
+                        &self.directory,
+                        &active,
+                    );
                 }
                 Ok(())
             }
@@ -642,7 +644,7 @@ fn options_from(request: &WriteRequest) -> Result<Vec<(String, String)>, ConfigS
     let mut options = Vec::new();
     for value in &request.confirmation.values {
         let key = value.id.config_key();
-        if !crate::backend_config_model::valid_remote_name(&request.confirmation.remote) {
+        if !crate::models::backend_config_model::valid_remote_name(&request.confirmation.remote) {
             return Err(ConfigSinkError::InvalidDraft);
         }
         if value.secret {
@@ -754,7 +756,7 @@ fn contains_remote(bytes: Option<&[u8]>, remote: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend_config_model::{ConfirmationValue, OptionId};
+    use crate::models::backend_config_model::{ConfirmationValue, OptionId};
     use olyvo_rclone::RcloneClient;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
@@ -1137,7 +1139,7 @@ mod tests {
                 & 0o777,
             0o600
         );
-        let meta = crate::app_owned_meta::load_remotes_meta(&olyvo_dir);
+        let meta = crate::infra::app_owned_meta::load_remotes_meta(&olyvo_dir);
         assert_eq!(meta.get("google_drive").unwrap().backend, "drive");
         assert_eq!(
             meta.get("google_drive").unwrap().label.as_deref(),
@@ -1258,10 +1260,10 @@ mod tests {
             b"[google_drive]\ntype = drive\ntoken = old\n",
         )
         .unwrap();
-        crate::app_owned_meta::upsert_remote_meta(
+        crate::infra::app_owned_meta::upsert_remote_meta(
             &olyvo_dir,
             "google_drive",
-            crate::app_owned_meta::RemoteMeta {
+            crate::infra::app_owned_meta::RemoteMeta {
                 backend: "drive".to_owned(),
                 label: Some("保留的友好名".to_owned()),
             },
@@ -1289,7 +1291,7 @@ mod tests {
             fs::read(&backup).unwrap(),
             b"[google_drive]\ntype = drive\ntoken = old\n"
         );
-        let meta = crate::app_owned_meta::load_remotes_meta(&olyvo_dir);
+        let meta = crate::infra::app_owned_meta::load_remotes_meta(&olyvo_dir);
         assert_eq!(
             meta.get("google_drive").unwrap().label.as_deref(),
             Some("保留的友好名")

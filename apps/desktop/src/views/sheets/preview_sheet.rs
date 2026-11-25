@@ -10,16 +10,16 @@
 
 #![allow(dead_code)]
 
-use crate::download_model::DownloadResult;
-use crate::media_meta::{
+use crate::infra::media_meta::{
     MediaMetadata, PreviewKind, classify_preview_kind, parse_media_metadata,
     supports_header_metadata_probe,
 };
-use crate::safe_write::{
+use crate::infra::safe_write::{
     EditBackup, EditBaseline, WriteBackResult, create_edit_backup, execute_edit_write_back,
 };
+use crate::models::download_model::DownloadResult;
+use crate::services::thumbnail_service::{ThumbnailState, ThumbnailStore};
 use crate::theme::palette::{Palette, tabular_figures};
-use crate::thumbnail_service::{ThumbnailState, ThumbnailStore};
 use crate::views::format::{format_modified, human_bytes, kind_icon_and_label};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -656,7 +656,7 @@ fn download_and_quick_look(
         path: local_path,
         bytes: entry.bytes,
     };
-    crate::download_service::open_quick_look(&dl_result)
+    crate::services::download_service::open_quick_look(&dl_result)
         .map_err(|_| "文件已下载，但无法启动系统快速查看或默认应用。".to_owned())
 }
 
@@ -783,7 +783,7 @@ impl Render for PreviewSheet {
                                     Animation::new(crate::motion::effective_duration_ms(
                                         crate::motion::MICRO_MS,
                                         crate::motion::effective_reduce_motion(
-                                            crate::settings::MotionPreference::System,
+                                            crate::infra::settings::MotionPreference::System,
                                             cx.reduce_motion(),
                                         ),
                                     ))

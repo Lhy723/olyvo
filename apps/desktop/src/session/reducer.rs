@@ -2,16 +2,16 @@
 
 use super::*;
 
-use crate::accounts_model::{AccountProvider, AccountsCommand, AccountsState};
-use crate::app_owned_meta::RemoteMeta;
-use crate::backend_config_model::ConfigPageState;
-use crate::index_model::{
+use crate::infra::app_owned_meta::RemoteMeta;
+use crate::infra::settings::BrowseViewMode;
+use crate::models::accounts_model::{AccountProvider, AccountsCommand, AccountsState};
+use crate::models::backend_config_model::ConfigPageState;
+use crate::models::index_model::{
     IndexAction, IndexFailure, IndexPhase, IndexScan, IndexSnapshot, ScanOutcome, index_phase,
 };
-use crate::recent_model::{RECENT_UI_LIMIT, group_recent_files};
-use crate::search_model::{SearchNotice, SearchRequestId, SearchStatus, hit_parent_path};
-use crate::settings::BrowseViewMode;
-use crate::setup_model::{RcloneState, SetupCommand, SetupState};
+use crate::models::recent_model::{RECENT_UI_LIMIT, group_recent_files};
+use crate::models::search_model::{SearchNotice, SearchRequestId, SearchStatus, hit_parent_path};
+use crate::models::setup_model::{RcloneState, SetupCommand, SetupState};
 use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudPath, CopyPreviewItem};
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,8 +206,8 @@ impl SessionState {
                 } else if account.needs_reauth
                     || matches!(
                         account.probe,
-                        crate::accounts_model::ProbeStatus::Failed(_)
-                            | crate::accounts_model::ProbeStatus::Missing
+                        crate::models::accounts_model::ProbeStatus::Failed(_)
+                            | crate::models::accounts_model::ProbeStatus::Missing
                     )
                     || self.failed_imported.contains(&account.remote)
                 {
@@ -367,7 +367,10 @@ impl SessionState {
         &self.accounts
     }
 
-    pub fn set_reauth_identity(&mut self, identity: crate::accounts_contract::AccountIdentity) {
+    pub fn set_reauth_identity(
+        &mut self,
+        identity: crate::models::accounts_contract::AccountIdentity,
+    ) {
         self.accounts.set_reauth_identity(identity);
     }
 
@@ -940,7 +943,9 @@ impl SessionState {
                                     self.accounts.accounts.iter_mut().find(|a| a.remote == name)
                                 {
                                     account.probe =
-                                        crate::accounts_model::ProbeStatus::Success { at_unix: 1 };
+                                        crate::models::accounts_model::ProbeStatus::Success {
+                                            at_unix: 1,
+                                        };
                                     account.needs_reauth = false;
                                 }
                             }
@@ -1283,7 +1288,7 @@ impl SessionState {
     fn reveal_hit(&mut self, pane: PaneId, hit: SearchHit) -> Vec<Effect> {
         let Ok(parent) = hit_parent_path(&hit) else {
             self.search.notice = Some(SearchNotice::Failure(
-                crate::search_model::SearchActionFailure::UnsupportedAccount,
+                crate::models::search_model::SearchActionFailure::UnsupportedAccount,
             ));
             return Vec::new();
         };

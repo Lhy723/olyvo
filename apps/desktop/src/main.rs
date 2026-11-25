@@ -3,62 +3,22 @@
 
 #![recursion_limit = "256"]
 
-#[cfg(feature = "keychain-oauth")]
-mod account_gateway;
-mod accounts_contract;
-#[allow(dead_code)]
-mod accounts_model;
-mod app_owned_config;
-mod app_owned_meta;
-mod async_signal;
-#[allow(dead_code)]
-mod backend_config_model;
-mod catalog_service;
-mod diagnostics;
-#[allow(dead_code)]
-mod download_model;
-#[allow(dead_code)]
-mod download_service;
-mod feedback;
-mod index_model;
-#[allow(dead_code)]
-mod listing_cache;
-#[allow(dead_code)]
-mod media_meta;
-mod memory_reclaim;
+mod infra;
+mod models;
 mod motion;
-mod onboarding_service;
-mod orphan_sweep;
-mod pinned;
-mod rclone_backend;
-#[allow(dead_code)]
-mod receipt;
-#[allow(dead_code)]
-mod recent_model;
-mod safe_write;
-#[allow(dead_code)]
-mod search_model;
+mod services;
 #[allow(dead_code)]
 mod session;
-#[allow(dead_code)]
-mod settings;
-#[allow(dead_code)]
-mod setup_model;
 mod shell;
 #[allow(dead_code)]
 mod store;
 mod theme;
-#[allow(dead_code)]
-mod thumbnail_service;
-mod transfer_service;
-#[cfg(test)]
-#[cfg(test)]
-mod ui_path_bench;
 mod views;
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
-use settings::load_theme_mode;
+use infra::settings::load_theme_mode;
+use infra::{diagnostics, memory_reclaim, orphan_sweep, settings};
 use shell::OlyvoApp;
 
 pub(crate) const EXPLORER_CONTEXT: &str = "OlyvoExplorer";

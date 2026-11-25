@@ -52,7 +52,7 @@ fn sanitize_label(label: Option<&str>) -> io::Result<Option<String>> {
 }
 
 fn valid_app_owned_remote_name(remote: &str) -> bool {
-    !remote.starts_with("olyvo_") && crate::backend_config_model::valid_remote_name(remote)
+    !remote.starts_with("olyvo_") && crate::models::backend_config_model::valid_remote_name(remote)
 }
 
 fn validate_meta(remote: &str, meta: &RemoteMeta) -> io::Result<RemoteMeta> {

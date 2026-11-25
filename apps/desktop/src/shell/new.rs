@@ -64,9 +64,11 @@ impl OlyvoApp {
         let sidebar = cx.new(|cx| SidebarView::new(store.clone(), cx));
         // Pinned folders live in the shell, which owns the persisted store; the
         // sidebar only renders a snapshot and reports intents back.
-        let pinned_store = Rc::new(std::cell::RefCell::new(crate::pinned::PinnedStore::load(
-            &olyvo_journal::default_data_dir().unwrap_or_default(),
-        )));
+        let pinned_store = Rc::new(std::cell::RefCell::new(
+            crate::infra::pinned::PinnedStore::load(
+                &olyvo_journal::default_data_dir().unwrap_or_default(),
+            ),
+        ));
         {
             let sidebar_for_pins = sidebar.clone();
             let store_for_pins = store.clone();

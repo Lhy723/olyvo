@@ -218,7 +218,7 @@ fn render(facts: &Facts) -> String {
     ));
     out.push_str(&format!(
         "最近取消回收: {}\n",
-        crate::transfer_service::last_cancel_reap_ms()
+        crate::services::transfer_service::last_cancel_reap_ms()
             .map_or_else(|| "无记录".to_owned(), |ms| format!("{ms} ms"))
     ));
     out.push_str(&format!("已配置 remote: {}\n", facts.configured_remotes));
@@ -327,7 +327,7 @@ fn render(facts: &Facts) -> String {
 
 fn backend_distribution(data_dir: &Path) -> BTreeMap<Option<String>, usize> {
     let mut out: BTreeMap<Option<String>, usize> = BTreeMap::new();
-    for meta in crate::app_owned_meta::load_remotes_meta(data_dir).into_values() {
+    for meta in crate::infra::app_owned_meta::load_remotes_meta(data_dir).into_values() {
         // `load_remotes_meta` already rejects anything outside
         // `[a-z0-9_-]`; re-check so a future caller cannot widen the grammar.
         if meta

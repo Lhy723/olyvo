@@ -12,7 +12,7 @@
 //! that answers every call with a typed `ConfigurationFailure::FeatureDisabled`
 //! instead of pretending to connect.
 
-use crate::accounts_model::{AccountProvider, OnboardingFailure};
+use crate::models::accounts_model::{AccountProvider, OnboardingFailure};
 
 /// Placeholder notice shown for legacy env-based managed OAuth mode.
 #[allow(dead_code)]
@@ -194,7 +194,7 @@ pub const FEATURE_DISABLED_NEXT: &str = "下一步：使用「添加网盘 → �
 pub fn production_gateway() -> std::sync::Arc<dyn AccountGateway> {
     #[cfg(feature = "keychain-oauth")]
     {
-        std::sync::Arc::new(crate::account_gateway::production_gateway())
+        std::sync::Arc::new(crate::services::account_gateway::production_gateway())
     }
     #[cfg(not(feature = "keychain-oauth"))]
     {

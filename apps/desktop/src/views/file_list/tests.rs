@@ -5,7 +5,7 @@
 
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
 use super::{HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match};
-use crate::settings::RowDensity;
+use crate::infra::settings::RowDensity;
 use gpui_kit::assets::IconName;
 use olyvo_domain::CloudEntry;
 

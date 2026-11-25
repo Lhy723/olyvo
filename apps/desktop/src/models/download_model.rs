@@ -7,7 +7,7 @@
 //!
 //! No type in this module logs account names, paths or rclone output.
 
-use crate::search_model::{LiveEntry, find_live_entry};
+use crate::models::search_model::{LiveEntry, find_live_entry};
 use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath};
 use std::{

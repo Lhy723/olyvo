@@ -190,7 +190,7 @@ impl AddCloudView {
 
         let is_expanded = self.expanded_scope_provider == Some(active_provider);
         let active_backend =
-            crate::backend_config_model::oauth_backend_for_provider(active_provider);
+            crate::models::backend_config_model::oauth_backend_for_provider(active_provider);
         let suggested_remote = suggest_oauth_remote_name(active_backend, config.sink.remotes());
         let remote_trimmed = self.quick_remote_value.trim();
         let remote_invalid = !remote_trimmed.is_empty()
@@ -345,7 +345,7 @@ impl AddCloudView {
 
         if active_provider == AccountProvider::Google {
             let mut scope_row = h_flex().w_full().flex_wrap().gap_1p5();
-            for choice in crate::backend_config_model::GoogleDriveScope::ALL {
+            for choice in crate::models::backend_config_model::GoogleDriveScope::ALL {
                 let selected = quick.google_scope == choice;
                 scope_row = scope_row.child(
                     Button::new(SharedString::from(format!(

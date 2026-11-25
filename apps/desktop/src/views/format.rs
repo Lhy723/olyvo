@@ -1,6 +1,6 @@
 //! Formatting helpers for file sizes, timestamps, and entry kinds.
 
-use crate::transfer_service::TaskProgress;
+use crate::services::transfer_service::TaskProgress;
 use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 use olyvo_domain::CloudEntry;
