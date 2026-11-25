@@ -2,7 +2,7 @@
 
 #[cfg(feature = "keychain-oauth")]
 pub(crate) mod account_gateway;
-pub(crate) mod catalog_service;
+pub(crate) mod catalog;
 #[allow(dead_code)]
 pub(crate) mod download_service;
 #[allow(dead_code)]

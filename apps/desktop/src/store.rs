@@ -12,7 +12,7 @@ use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::{CatalogFailure, CatalogView, ConfigCommand};
 use crate::models::recent_model::RECENT_UI_LIMIT;
 use crate::models::search_model::{SEARCH_DEBOUNCE, SearchRequestId, group_search_hits};
-use crate::services::catalog_service::{CatalogEvent, CatalogService};
+use crate::services::catalog::{CatalogEvent, CatalogService};
 use crate::session::{
     Command, Connection, Effect, Event, ListError, PaneId, RecentRequestId, RemoteProbeTarget,
     RemoteQuotaState, Route, SessionState, TabState, WorkspaceView,
