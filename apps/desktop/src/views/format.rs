@@ -3,20 +3,15 @@
 use crate::services::transfer_service::TaskProgress;
 use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
-use olyvo_domain::CloudEntry;
+use olyvo_domain::{CloudEntry, format_bytes_human, format_unix_utc_minute};
 
 pub(crate) fn human_bytes(bytes: u64) -> SharedString {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return SharedString::from(format!("{bytes} B"));
-    }
-    let mut value = bytes as f64 / 1024.;
-    let mut unit = 0;
-    while value >= 1024. && unit + 1 < UNITS.len() {
-        value /= 1024.;
-        unit += 1;
-    }
-    SharedString::from(format!("{value:.1} {}", UNITS[unit]))
+    SharedString::from(format_bytes_human(bytes))
+}
+
+/// Desktop `SharedString` outlet for the search/recent UTC minute label.
+pub(crate) fn format_epoch_utc(seconds: i64) -> SharedString {
+    SharedString::from(format_unix_utc_minute(seconds))
 }
 
 /// `4.2 MB/s`, or `计算中` while the copy child has not measured a rate.

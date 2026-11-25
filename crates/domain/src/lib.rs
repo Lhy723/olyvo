@@ -8,8 +8,14 @@ use std::{
     fmt,
 };
 
+mod fmt_util;
 mod receipt;
 
+pub use fmt_util::{
+    civil_from_days, format_bytes_human, format_bytes_human_up_to_gb, format_bytes_iec,
+    format_duration_compact, format_unix_utc, format_unix_utc_minute, format_unix_utc_signed,
+    now_unix_secs, now_unix_secs_signed,
+};
 pub use receipt::{
     ErrorObject, ErrorTemplate, FailureCause, HashCapability, NextStep, PartialArtifacts,
     ReceiptItem, ReceiptState, ReceiptStatus, ReceiptSummary, TransferReceipt,

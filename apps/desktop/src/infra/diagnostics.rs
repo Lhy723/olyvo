@@ -29,7 +29,9 @@
 //! with `create_new`, so an export can never overwrite a user file.
 
 use olyvo_catalog::CatalogStatus;
-use olyvo_domain::CopyRecordState;
+use olyvo_domain::{
+    CopyRecordState, format_bytes_iec, format_duration_compact, format_unix_utc, now_unix_secs,
+};
 use olyvo_journal::{JOURNAL_FILE_NAME, TransferJournal};
 use std::{
     collections::BTreeMap,
@@ -37,7 +39,7 @@ use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
     sync::OnceLock,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// Process start, recorded once from `main` so the export can state an honest
@@ -144,7 +146,7 @@ pub(crate) fn build_export(
             absent: true,
             ..JournalFact::default()
         }),
-        generated_at: now_unix(),
+        generated_at: now_unix_secs(),
     };
     render(&facts)
 }
@@ -154,7 +156,10 @@ pub(crate) fn write_export(data_dir: &Path, text: &str) -> io::Result<PathBuf> {
     olyvo_journal::ensure_data_dir(data_dir)?;
     let mut attempt = 0_u32;
     loop {
-        let candidate = data_dir.join(format!("{EXPORT_FILE_PREFIX}{}-{attempt}.txt", now_unix()));
+        let candidate = data_dir.join(format!(
+            "{EXPORT_FILE_PREFIX}{}-{attempt}.txt",
+            now_unix_secs()
+        ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -198,7 +203,7 @@ fn render(facts: &Facts) -> String {
     out.push_str(&format!("运行平台: {} / {}\n", facts.os, facts.arch));
     out.push_str(&format!(
         "本次运行时长: {}\n",
-        format_duration(facts.uptime)
+        format_duration_compact(facts.uptime)
     ));
 
     out.push_str("\n[rclone]\n");
@@ -238,7 +243,7 @@ fn render(facts: &Facts) -> String {
         CatalogFact::Status(status) => {
             out.push_str(&format!(
                 "数据库大小: {}\n",
-                format_bytes(status.database_bytes)
+                format_bytes_iec(status.database_bytes)
             ));
             out.push_str(&format!(
                 "总开关: {}\n",
@@ -302,14 +307,14 @@ fn render(facts: &Facts) -> String {
     out.push_str("\n[关键阶段耗时]\n");
     out.push_str(&format!(
         "应用启动至今: {}\n",
-        format_duration(facts.uptime)
+        format_duration_compact(facts.uptime)
     ));
     if let CatalogFact::Status(status) = &facts.catalog {
         out.push_str(&format!(
             "索引最近一次完整扫描距今: {}\n",
             match status.last_scan_finished_at {
                 Some(at) if facts.generated_at >= at as u64 => {
-                    format_duration(Duration::from_secs(facts.generated_at - at as u64))
+                    format_duration_compact(Duration::from_secs(facts.generated_at - at as u64))
                 }
                 Some(_) => "时钟异常（时间戳在未来）".to_owned(),
                 None => "尚无完整扫描".to_owned(),
@@ -481,39 +486,6 @@ fn sanitize_version_token(raw: &str) -> Option<String> {
     })
 }
 
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    let value = bytes as f64;
-    if value < KIB {
-        format!("{bytes} B")
-    } else if value < KIB * KIB {
-        format!("{:.1} KiB", value / KIB)
-    } else if value < KIB * KIB * KIB {
-        format!("{:.1} MiB", value / (KIB * KIB))
-    } else {
-        format!("{:.2} GiB", value / (KIB * KIB * KIB))
-    }
-}
-
-fn format_duration(duration: Duration) -> String {
-    let total = duration.as_secs();
-    let (days, hours, minutes, seconds) = (
-        total / 86_400,
-        (total % 86_400) / 3_600,
-        (total % 3_600) / 60,
-        total % 60,
-    );
-    if days > 0 {
-        format!("{days}d {hours}h {minutes}m")
-    } else if hours > 0 {
-        format!("{hours}h {minutes}m")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds}s")
-    } else {
-        format!("{seconds}s")
-    }
-}
-
 fn describe_timestamp(at: Option<i64>, now: u64) -> String {
     match at {
         None => "无".to_owned(),
@@ -526,56 +498,22 @@ fn describe_timestamp(at: Option<i64>, now: u64) -> String {
                 format!(
                     "{}（距今 {}）",
                     format_unix_utc(at),
-                    format_duration(Duration::from_secs(now - at))
+                    format_duration_compact(Duration::from_secs(now - at))
                 )
             }
         }
     }
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
-/// `YYYY-MM-DDTHH:MM:SSZ` without pulling in a time crate.
-fn format_unix_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let seconds_of_day = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        seconds_of_day / 3_600,
-        (seconds_of_day % 3_600) / 60,
-        seconds_of_day % 60
-    )
-}
-
-/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a Gregorian
-/// date without any timezone or leap-second table.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
 #[cfg(test)]
 mod tests {
     // Explicit imports only: a glob import would shadow `#[test]` with GPUI's
     // re-exported test macro.
-    use super::{
-        EXPORT_FILE_PREFIX, build_export, format_bytes, format_unix_utc, sanitize_version_token,
-        write_export,
+    use super::{EXPORT_FILE_PREFIX, build_export, sanitize_version_token, write_export};
+    use olyvo_domain::{
+        CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState, format_bytes_iec,
+        format_unix_utc,
     };
-    use olyvo_domain::{CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState};
     use olyvo_journal::TransferJournal;
     use std::{
         fs,
@@ -813,8 +751,8 @@ mod tests {
     fn formatting_helpers_are_stable() {
         assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(2048), "2.0 KiB");
-        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(format_bytes_iec(512), "512 B");
+        assert_eq!(format_bytes_iec(2048), "2.0 KiB");
+        assert_eq!(format_bytes_iec(5 * 1024 * 1024), "5.0 MiB");
     }
 }

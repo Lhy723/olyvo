@@ -7,6 +7,7 @@ use crate::models::search_model::{
 };
 use crate::session::{Command, SidebarRemote, WorkspaceView};
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::views::format::{format_epoch_utc, human_bytes};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
@@ -52,13 +53,8 @@ impl SearchRowViewModel {
     pub(crate) fn from_hit(hit: &SearchHit, remotes: &[SidebarRemote]) -> Self {
         let account_display = resolve_account_display(&hit.account, remotes);
         let parent_label = SharedString::from(format_hit_parent_label(hit));
-        let size_label = hit
-            .size_bytes
-            .filter(|_| !hit.is_dir)
-            .map(format_bytes_label);
-        let modified_label = hit
-            .modified_at
-            .map(|epoch| SharedString::from(format_epoch_utc(epoch)));
+        let size_label = hit.size_bytes.filter(|_| !hit.is_dir).map(human_bytes);
+        let modified_label = hit.modified_at.map(format_epoch_utc);
         Self {
             account_display,
             name: SharedString::from(hit.name.clone()),
@@ -104,47 +100,6 @@ pub(crate) fn format_hit_parent_label(hit: &SearchHit) -> String {
         Some((parent, _)) if !parent.is_empty() => format!("{}:{}", hit.account, parent),
         _ => format!("{}:", hit.account),
     }
-}
-
-/// Formats a byte count using binary units (`B`, `KB`, `MB`, `GB`, `TB`).
-pub(crate) fn format_bytes_label(bytes: u64) -> SharedString {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return SharedString::from(format!("{bytes} B"));
-    }
-    let mut value = bytes as f64 / 1024.;
-    let mut unit = 0;
-    while value >= 1024. && unit + 1 < UNITS.len() {
-        value /= 1024.;
-        unit += 1;
-    }
-    SharedString::from(format!("{value:.1} {}", UNITS[unit]))
-}
-
-/// Formats Unix seconds as a deterministic UTC timestamp (`YYYY-MM-DD HH:MM UTC`).
-pub(crate) fn format_epoch_utc(seconds: i64) -> String {
-    let days = seconds.div_euclid(86_400);
-    let remainder = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        remainder / 3_600,
-        (remainder % 3_600) / 60
-    )
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month as u32, day as u32)
 }
 
 /// Splits `text` into `(segment, is_highlighted)` runs for case-insensitive

@@ -18,6 +18,7 @@
 
 use crate::services::transfer_service::{self, PlanFailure, TransferCapabilities, TransferRequest};
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::views::format::human_bytes as format_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
@@ -1082,20 +1083,6 @@ fn stat(label: &'static str, value: SharedString, palette: &Palette) -> Div {
                 .text_color(palette.text)
                 .child(value),
         )
-}
-
-fn format_bytes(bytes: u64) -> SharedString {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return SharedString::from(format!("{bytes} B"));
-    }
-    let mut value = bytes as f64 / 1024.;
-    let mut unit = 0;
-    while value >= 1024. && unit + 1 < UNITS.len() {
-        value /= 1024.;
-        unit += 1;
-    }
-    SharedString::from(format!("{value:.1} {}", UNITS[unit]))
 }
 
 /// Opens the unified two-step copy approval sheet.

@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use olyvo_domain::{
-    CloudEntry, CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState,
+    CloudEntry, CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState, now_unix_secs,
 };
 use olyvo_journal::{TransferJournal, ensure_data_dir, ensure_private_file_mode};
 use olyvo_rclone::{
@@ -29,12 +29,6 @@ pub(crate) fn make_client_for_path(path: &CloudPath) -> Result<RcloneClient, Str
     } else {
         Ok(RcloneClient::new())
     }
-}
-
-fn unix_now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn next_op_id(prefix: &str) -> String {
@@ -209,7 +203,7 @@ pub(crate) fn execute_rename_with_client(
     if let Some(j) = journal {
         let started = JournalEvent::Started {
             id: op_id.clone(),
-            at: unix_now_seconds(),
+            at: now_unix_secs(),
             source: source.to_string(),
             destination: destination.to_string(),
             items: vec![JournalItem {
@@ -229,7 +223,7 @@ pub(crate) fn execute_rename_with_client(
             if let Some(j) = journal {
                 let _ = j.append(&JournalEvent::Finished {
                     id: op_id,
-                    at: unix_now_seconds(),
+                    at: now_unix_secs(),
                     state: TransferState::Completed,
                     items: vec![JournalItem {
                         name: preflight.new_name.clone(),
@@ -247,7 +241,7 @@ pub(crate) fn execute_rename_with_client(
             if let Some(j) = journal {
                 let _ = j.append(&JournalEvent::Finished {
                     id: op_id,
-                    at: unix_now_seconds(),
+                    at: now_unix_secs(),
                     state: TransferState::Cancelled,
                     items: vec![JournalItem {
                         name: preflight.new_name.clone(),
@@ -263,7 +257,7 @@ pub(crate) fn execute_rename_with_client(
             if let Some(j) = journal {
                 let _ = j.append(&JournalEvent::Finished {
                     id: op_id,
-                    at: unix_now_seconds(),
+                    at: now_unix_secs(),
                     state: TransferState::Failed,
                     items: vec![JournalItem {
                         name: preflight.new_name.clone(),
@@ -421,7 +415,7 @@ pub(crate) fn execute_edit_write_back_with_client(
     if let Some(j) = journal {
         let started = JournalEvent::Started {
             id: op_id.clone(),
-            at: unix_now_seconds(),
+            at: now_unix_secs(),
             source: destination.to_string(),
             destination: destination.to_string(),
             items: vec![JournalItem {
@@ -466,7 +460,7 @@ pub(crate) fn execute_edit_write_back_with_client(
                 };
                 let _ = j.append(&JournalEvent::Finished {
                     id: op_id,
-                    at: unix_now_seconds(),
+                    at: now_unix_secs(),
                     state: TransferState::Completed,
                     items: vec![JournalItem {
                         name: target_name,
@@ -482,7 +476,7 @@ pub(crate) fn execute_edit_write_back_with_client(
             if let Some(j) = journal {
                 let _ = j.append(&JournalEvent::Finished {
                     id: op_id,
-                    at: unix_now_seconds(),
+                    at: now_unix_secs(),
                     state: TransferState::Cancelled,
                     items: vec![JournalItem {
                         name: target_name,
@@ -498,7 +492,7 @@ pub(crate) fn execute_edit_write_back_with_client(
             if let Some(j) = journal {
                 let _ = j.append(&JournalEvent::Finished {
                     id: op_id,
-                    at: unix_now_seconds(),
+                    at: now_unix_secs(),
                     state: TransferState::Failed,
                     items: vec![JournalItem {
                         name: target_name,

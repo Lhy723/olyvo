@@ -16,6 +16,7 @@ use std::{
 use olyvo_credentials::{
     CredentialError, CredentialKey, CredentialRecord, CredentialStore, KeychainStore,
 };
+use olyvo_domain::now_unix_secs;
 use olyvo_oauth::{
     AUTHORIZATION_TIMEOUT, BrowserError, BrowserOpener, HttpTransport, OAuthClient, OAuthError,
     Provider, ProviderConfig, REFRESH_SKEW, RevokeOutcome, SecretString, UreqTransport,
@@ -416,13 +417,6 @@ fn display_email(provider: AccountProvider, email_hint: &str, account_id: &str) 
     }
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
-}
-
 fn seconds_since_epoch(time: SystemTime) -> Option<u64> {
     time.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
@@ -605,7 +599,7 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
             email,
             remote,
             expires_at_unix,
-            probe_at_unix: unix_now(),
+            probe_at_unix: now_unix_secs(),
         }
     }
 
@@ -681,7 +675,7 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
         }
         ProbeOutcome::Connected {
             remote: remote.to_owned(),
-            at_unix: unix_now(),
+            at_unix: now_unix_secs(),
         }
     }
 

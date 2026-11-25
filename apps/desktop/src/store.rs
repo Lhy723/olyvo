@@ -20,7 +20,7 @@ use crate::session::{
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use olyvo_catalog::CancelToken;
-use olyvo_domain::CloudEntry;
+use olyvo_domain::{CloudEntry, now_unix_secs_signed};
 use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -1473,17 +1473,9 @@ impl SessionStore {
             path.remote().to_owned(),
             path.relative_path().to_owned(),
             entries.to_vec(),
-            now_unix_seconds(),
+            now_unix_secs_signed(),
         );
     }
-}
-
-/// Wall-clock seconds for the catalog's `indexed_at`/`last_listed_at`: the
-/// moment the browse listing was obtained, not the moment it is written.
-fn now_unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
 }
 
 /// Map rollback state to UI availability. Only an actually restorable

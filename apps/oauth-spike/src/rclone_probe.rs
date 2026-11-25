@@ -3,9 +3,9 @@ use std::{
     env, fmt, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
+use olyvo_domain::now_unix_secs;
 use rand::Rng;
 
 use crate::{report::StepReport, timefmt::format_rfc3339};
@@ -311,13 +311,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Version {
     major: u64,
@@ -411,7 +404,7 @@ impl Fixture {
         let token = serde_json::json!({
             "access_token": self.access_token.as_str(),
             "token_type": "Bearer",
-            "expiry": format_rfc3339(now_unix() + 3_600),
+            "expiry": format_rfc3339(now_unix_secs() + 3_600),
         })
         .to_string();
         vec![

@@ -10,6 +10,7 @@
 use crate::models::download_model::{CLEANUP_NOTICE, DownloadFailure, DownloadResult};
 use crate::services::download_service::{DownloadId, DownloadSnapshot, DownloadState};
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::views::format::human_bytes as format_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
@@ -398,20 +399,6 @@ pub(crate) fn local_size_label(actual_bytes: Option<u64>, expected_bytes: Option
         (Some(actual), _) => format!("本地大小：{}", format_bytes(actual)),
         (None, _) => "本地大小：无法读取".to_owned(),
     }
-}
-
-fn format_bytes(bytes: u64) -> SharedString {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return SharedString::from(format!("{bytes} B"));
-    }
-    let mut value = bytes as f64 / 1024.;
-    let mut unit = 0;
-    while value >= 1024. && unit + 1 < UNITS.len() {
-        value /= 1024.;
-        unit += 1;
-    }
-    SharedString::from(format!("{value:.1} {}", UNITS[unit]))
 }
 
 /// Opens the download & open modal sheet.

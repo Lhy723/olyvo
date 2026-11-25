@@ -44,6 +44,8 @@ mod results;
 mod tests;
 
 #[allow(unused_imports)]
+pub(crate) use crate::views::format::{format_epoch_utc, human_bytes as format_bytes_label};
+#[allow(unused_imports)]
 pub(crate) use filters::{
     DOCUMENT_EXTENSIONS, FilterChip, IMAGE_EXTENSIONS, SIZE_10MB, SIZE_100MB, VIDEO_EXTENSIONS,
     account_token, active_filter_count, chip_is_active, cleared_query, filter_pill_label,
@@ -51,8 +53,8 @@ pub(crate) use filters::{
 };
 #[allow(unused_imports)]
 pub(crate) use results::{
-    SearchRowViewModel, format_bytes_label, format_epoch_utc, format_hit_parent_label,
-    resolve_account_display, split_highlighted_segments,
+    SearchRowViewModel, format_hit_parent_label, resolve_account_display,
+    split_highlighted_segments,
 };
 
 /// Invoked after live parent re-listing validates a search/recent hit for copy.

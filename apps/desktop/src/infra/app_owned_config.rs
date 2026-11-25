@@ -245,7 +245,7 @@ impl ConfigSink {
     /// the only good pre-change state. The file name carries a generation so
     /// the newest snapshot is discoverable without reading config contents.
     fn snapshot_backup(&self, before: &[u8]) -> Result<PathBuf, ConfigSinkError> {
-        ensure_private_dir(&self.directory)?;
+        ensure_data_dir(&self.directory)?;
         let generation = next_backup_generation(&self.directory)?;
         let path = self
             .directory
@@ -301,7 +301,7 @@ impl ConfigSink {
         }
         let config_path = self.config_path();
 
-        ensure_private_dir(&self.directory)?;
+        ensure_data_dir(&self.directory)?;
         let before = read_snapshot(&config_path)?;
         let before_existed = before.is_some();
         if contains_remote(before.as_deref(), &request.confirmation.remote) {
@@ -361,7 +361,7 @@ impl ConfigSink {
         if !matches!(request.backend.as_str(), "drive" | "onedrive" | "dropbox") {
             return Err(ConfigSinkError::InvalidDraft);
         }
-        ensure_private_dir(&self.directory)?;
+        ensure_data_dir(&self.directory)?;
         let config_path = self.config_path();
         let before = read_snapshot(&config_path)?;
         let before_existed = before.is_some();
@@ -500,7 +500,7 @@ impl ConfigSink {
         self.cancel.store(false, Ordering::Relaxed);
         let client = self.client()?;
         let config_path = self.config_path();
-        ensure_private_dir(&self.directory)?;
+        ensure_data_dir(&self.directory)?;
         let before = read_snapshot(&config_path)?;
         let before_existed = before.is_some();
         if !contains_remote(before.as_deref(), remote) {
@@ -686,7 +686,7 @@ fn map_adapter_error(error: AppOwnedConfigError) -> ConfigSinkError {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), ConfigSinkError> {
+fn ensure_data_dir(dir: &Path) -> Result<(), ConfigSinkError> {
     olyvo_journal::ensure_data_dir(dir).map_err(|error| match error.kind() {
         io::ErrorKind::PermissionDenied => ConfigSinkError::PermissionDenied,
         _ => ConfigSinkError::WriteFailed,

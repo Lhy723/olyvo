@@ -81,7 +81,7 @@ impl ThumbnailStore {
     }
 
     pub(crate) fn with_dir(cache_dir: PathBuf) -> Self {
-        let _ = ensure_private_dir(&cache_dir);
+        let _ = olyvo_journal::ensure_data_dir(&cache_dir);
         Self {
             cache_dir,
             entries: HashMap::new(),
@@ -419,16 +419,6 @@ pub(crate) fn is_eligible_for_thumbnail(entry: &CloudEntry) -> bool {
     crate::views::format::is_thumbnail_image_name(&entry.name)
 }
 
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
 /// Byte count of an existing non-empty regular file, narrowed to `0600`.
 ///
 /// Returns `None` for a missing, empty or unreadable path. Never builds an error
@@ -458,7 +448,7 @@ fn fetch_single_thumbnail(
     if shutdown.load(Ordering::Relaxed) {
         return None;
     }
-    ensure_private_dir(cache_dir).ok()?;
+    olyvo_journal::ensure_data_dir(cache_dir).ok()?;
     let client = if path.is_app_owned() {
         let data_dir = olyvo_journal::default_data_dir()?;
         let owned = AppOwnedConfigPath::new(data_dir).ok()?;

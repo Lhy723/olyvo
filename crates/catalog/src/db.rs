@@ -345,6 +345,11 @@ fn backup_before_upgrade(
 }
 
 /// Creates the data directory if needed and forces mode `0700` on Unix.
+///
+/// Catalog intentionally keeps this local instead of depending on
+/// `olyvo-journal`: it is a standalone SQLite store, while the journal owns
+/// transfer durability and platform data-directory composition. The local
+/// helper also preserves catalog's direct `CatalogError` mapping.
 pub(crate) fn ensure_private_dir(directory: &Path) -> Result<(), CatalogError> {
     fs::create_dir_all(directory)?;
     #[cfg(unix)]

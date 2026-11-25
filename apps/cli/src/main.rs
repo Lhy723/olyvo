@@ -4,6 +4,7 @@ use olyvo_catalog::{
 };
 use olyvo_domain::{
     CloudPath, CopyPlan, CopyPreview, CopyPreviewItem, CopyRecordState, DomainError,
+    format_bytes_human_up_to_gb, format_unix_utc_minute, now_unix_secs,
 };
 use olyvo_journal::{TransferJournal, elapsed_label};
 use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
@@ -560,7 +561,7 @@ fn run_catalog_search(args: &[String]) -> ExitCode {
     if let Some(days) = days {
         // Inclusive lower bound: `--days 30` keeps everything modified in the
         // last 30 days, matching the palette's `after:30d`.
-        let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+        let now = i64::try_from(now_unix_secs()).unwrap_or(i64::MAX);
         options.modified_after = Some(now.saturating_sub(days.saturating_mul(86_400)));
     }
     let limit = options.limit;
@@ -696,21 +697,7 @@ fn print_search_warnings(partial: bool, stale: bool, truncated: bool) {
 }
 
 fn bytes_label(bytes: Option<u64>) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let Some(bytes) = bytes else {
-        return "大小未知".to_owned();
-    };
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    bytes.map_or_else(|| "大小未知".to_owned(), format_bytes_human_up_to_gb)
 }
 
 /// Absolute timestamp in UTC (no local-time dependency, no locale surprises).
@@ -718,27 +705,7 @@ fn timestamp_label(at: Option<i64>) -> String {
     let Some(seconds) = at.filter(|value| *value > 0) else {
         return "时间未知".to_owned();
     };
-    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        rest / 3_600,
-        (rest % 3_600) / 60
-    )
-}
-
-/// Howard Hinnant's civil-from-days: days since 1970-01-01 → (year, month, day).
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
+    format_unix_utc_minute(seconds)
 }
 
 fn print_catalog_status(status: &CatalogStatus) {
@@ -769,7 +736,7 @@ fn print_catalog_status(status: &CatalogStatus) {
         "已索引文件: {} 个 · 刷新队列目录: {} 个",
         status.entries, status.dirs
     );
-    let now = unix_now();
+    let now = now_unix_secs();
     println!(
         "最近扫描开始: {}",
         scan_time_label(status.last_scan_started_at, now)
@@ -807,12 +774,6 @@ fn print_catalog_status(status: &CatalogStatus) {
 fn scan_time_label(at: Option<i64>, now: u64) -> String {
     at.and_then(|value| u64::try_from(value).ok())
         .map_or_else(|| "无记录".to_owned(), |value| elapsed_label(value, now))
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
 }
 
 fn print_catalog_error(error: &CatalogError) {
@@ -910,9 +871,7 @@ fn run_transfers(args: &[String]) -> ExitCode {
         .count();
     println!("记录: {} 条(其中 {interrupted} 条中断)", records.len());
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
+    let now = now_unix_secs();
     for record in records.iter().rev().take(20) {
         let (copied, skipped, failed, pending) = record.counts();
         println!(

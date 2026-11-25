@@ -4487,6 +4487,7 @@ name = "olyvo-oauth-spike"
 version = "0.1.0"
 dependencies = [
  "olyvo-credentials",
+ "olyvo-domain",
  "rand 0.10.4",
  "serde_json",
 ]

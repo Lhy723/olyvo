@@ -6,6 +6,7 @@
 //! to counts so a diagnostic dump can never print a filename or path.
 
 use olyvo_catalog::{MAX_RECENT_FILES, RankTier, RecentFile, RecentFilesResponse, SearchHit};
+use olyvo_domain::civil_from_days;
 use std::fmt;
 
 /// Maximum rows rendered by Home and Recent. The catalog returns at most 200;
@@ -190,20 +191,6 @@ fn day_label(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02} UTC")
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month as u32, day as u32)
 }
 
 #[cfg(test)]

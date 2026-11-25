@@ -23,7 +23,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_domain::{CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState};
+use olyvo_domain::{CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState, now_unix_secs};
 use std::rc::Rc;
 
 pub(crate) use crate::services::transfer_service::TransferHistory;
@@ -43,9 +43,7 @@ pub(crate) fn paths_label(record: &CopyRecord) -> SharedString {
 
 /// Formats relative elapsed age since the journal record started.
 pub(crate) fn record_age_label(record: &CopyRecord) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
+    let now = now_unix_secs();
     olyvo_journal::elapsed_label(record.started_at, now)
 }
 

@@ -10,7 +10,7 @@ use olyvo_catalog::{
     AccountStatus, CancelToken, Catalog, CatalogError, CatalogErrorKind, EntryFlow, ListedEntry,
     ListingSource, ProbeOutcome, STALE_ACCOUNT_AGE_SECS, ScanLimits, ScanRequest, ScanStatus,
 };
-use olyvo_domain::CloudEntry;
+use olyvo_domain::{CloudEntry, now_unix_secs_signed};
 use std::{
     path::PathBuf,
     sync::{
@@ -19,7 +19,7 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// Scan progress is pushed at most this often; a completed row batch supplies
@@ -336,7 +336,7 @@ impl Worker {
     fn catalog_rows(&mut self) -> Result<(Vec<IndexAccount>, u64, bool), IndexFailure> {
         self.ensure_open()?;
         let catalog = self.catalog.as_ref().expect("just opened");
-        let now = now_secs();
+        let now = now_unix_secs_signed();
         let accounts = catalog
             .accounts()
             .map_err(|error| IndexFailure::from_kind(error.kind()))?;
@@ -609,10 +609,4 @@ impl ListingSource for ProgressSource<'_> {
             flow
         })
     }
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
 }
