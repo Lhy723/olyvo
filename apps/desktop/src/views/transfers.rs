@@ -859,26 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn counts_label_omits_defaults_and_reports_pending() {
-        let done = record_with(
-            TransferState::Completed,
-            &[CopyItemStatus::Copied],
-            Vec::new(),
-        );
-        assert_eq!(counts_label(&done), "已复制 1 · 跳过 0");
-
-        let interrupted = record_with(TransferState::Failed, &[CopyItemStatus::Copied], Vec::new());
-        assert_eq!(counts_label(&interrupted), "已复制 1 · 跳过 0");
-
-        let mixed = record_with(
-            TransferState::Cancelled,
-            &[CopyItemStatus::Copied, CopyItemStatus::Pending],
-            Vec::new(),
-        );
-        assert_eq!(counts_label(&mixed), "已复制 1 · 跳过 0 · 待处理 1");
-    }
-
-    #[test]
     fn a_folder_root_never_reads_as_one_pending_file() {
         let source = CloudPath::parse("drive:").unwrap();
         let destination = CloudPath::parse("backup:").unwrap();

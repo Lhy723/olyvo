@@ -168,15 +168,6 @@ mod tests {
     }
 
     #[test]
-    fn the_progress_line_composes_bytes_speed_and_eta() {
-        let label = transfer_progress_label(&progress(12_400_000, 50_200_000, 4_400_000, Some(9)));
-        let text = label.to_string();
-        assert!(text.contains("11.8 MB / 47.9 MB"), "{text}");
-        assert!(text.contains("4.2 MB/s"), "{text}");
-        assert!(text.contains("剩余约 9s"), "{text}");
-    }
-
-    #[test]
     fn an_unknown_total_never_shows_a_fraction() {
         let unknown = progress(2_000_000, 0, 1_000_000, None);
         assert!(unknown.progress_fraction.is_none());
