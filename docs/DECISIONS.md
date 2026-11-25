@@ -402,3 +402,11 @@ Keeping the blocked track linked in every build costs a `Security.framework` dep
 ### Rollback
 
 Remove `--features keychain-oauth` gating and the `DisabledAccountGateway`, restore the two crates as non-optional dependencies, and drop the scaffold guard. The contract module can stay; it is a strict subset of the current gateway surface. No data migration is involved because the disabled path never wrote a credential.
+
+### Addendum 2026-11-25 (V3-4A breadcrumb quick-switch)
+
+- **Scope:** implements the already-approved V3-4A header interaction; no new ADR, provider scope, dependency or cloud mutation is introduced.
+- **Interaction:** breadcrumb text keeps its direct `Navigate` behavior. A separate, labelled chevron opens the sibling quick-switch popover, so navigation and branch switching are never ambiguous.
+- **Evidence boundary:** the root popover uses the already-loaded sidebar remote list; deeper popovers use only `DirListingCache` through safe `CloudPath::join` projection. No listing/probe is started by opening the menu. Missing and empty caches are distinct honest states, and menus show at most 100 real cached choices with the omitted count disclosed.
+- **Shared behavior:** the unified header and both ArcMD pane cards share one implementation and one open target. `Esc`, outside click, route/path changes and selecting a destination close it; the current branch is marked. Motion uses the shared overlay duration and Arc easing, collapsing to one frame under Reduce Motion.
+- **Verification:** desktop unit tests cover root/deep projection, file exclusion, malformed names and the menu bound; desktop clippy and the scaffold gate pass. The popover's on-screen click/keyboard path remains unobserved and is not claimed as GUI acceptance.

@@ -518,10 +518,10 @@ These tasks were completed before the direction reset. They are kept for traceab
 | V3-5A 多维度搜索过滤 | DONE（SQL 绑定参数 + 调色板芯片 + CLI 参数） |
 | V3-5B 空间洞察 | DONE（类型占比 / Top20 / 重复候选，纯只读） |
 | V3-5C 预览 2.0 | 部分（媒体元数据完成；缩放/旋转/←→/Markdown/JSON 视图待做） |
-| V3-4A 键盘与焦点 | 部分：二维方向键 ✅、弹窗焦点回归（kit 自带，F4 关闭）；面包屑快切 TODO |
+| V3-4A 键盘与焦点 | 代码 DONE：二维方向键 ✅、弹窗焦点回归（kit 自带，F4 关闭）、面包屑快切 ✅（缓存同级目录浮层）；浮层实机交互观察待补 |
 | V3-4B 置顶文件夹 | DONE（0600 JSON、上限 20、损坏降级、侧边栏常用位置） |
 
-### 下次接续：V3 剩余两项（2026-11-25 交接）
+### 下次接续：V3 剩余项与交接（2026-11-25）
 
 **V3-4A 键盘与焦点**，建议按 3 步拆，每步单独提交：
 
@@ -531,7 +531,7 @@ These tasks were completed before the direction reset. They are kept for traceab
    - 验收：`F2 → Esc → Space`、`⌘K → Esc → ⌘K` 全链路不用鼠标。当前 **F2 未选中行时是 no-op**，先确认选中/焦点链路再做结论。
 2. **二维方向键** — `session/{pane,reducer}.rs` + `views/file_list/{grid_view,gallery_view}.rs`。
    - `←/→/↑/↓` 按列数换算索引，`Shift+方向` 连续多选，`Enter/Space/F2` 与 List 一致；`session/tests.rs` 补换算与多选测试。
-3. **面包屑快切** — `views/header.rs`，点祖先段弹出同级目录菜单（数据来自 `DirListingCache`），一步跨分支。
+3. **面包屑快切 — DONE（代码与单测，2026-11-25）** — `views/header.rs` 在祖先文字旁增加独立 chevron，文字仍直达跳转；单栏与双栏共用浮层。根层使用已加载的 sidebar remotes，深层只读 `DirListingCache`，空/缺失缓存有诚实文案，100 项上限并显示省略数量，支持 `Esc`/外部点击/Reduce Motion。实机浮层点击与键盘路径仍待观察。
 
 **V3-5C 预览 2.0 交互**（媒体元数据已在 `d0c96c0` 落地，只差 UI）：
 - 已确认：GPUI 0.3.12 **没有旋转 transform**，旋转必须走 `sips -r` 生成 `0600` 私有副本（`thumbnail_service` 同款做法），四转回原图不损失质量。
