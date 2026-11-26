@@ -1,0 +1,66 @@
+use crate::views::format::{format_modified_short, human_bytes, kind_icon_and_label};
+use crate::views::header::DocFilter;
+use gpui_kit::SharedString;
+use gpui_kit::assets::IconName;
+use olyvo_domain::CloudEntry;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowDisplayData {
+    pub name: SharedString,
+    pub size_label: SharedString,
+    pub modified_label: SharedString,
+    pub is_dir: bool,
+    pub kind_icon: IconName,
+    pub kind_label: &'static str,
+}
+
+pub(crate) fn build_row_display_data(entry: &CloudEntry) -> RowDisplayData {
+    let (kind_icon, kind_label) = kind_icon_and_label(entry);
+    let size_label = if entry.is_dir {
+        SharedString::from("—")
+    } else {
+        entry
+            .bytes
+            .map(human_bytes)
+            .unwrap_or_else(|| SharedString::from("—"))
+    };
+    let modified_label = entry
+        .modified_at
+        .as_deref()
+        .map(format_modified_short)
+        .unwrap_or_else(|| SharedString::from("—"));
+    RowDisplayData {
+        name: SharedString::from(entry.name.clone()),
+        size_label,
+        modified_label,
+        is_dir: entry.is_dir,
+        kind_icon,
+        kind_label,
+    }
+}
+
+/// Pure projection of the pane's visible rows through the active kind chip:
+/// returns the rows that survive, as indices into the pane's visible order.
+///
+/// Kept apart from [`DocFilter::matches`] so a test can assert the *order* and
+/// the *indices* the view paints, not just the predicate. `None` entries (a
+/// row the pane cannot resolve) are dropped, exactly like
+/// [`build_row_display_data`] does.
+pub(crate) fn project_rows(filter: DocFilter, rows: &[Option<&CloudEntry>]) -> Option<Vec<usize>> {
+    (filter != DocFilter::All).then(|| filter.keep(rows))
+}
+
+/// Pure type-ahead matcher: finds the first row whose name starts with
+/// `query` (case-insensitive), falling back to a substring match.
+pub(crate) fn find_type_ahead_match(rows: &[RowDisplayData], query: &str) -> Option<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    rows.iter()
+        .position(|row| row.name.to_lowercase().starts_with(&needle))
+        .or_else(|| {
+            rows.iter()
+                .position(|row| row.name.to_lowercase().contains(&needle))
+        })
+}
