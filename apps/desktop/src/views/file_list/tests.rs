@@ -4,10 +4,16 @@
 // and shadow `#[test]`.
 
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
-use super::{HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match};
+use super::{
+    HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match, project_rows,
+    release_rows_on_tab_change,
+};
 use crate::infra::settings::RowDensity;
+use crate::session::TabId;
+use crate::views::header::DocFilter;
 use gpui_kit::assets::IconName;
 use olyvo_domain::CloudEntry;
+use std::rc::Rc;
 
 #[test]
 fn row_display_data_precomputes_dir_placeholder_and_file_size() {
@@ -71,6 +77,59 @@ fn type_ahead_finds_prefix_then_substring() {
     assert_eq!(find_type_ahead_match(&rows, "rep"), Some(1));
     assert_eq!(find_type_ahead_match(&rows, "2026"), Some(1));
     assert_eq!(find_type_ahead_match(&rows, "zzz"), None);
+}
+
+#[test]
+fn inactive_tabs_release_preformatted_rows_and_rebuild_without_losing_entries() {
+    let entries = [
+        CloudEntry {
+            name: "photo.jpg".to_owned(),
+            is_dir: false,
+            bytes: Some(128),
+            mime_type: Some("image/jpeg".to_owned()),
+            modified_at: None,
+        },
+        CloudEntry {
+            name: "notes.txt".to_owned(),
+            is_dir: false,
+            bytes: Some(64),
+            mime_type: None,
+            modified_at: None,
+        },
+    ];
+    let session_rows: Vec<Option<&CloudEntry>> = entries.iter().map(Some).collect();
+    let mut rows = Rc::new(entries.iter().map(build_row_display_data).collect());
+    let mut display = project_rows(DocFilter::Images, &session_rows).map(Rc::new);
+    let mut active_tab = Some(TabId(1));
+    let cached = Rc::clone(&rows);
+
+    assert!(!release_rows_on_tab_change(
+        TabId(1),
+        &mut active_tab,
+        &mut rows,
+        &mut display,
+    ));
+    assert!(Rc::ptr_eq(&cached, &rows), "the active tab keeps its cache");
+
+    assert!(release_rows_on_tab_change(
+        TabId(2),
+        &mut active_tab,
+        &mut rows,
+        &mut display,
+    ));
+    assert!(rows.is_empty());
+    assert!(display.is_none());
+    assert_eq!(
+        entries.len(),
+        2,
+        "lightweight session rows remain available"
+    );
+
+    rows = Rc::new(entries.iter().map(build_row_display_data).collect());
+    display = project_rows(DocFilter::Images, &session_rows).map(Rc::new);
+    assert_eq!(rows.len(), entries.len());
+    assert_eq!(display, Some(Rc::new(vec![0])));
+    assert_eq!(rows[1].name.as_ref(), "notes.txt");
 }
 
 #[test]

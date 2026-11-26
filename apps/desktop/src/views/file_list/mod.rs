@@ -9,6 +9,7 @@ use crate::services::thumbnail_service::{
 };
 use crate::session::{
     ClickModifiers, Command, FocusMovement, PaneId, PaneLayout, Sort, SortColumn, SortDirection,
+    TabId,
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
@@ -103,6 +104,7 @@ mod rows;
 
 pub(crate) use rows::{
     RowDisplayData, build_row_display_data, find_type_ahead_match, project_rows,
+    release_rows_on_tab_change,
 };
 
 #[allow(dead_code)]
@@ -121,6 +123,7 @@ pub(crate) struct FileListView {
     /// (and into the pane's visible order). `None` while the chip is `全部`,
     /// where painting order is the identity and costs nothing.
     display: Option<Rc<Vec<usize>>>,
+    active_tab: Option<TabId>,
     signature: Option<SnapshotSignature>,
     loading_started_at: Option<Instant>,
     hovered_row: Option<usize>,
@@ -169,6 +172,7 @@ impl FileListView {
             row_density,
             rows: Rc::new(Vec::new()),
             display: None,
+            active_tab: None,
             signature: None,
             loading_started_at: None,
             hovered_row: None,
@@ -242,7 +246,20 @@ impl FileListView {
         cx.notify();
     }
 
+    pub(crate) fn release_row_cache(&mut self, cx: &mut Context<Self>) {
+        self.rows = Rc::new(Vec::new());
+        self.display = None;
+        self.active_tab = None;
+        self.signature = None;
+        self.hovered_row = None;
+        self.dwell_ready_row = None;
+        self.context_menu = None;
+        cx.notify();
+    }
+
     fn recompute_rows_if_needed(&mut self, cx: &App) {
+        let tab = self.store.read(cx).active_tab_id();
+        release_rows_on_tab_change(tab, &mut self.active_tab, &mut self.rows, &mut self.display);
         let state = self.store.read(cx).state();
         let pane = state.pane(self.pane);
         let visible_count = pane.rows_count();

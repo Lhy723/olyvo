@@ -231,6 +231,17 @@ fn default_conflict_save_as_name(name: &str) -> String {
 }
 
 impl PreviewSheet {
+    pub(crate) fn release_for_reclaim(&mut self, cx: &mut Context<Self>) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.content.release();
+        self.siblings.clear();
+        self.sibling_index = None;
+        self.image_source = None;
+        self.image_notice = None;
+        cx.notify();
+    }
+
     pub(super) fn start(
         parent: CloudPath,
         entry: CloudEntry,
@@ -1030,6 +1041,7 @@ pub(crate) fn open_preview_sheet(
 ) {
     let sheet =
         cx.new(|cx| PreviewSheet::start(parent, entry, thumbnails, on_download, on_written, cx));
+    crate::infra::memory_reclaim::register_preview(sheet.downgrade());
     let footer = cx.new(|cx| PreviewSheetFooter::new(sheet.clone(), cx));
     window.open_dialog(cx, move |dialog, _window, _cx| {
         dialog

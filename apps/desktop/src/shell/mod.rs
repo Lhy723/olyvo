@@ -265,6 +265,9 @@ impl OlyvoApp {
             .update(cx, |store, _| store.reclaim_idle_memory(now));
         self.thumbnails
             .update(cx, |thumbs, _| thumbs.clear_inactive(active.as_ref()));
+        for list in &self.file_lists {
+            list.update(cx, |view, cx| view.release_row_cache(cx));
+        }
     }
 
     /// Prunes queued thumbnail fetches that no longer belong to what is on

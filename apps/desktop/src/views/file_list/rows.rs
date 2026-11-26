@@ -1,8 +1,10 @@
+use crate::session::TabId;
 use crate::views::format::{format_modified_short, human_bytes, kind_icon_and_label};
 use crate::views::header::DocFilter;
 use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 use olyvo_domain::CloudEntry;
+use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowDisplayData {
@@ -48,6 +50,24 @@ pub(crate) fn build_row_display_data(entry: &CloudEntry) -> RowDisplayData {
 /// [`build_row_display_data`] does.
 pub(crate) fn project_rows(filter: DocFilter, rows: &[Option<&CloudEntry>]) -> Option<Vec<usize>> {
     (filter != DocFilter::All).then(|| filter.keep(rows))
+}
+
+/// Drops preformatted rows when the active tab changes. The lightweight
+/// `CloudEntry` rows remain in `SessionState`/`DirListingCache`, so returning to
+/// the tab rebuilds the same projection without a remote fetch.
+pub(crate) fn release_rows_on_tab_change(
+    tab: TabId,
+    active_tab: &mut Option<TabId>,
+    rows: &mut Rc<Vec<RowDisplayData>>,
+    display: &mut Option<Rc<Vec<usize>>>,
+) -> bool {
+    if *active_tab == Some(tab) {
+        return false;
+    }
+    *active_tab = Some(tab);
+    *rows = Rc::new(Vec::new());
+    *display = None;
+    true
 }
 
 /// Pure type-ahead matcher: finds the first row whose name starts with

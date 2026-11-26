@@ -29,6 +29,8 @@ use crate::shell::OlyvoApp;
 /// A weak handle keeps this registry from extending the lifetime of a window
 /// that is going away; the pass simply skips handles that no longer upgrade.
 static IDLE_TARGETS: Mutex<Vec<WeakEntity<OlyvoApp>>> = Mutex::new(Vec::new());
+static PREVIEW_TARGETS: Mutex<Vec<WeakEntity<crate::views::sheets::preview_sheet::PreviewSheet>>> =
+    Mutex::new(Vec::new());
 
 /// Registers a window root so the Dock-only pass can reach its caches. Called
 /// once per window; dead roots from earlier windows are dropped first so the
@@ -39,6 +41,17 @@ pub(crate) fn register_window(window: WeakEntity<OlyvoApp>) {
         .unwrap_or_else(|poison| poison.into_inner());
     targets.retain(|target| target.upgrade().is_some());
     targets.push(window);
+}
+
+/// Registers an open preview without keeping its text/image buffers alive.
+pub(crate) fn register_preview(
+    preview: WeakEntity<crate::views::sheets::preview_sheet::PreviewSheet>,
+) {
+    let mut targets = PREVIEW_TARGETS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    targets.retain(|target| target.upgrade().is_some());
+    targets.push(preview);
 }
 
 /// Runs the reclaim pass on every window root that is still alive.
@@ -59,6 +72,16 @@ pub(crate) fn reclaim_idle_memory(cx: &mut App) {
     for target in targets {
         // A root released between the two steps has nothing left to free.
         let _ = target.update(cx, |app, cx| app.reclaim_idle_memory(now, cx));
+    }
+    let previews: Vec<WeakEntity<crate::views::sheets::preview_sheet::PreviewSheet>> = {
+        let mut targets = PREVIEW_TARGETS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        targets.retain(|target| target.upgrade().is_some());
+        targets.clone()
+    };
+    for preview in previews {
+        let _ = preview.update(cx, |sheet, cx| sheet.release_for_reclaim(cx));
     }
 }
 
