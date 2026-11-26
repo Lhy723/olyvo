@@ -511,7 +511,10 @@ impl OlyvoApp {
         let store_sub = cx.subscribe_in(
             &store,
             window,
-            |this, store, _ev: &StoreEvent, window, cx| {
+            |this, store, ev: &StoreEvent, window, cx| {
+                if let StoreEvent::HealthCheckFinished(summary) = ev {
+                    this.show_health_check_summary(summary, cx);
+                }
                 if let Some((parent, entry)) =
                     store.update(cx, |store, _| store.take_preview_request())
                 {

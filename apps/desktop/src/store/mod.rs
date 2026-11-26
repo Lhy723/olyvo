@@ -21,16 +21,17 @@ use std::{collections::BTreeMap, sync::Arc};
 mod config;
 pub(crate) mod diff;
 mod listing;
-mod probes;
+pub(crate) mod probes;
 mod transfer;
 
 pub(crate) use probes::{connection_label, connection_status_token};
 
 /// Emitted after every state change so views can repaint and the window can
 /// persist the current route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StoreEvent {
     Changed,
+    HealthCheckFinished(probes::HealthCheckSummary),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +68,8 @@ pub(crate) struct SessionStore {
     clipboard: Option<CopyClipboard>,
     /// UI-only effect drained by the shell after the store emits `Changed`.
     preview_request: Option<(olyvo_domain::CloudPath, CloudEntry)>,
+    /// Prevents overlapping all-account inspections and their Toast summaries.
+    health_check_running: bool,
 }
 
 impl Drop for SessionStore {
@@ -100,6 +103,7 @@ impl SessionStore {
             listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
             preview_request: None,
+            health_check_running: false,
         }
     }
 
@@ -132,6 +136,7 @@ impl SessionStore {
             listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
             preview_request: None,
+            health_check_running: false,
         }
     }
 
@@ -165,6 +170,10 @@ impl SessionStore {
 
     pub(crate) fn active_tab_id(&self) -> crate::session::TabId {
         self.active_tab().id()
+    }
+
+    pub(crate) fn health_check_running(&self) -> bool {
+        self.health_check_running
     }
 
     pub(crate) fn clipboard(&self) -> Option<&CopyClipboard> {
@@ -432,6 +441,7 @@ impl SessionStore {
                     targets,
                 } => self.run_quota_probes(generation, targets, cx),
                 Effect::ProbeRemotes(targets) => self.run_reachability_probes(targets, cx),
+                Effect::HealthCheckAll => self.run_health_check(cx),
             }
         }
     }

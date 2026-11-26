@@ -35,7 +35,7 @@ use crate::theme::palette::Palette;
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Sizable as _, StyledExt as _,
+    Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -159,6 +159,7 @@ impl Render for HomeView {
             )
         };
         vm.apply_insights_state(&self.insights);
+        let health_running = self.store.read(cx).health_check_running();
 
         let quota_value = match (vm.probed_used_bytes, vm.probed_total_bytes) {
             (Some(used), Some(total)) => {
@@ -312,19 +313,42 @@ impl Render for HomeView {
                                     .child(format!("所有存储空间（{}）", vm.cards.len())),
                             )
                             .child(
-                                Button::new("home-grid-add-cloud")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("添加网盘")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |s, cx| {
-                                            s.dispatch(
-                                                Command::SetWorkspaceView(WorkspaceView::AddCloud),
-                                                cx,
-                                            );
-                                        });
-                                    })),
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("home-health-check-all")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .label(if health_running {
+                                                "巡检中…"
+                                            } else {
+                                                "全部重新检测"
+                                            })
+                                            .disabled(health_running)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.store.update(cx, |s, cx| {
+                                                    s.dispatch(Command::HealthCheckAll, cx);
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("home-grid-add-cloud")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label("添加网盘")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.store.update(cx, |s, cx| {
+                                                    s.dispatch(
+                                                        Command::SetWorkspaceView(
+                                                            WorkspaceView::AddCloud,
+                                                        ),
+                                                        cx,
+                                                    );
+                                                });
+                                            })),
+                                    ),
                             ),
                     )
                     .child(grid),

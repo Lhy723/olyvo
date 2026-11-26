@@ -4,6 +4,25 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V5 Wave 1–2 acceptance scorecard (2026-11-26)
+
+Six atomic commits: `2dab151` (V5-1A Part 1), `0bb68a1` (V5-1A Part 2), `519db04` (V5-1B), `b36f89a` (V5-2A), `e4b1b8d` (V5-2B), `HEAD` (V5-2C). Every commit passed `scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo test -p olyvo-desktop --features keychain-oauth`.
+
+| Metric | V4 baseline | V5 final measured result | Acceptance note |
+| --- | --- | --- | --- |
+| Largest desktop non-test implementation | 1,877 (`store.rs`) | **1,177 (`models/accounts_model.rs`)** | All desktop non-test implementation files are ≤1,200 lines; **0** exceed the cap. |
+| Workspace tests | 993 passed / 3 ignored | **1,003 passed / 3 ignored** | Default desktop **392 passed / 2 ignored**; `keychain-oauth` desktop **410 passed / 2 ignored**. |
+| Inactive-tab display cache | Two reused FileList entities; no explicit tab-change release | Tab change and Dock-only reclaim drop `RowDisplayData`; retained `CloudEntry` rows rebuild on return | Unit test proves release + rebuild without data loss. No live RSS curve captured. |
+| Runtime RSS / cache watermarks | Instrumented, no live sample | Unified reclaim includes FileList, PreviewSheet, `DirListingCache`, `ThumbnailStore` and catalog | No real five-stage RSS sample was captured; instrumentation remains unit-tested only. |
+| Transfer bandwidth | No `--bwlimit` | Validated persisted presets; structured `--bwlimit <N>K` only for limited new tasks | Adapter exact-argv/zero/illegal tests and settings `0600` round-trip pass. Real throughput control unobserved. |
+| Folder Diff | Direct-child only, no filters | Kind chips + keyword + optional recursive read-only compare, **5,000 items / 30 s**, cancel kill+reap, explicit partial labels | Domain relative-path/truncation tests and desktop cancel/reap test pass; real-cloud/GUI unobserved. |
+| Multi-account health | Per-account probe only | Home/Add Cloud “全部重新检测”, max **4** concurrent, count-only Toast and managed reauth action | Mixed-state/sentinel test passes; live provider and GUI behavior unobserved. |
+| Release size / 1M benchmark | 18,373,776-byte fat binary; 70.6 ms worst p95 | **Not rerun in V5** | V4 values remain the latest measured artifacts; no V5 size/performance claim. |
+
+**Task status:** V5-1A, V5-1B, V5-2A, V5-2B and V5-2C are **DONE in code and unit tests**. Pure structural commits changed no behavior; no Cargo direct dependency was added; the default-vs-`keychain-oauth` boundary remains isolated; Wave 6B ADR-gated writes remain unstarted.
+
+**Still requires human macOS GUI / real-cloud acceptance:** tab-switch cache rebuild and Dock-only RSS curve; Settings bandwidth presets and CopySheet/TransferPill labels; real `--bwlimit` throughput; Folder Diff chips/keyword/recursive cancel/partial copy flows; all-account health Toast and reauthorization jump. No screen observation is claimed for these V5 items.
+
 ## V4 Wave 3 → 6A acceptance scorecard (2026-11-26)
 
 Six atomic commits: `30b9fe2` (V4-3A), `5f4360f` (V4-3B), `18d8296` (V4-4A), `5f570ca` (V4-4B), `1b91ad6` (V4-5A/5B), and the V4-6A Folder Diff commit. Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests. Final quiet counts: **workspace 993 passed / 0 failed / 3 ignored**, default desktop **387 passed / 2 ignored**, `keychain-oauth` desktop **404 passed / 2 ignored**.

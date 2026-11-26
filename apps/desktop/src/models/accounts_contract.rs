@@ -136,6 +136,23 @@ pub enum ProbeOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedQuota {
+    pub used_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub other_bytes: Option<u64>,
+    pub trashed_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedQuotaOutcome {
+    Available(ManagedQuota),
+    Unsupported,
+    TimedOut,
+    Failed(OnboardingFailure),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(feature = "keychain-oauth"), allow(dead_code))]
 pub enum DisconnectOutcome {
     Removed {
@@ -178,6 +195,11 @@ pub trait AccountGateway: Send + Sync {
         existing: Option<AccountIdentity>,
     ) -> AuthorizeOutcome;
     fn probe_live(&self, remote: &str, account_id: &str) -> ProbeOutcome;
+    /// Read-only managed `rclone about`; gateways without quota support report
+    /// `Unsupported` rather than inventing capacity.
+    fn probe_quota(&self, _remote: &str, _account_id: &str) -> ManagedQuotaOutcome {
+        ManagedQuotaOutcome::Unsupported
+    }
     fn disconnect(&self, remote: &str, account_id: &str) -> DisconnectOutcome;
 }
 

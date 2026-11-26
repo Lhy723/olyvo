@@ -647,6 +647,7 @@ impl SessionState {
                 }
                 vec![Effect::ProbeRemotes(targets)]
             }
+            Command::HealthCheckAll => vec![Effect::HealthCheckAll],
             Command::SetSplitRatio(ratio) => {
                 self.pane_split_ratio = if ratio.is_finite() {
                     ratio.clamp(0.25, 0.75)

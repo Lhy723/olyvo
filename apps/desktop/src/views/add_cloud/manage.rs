@@ -102,14 +102,11 @@ impl AddCloudView {
                             .ghost()
                             .small()
                             .icon(IconName::RefreshCw)
-                            .label("刷新")
+                            .label("全部重新检测")
+                            .disabled(self.store.read(cx).health_check_running())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.store.update(cx, |store, cx| {
-                                    store.dispatch(Command::Probe, cx);
-                                    store.dispatch(
-                                        Command::Config(ConfigCommand::RefreshManagedRemotes),
-                                        cx,
-                                    );
+                                    store.dispatch(Command::HealthCheckAll, cx);
                                 });
                             })),
                     ),

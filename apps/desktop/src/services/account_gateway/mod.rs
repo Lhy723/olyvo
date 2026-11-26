@@ -137,6 +137,51 @@ impl<T: HttpTransport> RealAccountGateway<T> {
     }
 }
 
+struct ManagedProbeInput {
+    provider: AccountProvider,
+    token: SecretString,
+    expires_at: SystemTime,
+    client_id: String,
+}
+
+impl<T: HttpTransport> RealAccountGateway<T> {
+    fn managed_probe_input(
+        &self,
+        remote: &str,
+        account_id: &str,
+    ) -> Result<ManagedProbeInput, OnboardingFailure> {
+        let provider = AccountProvider::ALL
+            .into_iter()
+            .find(|provider| remote.starts_with(provider.remote_prefix()))
+            .ok_or(OnboardingFailure::InvalidCallback {
+                reason: "invalid remote name",
+            })?;
+        let key = CredentialKey::new(credential_provider(provider), account_id).map_err(|_| {
+            OnboardingFailure::InvalidCallback {
+                reason: "invalid account id",
+            }
+        })?;
+        let record = self
+            .credentials
+            .load(&key)
+            .map_err(|error| classify_credential(&error).onboarding())?
+            .ok_or(OnboardingFailure::ReauthorizationRequired)?;
+        let settings = self
+            .settings
+            .get(&provider)
+            .ok_or(OnboardingFailure::MissingClientId)?;
+        let fresh = self
+            .access_for(provider, remote, &key, &record, settings)
+            .map_err(|failure| failure.onboarding())?;
+        Ok(ManagedProbeInput {
+            provider,
+            token: fresh.token,
+            expires_at: fresh.expires_at,
+            client_id: settings.client_id.clone(),
+        })
+    }
+}
+
 impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
     fn probe_credentials(&self) -> Result<(), GatewayFailure> {
         self.credentials
@@ -310,68 +355,22 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
     }
 
     fn probe_live(&self, remote: &str, account_id: &str) -> ProbeOutcome {
-        let provider = AccountProvider::ALL
-            .into_iter()
-            .find(|provider| remote.starts_with(provider.remote_prefix()));
-        let Some(provider) = provider else {
-            return ProbeOutcome::Failed {
-                remote: remote.to_owned(),
-                failure: OnboardingFailure::InvalidCallback {
-                    reason: "invalid remote name",
-                },
-            };
-        };
-        let key = match CredentialKey::new(credential_provider(provider), account_id) {
-            Ok(key) => key,
-            Err(_) => {
-                return ProbeOutcome::Failed {
-                    remote: remote.to_owned(),
-                    failure: OnboardingFailure::InvalidCallback {
-                        reason: "invalid account id",
-                    },
-                };
-            }
-        };
-        let record = match self.credentials.load(&key) {
-            Ok(Some(record)) => record,
-            Ok(None) => {
-                return ProbeOutcome::Failed {
-                    remote: remote.to_owned(),
-                    failure: OnboardingFailure::ReauthorizationRequired,
-                };
-            }
-            Err(error) => {
-                return ProbeOutcome::Failed {
-                    remote: remote.to_owned(),
-                    failure: classify_credential(&error).onboarding(),
-                };
-            }
-        };
-        let settings = match self.settings.get(&provider) {
-            Some(settings) => settings,
-            None => {
-                return ProbeOutcome::Failed {
-                    remote: remote.to_owned(),
-                    failure: OnboardingFailure::MissingClientId,
-                };
-            }
-        };
-        let fresh = match self.access_for(provider, remote, &key, &record, settings) {
-            Ok(fresh) => fresh,
+        let input = match self.managed_probe_input(remote, account_id) {
+            Ok(input) => input,
             Err(failure) => {
                 return ProbeOutcome::Failed {
                     remote: remote.to_owned(),
-                    failure: failure.onboarding(),
+                    failure,
                 };
             }
         };
         if let Err(error) = self.probe.probe(
             remote,
-            provider,
+            input.provider,
             account_id,
-            fresh.token.expose(),
-            fresh.expires_at,
-            &settings.client_id,
+            input.token.expose(),
+            input.expires_at,
+            &input.client_id,
         ) {
             cache_lock(&self.access_cache).remove(remote);
             return ProbeOutcome::Failed {
@@ -382,6 +381,36 @@ impl<T: HttpTransport> AccountGateway for RealAccountGateway<T> {
         ProbeOutcome::Connected {
             remote: remote.to_owned(),
             at_unix: now_unix_secs(),
+        }
+    }
+
+    fn probe_quota(&self, remote: &str, account_id: &str) -> ManagedQuotaOutcome {
+        let input = match self.managed_probe_input(remote, account_id) {
+            Ok(input) => input,
+            Err(failure) => return ManagedQuotaOutcome::Failed(failure),
+        };
+        match self.probe.probe_quota(
+            remote,
+            input.provider,
+            account_id,
+            input.token.expose(),
+            input.expires_at,
+            &input.client_id,
+        ) {
+            Ok(olyvo_rclone::StorageAboutOutcome::Available(quota)) => {
+                ManagedQuotaOutcome::Available(ManagedQuota {
+                    used_bytes: quota.used_bytes,
+                    total_bytes: quota.total_bytes,
+                    free_bytes: quota.free_bytes,
+                    other_bytes: quota.other_bytes,
+                    trashed_bytes: quota.trashed_bytes,
+                })
+            }
+            Ok(olyvo_rclone::StorageAboutOutcome::Unsupported) => ManagedQuotaOutcome::Unsupported,
+            Err(olyvo_rclone::ManagedError::Rclone(olyvo_rclone::RcloneFailure::TimedOut {
+                ..
+            })) => ManagedQuotaOutcome::TimedOut,
+            Err(error) => ManagedQuotaOutcome::Failed(classify_managed(&error).onboarding()),
         }
     }
 

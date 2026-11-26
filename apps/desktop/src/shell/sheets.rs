@@ -201,6 +201,45 @@ impl OlyvoApp {
         let _ = download_sheet::open_download_sheet(snapshot, Rc::new(|_, _| {}), window, cx);
     }
 
+    pub(super) fn show_health_check_summary(
+        &mut self,
+        summary: &crate::store::probes::HealthCheckSummary,
+        cx: &mut Context<Self>,
+    ) {
+        let text = summary.toast_text();
+        let Some(target) = summary.first_reauth() else {
+            self.push_toast_kind(crate::views::toast::ToastKind::Success, &text, cx);
+            return;
+        };
+        let remote = target.raw_name.clone();
+        let account_id = target.account_id.clone();
+        let store = self.store.clone();
+        let app = cx.entity().downgrade();
+        let handler: ToastActionHandler = Rc::new(move |_, cx| {
+            let _ = app.update(cx, |app, cx| {
+                store.update(cx, |store, cx| {
+                    store.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);
+                    if !account_id.is_empty() {
+                        store.dispatch(
+                            Command::Accounts(
+                                crate::models::accounts_model::AccountsCommand::Reauth {
+                                    remote: remote.clone(),
+                                    account_id: account_id.clone(),
+                                },
+                            ),
+                            cx,
+                        );
+                    }
+                });
+                app.add_cloud_view.update(cx, |view, cx| {
+                    view.set_tab(crate::views::add_cloud::AddCloudTab::QuickOAuth, cx);
+                });
+                cx.notify();
+            });
+        });
+        self.push_toast_with_action(&text, "去重新授权", handler, cx);
+    }
+
     fn approve_transfer_handler(&self, cx: &Context<Self>) -> ApproveTransferHandler {
         let this = cx.entity().downgrade();
         Rc::new(

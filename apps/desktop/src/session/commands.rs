@@ -151,6 +151,8 @@ pub enum Command {
     RefreshRemoteQuota(String),
     ProbeAllRemotes,
     ProbeSingleRemote(String),
+    /// Live, bounded health inspection of every configured account.
+    HealthCheckAll,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +186,7 @@ pub enum Effect {
         targets: Vec<RemoteProbeTarget>,
     },
     ProbeRemotes(Vec<RemoteProbeTarget>),
+    HealthCheckAll,
     Accounts(AccountsEffect),
     Setup {
         owner: TabId,
