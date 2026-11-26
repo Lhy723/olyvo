@@ -214,6 +214,10 @@ pub trait RemoteBackend {
         BackendCapabilities::default()
     }
 
+    /// Applies the approved task's bandwidth policy immediately before its
+    /// first copy child starts. Backends without bandwidth control ignore it.
+    fn set_transfer_bandwidth_limit(&self, _kibps: Option<u32>) {}
+
     /// Lists one directory, non-recursively.
     fn list(&self, path: &CloudPath, cancel: &CancelToken)
     -> Result<Vec<CloudEntry>, BackendError>;

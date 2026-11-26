@@ -28,6 +28,7 @@
 use crate::{
     infra::async_signal::{NotifySender, SignalSender},
     infra::rclone_backend::{RcloneBackend, location_client, probe_location_capabilities},
+    infra::settings::TransferBandwidthLimit,
 };
 use olyvo_domain::{
     CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, DomainError, FailureCause,
@@ -231,6 +232,7 @@ pub(crate) fn plan_with_backend<B: RemoteBackend>(
 pub(crate) struct PlanOutcome {
     pub(crate) plan: TransferPlan,
     pub(crate) capabilities: TransferCapabilities,
+    pub(crate) bandwidth_limit: TransferBandwidthLimit,
 }
 
 /// Controls whether pre-copy planning runs `rclone backend features`.
@@ -261,7 +263,10 @@ pub(crate) fn plan_remote(
         enabled: prefs.probe_capabilities,
         timeout: Duration::from_millis(prefs.capability_timeout_ms),
     };
-    plan_remote_with_options(location_client(RcloneClient::new()), request, cfg, cancel)
+    let mut outcome =
+        plan_remote_with_options(location_client(RcloneClient::new()), request, cfg, cancel)?;
+    outcome.bandwidth_limit = prefs.transfer_bandwidth_limit;
+    Ok(outcome)
 }
 
 /// Planning against a specific rclone client, allowing probe injection and
@@ -307,6 +312,7 @@ pub(crate) fn plan_remote_with_options(
     Ok(PlanOutcome {
         plan,
         capabilities: capability_snapshot(backend.capabilities(), probed.is_some()),
+        bandwidth_limit: TransferBandwidthLimit::Unlimited,
     })
 }
 
@@ -489,6 +495,9 @@ pub(crate) struct TaskSnapshot {
     /// Capabilities the destination backend actually reported before this run.
     /// All fields are conservative defaults when the probe failed.
     pub(crate) capabilities: TransferCapabilities,
+    /// Bandwidth policy captured for this approved task and applied only when
+    /// its first copy child starts.
+    pub(crate) bandwidth_limit: TransferBandwidthLimit,
     /// The roots the user approved; a retry re-lists and re-expands them, so a
     /// whole folder is never the retry unit.
     pub(crate) roots: Vec<CopyPreviewItem>,
@@ -582,6 +591,10 @@ impl TaskSnapshot {
     /// verification claim; it only says what the destination reported.
     pub(crate) fn capability_note(&self) -> String {
         capability_note(&self.capabilities)
+    }
+
+    pub(crate) fn bandwidth_label(&self) -> String {
+        self.bandwidth_limit.label()
     }
 
     /// True when a local journal failure is the only terminal explanation: the
@@ -763,11 +776,30 @@ impl TransferService {
 
     /// Starts with a capability snapshot captured by the approval preview. The
     /// backend's own capabilities are a fallback for callers without a preview.
+    #[cfg(test)]
     pub(crate) fn start_with_capabilities<B: RemoteBackend + Send + 'static>(
         &mut self,
         approved: ApprovedTransfer,
         backend: B,
         capabilities: Option<TransferCapabilities>,
+    ) -> Result<TaskId, StartFailure> {
+        self.start_with_capabilities_and_bandwidth(
+            approved,
+            backend,
+            capabilities,
+            TransferBandwidthLimit::Unlimited,
+        )
+    }
+
+    /// Starts an approved task with the bandwidth snapshot shown in its
+    /// preview. The backend is configured inside the worker closure, so a
+    /// queued task never changes the running task's limit.
+    pub(crate) fn start_with_capabilities_and_bandwidth<B: RemoteBackend + Send + 'static>(
+        &mut self,
+        approved: ApprovedTransfer,
+        backend: B,
+        capabilities: Option<TransferCapabilities>,
+        bandwidth_limit: TransferBandwidthLimit,
     ) -> Result<TaskId, StartFailure> {
         let Some(journal) = self.journal.clone() else {
             return Err(StartFailure::NoJournal);
@@ -782,7 +814,7 @@ impl TransferService {
         // thread. Only an explicitly observed SHA-256 can support that receipt.
         let capabilities =
             capabilities.unwrap_or_else(|| capability_snapshot(backend.capabilities(), false));
-        let mut record = TaskRecord::begin(id, &approved, capabilities);
+        let mut record = TaskRecord::begin(id, &approved, capabilities, bandwidth_limit);
         let cancel = record.cancel.clone();
         let queued = self.active_count() > 0;
         if queued {
@@ -791,6 +823,7 @@ impl TransferService {
         }
         self.tasks.push(record);
         let run: QueuedRun = Box::new(move |journal, cancel, sender| {
+            backend.set_transfer_bandwidth_limit(bandwidth_limit.kibps());
             let observer = ServiceObserver {
                 task: id,
                 sender: sender.clone(),

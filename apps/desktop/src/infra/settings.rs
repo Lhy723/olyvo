@@ -340,6 +340,66 @@ impl TabSnapshot {
     }
 }
 
+/// Structured transfer bandwidth policy. Persisted values are parsed as a
+/// bounded integer enum; raw user strings never reach rclone argv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TransferBandwidthLimit {
+    #[default]
+    Unlimited,
+    LimitKiBps(u32),
+}
+
+impl TransferBandwidthLimit {
+    pub(crate) const PRESETS: [Self; 6] = [
+        Self::Unlimited,
+        Self::LimitKiBps(512),
+        Self::LimitKiBps(1024),
+        Self::LimitKiBps(2048),
+        Self::LimitKiBps(5120),
+        Self::LimitKiBps(10240),
+    ];
+
+    pub(crate) fn new(kibps: u32) -> Option<Self> {
+        (1..=1024 * 1024)
+            .contains(&kibps)
+            .then_some(Self::LimitKiBps(kibps))
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Option<Self> {
+        match raw {
+            "unlimited" => Some(Self::Unlimited),
+            _ if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) => {
+                raw.parse::<u32>().ok().and_then(Self::new)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn key(self) -> String {
+        match self {
+            Self::Unlimited => "unlimited".to_owned(),
+            Self::LimitKiBps(value) => value.to_string(),
+        }
+    }
+
+    pub(crate) fn kibps(self) -> Option<u32> {
+        match self {
+            Self::Unlimited => None,
+            Self::LimitKiBps(value) => Some(value),
+        }
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Unlimited => "不限速".to_owned(),
+            Self::LimitKiBps(kib) if kib % 1024 == 0 => {
+                format!("已限速 {} MB/s", kib / 1024)
+            }
+            Self::LimitKiBps(kib) => format!("已限速 {kib} KB/s"),
+        }
+    }
+}
+
 /// Persisted window geometry and tab session, restored on the next launch.
 /// `route` mirrors the active tab's route so existing readers (and older
 /// builds) keep seeing the plain last-route line.
@@ -362,6 +422,7 @@ pub(crate) struct UiPrefs {
     pub probe_capabilities: bool,
     pub capability_timeout_ms: u64,
     pub browse_view_mode: BrowseViewMode,
+    pub transfer_bandwidth_limit: TransferBandwidthLimit,
 }
 
 impl Default for UiPrefs {
@@ -384,6 +445,7 @@ impl Default for UiPrefs {
             probe_capabilities: true,
             capability_timeout_ms: DEFAULT_CAPABILITY_TIMEOUT_MS,
             browse_view_mode: BrowseViewMode::List,
+            transfer_bandwidth_limit: TransferBandwidthLimit::Unlimited,
         }
     }
 }
@@ -455,6 +517,11 @@ impl UiPrefs {
             .take()
             .and_then(|remote| sanitize_remote_token(&remote));
         self.capability_timeout_ms = normalize_capability_timeout_ms(self.capability_timeout_ms);
+        if let TransferBandwidthLimit::LimitKiBps(value) = self.transfer_bandwidth_limit
+            && TransferBandwidthLimit::new(value).is_none()
+        {
+            self.transfer_bandwidth_limit = TransferBandwidthLimit::Unlimited;
+        }
         self
     }
 }
@@ -677,6 +744,11 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                     prefs.browse_view_mode = mode;
                 }
             }
+            "transfer_bwlimit" => {
+                if let Some(limit) = TransferBandwidthLimit::from_key(value.trim()) {
+                    prefs.transfer_bandwidth_limit = limit;
+                }
+            }
             // One persisted tab per line: `tabs.<index>.route=<route>` and,
             // only for a tab left on Browse, `tabs.<index>.path=<remote:path>`.
             key if key.trim().starts_with("tabs.") => {
@@ -723,7 +795,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
     let mut raw = format!(
         "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nrow_density={}\n\
          startup_page={}\ndefault_layout={}\ndefault_sort_col={}\ndefault_sort_dir={}\n\
-         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\n",
+         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\ntransfer_bwlimit={}\n",
         prefs.width.round() as i64,
         prefs.height.round() as i64,
         prefs.route.key(),
@@ -739,6 +811,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
         prefs.probe_capabilities,
         normalize_capability_timeout_ms(prefs.capability_timeout_ms),
         prefs.browse_view_mode.key(),
+        prefs.transfer_bandwidth_limit.key(),
     );
     if let Some(last_remote) = &prefs.last_remote {
         raw.push_str(&format!("last_remote={last_remote}\n"));
@@ -822,297 +895,5 @@ pub(crate) fn about_text(cx: &App) -> Div {
 }
 
 #[cfg(test)]
-mod tests {
-    // Explicit imports only: the parent's `gpui_kit::*` glob would otherwise
-    // shadow the standard `#[test]` attribute with GPUI's test macro.
-    use super::{
-        DEFAULT_CAPABILITY_TIMEOUT_MS, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_TABS,
-        MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference, UiPrefs,
-        format_prefs, parse_prefs, write_private_text_file,
-    };
-    use crate::session::{PaneLayout, Route, SortColumn, SortDirection};
-    use olyvo_domain::CloudPath;
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-
-    fn prefs_with_tabs(tabs: &[TabSnapshot], active: usize) -> UiPrefs {
-        UiPrefs {
-            width: DEFAULT_WINDOW_WIDTH,
-            height: DEFAULT_WINDOW_HEIGHT,
-            route: tabs
-                .get(active)
-                .map(|tab| tab.route)
-                .unwrap_or(Route::Browse),
-            tabs: tabs.to_vec(),
-            active_tab: active,
-            ..UiPrefs::default()
-        }
-    }
-
-    #[test]
-    fn prefs_round_trip_keeps_geometry_and_route() {
-        let prefs = UiPrefs::with_geometry(1320., 840., Route::Settings);
-        assert_eq!(prefs.tabs.len(), 1);
-        assert_eq!(prefs.active_tab, 0);
-        let raw = format_prefs(&prefs);
-        assert_eq!(parse_prefs(&raw), prefs);
-    }
-
-    #[test]
-    fn malformed_prefs_fall_back_to_defaults() {
-        let prefs = parse_prefs("width=nope\nheight=12\nroute=unknown\njunk");
-        let prefs = prefs.sanitized();
-        assert_eq!(prefs.width, DEFAULT_WINDOW_WIDTH);
-        assert_eq!(prefs.height, DEFAULT_WINDOW_HEIGHT);
-        assert_eq!(prefs.route, Route::Browse);
-        assert_eq!(prefs.tabs.len(), 1);
-        assert_eq!(prefs.tabs[0].route, Route::Browse);
-    }
-
-    #[test]
-    fn geometry_prefs_carry_route_and_enforce_the_minimum() {
-        let prefs = UiPrefs::with_geometry(1280., 800., Route::Settings);
-        assert_eq!(
-            prefs,
-            UiPrefs {
-                width: 1280.,
-                height: 800.,
-                route: Route::Settings,
-                tabs: vec![TabSnapshot::from_route(Route::Settings)],
-                active_tab: 0,
-                ..UiPrefs::default()
-            }
-        );
-        let raw = format_prefs(&prefs);
-        assert_eq!(parse_prefs(&raw), prefs);
-
-        let small = UiPrefs::with_geometry(700., 400., Route::Browse);
-        assert_eq!(small.width, DEFAULT_WINDOW_WIDTH);
-        assert_eq!(small.height, DEFAULT_WINDOW_HEIGHT);
-        assert_eq!(small.route, Route::Browse);
-    }
-
-    #[test]
-    fn legacy_window_txt_without_new_keys_loads_with_defaults() {
-        let prefs = parse_prefs("width=1280\nheight=800\nroute=home\n");
-        assert_eq!(prefs.width, 1280.);
-        assert_eq!(prefs.height, 800.);
-        assert_eq!(prefs.route, Route::Home);
-        assert!(!prefs.sidebar_collapsed);
-        assert_eq!(prefs.row_density, RowDensity::Comfortable);
-        assert_eq!(prefs.row_density.row_height_px(), 36.);
-        assert_eq!(RowDensity::Compact.row_height_px(), 28.);
-        assert_eq!(prefs.last_remote, None);
-
-        let mut updated = prefs;
-        updated.sidebar_collapsed = true;
-        updated.row_density = RowDensity::Compact;
-        updated.last_remote = Some("app/home_nas".to_owned());
-        let raw = format_prefs(&updated);
-        assert_eq!(parse_prefs(&raw), updated);
-    }
-
-    #[test]
-    fn saved_settings_and_window_files_enforce_0600_mode() {
-        let dir = std::env::temp_dir().join(format!("olyvo-settings-0600-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let settings_file = dir.join("settings.txt");
-        let window_file = dir.join("window.txt");
-
-        write_private_text_file(&settings_file, ThemePreference::Dark.key()).unwrap();
-        let prefs = UiPrefs::default();
-        write_private_text_file(&window_file, &format_prefs(&prefs)).unwrap();
-
-        assert_eq!(
-            ThemePreference::from_key(&fs::read_to_string(&settings_file).unwrap()),
-            Some(ThemePreference::Dark)
-        );
-        assert_eq!(
-            ThemePreference::from_key("theme=system"),
-            Some(ThemePreference::System)
-        );
-
-        #[cfg(unix)]
-        {
-            assert_eq!(
-                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            assert_eq!(
-                fs::metadata(&settings_file).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            assert_eq!(
-                fs::metadata(&window_file).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn valid_route_survives_and_minimum_size_is_enforced() {
-        let prefs = parse_prefs("width=700\nheight=400\nroute=transfers\n").sanitized();
-        assert_eq!(prefs.width, DEFAULT_WINDOW_WIDTH);
-        assert_eq!(prefs.height, DEFAULT_WINDOW_HEIGHT);
-        assert_eq!(prefs.route, Route::Transfers);
-        // No tab lines: one tab at the persisted route, exactly as before tabs.
-        assert_eq!(prefs.tabs.len(), 1);
-        assert_eq!(prefs.tabs[0].route, Route::Transfers);
-    }
-
-    #[test]
-    fn tab_lines_round_trip_routes_paths_and_active_index() {
-        let tabs = vec![
-            TabSnapshot::from_browse(&CloudPath::parse("drive:Docs/Reports").unwrap()),
-            TabSnapshot::from_route(Route::Search),
-            TabSnapshot::from_route(Route::Transfers),
-        ];
-        let prefs = prefs_with_tabs(&tabs, 2);
-        let raw = format_prefs(&prefs);
-        assert!(raw.contains("tabs.0.route=browse\n"));
-        assert!(raw.contains("tabs.0.path=drive:Docs/Reports\n"));
-        assert!(raw.contains("tabs.1.route=search\n"));
-        assert!(raw.contains("active_tab=2\n"));
-        assert_eq!(parse_prefs(&raw), prefs);
-    }
-
-    #[test]
-    fn a_tab_file_without_a_legacy_route_line_still_loads() {
-        // Only tab lines; `route` mirrors the active tab on load.
-        let prefs =
-            parse_prefs("width=1200\nactive_tab=1\ntabs.0.route=home\ntabs.1.route=settings\n");
-        assert_eq!(prefs.route, Route::Settings);
-        assert_eq!(prefs.active_tab, 1);
-        assert_eq!(prefs.tabs[0].route, Route::Home);
-        assert_eq!(prefs.tabs[1].route, Route::Settings);
-    }
-
-    #[test]
-    fn out_of_range_tab_lines_and_paths_are_dropped_safely() {
-        let prefs = parse_prefs(
-            "route=home\ntabs.0.route=browse\ntabs.0.path=not-a-cloud-path\ntabs.1.route=search\n",
-        );
-        assert_eq!(prefs.tabs[0].route, Route::Browse);
-        assert_eq!(prefs.tabs[0].browse_path, None);
-        assert_eq!(prefs.tabs[1].route, Route::Search);
-        assert_eq!(prefs.active_tab, 0);
-
-        // A path with an invalid remote survives as no path, not an error.
-        let pathless = parse_prefs("tabs.0.route=browse\ntabs.0.path=/etc/passwd\n");
-        assert_eq!(pathless.tabs[0].browse_path, None);
-    }
-
-    #[test]
-    fn tab_lines_beyond_the_cap_never_restore() {
-        let raw = "route=home\ntabs.7.route=recent\ntabs.8.route=search\n";
-        let prefs = parse_prefs(raw);
-        // Index 8 is at (and past) the cap line: only 0..8 restore, and index
-        // 8 itself is truncated away.
-        assert_eq!(prefs.tabs.len(), MAX_TABS);
-        assert_eq!(prefs.tabs[7].route, Route::Recent);
-    }
-
-    #[test]
-    fn more_tabs_than_the_cap_truncate_and_active_index_clamps() {
-        let mut raw = String::from("active_tab=99\n");
-        for index in 0..(MAX_TABS + 3) {
-            raw.push_str(&format!("tabs.{index}.route=home\n"));
-        }
-        let prefs = parse_prefs(&raw);
-        assert_eq!(prefs.tabs.len(), MAX_TABS);
-        assert_eq!(prefs.active_tab, MAX_TABS - 1);
-        assert_eq!(prefs.route, Route::Home);
-    }
-
-    #[test]
-    fn empty_tab_lines_fall_back_to_a_single_route_tab() {
-        let prefs = parse_prefs("route=search\ntabs.0.path=drive:Docs\n");
-        // A route-less first tab inherits the legacy route.
-        assert_eq!(prefs.tabs[0].route, Route::Search);
-        assert_eq!(prefs.tabs[0].browse_path, Some("drive:Docs".to_owned()));
-    }
-
-    #[test]
-    fn with_tabs_mirrors_the_active_tab_into_route() {
-        let tabs = vec![
-            TabSnapshot::from_route(Route::Home),
-            TabSnapshot::from_route(Route::Recent),
-        ];
-        let prefs = UiPrefs::with_tabs(1300., 850., &tabs, 1);
-        assert_eq!(prefs.route, Route::Recent);
-        assert_eq!(prefs.active_tab, 1);
-        assert_eq!(prefs.width, 1300.);
-
-        // An out-of-range active index is clamped by the sanitizer.
-        let clamped = UiPrefs::with_tabs(1300., 850., &tabs, 7).sanitized();
-        assert_eq!(clamped.active_tab, 1);
-        assert_eq!(clamped.route, Route::Recent);
-    }
-
-    #[test]
-    fn persisted_content_is_secret_free() {
-        let tabs = vec![
-            TabSnapshot::from_browse(&CloudPath::parse("drive:私人文件夹").unwrap()),
-            TabSnapshot::from_route(Route::Settings),
-        ];
-        let raw = format_prefs(&prefs_with_tabs(&tabs, 0));
-        // Only routes, geometry and cloud paths may appear; no token or secret
-        // field names ever enter the file.
-        assert!(!raw.contains("token"));
-        assert!(!raw.contains("secret"));
-        assert!(!raw.contains("password"));
-    }
-
-    #[test]
-    fn extended_workspace_prefs_round_trip_and_sanitize() {
-        let mut prefs = UiPrefs::default();
-        assert_eq!(prefs.startup_page, StartupPage::Home);
-        assert_eq!(prefs.initial_route(), Route::Home);
-        assert!(prefs.show_hidden);
-        assert!(prefs.probe_capabilities);
-        assert_eq!(prefs.capability_timeout_ms, DEFAULT_CAPABILITY_TIMEOUT_MS);
-
-        prefs.startup_page = StartupPage::RestoreLast;
-        prefs.default_layout = PaneLayout::TwoPane;
-        prefs.default_sort_col = SortColumn::Size;
-        prefs.default_sort_dir = SortDirection::Descending;
-        prefs.show_hidden = false;
-        prefs.motion_pref = MotionPreference::Reduced;
-        prefs.probe_capabilities = false;
-        prefs.capability_timeout_ms = 5000;
-        prefs.tabs = vec![TabSnapshot::from_route(Route::Transfers)];
-        prefs.route = Route::Transfers;
-
-        let raw = format_prefs(&prefs);
-        let loaded = parse_prefs(&raw);
-        assert_eq!(loaded, prefs);
-        assert_eq!(loaded.initial_route(), Route::Transfers);
-
-        // Transient pages fall back to Browse under RestoreLast.
-        assert_eq!(
-            StartupPage::RestoreLast.resolve_route(Route::Settings),
-            Route::Browse
-        );
-        assert_eq!(
-            StartupPage::RestoreLast.resolve_route(Route::AddCloud),
-            Route::Browse
-        );
-
-        let bad = parse_prefs("capability_timeout_ms=99999\nstartup_page=bogus\n");
-        assert_eq!(bad.startup_page, StartupPage::Home);
-        assert_eq!(bad.capability_timeout_ms, DEFAULT_CAPABILITY_TIMEOUT_MS);
-        assert_eq!(bad.browse_view_mode, super::BrowseViewMode::List);
-
-        for mode in super::BrowseViewMode::ALL {
-            let p = UiPrefs {
-                browse_view_mode: mode,
-                ..UiPrefs::default()
-            };
-            let loaded = parse_prefs(&format_prefs(&p));
-            assert_eq!(loaded.browse_view_mode, mode);
-        }
-    }
-}
+#[path = "settings_tests.rs"]
+mod tests;

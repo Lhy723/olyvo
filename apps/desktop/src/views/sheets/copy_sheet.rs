@@ -16,6 +16,7 @@
 
 #![allow(dead_code)]
 
+use crate::infra::settings::TransferBandwidthLimit;
 use crate::services::transfer_service::{self, PlanFailure, TransferCapabilities, TransferRequest};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::format::human_bytes as format_bytes;
@@ -89,6 +90,7 @@ pub(crate) type ApproveTransferHandler = Rc<
     dyn Fn(
         ApprovedTransfer,
         TransferCapabilities,
+        TransferBandwidthLimit,
         &mut Window,
         &mut App,
     ) -> Result<(), SharedString>,
@@ -120,6 +122,7 @@ pub(crate) struct CopySheet {
     folder_generation: u64,
     destination: Option<CloudPath>,
     plan_state: PlanState,
+    bandwidth_limit: TransferBandwidthLimit,
     /// Cancels only the read-only planning pass, never an approved transfer.
     plan_cancel: CancelToken,
     plan_generation: u64,
@@ -169,6 +172,7 @@ impl CopySheet {
             folder_generation: 0,
             destination: None,
             plan_state: PlanState::Loading,
+            bandwidth_limit: TransferBandwidthLimit::Unlimited,
             plan_cancel: CancelToken::new(),
             plan_generation: 0,
             action_error: None,
@@ -313,7 +317,12 @@ impl CopySheet {
         cx: &mut Context<Self>,
     ) {
         self.plan_state = match result {
-            Ok(transfer_service::PlanOutcome { plan, capabilities }) => {
+            Ok(transfer_service::PlanOutcome {
+                plan,
+                capabilities,
+                bandwidth_limit,
+            }) => {
+                self.bandwidth_limit = bandwidth_limit;
                 PlanState::Ready(plan, capabilities)
             }
             Err(PlanFailure::Cancelled) => PlanState::Failed {
@@ -347,7 +356,7 @@ impl CopySheet {
             return;
         };
         let approved = plan.approve();
-        match (self.on_approve)(approved, capabilities, window, cx) {
+        match (self.on_approve)(approved, capabilities, self.bandwidth_limit, window, cx) {
             Ok(()) => window.close_dialog(cx),
             Err(message) => {
                 self.action_error = Some(message.clone());
@@ -692,6 +701,16 @@ impl CopySheet {
                     .child(plan_stats(plan, palette))
                     .child(safety_policy_banner(palette))
                     .child(capability_section(capabilities, palette))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(format!(
+                                "传输带宽：{}（仅影响本次及之后新启动的任务）",
+                                self.bandwidth_limit.label()
+                            )),
+                    )
                     .child(roots_section(plan, palette, cx))
                     .when(!plan.manifest().conflicts().is_empty(), |this| {
                         let conflicts = plan.manifest().conflicts();
@@ -1119,65 +1138,5 @@ pub(crate) fn open_copy_sheet(
 }
 
 #[cfg(test)]
-mod tests {
-    // Explicit imports only: parent module glob-imports `gpui_kit::*`, which
-    // brings in GPUI's `test` macro and would shadow standard `#[test]`.
-    use super::{
-        CROSS_CONFIG_REASON, SAME_LOCATION_REASON, Step, initial_copy_step,
-        is_destination_compatible,
-    };
-    use olyvo_domain::CloudPath;
-
-    #[test]
-    fn destination_compatibility_blocks_cross_config_pairs() {
-        let imported_source = CloudPath::parse("gdrive:docs").expect("valid imported path");
-        let app_owned_dest = CloudPath::parse("app/nas:backup").expect("valid app-owned path");
-        let imported_dest = CloudPath::parse("onedrive:archive").expect("valid imported path");
-
-        assert_eq!(
-            is_destination_compatible(&imported_source, &app_owned_dest),
-            Err(CROSS_CONFIG_REASON)
-        );
-        assert_eq!(
-            is_destination_compatible(&app_owned_dest, &imported_source),
-            Err(CROSS_CONFIG_REASON)
-        );
-        assert_eq!(
-            is_destination_compatible(&imported_source, &imported_source),
-            Err(SAME_LOCATION_REASON)
-        );
-        assert_eq!(
-            is_destination_compatible(&imported_source, &imported_dest),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn two_pane_trigger_prefills_opposite_pane_and_starts_in_plan_step() {
-        let source = CloudPath::parse("gdrive:design").expect("valid source");
-        let opposite_compatible = CloudPath::parse("onedrive:backup").expect("valid destination");
-        let opposite_cross_config =
-            CloudPath::parse("app/nas:backup").expect("valid app-owned destination");
-
-        assert_eq!(
-            initial_copy_step(&source, Some(&opposite_compatible)),
-            Step::PlanAndApprove
-        );
-        // If the opposite pane is in a different config scope or identical to source,
-        // fallback safely to Step::PickDestination instead of running an invalid plan.
-        assert_eq!(
-            initial_copy_step(&source, Some(&opposite_cross_config)),
-            Step::PickDestination
-        );
-        assert_eq!(
-            initial_copy_step(&source, Some(&source)),
-            Step::PickDestination
-        );
-    }
-
-    #[test]
-    fn single_pane_trigger_without_prefill_starts_in_pick_destination_step() {
-        let source = CloudPath::parse("app/nas:photos").expect("valid app-owned source");
-        assert_eq!(initial_copy_step(&source, None), Step::PickDestination);
-    }
-}
+#[path = "copy_sheet_tests.rs"]
+mod tests;

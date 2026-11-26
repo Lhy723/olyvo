@@ -25,7 +25,10 @@ use olyvo_transfer::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Mutex, MutexGuard, atomic::AtomicBool},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -42,6 +45,9 @@ pub(crate) struct RcloneBackend {
     /// Read-only result of M33's probe. `None` means not probed or probe
     /// failed; callers then see conservative defaults and no capability claim.
     capabilities: Mutex<Option<BackendCapabilities>>,
+    /// Zero means unlimited. Written only when a queued task actually starts,
+    /// never while another task's copy child is running.
+    bandwidth_limit_kib: AtomicU32,
 }
 
 /// Constructs the desktop data-plane client. A missing data directory leaves
@@ -102,6 +108,7 @@ impl RcloneBackend {
             capabilities: Mutex::new(Some(
                 probed.map(map_adapter_capabilities).unwrap_or_default(),
             )),
+            bandwidth_limit_kib: AtomicU32::new(0),
         }
     }
 
@@ -206,6 +213,13 @@ fn direct_child_name(parent: &CloudPath, path: &CloudPath) -> Option<String> {
 }
 
 impl RemoteBackend for RcloneBackend {
+    fn set_transfer_bandwidth_limit(&self, kibps: Option<u32>) {
+        let value = kibps
+            .filter(|value| (1..=1024 * 1024).contains(value))
+            .unwrap_or(0);
+        self.bandwidth_limit_kib.store(value, Ordering::Relaxed);
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         self.capabilities
             .lock()
@@ -279,10 +293,12 @@ impl RemoteBackend for RcloneBackend {
         if cancel.is_cancelled() {
             return Ok(CopyOutcome::Cancelled);
         }
+        let limit = self.bandwidth_limit_kib.load(Ordering::Relaxed);
         let request = CopyRequest {
             source: source.clone(),
             destination: destination.clone(),
             is_dir: false,
+            bandwidth_limit_kib: (limit > 0).then_some(limit),
         };
         let mut report = |progress: RcloneProgress| on_progress(transfer_progress(progress));
         let outcome = self
@@ -348,11 +364,13 @@ impl RemoteBackend for RcloneBackend {
         }
 
         let mut report = |progress: RcloneProgress| on_progress(transfer_progress(progress));
-        let outcome = self.client.copy_batch_bounded_reporting(
+        let limit = self.bandwidth_limit_kib.load(Ordering::Relaxed);
+        let outcome = self.client.copy_batch_bounded_reporting_with_bandwidth(
             &source_parent,
             &destination_parent,
             &names,
             cancel.flag(),
+            (limit > 0).then_some(limit),
             &mut report,
         );
         // The batch wrote into this directory (or may have): a cached index of

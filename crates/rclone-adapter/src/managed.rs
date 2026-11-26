@@ -1888,6 +1888,7 @@ exit 0
             source: CloudPath::parse(source).unwrap(),
             destination: CloudPath::parse(destination).unwrap(),
             is_dir,
+            bandwidth_limit_kib: None,
         }
     }
 
@@ -2052,6 +2053,7 @@ exit 0
             source: CloudPath::parse("olyvo_google_acct_1:docs/a.txt").unwrap(),
             destination: CloudPath::parse("olyvo_dropbox_acct_1:backup/a.txt").unwrap(),
             is_dir: false,
+            bandwidth_limit_kib: None,
         };
         let outcome = managed
             .copy_item(&request, &AtomicBool::new(false))

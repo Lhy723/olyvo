@@ -9,7 +9,8 @@
 
 use crate::infra::diagnostics::{self, EXCLUDED_ITEMS, INCLUDED_ITEMS};
 use crate::infra::settings::{
-    MotionPreference, RowDensity, StartupPage, ThemePreference, normalize_capability_timeout_ms,
+    MotionPreference, RowDensity, StartupPage, ThemePreference, TransferBandwidthLimit,
+    normalize_capability_timeout_ms,
 };
 use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::ConfigCommand;
@@ -59,6 +60,7 @@ pub(crate) struct SettingsInitialPrefs {
     pub default_layout: PaneLayout,
     pub probe_capabilities: bool,
     pub capability_timeout_ms: u64,
+    pub transfer_bandwidth_limit: TransferBandwidthLimit,
 }
 
 pub(crate) type ThemePrefHandler = Rc<dyn Fn(ThemePreference, &mut App)>;
@@ -68,6 +70,7 @@ pub(crate) type LayoutPrefHandler = Rc<dyn Fn(PaneLayout, &mut App)>;
 pub(crate) type StartupPageHandler = Rc<dyn Fn(StartupPage, &mut App)>;
 pub(crate) type BrowseDefaultsHandler = Rc<dyn Fn(&mut App)>;
 pub(crate) type CapabilityProbeHandler = Rc<dyn Fn(bool, u64, &mut App)>;
+pub(crate) type BandwidthPrefHandler = Rc<dyn Fn(TransferBandwidthLimit, &mut App)>;
 pub(crate) type ActiveDownloadDirsFn = Rc<dyn Fn(&App) -> BTreeSet<PathBuf>>;
 
 /// App-level callbacks invoked by `SettingsView` controls with only `&mut App` / `&App`.
@@ -80,6 +83,7 @@ pub(crate) struct SettingsCallbacks {
     pub on_change_startup_page: StartupPageHandler,
     pub on_browse_defaults_changed: BrowseDefaultsHandler,
     pub on_change_capability_probe: CapabilityProbeHandler,
+    pub on_change_bandwidth: BandwidthPrefHandler,
     pub active_download_dirs: ActiveDownloadDirsFn,
 }
 
@@ -408,6 +412,7 @@ struct SettingsBridge {
     default_layout: PaneLayout,
     probe_capabilities: bool,
     capability_timeout_ms: u64,
+    transfer_bandwidth_limit: TransferBandwidthLimit,
     callbacks: SettingsCallbacks,
     temp_scan: Option<ReclaimableScanReport>,
     temp_scanning: bool,
@@ -632,6 +637,7 @@ impl SettingsView {
             default_layout: initial.default_layout,
             probe_capabilities: initial.probe_capabilities,
             capability_timeout_ms: normalize_capability_timeout_ms(initial.capability_timeout_ms),
+            transfer_bandwidth_limit: initial.transfer_bandwidth_limit,
             callbacks,
             temp_scan: None,
             temp_scanning: false,
@@ -663,7 +669,8 @@ impl SettingsView {
                 || b.startup_page != prefs.startup_page
                 || b.default_layout != prefs.default_layout
                 || b.probe_capabilities != prefs.probe_capabilities
-                || b.capability_timeout_ms != next_timeout;
+                || b.capability_timeout_ms != next_timeout
+                || b.transfer_bandwidth_limit != prefs.transfer_bandwidth_limit;
             b.theme_pref = prefs.theme_pref;
             b.row_density = prefs.row_density;
             b.motion_pref = prefs.motion_pref;
@@ -671,6 +678,7 @@ impl SettingsView {
             b.default_layout = prefs.default_layout;
             b.probe_capabilities = prefs.probe_capabilities;
             b.capability_timeout_ms = next_timeout;
+            b.transfer_bandwidth_limit = prefs.transfer_bandwidth_limit;
             if changed {
                 cx.notify();
             }

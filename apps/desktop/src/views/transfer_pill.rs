@@ -241,7 +241,11 @@ impl TransferPillView {
                     format!(" · {}", parts.join(" · "))
                 })
                 .unwrap_or_default();
-            return SharedString::from(format!("{chip}{pct}{live} · {}", first.progress_label()));
+            return SharedString::from(format!(
+                "{chip}{pct}{live} · {} · {}",
+                first.progress_label(),
+                first.bandwidth_label()
+            ));
         }
 
         if self.interrupted_journal_count > 0 {
@@ -410,10 +414,11 @@ impl TransferPillView {
                     .font_features(tabular_figures())
                     .text_color(palette.text_muted)
                     .child(SharedString::from(format!(
-                        "{} · {} · {}s",
+                        "{} · {} · {}s · {}",
                         task.progress_label(),
                         task.bytes_label(),
-                        task.elapsed_secs
+                        task.elapsed_secs,
+                        task.bandwidth_label()
                     )))
                     .when(!pct_label.is_empty(), |this| {
                         this.child(SharedString::from(pct_label))
@@ -722,6 +727,7 @@ mod tests {
             checkpoint_failures: 0,
             verification: VerificationLevel::Size,
             capabilities: TransferCapabilities::default(),
+            bandwidth_limit: crate::infra::settings::TransferBandwidthLimit::Unlimited,
             roots: Vec::new(),
             receipt: None,
             cancel_reap_ms: None,

@@ -42,6 +42,7 @@ impl TaskRecord {
         id: TaskId,
         approved: &ApprovedTransfer,
         capabilities: TransferCapabilities,
+        bandwidth_limit: TransferBandwidthLimit,
     ) -> Self {
         let snapshot = TaskSnapshot {
             id,
@@ -75,6 +76,7 @@ impl TaskRecord {
             checkpoint_failures: 0,
             verification: approved.manifest().verification_level(),
             capabilities,
+            bandwidth_limit,
             roots: approved.manifest().roots.clone(),
             receipt: None,
             cancel_reap_ms: None,

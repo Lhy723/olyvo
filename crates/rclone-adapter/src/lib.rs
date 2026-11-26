@@ -506,6 +506,7 @@ impl RcloneClient {
         if cancel.load(Ordering::Relaxed) {
             return Ok(CopyOutcome::Cancelled);
         }
+        validate_bandwidth_limit(request.bandwidth_limit_kib)?;
         let subcommand = if request.is_dir { "copy" } else { "copyto" };
         let source = request.source.as_rclone_arg();
         let destination = request.destination.as_rclone_arg();
@@ -514,6 +515,10 @@ impl RcloneClient {
         }
         let config = self.location_config(&request.source)?;
         let mut args = vec![subcommand, &source, &destination, "--ignore-existing"];
+        let bandwidth_arg = request.bandwidth_limit_kib.map(|kib| format!("{kib}K"));
+        if let Some(arg) = &bandwidth_arg {
+            args.extend(["--bwlimit", arg.as_str()]);
+        }
         args.extend(COPY_STATS_ARGS);
         args.extend(config.as_deref());
         match run_copy_child(&self.executable, &args, None, cancel, on_progress)? {
@@ -564,6 +569,27 @@ impl RcloneClient {
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<CopyBatchOutcome, RcloneError> {
+        self.copy_batch_bounded_reporting_with_bandwidth(
+            source,
+            destination,
+            files,
+            cancel,
+            None,
+            on_progress,
+        )
+    }
+
+    /// Batched copy with an optional structured bandwidth limit.
+    pub fn copy_batch_bounded_reporting_with_bandwidth(
+        &self,
+        source: &CloudPath,
+        destination: &CloudPath,
+        files: &[String],
+        cancel: &AtomicBool,
+        bandwidth_limit_kib: Option<u32>,
+        on_progress: &mut dyn FnMut(TransferProgress),
+    ) -> Result<CopyBatchOutcome, RcloneError> {
+        validate_bandwidth_limit(bandwidth_limit_kib)?;
         if cancel.load(Ordering::Relaxed) {
             return Ok(CopyBatchOutcome::Cancelled);
         }
@@ -588,6 +614,10 @@ impl RcloneClient {
             "--files-from",
             list_arg,
         ];
+        let bandwidth_arg = bandwidth_limit_kib.map(|kib| format!("{kib}K"));
+        if let Some(arg) = &bandwidth_arg {
+            args.extend(["--bwlimit", arg.as_str()]);
+        }
         args.extend(COPY_STATS_ARGS);
         args.extend(config.as_deref());
         match run_copy_child(&self.executable, &args, None, cancel, on_progress)? {
@@ -1046,6 +1076,17 @@ pub struct CopyRequest {
     pub source: CloudPath,
     pub destination: CloudPath,
     pub is_dir: bool,
+    /// `None` means unlimited. Some values are emitted as structured
+    /// `--bwlimit <N>K`; zero and out-of-range values are rejected.
+    pub bandwidth_limit_kib: Option<u32>,
+}
+
+fn validate_bandwidth_limit(limit: Option<u32>) -> Result<(), RcloneError> {
+    match limit {
+        None => Ok(()),
+        Some(value) if (1..=1024 * 1024).contains(&value) => Ok(()),
+        Some(_) => Err(RcloneError::InvalidResponse),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1512,6 +1553,7 @@ mod tests {
             source: CloudPath::parse("drive:docs/a.txt").unwrap(),
             destination: CloudPath::parse("drive:backup/a.txt").unwrap(),
             is_dir: false,
+            bandwidth_limit_kib: None,
         }
     }
 
@@ -1557,6 +1599,68 @@ mod tests {
         for command in forbidden {
             assert!(!recorded.contains(&command));
         }
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_argv_emits_only_valid_structured_bandwidth_limits() {
+        let (client, script, args_file) =
+            copy_script("bwlimit-args", "printf '%s\\n' \"$@\" > '{args}'\nexit 0");
+        let mut request = file_copy_request();
+        client.copy_item(&request, &AtomicBool::new(false)).unwrap();
+        let unlimited = std::fs::read_to_string(&args_file).unwrap();
+        assert!(!unlimited.contains("--bwlimit"));
+
+        request.bandwidth_limit_kib = Some(2048);
+        client.copy_item(&request, &AtomicBool::new(false)).unwrap();
+        let limited = std::fs::read_to_string(&args_file).unwrap();
+        let lines: Vec<&str> = limited.lines().collect();
+        let index = lines.iter().position(|line| *line == "--bwlimit").unwrap();
+        assert_eq!(lines[index + 1], "2048K");
+        assert_eq!(lines[0], "copyto");
+        assert!(lines.contains(&"--ignore-existing"));
+
+        for invalid in [0, 1024 * 1024 + 1] {
+            request.bandwidth_limit_kib = Some(invalid);
+            assert!(matches!(
+                client.copy_item(&request, &AtomicBool::new(false)),
+                Err(RcloneError::InvalidResponse)
+            ));
+            assert_eq!(
+                std::fs::read_to_string(&args_file).unwrap(),
+                limited,
+                "invalid values must not spawn a child"
+            );
+        }
+        cleanup_copy_script(&script, &args_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_copy_argv_keeps_files_from_and_adds_exact_limit() {
+        let (client, script, args_file) = copy_script(
+            "batch-bwlimit-args",
+            "printf '%s\\n' \"$@\" > '{args}'\nexit 0",
+        );
+        let files = vec!["a.txt".to_owned(), "b.txt".to_owned()];
+        let outcome = client
+            .copy_batch_bounded_reporting_with_bandwidth(
+                &CloudPath::parse("drive:docs").unwrap(),
+                &CloudPath::parse("drive:backup/docs").unwrap(),
+                &files,
+                &AtomicBool::new(false),
+                Some(512),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(matches!(outcome, CopyBatchOutcome::Completed { .. }));
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines[0], "copy");
+        assert!(lines.windows(2).any(|pair| pair == ["--bwlimit", "512K"]));
+        assert!(lines.contains(&"--files-from"));
+        assert!(lines.contains(&"--ignore-existing"));
         cleanup_copy_script(&script, &args_file);
     }
 
@@ -1797,6 +1901,7 @@ mod tests {
             source: CloudPath::parse("drive:docs").unwrap(),
             destination: CloudPath::parse("drive:backup/docs").unwrap(),
             is_dir: true,
+            bandwidth_limit_kib: None,
         };
         let outcome = client.copy_item(&request, &AtomicBool::new(false)).unwrap();
         assert_eq!(outcome, CopyOutcome::Copied { progress: None });

@@ -206,6 +206,7 @@ impl OlyvoApp {
         Rc::new(
             move |approved: ApprovedTransfer,
                   capabilities: TransferCapabilities,
+                  bandwidth_limit: crate::infra::settings::TransferBandwidthLimit,
                   _window: &mut Window,
                   cx: &mut App| {
                 let Some(app) = this.upgrade() else {
@@ -214,7 +215,12 @@ impl OlyvoApp {
                 app.update(cx, |app, cx| {
                     let result = app
                         .service
-                        .start_with_capabilities(approved, RcloneBackend::new(), Some(capabilities))
+                        .start_with_capabilities_and_bandwidth(
+                            approved,
+                            RcloneBackend::new(),
+                            Some(capabilities),
+                            bandwidth_limit,
+                        )
                         .map(|_| ())
                         .map_err(|failure| SharedString::from(failure.message()));
                     app.sync_active_counts_and_ticker(cx);

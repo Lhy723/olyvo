@@ -783,7 +783,12 @@ fn unknown_sizes_stay_unknown_before_and_after_the_copy() {
     let approved = plan_with_backend(&backend, &request, &CancelToken::new())
         .unwrap()
         .approve();
-    let record = TaskRecord::begin(1, &approved, TransferCapabilities::default());
+    let record = TaskRecord::begin(
+        1,
+        &approved,
+        TransferCapabilities::default(),
+        crate::infra::settings::TransferBandwidthLimit::Unlimited,
+    );
     assert_eq!(record.snapshot.bytes_total, None);
     assert_eq!(record.snapshot.bytes_copied, Some(0));
     assert_eq!(record.snapshot.bytes_label(), "大小未知");
@@ -819,7 +824,12 @@ fn large_manifest_item_events_do_not_rescan_the_manifest() {
     let approved = plan_with_backend(&backend, &request, &CancelToken::new())
         .unwrap()
         .approve();
-    let mut record = TaskRecord::begin(1, &approved, TransferCapabilities::default());
+    let mut record = TaskRecord::begin(
+        1,
+        &approved,
+        TransferCapabilities::default(),
+        crate::infra::settings::TransferBandwidthLimit::Unlimited,
+    );
     assert_eq!(record.snapshot.pending, FILES);
     let recomputations = record.aggregate_recomputations;
 
@@ -965,7 +975,12 @@ fn capability_snapshot_maps_explicit_values_and_conservative_defaults() {
     let approved = plan_with_backend(&backend, &request, &CancelToken::new())
         .unwrap()
         .approve();
-    let record = TaskRecord::begin(1, &approved, probed);
+    let record = TaskRecord::begin(
+        1,
+        &approved,
+        probed,
+        crate::infra::settings::TransferBandwidthLimit::Unlimited,
+    );
     let note = record.snapshot.capability_note();
     assert!(note.contains("MD5"), "{note}");
     assert!(!note.contains("已校验内容哈希"), "{note}");

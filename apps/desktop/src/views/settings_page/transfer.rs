@@ -131,6 +131,39 @@ impl SettingsView {
         .description("选择新建浏览标签页与默认列表的排列顺序")
         .keywords(["升序", "降序", "方向", "sort"]);
 
+        let bandwidth_options = TransferBandwidthLimit::PRESETS
+            .iter()
+            .map(|limit| {
+                (
+                    SharedString::from(limit.key()),
+                    SharedString::from(limit.label()),
+                )
+            })
+            .collect();
+        let b_bw_get = bridge.clone();
+        let b_bw_set = bridge.clone();
+        let bandwidth_item = SettingItem::new(
+            "跨云传输带宽上限",
+            SettingField::dropdown(
+                bandwidth_options,
+                move |cx| SharedString::from(b_bw_get.read(cx).transfer_bandwidth_limit.key()),
+                move |key, cx| {
+                    let Some(limit) = TransferBandwidthLimit::from_key(key.as_ref()) else {
+                        return;
+                    };
+                    let cb = b_bw_set.update(cx, |b, cx| {
+                        b.transfer_bandwidth_limit = limit;
+                        cx.notify();
+                        b.callbacks.on_change_bandwidth.clone()
+                    });
+                    cb(limit, cx);
+                },
+            )
+            .default_value("unlimited"),
+        )
+        .description("仅限制新启动的跨云复制任务；不限速时不会向 rclone 传递 --bwlimit")
+        .keywords(["限速", "带宽", "bwlimit", "传输"]);
+
         let b_probe_get = bridge.clone();
         let b_probe_set = bridge.clone();
         let probe_cap_item = SettingItem::new(
@@ -243,6 +276,7 @@ impl SettingsView {
             .group(
                 SettingGroup::new()
                     .title("传输校验与安全策略")
+                    .item(bandwidth_item)
                     .item(probe_cap_item)
                     .item(timeout_item)
                     .item(safety_guardrail),

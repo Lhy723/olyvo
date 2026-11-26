@@ -88,6 +88,7 @@ fn cancelling_a_hung_child_reaps_it_in_well_under_a_second() {
         source: cloud("one:a.txt"),
         destination: cloud("two:a.txt"),
         is_dir: false,
+        bandwidth_limit_kib: None,
     };
 
     let cancel_from_thread = Arc::clone(&cancel);
@@ -154,6 +155,7 @@ fn cancelling_before_the_spawn_never_starts_a_child() {
         source: cloud("one:a.txt"),
         destination: cloud("two:a.txt"),
         is_dir: false,
+        bandwidth_limit_kib: None,
     };
 
     let started = Instant::now();

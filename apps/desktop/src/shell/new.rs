@@ -463,6 +463,19 @@ impl OlyvoApp {
                         });
                     })
                 },
+                on_change_bandwidth: {
+                    let this = weak_app.clone();
+                    Rc::new(
+                        move |limit: crate::infra::settings::TransferBandwidthLimit,
+                              cx: &mut App| {
+                            let _ = this.update(cx, |app, cx| {
+                                app.transfer_bandwidth_limit = limit;
+                                save_prefs(app, cx);
+                                cx.notify();
+                            });
+                        },
+                    )
+                },
                 active_download_dirs: {
                     let dirs = Arc::clone(&active_download_dirs);
                     Rc::new(move |_cx: &App| -> BTreeSet<PathBuf> {
@@ -482,6 +495,7 @@ impl OlyvoApp {
                         default_layout,
                         probe_capabilities,
                         capability_timeout_ms,
+                        transfer_bandwidth_limit: prefs.transfer_bandwidth_limit,
                     },
                     callbacks,
                     cx,
@@ -669,6 +683,7 @@ impl OlyvoApp {
             default_layout,
             probe_capabilities,
             capability_timeout_ms,
+            transfer_bandwidth_limit: prefs.transfer_bandwidth_limit,
             drag: WindowDragHandle::new(),
             elapsed_ticker_running: false,
             pill_expanded: false,

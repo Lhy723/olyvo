@@ -984,6 +984,7 @@ mod tests {
             checkpoint_failures: 0,
             verification: olyvo_domain::VerificationLevel::None,
             capabilities: TransferCapabilities::default(),
+            bandwidth_limit: crate::infra::settings::TransferBandwidthLimit::Unlimited,
             roots: Vec::new(),
             receipt: None,
             cancel_reap_ms: None,

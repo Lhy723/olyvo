@@ -13,7 +13,7 @@ use crate::infra::async_signal::AsyncSignal;
 use crate::infra::rclone_backend::RcloneBackend;
 use crate::infra::settings::{
     self, BrowseViewMode, MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference,
-    UiPrefs, normalize_capability_timeout_ms,
+    TransferBandwidthLimit, UiPrefs, normalize_capability_timeout_ms,
 };
 use crate::models::backend_config_model::ConfigCommand;
 use crate::models::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
@@ -186,6 +186,7 @@ pub(crate) struct OlyvoApp {
     default_layout: PaneLayout,
     probe_capabilities: bool,
     capability_timeout_ms: u64,
+    transfer_bandwidth_limit: TransferBandwidthLimit,
     drag: WindowDragHandle,
     elapsed_ticker_running: bool,
     pill_expanded: bool,
@@ -354,6 +355,7 @@ impl OlyvoApp {
         prefs.motion_pref = self.motion_pref;
         prefs.probe_capabilities = self.probe_capabilities;
         prefs.capability_timeout_ms = self.capability_timeout_ms;
+        prefs.transfer_bandwidth_limit = self.transfer_bandwidth_limit;
         prefs
     }
 
@@ -1155,6 +1157,7 @@ mod tests {
                 checkpoint_failures: 0,
                 verification: VerificationLevel::Size,
                 capabilities: TransferCapabilities::default(),
+                bandwidth_limit: crate::infra::settings::TransferBandwidthLimit::Unlimited,
                 roots: Vec::new(),
                 receipt: None,
                 cancel_reap_ms: None,
