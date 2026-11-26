@@ -2,6 +2,7 @@ pub(crate) mod add_cloud;
 pub(crate) mod command_search;
 pub(crate) mod components;
 pub(crate) mod file_list;
+pub(crate) mod folder_diff;
 pub(crate) mod format;
 pub(crate) mod header;
 pub(crate) mod home;

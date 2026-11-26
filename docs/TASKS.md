@@ -4,6 +4,27 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V4 Wave 3 → 6A acceptance scorecard (2026-11-26)
+
+Six atomic commits: `30b9fe2` (V4-3A), `5f4360f` (V4-3B), `18d8296` (V4-4A), `5f570ca` (V4-4B), `1b91ad6` (V4-5A/5B), and the V4-6A Folder Diff commit. Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests. Final quiet counts: **workspace 993 passed / 0 failed / 3 ignored**, default desktop **387 passed / 2 ignored**, `keychain-oauth` desktop **404 passed / 2 ignored**.
+
+| Metric | V3/V4 baseline | Final measured result | Acceptance note |
+| --- | --- | --- | --- |
+| `apps/desktop/src/` root entries | 36 | **10** | Target ≤10 met. |
+| Largest desktop implementation file | 2,302 (`command_search.rs`) | **1,877 (`store.rs`)** | Reduced, but the broader ≤1,200 target is **not met**; `preview_sheet.rs` is 1,776 and `account_gateway.rs` 1,718. |
+| `civil_from_days` implementations | 7 | **1** | Repo-wide grep target met. |
+| `ensure_private_dir` implementations | 3 | **1** | Only catalog's documented standalone exception remains. |
+| `olyvo.icns` | 1,199,699 bytes | **260,083 bytes** | ≤350 KB target met; generated asset remains ignored by git and is rebuilt by `build_icns.sh`. |
+| Release `olyvo-desktop` | V3 documented 21.2 MB; measured thin LTO 22,470,624 bytes | **18,373,776 bytes** final fat-LTO build | Thin→fat checkpoint was 22,470,624 → 18,208,000 (−19.0%); final includes all Wave 3–6A features. |
+| 1M benchmark | V3 p95 75.6 ms | **worst p95 70.6 ms**, 55,826 rows/s | Fat-LTO checkpoint meets ≤120 ms and ≥50k rows/s. |
+| Full / Lite DMG | V3 documented 42 MB / 8.8 MB | **44,272,699 / 8,870,924 bytes** final unsigned DMGs | Full grew with the new feature set; Lite remains about 8.46 MiB. Mount/install not observed. |
+| Runtime RSS / cache watermarks | Not available | Real `task_info` RSS + listing directory/entry counts + thumbnail count/bytes in redacted diagnostics | Sentinel and positive-RSS tests pass; no before/after live-process RSS sample was captured. |
+| Preview 2.0 / Folder Diff | Preview interactions withdrawn / no diff | Global preview route, image zoom/rotate/siblings, safe Markdown/JSON, live current-directory diff | Unit-tested; real-cloud and GUI paths remain unobserved. |
+
+**Unit-tested in this wave:** Preview buffer/temp cleanup; zoom/sibling/rotation bounds; JSON fallback; Markdown zero-URL emission; global preview command/effect; FIFO order and zero-child queued cancel; failed-only retry projection; toast action lifetime; multi-select unknown-size handling; Folder Diff case/size/mtime/`None`/empty behavior and non-overwrite copy projection.
+
+**Still requires human macOS GUI acceptance:** Lite missing-rclone copy/Toast/re-probe; Preview close/Esc focus, zoom/wheel/rotation/sibling keys, Markdown/JSON views; FIFO queue labels/cancel and failed-only approval; Toast stacking/action animation in both themes and Reduce Motion; focus-ring contrast; ⌘I/⇧⌘C clipboard behavior; Folder Diff grouping, collapse and both CopySheet flows against real accounts. No screen observation is claimed for these items. Wave 6B write features remain unstarted.
+
 ## Current state (2026-11-23, `c1af73e` + AGENT_DEVELOPMENT_GUIDE wave)
 
 > Guide: [`docs/AGENT_DEVELOPMENT_GUIDE.md`](AGENT_DEVELOPMENT_GUIDE.md). Gates for this wave: `python3 scripts/check_scaffold.py` PASS · `cargo fmt --all -- --check` PASS · `cargo clippy --workspace --all-targets -- -D warnings` PASS · `cargo test --workspace` **845 passed / 0 failed / 1 ignored** by default (`benchmark_1m`), and `cargo test -p olyvo-desktop --features keychain-oauth` restores desktop 337 / workspace 862. No on-screen GUI observation was made in this pass.

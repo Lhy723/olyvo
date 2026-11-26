@@ -77,12 +77,7 @@ pub(crate) fn current_rss_bytes() -> Option<u64> {
     }
     unsafe extern "C" {
         fn mach_task_self() -> u32;
-        fn mach_task_info(
-            task: u32,
-            flavor: i32,
-            info: *mut std::ffi::c_void,
-            count: *mut u32,
-        ) -> i32;
+        fn task_info(task: u32, flavor: i32, info: *mut std::ffi::c_void, count: *mut u32) -> i32;
     }
     let mut info = TaskBasicInfo {
         virtual_size: 0,
@@ -101,7 +96,7 @@ pub(crate) fn current_rss_bytes() -> Option<u64> {
     };
     let mut count = (std::mem::size_of::<TaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
     let result = unsafe {
-        mach_task_info(
+        task_info(
             mach_task_self(),
             20,
             (&mut info as *mut TaskBasicInfo).cast(),
@@ -621,7 +616,7 @@ mod tests {
     // re-exported test macro.
     use super::{
         EXPORT_FILE_PREFIX, RuntimeStats, build_export, build_export_with_runtime,
-        sanitize_version_token, write_export,
+        current_rss_bytes, sanitize_version_token, write_export,
     };
     use olyvo_domain::{
         CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState, format_bytes_iec,
@@ -789,6 +784,12 @@ mod tests {
         let export = build_export(Some(&nested), "尚未配置云盘", None, 0, Duration::ZERO);
         assert!(!nested.exists());
         assert!(export.contains("数据库: 不存在"), "{export}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_rss_uses_the_real_task_info_symbol() {
+        assert!(current_rss_bytes().is_some_and(|bytes| bytes > 0));
     }
 
     #[test]

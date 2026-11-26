@@ -37,6 +37,7 @@ const REFRESH_SPIN_MS: u64 = 480;
 const MAX_BREADCRUMB_MENU_PATHS: usize = 100;
 
 pub(crate) type CopyToOtherHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type CompareFoldersHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Byte threshold behind the `大文件 >50MB` chip. Files strictly larger match;
 /// a file exactly at the threshold does not.
@@ -300,6 +301,7 @@ pub(crate) struct WorkspaceHeaderView {
     refresh_spin_until: Option<Instant>,
     motion_pref: MotionPreference,
     on_copy_to_other: Option<CopyToOtherHandler>,
+    on_compare_folders: Option<CompareFoldersHandler>,
     /// Shared by the single-pane renderer and both dual-pane card headers.
     /// Interior mutability keeps those render paths on one implementation
     /// without routing every click back through this entity.
@@ -311,6 +313,7 @@ impl WorkspaceHeaderView {
     pub(crate) fn new(
         store: Entity<SessionStore>,
         on_copy_to_other: Option<CopyToOtherHandler>,
+        on_compare_folders: Option<CompareFoldersHandler>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -379,6 +382,7 @@ impl WorkspaceHeaderView {
             refresh_spin_until: None,
             motion_pref: MotionPreference::System,
             on_copy_to_other,
+            on_compare_folders,
             breadcrumb_menu: Rc::new(RefCell::new(None)),
             _subscriptions: subscriptions,
         }
@@ -1160,6 +1164,9 @@ impl Render for WorkspaceHeaderView {
         let can_back = pane_state.can_go_back();
         let can_forward = pane_state.can_go_forward();
         let layout = state.pane_layout();
+        let can_compare = layout == PaneLayout::TwoPane
+            && state.pane(PaneId::Primary).location().is_some()
+            && state.pane(PaneId::Secondary).location().is_some();
         let view_mode = state.browse_view_mode();
         let inspector_open = state.inspector_open();
         let filter_open = state.folder_filter_open() || !pane_state.filter().is_empty();
@@ -1175,6 +1182,7 @@ impl Render for WorkspaceHeaderView {
         let store_inspector = self.store.clone();
         let store_home_refresh = self.store.clone();
         let store_home_add = self.store.clone();
+        let on_compare_folders = self.on_compare_folders.clone();
 
         let left_area: AnyElement = if welcome {
             div()
@@ -1445,6 +1453,21 @@ impl Render for WorkspaceHeaderView {
                                 });
                             }),
                     )
+                    .when(layout == PaneLayout::TwoPane, |this| {
+                        this.when_some(on_compare_folders, |this, handler| {
+                            this.child(
+                                Button::new("hdr-compare-folders")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Columns2)
+                                    .label("对比两栏")
+                                    .disabled(!can_compare)
+                                    .tooltip("只读对比两侧当前目录；复制仍需审批")
+                                    .accessibility_label("对比两栏目录")
+                                    .on_click(move |_, window, cx| handler(window, cx)),
+                            )
+                        })
+                    })
                     .child(
                         Button::new("hdr-toggle-inspector")
                             .ghost()

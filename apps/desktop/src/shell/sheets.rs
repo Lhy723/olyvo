@@ -79,6 +79,30 @@ impl OlyvoApp {
         rename_sheet::open_rename_sheet(parent, entry, on_renamed, window, cx);
     }
 
+    pub(super) fn open_folder_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (left, right) = {
+            let state = self.store.read(cx).state();
+            (
+                state.pane(PaneId::Primary).location().cloned(),
+                state.pane(PaneId::Secondary).location().cloned(),
+            )
+        };
+        let (Some(left), Some(right)) = (left, right) else {
+            return;
+        };
+        let pane = self.store.read(cx).state().active_pane();
+        self.focus_pane(pane, window, cx);
+        let this = cx.entity().downgrade();
+        let journal_available = self.service.journal_available();
+        let on_copy: crate::views::folder_diff::FolderDiffCopyHandler =
+            Rc::new(move |request, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_copy_plan(request, journal_available, window, cx);
+                });
+            });
+        crate::views::folder_diff::open_folder_diff_sheet(left, right, on_copy, window, cx);
+    }
+
     pub(super) fn browse_preview(
         &mut self,
         parent: CloudPath,

@@ -103,8 +103,21 @@ impl OlyvoApp {
                 let _ = this.update(cx, |app, cx| app.open_copy_to_other_or_picker(window, cx));
             })
         };
-        let header = cx
-            .new(|cx| WorkspaceHeaderView::new(store.clone(), Some(on_copy_to_other), window, cx));
+        let on_compare_folders = {
+            let this = weak_app.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| app.open_folder_diff(window, cx));
+            })
+        };
+        let header = cx.new(|cx| {
+            WorkspaceHeaderView::new(
+                store.clone(),
+                Some(on_copy_to_other),
+                Some(on_compare_folders),
+                window,
+                cx,
+            )
+        });
 
         let make_open_file = || -> OpenFileHandler {
             let this = weak_app.clone();

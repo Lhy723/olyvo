@@ -8,9 +8,11 @@ use std::{
     fmt,
 };
 
+mod diff;
 mod fmt_util;
 mod receipt;
 
+pub use diff::{FolderCopyPlan, FolderDiffEntry, FolderDiffSummary, compare_directories};
 pub use fmt_util::{
     civil_from_days, format_bytes_human, format_bytes_human_up_to_gb, format_bytes_iec,
     format_duration_compact, format_unix_utc, format_unix_utc_minute, format_unix_utc_signed,
