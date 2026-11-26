@@ -15,7 +15,9 @@ use crate::store::{SessionStore, StoreEvent};
 use crate::theme::tokens::{SPACE_MD, SPACE_SM};
 use crate::theme::{INSPECTOR_WIDTH, Palette, tabular_figures};
 use crate::views::components::compact_section_card;
-use crate::views::format::{format_modified, human_bytes, kind_icon_and_label};
+use crate::views::format::{
+    format_modified, human_bytes, kind_icon_and_label, selection_summary_label,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -465,7 +467,7 @@ impl Render for InspectorView {
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(palette.text)
-                                    .child(format!("已选择 {} 个项目", entries.len())),
+                                    .child(selection_summary_label(entries)),
                             )
                             .child(
                                 div()

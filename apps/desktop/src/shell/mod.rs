@@ -56,7 +56,7 @@ use crate::views::sheets::preview_sheet;
 use crate::views::sheets::receipt_sheet::{self, RetryHandler};
 use crate::views::sheets::rename_sheet;
 use crate::views::sidebar::SidebarView;
-use crate::views::toast::{ToastHost, ToastKind};
+use crate::views::toast::{ToastActionHandler, ToastHost, ToastKind};
 use crate::views::transfer_pill::TransferPillView;
 use crate::views::transfers::{
     TransferHistory, TransferRetryRecordHandler, TransfersView, retry_preview_items,
@@ -239,6 +239,18 @@ impl OlyvoApp {
             .update(cx, |host, cx| host.push(kind, text, cx));
     }
 
+    pub(crate) fn push_toast_with_action(
+        &mut self,
+        text: &str,
+        action_label: &str,
+        handler: ToastActionHandler,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_host.update(cx, |host, cx| {
+            host.push_with_action(ToastKind::Success, text, action_label, handler, cx);
+        });
+    }
+
     /// Runs the idle reclaim pass: expired directory listings, the catalog
     /// reader's SQLite page cache, and every cached thumbnail that is neither
     /// in the active directory nor worth retrying.
@@ -409,13 +421,13 @@ impl OlyvoApp {
         // Report completion only on the honest terminal state: every item
         // verified and nothing left failed or pending. Anything else keeps its
         // own dock/sheet surface instead of a cheerful toast.
-        let completed: Vec<(usize, usize)> = report
+        let completed: Vec<TaskSnapshot> = report
             .finished
             .iter()
             .filter(|task| {
                 task.state == TaskState::Completed && task.failed == 0 && task.pending == 0
             })
-            .map(|task| (task.done(), task.total()))
+            .cloned()
             .collect();
         let actions = poll_actions(report);
         if actions.refresh_history {
@@ -435,8 +447,25 @@ impl OlyvoApp {
                 }
             }
         }
-        for (done, total) in completed {
-            self.push_toast(&format!("复制完成 · {done}/{total} 个文件"), cx);
+        for task in completed {
+            let done = task.done();
+            let total = task.total();
+            let task_id = task.id;
+            let this = cx.entity().downgrade();
+            let handler: ToastActionHandler = Rc::new(move |window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    let snapshot = app.service.tasks().find(|task| task.id == task_id).cloned();
+                    if let Some(snapshot) = snapshot {
+                        app.open_task_receipt(snapshot, window, cx);
+                    }
+                });
+            });
+            self.push_toast_with_action(
+                &format!("复制完成 · {done}/{total} 个文件"),
+                "查看收据",
+                handler,
+                cx,
+            );
         }
         self.sync_active_counts_and_ticker(cx);
         if actions.notify {
@@ -1014,6 +1043,7 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_preview_selected))
             .on_action(cx.listener(Self::on_action_rename_selected))
             .on_action(cx.listener(Self::on_action_copy_selection))
+            .on_action(cx.listener(Self::on_action_copy_cloud_path))
             .on_action(cx.listener(Self::on_action_paste_items))
             .on_action(cx.listener(Self::on_action_select_left))
             .on_action(cx.listener(Self::on_action_select_right))

@@ -17,12 +17,13 @@ use crate::theme::{
 };
 use crate::views::format::{
     format_modified, format_modified_short, human_bytes, kind_icon_and_label,
+    selection_summary_label,
 };
 use crate::views::header::{DocFilter, doc_filter, set_doc_filter};
 use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     spinner::Spinner,
@@ -792,6 +793,34 @@ impl Render for FileListView {
             )
         };
 
+        let selection_status = {
+            let state = self.store.read(cx).state();
+            let entries = state.pane(self.pane).selected_entries();
+            (entries.len() >= 2).then(|| {
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "file-list-selection-status-{}",
+                        self.pane.key()
+                    )))
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .px_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .bg(p.elevated_bg)
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(p.text_muted)
+                    .child(selection_summary_label(&entries))
+            })
+        };
+        let focus_color = if self.focus_handle.is_focused(window) {
+            p.accent
+        } else {
+            cx.theme().transparent
+        };
         let pane_id = self.pane;
         let has_prefill = prefill.is_some();
         let chip = doc_filter(pane_id);
@@ -1112,6 +1141,9 @@ impl Render for FileListView {
                 pane_id.key()
             )))
             .relative()
+            .rounded(px(10.))
+            .border_2()
+            .border_color(focus_color)
             .track_focus(&self.focus_handle)
             .key_context(crate::EXPLORER_CONTEXT)
             .size_full()
@@ -1177,6 +1209,7 @@ impl Render for FileListView {
             })
             .child(body)
             .when_some(clipboard_bar, |this, bar| this.child(bar))
+            .when_some(selection_status, |this, status| this.child(status))
             .when_some(context_overlay, |this, menu| this.child(menu))
     }
 }

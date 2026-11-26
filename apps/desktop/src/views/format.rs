@@ -9,6 +9,37 @@ pub(crate) fn human_bytes(bytes: u64) -> SharedString {
     SharedString::from(format_bytes_human(bytes))
 }
 
+/// Honest aggregate for two or more selected rows. Unknown file sizes are
+/// counted separately and directories are never converted into zero bytes.
+pub(crate) fn selection_summary_label(entries: &[CloudEntry]) -> SharedString {
+    let mut files = 0;
+    let mut folders = 0;
+    let mut known_bytes = 0_u64;
+    let mut unknown_files = 0;
+    for entry in entries {
+        if entry.is_dir {
+            folders += 1;
+        } else {
+            files += 1;
+            match entry.bytes {
+                Some(bytes) => known_bytes = known_bytes.saturating_add(bytes),
+                None => unknown_files += 1,
+            }
+        }
+    }
+    let mut size = format!("已知大小 {}", human_bytes(known_bytes));
+    if unknown_files > 0 {
+        size.push_str(&format!(" · {unknown_files} 个文件大小未知"));
+    }
+    if folders > 0 {
+        size.push_str(" · 含文件夹");
+    }
+    SharedString::from(format!(
+        "已选 {} 项 · 文件 {files} / 文件夹 {folders} · {size}",
+        entries.len()
+    ))
+}
+
 /// Desktop `SharedString` outlet for the search/recent UTC minute label.
 pub(crate) fn format_epoch_utc(seconds: i64) -> SharedString {
     SharedString::from(format_unix_utc_minute(seconds))
@@ -139,6 +170,38 @@ mod tests {
             progress_fraction: (bytes_total > 0)
                 .then(|| (bytes_done as f64 / bytes_total as f64).min(0.99)),
         }
+    }
+
+    #[test]
+    fn selection_summary_never_treats_unknown_sizes_or_folders_as_zero() {
+        let entries = [
+            CloudEntry {
+                name: "a".into(),
+                is_dir: false,
+                bytes: Some(1_000),
+                mime_type: None,
+                modified_at: None,
+            },
+            CloudEntry {
+                name: "b".into(),
+                is_dir: false,
+                bytes: None,
+                mime_type: None,
+                modified_at: None,
+            },
+            CloudEntry {
+                name: "dir".into(),
+                is_dir: true,
+                bytes: None,
+                mime_type: None,
+                modified_at: None,
+            },
+        ];
+        let label = selection_summary_label(&entries).to_string();
+        assert!(label.contains("已选 3 项"));
+        assert!(label.contains("文件 2 / 文件夹 1"));
+        assert!(label.contains("1 个文件大小未知"));
+        assert!(label.contains("含文件夹"));
     }
 
     #[test]

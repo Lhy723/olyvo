@@ -95,7 +95,13 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
             },
             ShortcutRow {
                 category: "文件与浏览",
-                action: "复制到…",
+                action: "复制所选项目",
+                glyph: "⌘C",
+                keystroke: "Cmd-C",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "复制云端路径",
                 glyph: "⇧⌘C",
                 keystroke: "Cmd-Shift-C",
             },
@@ -182,7 +188,13 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
             },
             ShortcutRow {
                 category: "文件与浏览",
-                action: "复制到…",
+                action: "复制所选项目",
+                glyph: "Ctrl+C",
+                keystroke: "Ctrl-C",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "复制云端路径",
                 glyph: "Ctrl+Shift+C",
                 keystroke: "Ctrl-Shift-C",
             },
@@ -411,8 +423,8 @@ mod tests {
     fn help_sheet_lists_cmd_k_as_active_not_coming_soon() {
         let mac_rows = active_shortcuts(true);
         let other_rows = active_shortcuts(false);
-        assert_eq!(mac_rows.len(), 14);
-        assert_eq!(other_rows.len(), 14);
+        assert_eq!(mac_rows.len(), 15);
+        assert_eq!(other_rows.len(), 15);
 
         let mac_cmd_k = mac_rows
             .iter()
@@ -443,7 +455,8 @@ mod tests {
             assert!(summary.contains("进入目录或打开文件"));
             assert!(summary.contains("返回上级目录"));
             assert!(summary.contains("全选"));
-            assert!(summary.contains("复制到…"));
+            assert!(summary.contains("复制所选项目"));
+            assert!(summary.contains("复制云端路径"));
             assert!(summary.contains("取消当前传输"));
             assert!(summary.contains("重试中断/失败传输"));
             assert!(summary.contains("打开设置"));

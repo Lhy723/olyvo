@@ -51,6 +51,7 @@ actions!(
         PreviewSelected,
         RenameSelected,
         CopySelection,
+        CopyCloudPath,
         PasteItems,
         ExtendSelectionUp,
         ExtendSelectionDown,
@@ -133,6 +134,11 @@ fn main() {
             KeyBinding::new(
                 copy_selection_keystroke(is_mac),
                 CopySelection,
+                Some(EXPLORER_CONTEXT),
+            ),
+            KeyBinding::new(
+                copy_cloud_path_keystroke(is_mac),
+                CopyCloudPath,
                 Some(EXPLORER_CONTEXT),
             ),
             KeyBinding::new(
@@ -269,6 +275,14 @@ fn select_all_keystroke(is_mac: bool) -> &'static str {
 
 fn copy_selection_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-c" } else { "ctrl-c" }
+}
+
+fn copy_cloud_path_keystroke(is_mac: bool) -> &'static str {
+    if is_mac {
+        "cmd-shift-c"
+    } else {
+        "ctrl-shift-c"
+    }
 }
 
 fn paste_items_keystroke(is_mac: bool) -> &'static str {

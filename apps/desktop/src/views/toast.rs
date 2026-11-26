@@ -23,7 +23,9 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How long a toast stays on screen without being hovered (`2.5s`).
@@ -52,8 +54,25 @@ pub(crate) enum ToastKind {
     Error,
 }
 
+pub(crate) type ToastActionHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(Clone)]
+pub(crate) struct ToastAction {
+    pub label: SharedString,
+    pub handler: ToastActionHandler,
+}
+
+impl std::fmt::Debug for ToastAction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ToastAction")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
 /// One visible toast: its text plus the clock state the queue needs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Toast {
     id: ToastId,
     kind: ToastKind,
@@ -64,6 +83,21 @@ pub(crate) struct Toast {
     /// Set while the pointer rests on the toast; the countdown is frozen until
     /// it clears.
     hovered_since: Option<Instant>,
+    action: Option<ToastAction>,
+}
+
+impl std::fmt::Debug for Toast {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Toast")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("text", &self.text)
+            .field("expires_at", &self.expires_at)
+            .field("hovered_since", &self.hovered_since)
+            .field("action", &self.action)
+            .finish()
+    }
 }
 
 impl Toast {
@@ -77,6 +111,10 @@ impl Toast {
 
     pub(crate) fn text(&self) -> &SharedString {
         &self.text
+    }
+
+    pub(crate) fn action(&self) -> Option<&ToastAction> {
+        self.action.as_ref()
     }
 
     /// A hovered toast never expires: the countdown has not been running.
@@ -114,6 +152,30 @@ impl ToastQueue {
             text: text.into(),
             expires_at: now + TOAST_TTL,
             hovered_since: None,
+            action: None,
+        });
+        while self.toasts.len() > MAX_VISIBLE_TOASTS {
+            self.toasts.remove(0);
+        }
+        id
+    }
+
+    pub(crate) fn push_with_action(
+        &mut self,
+        kind: ToastKind,
+        text: impl Into<SharedString>,
+        action: ToastAction,
+        now: Instant,
+    ) -> ToastId {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.toasts.push(Toast {
+            id,
+            kind,
+            text: text.into(),
+            expires_at: now + TOAST_TTL,
+            hovered_since: None,
+            action: Some(action),
         });
         while self.toasts.len() > MAX_VISIBLE_TOASTS {
             self.toasts.remove(0);
@@ -150,17 +212,34 @@ impl ToastQueue {
     }
 
     /// Drops every toast whose countdown ran out, returning how many went away.
+    #[cfg(test)]
     pub(crate) fn expire(&mut self, now: Instant) -> usize {
-        let before = self.toasts.len();
-        self.toasts.retain(|toast| !toast.is_expired(now));
-        before - self.toasts.len()
+        self.take_expired(now).len()
     }
 
-    /// Removes the toast with `id`; `true` when it was still visible.
+    pub(crate) fn take_expired(&mut self, now: Instant) -> Vec<Toast> {
+        let mut expired = Vec::new();
+        let mut kept = Vec::with_capacity(self.toasts.len());
+        for toast in self.toasts.drain(..) {
+            if toast.is_expired(now) {
+                expired.push(toast);
+            } else {
+                kept.push(toast);
+            }
+        }
+        self.toasts = kept;
+        expired
+    }
+
+    /// Removes the toast with `id`, returning it for an animated exit.
+    pub(crate) fn take(&mut self, id: ToastId) -> Option<Toast> {
+        let index = self.toasts.iter().position(|toast| toast.id == id)?;
+        Some(self.toasts.remove(index))
+    }
+
+    #[cfg(test)]
     pub(crate) fn dismiss(&mut self, id: ToastId) -> bool {
-        let before = self.toasts.len();
-        self.toasts.retain(|toast| toast.id != id);
-        before != self.toasts.len()
+        self.take(id).is_some()
     }
 
     /// Earliest instant at which [`Self::expire`] will drop a toast, so the host
@@ -175,6 +254,12 @@ impl ToastQueue {
     }
 }
 
+struct ExitingToast {
+    toast: Toast,
+    transition: TransitionState<f32>,
+    opacity: f32,
+}
+
 /// Renders the queue as a bottom-centre stack.
 pub(crate) struct ToastHost {
     queue: ToastQueue,
@@ -183,6 +268,8 @@ pub(crate) struct ToastHost {
     /// `0` is sampled at `0.0` first so a new toast fades in over
     /// `micro_transition` instead of snapping.
     fades: Vec<(ToastId, TransitionState<f32>)>,
+    /// Toasts removed from the live queue but still painting their fade-out.
+    exits: Vec<ExitingToast>,
     /// Bumped on every re-arm. A timer that wakes after a newer deadline exists
     /// stops instead of racing it, so at most one timer owns the queue.
     expiry_generation: u64,
@@ -194,6 +281,7 @@ impl ToastHost {
             queue: ToastQueue::new(),
             motion_pref: MotionPreference::System,
             fades: Vec::new(),
+            exits: Vec::new(),
             expiry_generation: 0,
         }
     }
@@ -215,6 +303,27 @@ impl ToastHost {
         cx.notify();
     }
 
+    pub(crate) fn push_with_action(
+        &mut self,
+        kind: ToastKind,
+        text: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        handler: ToastActionHandler,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue.push_with_action(
+            kind,
+            text,
+            ToastAction {
+                label: label.into(),
+                handler,
+            },
+            Instant::now(),
+        );
+        self.rearm(cx);
+        cx.notify();
+    }
+
     /// Positions the single pending expiry timer on the earliest live deadline.
     fn rearm(&mut self, cx: &mut Context<Self>) {
         self.expiry_generation = self.expiry_generation.wrapping_add(1);
@@ -231,7 +340,9 @@ impl ToastHost {
                         // A newer deadline replaced this timer while it slept.
                         return None;
                     }
-                    host.queue.expire(Instant::now());
+                    for toast in host.queue.take_expired(Instant::now()) {
+                        host.begin_exit(toast);
+                    }
                     cx.notify();
                     host.queue.next_expiry()
                 });
@@ -252,10 +363,22 @@ impl ToastHost {
     }
 
     fn dismiss(&mut self, id: ToastId, cx: &mut Context<Self>) {
-        if self.queue.dismiss(id) {
+        if let Some(toast) = self.queue.take(id) {
+            self.begin_exit(toast);
             self.rearm(cx);
             cx.notify();
         }
+    }
+
+    fn begin_exit(&mut self, toast: Toast) {
+        if self.exits.iter().any(|exit| exit.toast.id() == toast.id()) {
+            return;
+        }
+        self.exits.push(ExitingToast {
+            toast,
+            transition: TransitionState::default(),
+            opacity: 1.0,
+        });
     }
 
     /// Current entrance opacity for one toast, advancing its fade one frame.
@@ -281,29 +404,52 @@ impl ToastHost {
 
 impl Render for ToastHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.queue.toasts().is_empty() {
-            // Nothing to show: one empty element keeps the mount free and lets
-            // the per-toast fade states go.
+        if self.queue.toasts().is_empty() && self.exits.is_empty() {
             self.fades.clear();
             return div().id("toast-host-idle").into_any_element();
         }
 
         let palette = Palette::current(cx);
+        let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
+        let transition = micro_transition(reduce_motion);
+        self.exits.retain_mut(|exit| {
+            exit.transition.sample(1.0, transition.clone(), window, cx);
+            exit.opacity = exit
+                .transition
+                .sample(0.0, transition.clone(), window, cx)
+                .value;
+            exit.opacity > 0.01
+        });
         let visible: Vec<ToastId> = self.queue.toasts().iter().map(Toast::id).collect();
         self.fades.retain(|(id, _)| visible.contains(id));
+        let mut rows: Vec<(Toast, bool)> = self
+            .queue
+            .toasts()
+            .iter()
+            .cloned()
+            .map(|toast| (toast, false))
+            .collect();
+        rows.extend(self.exits.iter().map(|exit| (exit.toast.clone(), true)));
+        rows.sort_by_key(|(toast, _)| toast.id());
 
         let mut stack = v_flex().w_full().items_center().gap_1p5();
-        for index in 0..self.queue.toasts().len() {
-            let (id, kind, text) = {
-                let toast = &self.queue.toasts()[index];
-                (toast.id(), toast.kind(), toast.text().clone())
+        for (toast, exiting) in rows {
+            let id = toast.id();
+            let kind = toast.kind();
+            let text = toast.text().clone();
+            let opacity = if exiting {
+                self.exits
+                    .iter()
+                    .find(|exit| exit.toast.id() == id)
+                    .map_or(0.0, |exit| exit.opacity)
+            } else {
+                self.fade(id, window, cx)
             };
-            let fade = self.fade(id, window, cx);
             let (icon, accent) = match kind {
                 ToastKind::Success => (IconName::CircleCheck, palette.success),
                 ToastKind::Error => (IconName::CircleAlert, palette.danger),
             };
-
+            let action = toast.action().cloned();
             stack = stack.child(
                 h_flex()
                     .id(SharedString::from(format!("toast-{id}")))
@@ -317,9 +463,7 @@ impl Render for ToastHost {
                     .border_1()
                     .border_color(accent.opacity(0.45))
                     .bg(palette.elevated_bg)
-                    .opacity(fade)
-                    // The toast text is the container's accessible name; the
-                    // close button below carries its own `accessibility_label`.
+                    .opacity(opacity)
                     .role(Role::Alert)
                     .aria_label(text.clone())
                     .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
@@ -336,6 +480,18 @@ impl Render for ToastHost {
                             .text_color(palette.text)
                             .child(text),
                     )
+                    .when_some(action, |row, action| {
+                        row.child(
+                            Button::new(SharedString::from(format!("toast-action-{id}")))
+                                .ghost()
+                                .xsmall()
+                                .label(action.label.clone())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    (action.handler)(window, cx);
+                                    this.dismiss(id, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!("toast-dismiss-{id}")))
                             .ghost()
@@ -364,7 +520,8 @@ impl Render for ToastHost {
 #[cfg(test)]
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
-    use super::{MAX_VISIBLE_TOASTS, TOAST_TTL, ToastKind, ToastQueue};
+    use super::{MAX_VISIBLE_TOASTS, TOAST_TTL, Toast, ToastAction, ToastKind, ToastQueue};
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     fn ids(queue: &ToastQueue) -> Vec<u64> {
@@ -394,6 +551,34 @@ mod tests {
             vec![ToastKind::Success, ToastKind::Error]
         );
         assert_eq!(texts(&queue), vec!["复制完成", "下载未完成"]);
+    }
+
+    #[test]
+    fn action_toast_keeps_its_handler_until_dismissal_or_expiry() {
+        let start = Instant::now();
+        let mut queue = ToastQueue::new();
+        let id = queue.push_with_action(
+            ToastKind::Success,
+            "复制完成",
+            ToastAction {
+                label: "查看收据".into(),
+                handler: Rc::new(|_, _| {}),
+            },
+            start,
+        );
+        assert_eq!(
+            queue
+                .toasts()
+                .iter()
+                .find(|toast| toast.id() == id)
+                .and_then(Toast::action)
+                .map(|action| action.label.to_string())
+                .as_deref(),
+            Some("查看收据")
+        );
+        let expired = queue.take_expired(start + TOAST_TTL);
+        assert_eq!(expired.len(), 1);
+        assert!(expired[0].action().is_some());
     }
 
     #[test]

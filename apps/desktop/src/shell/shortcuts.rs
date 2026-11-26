@@ -352,6 +352,41 @@ impl OlyvoApp {
         });
     }
 
+    pub(super) fn on_action_copy_cloud_path(
+        &mut self,
+        _: &crate::CopyCloudPath,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let copied = {
+            let state = self.store.read(cx).state();
+            state
+                .active()
+                .selection_entries_with_path()
+                .map(|(parent, entries)| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| parent.join(&entry.name).ok())
+                        .map(|path| path.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        if copied.is_empty() {
+            return;
+        }
+        let count = copied.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(copied.join("\n")));
+        self.push_toast(
+            &if count == 1 {
+                "已复制云端路径".to_owned()
+            } else {
+                format!("已复制 {count} 个云端路径")
+            },
+            cx,
+        );
+    }
+
     pub(super) fn on_action_paste_items(
         &mut self,
         _: &crate::PasteItems,

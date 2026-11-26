@@ -495,7 +495,11 @@ impl OlyvoApp {
                 // returning focus to the pane, global shortcuts (⌘K, Space, F2,
                 // ⌘T…) stop dispatching until the user clicks somewhere.
                 let sheet = store.read(cx).state().active_sheet();
-                if this.last_sheet == ActiveSheet::CommandSearch && sheet == ActiveSheet::None {
+                if matches!(
+                    this.last_sheet,
+                    ActiveSheet::CommandSearch | ActiveSheet::Help
+                ) && sheet == ActiveSheet::None
+                {
                     let pane = store.read(cx).state().active_pane();
                     this.focus_pane(pane, window, cx);
                 }
