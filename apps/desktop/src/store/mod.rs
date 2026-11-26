@@ -19,6 +19,7 @@ use olyvo_domain::CloudEntry;
 use std::{collections::BTreeMap, sync::Arc};
 
 mod config;
+pub(crate) mod diff;
 mod listing;
 mod probes;
 mod transfer;

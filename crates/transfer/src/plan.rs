@@ -199,8 +199,8 @@ pub fn plan<B: RemoteBackend>(
         if cancel.is_cancelled() {
             return Err(PlanError::Cancelled);
         }
-        let root_source = source.join(&root.name)?;
-        let root_destination = destination.join(&root.name)?;
+        let root_source = source.join_relative(&root.name)?;
+        let root_destination = destination.join_relative(&root.name)?;
         let destination_state = backend.stat(&root_destination, cancel)?;
 
         if root.is_dir {

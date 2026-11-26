@@ -12,7 +12,10 @@ mod diff;
 mod fmt_util;
 mod receipt;
 
-pub use diff::{FolderCopyPlan, FolderDiffEntry, FolderDiffSummary, compare_directories};
+pub use diff::{
+    FolderCopyPlan, FolderDiffEntry, FolderDiffSummary, RecursiveDiffEntry,
+    RecursiveFolderDiffSummary, RelativeDiffFile, compare_directories, compare_relative_files,
+};
 pub use fmt_util::{
     civil_from_days, format_bytes_human, format_bytes_human_up_to_gb, format_bytes_iec,
     format_duration_compact, format_unix_utc, format_unix_utc_minute, format_unix_utc_signed,
@@ -172,6 +175,20 @@ impl CloudPath {
         Self::parse(&format!("{}:{path}", self.remote))
     }
 
+    /// Joins a validated remote-relative path one component at a time.
+    /// Empty components, dot segments, backslashes and control characters are
+    /// rejected by the same rules as [`Self::join`].
+    pub fn join_relative(&self, relative: &str) -> Result<Self, DomainError> {
+        if relative.is_empty() {
+            return Err(DomainError::InvalidPath);
+        }
+        let mut path = self.clone();
+        for component in relative.split('/') {
+            path = path.join(component)?;
+        }
+        Ok(path)
+    }
+
     pub fn parent(&self) -> Self {
         let path = self.path.rsplit_once('/').map_or("", |(parent, _)| parent);
         Self {
@@ -323,7 +340,7 @@ impl CopyPreview {
         // A selected folder is itself a copy source: it must not contain the
         // destination, even when the pane directory is a remote root.
         for item in items.iter().filter(|item| item.is_dir) {
-            CopyPlan::new(source.join(item.name.as_str())?, destination.clone())?;
+            CopyPlan::new(source.join_relative(&item.name)?, destination.clone())?;
         }
         let mut conflicts: Vec<String> = items
             .iter()
@@ -1646,6 +1663,18 @@ mod tests {
         );
         assert!(root.join("../../etc").is_err());
     }
+    #[test]
+    fn join_relative_validates_every_component() {
+        let root = CloudPath::root("s3").unwrap();
+        assert_eq!(
+            root.join_relative("a file/sub.txt").unwrap().to_string(),
+            "s3:a file/sub.txt"
+        );
+        for invalid in ["", "/a", "a/", "a//b", "../a", "a/./b", "a\\b", "a\nb"] {
+            assert!(root.join_relative(invalid).is_err(), "accepted {invalid:?}");
+        }
+    }
+
     #[test]
     fn copy_plan_requires_distinct_non_recursive_paths() {
         let a = CloudPath::parse("a:docs").unwrap();

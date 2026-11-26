@@ -150,6 +150,134 @@ pub fn compare_directories(left: &[CloudEntry], right: &[CloudEntry]) -> FolderD
     summary
 }
 
+/// One file from a recursive read-only listing. `relative_path` is remote
+/// relative and case-sensitive; it never contains a local absolute path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelativeDiffFile {
+    pub relative_path: String,
+    pub bytes: Option<u64>,
+    pub modified_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecursiveDiffEntry {
+    OnlyInLeft(RelativeDiffFile),
+    OnlyInRight(RelativeDiffFile),
+    MetadataMismatch {
+        left: RelativeDiffFile,
+        right: RelativeDiffFile,
+        size_differs: bool,
+        modified_differs: bool,
+    },
+    Identical(RelativeDiffFile),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecursiveFolderDiffSummary {
+    pub entries: Vec<RecursiveDiffEntry>,
+    pub only_left: usize,
+    pub only_right: usize,
+    pub mismatched: usize,
+    pub identical: usize,
+    /// True when either side hit the item/time budget. Partial results are
+    /// useful, but callers must never label them a complete comparison.
+    pub truncated: bool,
+}
+
+impl RecursiveFolderDiffSummary {
+    pub fn copy_request(
+        &self,
+        left: &CloudPath,
+        right: &CloudPath,
+        left_to_right: bool,
+    ) -> Option<FolderCopyPlan> {
+        let items: Vec<crate::CopyPreviewItem> = self
+            .entries
+            .iter()
+            .filter_map(|entry| match (entry, left_to_right) {
+                (RecursiveDiffEntry::OnlyInLeft(file), true)
+                | (RecursiveDiffEntry::OnlyInRight(file), false) => Some(crate::CopyPreviewItem {
+                    name: file.relative_path.clone(),
+                    is_dir: false,
+                    bytes: file.bytes,
+                }),
+                _ => None,
+            })
+            .collect();
+        (!items.is_empty()).then(|| FolderCopyPlan {
+            source: if left_to_right {
+                left.clone()
+            } else {
+                right.clone()
+            },
+            destination: if left_to_right {
+                right.clone()
+            } else {
+                left.clone()
+            },
+            items,
+        })
+    }
+}
+
+/// Compares files by exact relative path. Directories are intentionally not
+/// accepted: recursive listings use `--files-only`, and a directory must never
+/// become a single-file copy item.
+pub fn compare_relative_files(
+    left: &[RelativeDiffFile],
+    right: &[RelativeDiffFile],
+    truncated: bool,
+) -> RecursiveFolderDiffSummary {
+    let left: BTreeMap<&str, &RelativeDiffFile> = left
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect();
+    let right: BTreeMap<&str, &RelativeDiffFile> = right
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect();
+    let mut paths: Vec<&str> = left.keys().copied().collect();
+    paths.extend(right.keys().copied());
+    paths.sort_unstable();
+    paths.dedup();
+    let mut summary = RecursiveFolderDiffSummary {
+        truncated,
+        ..RecursiveFolderDiffSummary::default()
+    };
+    for path in paths {
+        let entry = match (left.get(path), right.get(path)) {
+            (Some(left), None) => {
+                summary.only_left += 1;
+                RecursiveDiffEntry::OnlyInLeft((*left).clone())
+            }
+            (None, Some(right)) => {
+                summary.only_right += 1;
+                RecursiveDiffEntry::OnlyInRight((*right).clone())
+            }
+            (Some(left), Some(right)) => {
+                let size_differs = left.bytes != right.bytes;
+                let modified_differs = left.modified_at != right.modified_at;
+                if left.bytes.is_none() || right.bytes.is_none() || size_differs || modified_differs
+                {
+                    summary.mismatched += 1;
+                    RecursiveDiffEntry::MetadataMismatch {
+                        left: (*left).clone(),
+                        right: (*right).clone(),
+                        size_differs,
+                        modified_differs,
+                    }
+                } else {
+                    summary.identical += 1;
+                    RecursiveDiffEntry::Identical((*left).clone())
+                }
+            }
+            (None, None) => unreachable!("path came from one of the maps"),
+        };
+        summary.entries.push(entry);
+    }
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +336,35 @@ mod tests {
         assert_eq!(request.items[0].name, "left.txt");
         let reverse = summary.copy_request(&left, &right, false).unwrap();
         assert_eq!(reverse.items[0].name, "right.txt");
+    }
+
+    #[test]
+    fn recursive_diff_uses_relative_paths_and_marks_partial_results() {
+        let file = |path: &str, bytes: Option<u64>, modified: Option<&str>| RelativeDiffFile {
+            relative_path: path.to_owned(),
+            bytes,
+            modified_at: modified.map(str::to_owned),
+        };
+        let summary = compare_relative_files(
+            &[
+                file("sub/left.txt", Some(1), None),
+                file("same.txt", Some(4), Some("2026-01-01")),
+            ],
+            &[
+                file("sub/right.txt", Some(2), None),
+                file("same.txt", Some(5), Some("2026-01-01")),
+            ],
+            true,
+        );
+        assert!(summary.truncated);
+        assert_eq!(summary.only_left, 1);
+        assert_eq!(summary.only_right, 1);
+        assert_eq!(summary.mismatched, 1);
+        let left = CloudPath::parse("drive:a").unwrap();
+        let right = CloudPath::parse("backup:b").unwrap();
+        let plan = summary.copy_request(&left, &right, true).unwrap();
+        assert_eq!(plan.items[0].name, "sub/left.txt");
+        assert_eq!(plan.items.len(), 1, "same-name mismatches are never copied");
     }
 
     #[test]
