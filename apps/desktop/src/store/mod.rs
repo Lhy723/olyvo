@@ -1,0 +1,616 @@
+//! GPUI wrapper around the pure session state. It owns the effect runner:
+//! every command goes through the reducer, and the resulting probe/listing
+//! requests run on the background executor with their request id attached, so
+//! a late result for a superseded navigation is dropped by the reducer.
+//!
+//! The local index lives behind [`CatalogService`]: this store sends index
+//! commands, drains service events on the UI timer and applies them as session
+//! events. A search is sent only after the 150 ms debounce, and a new query
+//! cancels the in-flight [`CancelToken`] before it starts another one.
+
+use crate::models::search_model::SearchRequestId;
+use crate::services::catalog::CatalogService;
+use crate::session::{
+    Command, Effect, Event, PaneId, Route, SessionState, TabState, WorkspaceView,
+};
+use gpui_kit::{Context, EventEmitter};
+use olyvo_catalog::CancelToken;
+use olyvo_domain::CloudEntry;
+use std::{collections::BTreeMap, sync::Arc};
+
+mod config;
+mod listing;
+mod probes;
+mod transfer;
+
+pub(crate) use probes::{connection_label, connection_status_token};
+
+/// Emitted after every state change so views can repaint and the window can
+/// persist the current route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreEvent {
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CopyClipboard {
+    pub source: olyvo_domain::CloudPath,
+    pub items: Vec<olyvo_domain::CopyPreviewItem>,
+}
+
+pub(crate) struct SessionStore {
+    /// Open workbench tabs (`1..=MAX_TABS`).
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    next_tab_id: u64,
+    last_remote: Option<String>,
+    initial_remote_opened: bool,
+    catalog: CatalogService,
+    /// Cancellation tokens for searches that may still be running.
+    search_tokens: BTreeMap<u64, CancelToken>,
+    /// Cancellation tokens for recent reads that may still be running.
+    recent_tokens: BTreeMap<u64, CancelToken>,
+    /// The real OAuth/credential/managed-rclone gateway. All calls are blocking
+    /// and run on the background executor; no token enters this store.
+    accounts: Arc<dyn crate::models::accounts_contract::AccountGateway>,
+    /// The one debounce timer alive for the current query generation.
+    scheduled_search: Option<SearchRequestId>,
+    /// Active cancellation flag for the running `rclone authorize` Quick OAuth
+    /// task, if any. Flipped on cancel or `SessionStore` drop so no child stays
+    /// bound to `127.0.0.1:53682`.
+    quick_oauth_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Short-lived in-memory SWR cache for folder listings, always reconciled
+    /// by background `--no-mimetype` listings.
+    listing_cache: crate::infra::listing_cache::DirListingCache,
+    /// Cross-tab / cross-pane session copy clipboard for `⌘C` / `⌘V` workflows.
+    clipboard: Option<CopyClipboard>,
+    /// UI-only effect drained by the shell after the store emits `Changed`.
+    preview_request: Option<(olyvo_domain::CloudPath, CloudEntry)>,
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.quick_oauth_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl EventEmitter<StoreEvent> for SessionStore {}
+
+impl SessionStore {
+    #[allow(dead_code)]
+    pub(crate) fn new(initial_route: Route) -> Self {
+        let prefs = crate::infra::settings::load_ui_prefs();
+        let mut tab = TabState::with_id(crate::session::TabId(0), initial_route);
+        tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
+        Self {
+            tabs: vec![tab],
+            active_tab: 0,
+            next_tab_id: 1,
+            last_remote: prefs.last_remote,
+            initial_remote_opened: false,
+            catalog: CatalogService::new(olyvo_journal::default_data_dir()),
+            search_tokens: BTreeMap::new(),
+            recent_tokens: BTreeMap::new(),
+            accounts: crate::models::accounts_contract::production_gateway(),
+            scheduled_search: None,
+            quick_oauth_cancel: None,
+            listing_cache: crate::infra::listing_cache::DirListingCache::default(),
+            clipboard: None,
+            preview_request: None,
+        }
+    }
+
+    pub(crate) fn from_prefs(prefs: &crate::infra::settings::UiPrefs) -> Self {
+        let mut tabs = Vec::new();
+        for (ix, snap) in prefs.tabs.iter().take(crate::session::MAX_TABS).enumerate() {
+            let mut tab = TabState::with_id(crate::session::TabId(ix as u64), snap.route);
+            Self::configure_tab_from_prefs(&mut tab, prefs);
+            tabs.push(tab);
+        }
+        if tabs.is_empty() {
+            let mut tab = TabState::with_id(crate::session::TabId(0), prefs.initial_route());
+            Self::configure_tab_from_prefs(&mut tab, prefs);
+            tabs.push(tab);
+        }
+        let active_tab = prefs.active_tab.min(tabs.len().saturating_sub(1));
+        let next_tab_id = tabs.len() as u64;
+        Self {
+            tabs,
+            active_tab,
+            next_tab_id,
+            last_remote: prefs.last_remote.clone(),
+            initial_remote_opened: false,
+            catalog: CatalogService::new(olyvo_journal::default_data_dir()),
+            search_tokens: BTreeMap::new(),
+            recent_tokens: BTreeMap::new(),
+            accounts: crate::models::accounts_contract::production_gateway(),
+            scheduled_search: None,
+            quick_oauth_cancel: None,
+            listing_cache: crate::infra::listing_cache::DirListingCache::default(),
+            clipboard: None,
+            preview_request: None,
+        }
+    }
+
+    fn configure_tab_from_prefs(tab: &mut TabState, prefs: &crate::infra::settings::UiPrefs) {
+        tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
+        let _ = tab.apply(Command::SetPaneLayout(prefs.default_layout));
+        let _ = tab.apply(Command::SetDefaultSort(prefs.default_sort()));
+        let _ = tab.apply(Command::SetShowHidden(prefs.show_hidden));
+        let _ = tab.apply(Command::SetBrowseViewMode(prefs.browse_view_mode));
+    }
+
+    fn active_tab(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
+    pub(crate) fn state(&self) -> &SessionState {
+        self.active_tab().state()
+    }
+
+    pub(crate) fn take_preview_request(&mut self) -> Option<(olyvo_domain::CloudPath, CloudEntry)> {
+        self.preview_request.take()
+    }
+
+    pub(crate) fn tabs(&self) -> &[crate::session::TabState] {
+        &self.tabs
+    }
+
+    pub(crate) fn active_tab_index(&self) -> usize {
+        self.active_tab
+    }
+
+    pub(crate) fn active_tab_id(&self) -> crate::session::TabId {
+        self.active_tab().id()
+    }
+
+    pub(crate) fn clipboard(&self) -> Option<&CopyClipboard> {
+        self.clipboard.as_ref()
+    }
+
+    pub(crate) fn copy_active_selection(&mut self) -> bool {
+        let Ok(selection) = self.state().copy_selection() else {
+            return false;
+        };
+        self.clipboard = Some(CopyClipboard {
+            source: selection.source,
+            items: selection.items,
+        });
+        true
+    }
+
+    pub(crate) fn copy_active_selection_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let copied = self.copy_active_selection();
+        if copied {
+            self.changed(cx);
+        }
+        copied
+    }
+
+    pub(crate) fn clear_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.clipboard.take().is_some() {
+            self.changed(cx);
+        }
+    }
+
+    pub(crate) fn paste_target_for_pane(
+        &self,
+        pane: PaneId,
+    ) -> Option<(CopyClipboard, olyvo_domain::CloudPath)> {
+        let clip = self.clipboard.clone()?;
+        let dest = self.state().pane(pane).location()?.clone();
+        Some((clip, dest))
+    }
+
+    fn tab_index_by_id(&self, id: crate::session::TabId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id() == id)
+    }
+
+    fn sync_shared_from_index(&mut self, source_idx: usize) {
+        let Some(snapshot) = self.tabs.get(source_idx).map(|tab| tab.state.clone()) else {
+            return;
+        };
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx != source_idx {
+                tab.state.sync_shared_from(&snapshot);
+            }
+        }
+    }
+
+    fn apply_command_in_tab(&mut self, tab_idx: usize, command: Command) -> Vec<Effect> {
+        let effects = self.tabs[tab_idx].apply(command);
+        self.sync_shared_from_index(tab_idx);
+        effects
+    }
+
+    fn apply_event_in_tab(&mut self, tab_idx: usize, event: Event) -> Vec<Effect> {
+        let effects = self.tabs[tab_idx].apply_event(event);
+        self.sync_shared_from_index(tab_idx);
+        effects
+    }
+
+    fn apply_command_global(&mut self, command: Command) -> Vec<Effect> {
+        let active = self.active_tab;
+        let mut out = Vec::new();
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let effects = tab.apply(command.clone());
+            if idx == active {
+                out = effects;
+            }
+        }
+        self.sync_shared_from_index(active);
+        out
+    }
+
+    fn apply_event_global(&mut self, event: Event) -> Vec<Effect> {
+        let active = self.active_tab;
+        let mut out = Vec::new();
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let effects = tab.apply_event(event.clone());
+            if idx == active {
+                out = effects;
+            }
+        }
+        self.sync_shared_from_index(active);
+        out
+    }
+
+    fn open_new_tab(&mut self, target_path: Option<olyvo_domain::CloudPath>) -> Vec<Effect> {
+        if self.tabs.len() >= crate::session::MAX_TABS {
+            if let Some(path) = target_path
+                && let Some(existing_idx) = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.state.active().location() == Some(&path))
+            {
+                self.active_tab = existing_idx;
+            }
+            return Vec::new();
+        }
+        let id = crate::session::TabId(self.next_tab_id);
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let source_state = self.state().clone();
+        let inherit_location = target_path.or_else(|| source_state.active().location().cloned());
+
+        let mut tab = TabState::with_id(id, Route::Browse);
+        tab.state.sync_shared_from(&source_state);
+        let pane_sort = source_state.active().sort();
+        let show_hidden = source_state.active().show_hidden();
+        let layout = source_state.pane_layout();
+        let _ = tab.apply(Command::SetPaneLayout(layout));
+        let _ = tab.apply(Command::SetDefaultSort(pane_sort));
+        let _ = tab.apply(Command::SetShowHidden(show_hidden));
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+
+        if let Some(path) = inherit_location {
+            self.apply_command_in_tab(
+                self.active_tab,
+                Command::Navigate {
+                    pane: PaneId::Primary,
+                    path,
+                },
+            )
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn apply_store_command(&mut self, command: Command) -> Vec<Effect> {
+        match command {
+            Command::NewTab => self.open_new_tab(None),
+            Command::NewTabAt(path) => self.open_new_tab(Some(path)),
+            Command::CloseTab { id } => {
+                if self.tabs.len() > 1
+                    && let Some(idx) = self.tab_index_by_id(id)
+                {
+                    self.tabs.remove(idx);
+                    if idx < self.active_tab {
+                        self.active_tab -= 1;
+                    } else if self.active_tab >= self.tabs.len() {
+                        self.active_tab = self.tabs.len() - 1;
+                    }
+                }
+                Vec::new()
+            }
+            Command::SelectTab { id } => {
+                if let Some(idx) = self.tab_index_by_id(id) {
+                    self.active_tab = idx;
+                }
+                Vec::new()
+            }
+            Command::SetupResult { owner, command } => {
+                let idx = self.tab_index_by_id(owner).unwrap_or(self.active_tab);
+                self.apply_command_in_tab(idx, Command::SetupResult { owner, command })
+            }
+            Command::ConfigResult { owner, command } => {
+                let idx = self.tab_index_by_id(owner).unwrap_or(self.active_tab);
+                self.apply_command_in_tab(idx, Command::ConfigResult { owner, command })
+            }
+            Command::ToggleSidebar
+            | Command::SetShowHidden(_)
+            | Command::SetDefaultSort(_)
+            | Command::SetBrowseViewMode(_)
+            | Command::AppOwnedRemotesLoaded(_)
+            | Command::AppOwnedMetaLoaded(_)
+            | Command::AppOwnedVerified(_)
+            | Command::AppOwnedRemoved(_)
+            | Command::AppOwnedProbeFailed(_)
+            | Command::DismissIndexFailure
+            | Command::DismissInterruptedBanner
+            | Command::SetTransferSnapshot(_)
+            | Command::Probe
+            | Command::RefreshQuotas { .. }
+            | Command::RefreshRemoteQuota(_)
+            | Command::ProbeAllRemotes
+            | Command::ProbeSingleRemote(_) => self.apply_command_global(command),
+            Command::SelectAccount(remote) => {
+                self.last_remote = Some(remote.clone());
+                self.initial_remote_opened = true;
+                self.apply_command_in_tab(self.active_tab, Command::SelectAccount(remote))
+            }
+            other => self.apply_command_in_tab(self.active_tab, other),
+        }
+    }
+
+    /// Attaches an async wakeup notifier fired whenever the background catalog
+    /// emits a scan/search/recent event.
+    pub(crate) fn set_catalog_notifier(&self, signal: crate::infra::async_signal::SignalSender) {
+        self.catalog.set_notifier(signal);
+    }
+
+    pub(crate) fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
+        let effects = self.apply_store_command(command);
+        self.run_effects(effects, cx);
+        self.schedule_search(cx);
+        self.changed(cx);
+    }
+
+    pub(crate) fn dispatch_in_tab(
+        &mut self,
+        tab_id: crate::session::TabId,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.tab_index_by_id(tab_id) else {
+            return;
+        };
+        let effects = self.apply_command_in_tab(idx, command);
+        self.run_effects(effects, cx);
+        self.schedule_search(cx);
+        self.changed(cx);
+    }
+
+    /// Lazily auto-opens the user's last remote (or first configured remote)
+    /// once on startup when browsing, without yanking away from `Home` or
+    /// other workspace views.
+    pub(crate) fn auto_open_initial_remote(&mut self, cx: &mut Context<Self>) {
+        if !should_auto_open_initial_remote(
+            self.state().workspace_view(),
+            self.initial_remote_opened,
+            self.state().pane(PaneId::Primary).location().is_some(),
+        ) {
+            return;
+        }
+        let Some(target) = self
+            .state()
+            .initial_remote_to_open(self.last_remote.as_deref())
+        else {
+            return;
+        };
+        self.initial_remote_opened = true;
+        self.last_remote = Some(target.clone());
+        let effects = self.apply_command_in_tab(self.active_tab, Command::SelectAccount(target));
+        self.run_effects(effects, cx);
+    }
+
+    fn run_effects(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                Effect::Probe { request } => self.run_probe(request, cx),
+                Effect::List {
+                    owner,
+                    request,
+                    path,
+                    scope,
+                    allow_cache,
+                } => self.run_listing_effect(owner, request, path, scope, allow_cache, cx),
+                Effect::Search { request, query } => self.run_search_effect(request, query),
+                Effect::CancelSearch { request } => self.cancel_search(request),
+                Effect::Recent { request } => self.run_recent_effect(request),
+                Effect::OpenPreview { parent, entry } => {
+                    self.preview_request = Some((parent, entry));
+                }
+                Effect::Accounts(effect) => self.run_accounts_effect(effect, cx),
+                Effect::Setup { owner, effect } => self.run_setup_effect(owner, effect, cx),
+                Effect::Config { owner, effect } => self.run_config_effect(owner, effect, cx),
+                Effect::ProbeQuotas {
+                    generation,
+                    targets,
+                } => self.run_quota_probes(generation, targets, cx),
+                Effect::ProbeRemotes(targets) => self.run_reachability_probes(targets, cx),
+            }
+        }
+    }
+
+    fn changed(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        cx.emit(StoreEvent::Changed);
+    }
+}
+
+fn should_auto_open_initial_remote(
+    view: WorkspaceView,
+    already_opened: bool,
+    has_location: bool,
+) -> bool {
+    view == WorkspaceView::Browse && !already_opened && !has_location
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn auto_open_runs_lazily_only_in_browse_view() {
+        use super::should_auto_open_initial_remote;
+        use crate::session::WorkspaceView;
+
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::Home,
+            false,
+            false
+        ));
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::Settings,
+            false,
+            false
+        ));
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::AddCloud,
+            false,
+            false
+        ));
+        assert!(should_auto_open_initial_remote(
+            WorkspaceView::Browse,
+            false,
+            false
+        ));
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::Browse,
+            true,
+            false
+        ));
+        assert!(!should_auto_open_initial_remote(
+            WorkspaceView::Browse,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn multi_tab_lifecycle_caps_at_max_preserves_last_tab_and_isolates_owner_lists() {
+        use crate::session::Route;
+        let prefs = crate::infra::settings::UiPrefs {
+            tabs: vec![
+                crate::infra::settings::TabSnapshot::from_route(Route::Browse),
+                crate::infra::settings::TabSnapshot::from_route(Route::Transfers),
+            ],
+            active_tab: 1,
+            ..Default::default()
+        };
+        let mut store = super::SessionStore::from_prefs(&prefs);
+        assert_eq!(store.tabs().len(), 2);
+        assert_eq!(store.active_tab_index(), 1);
+        assert_eq!(store.state().route(), Route::Transfers);
+
+        // Selecting a tab updates active state.
+        let first_id = store.tabs()[0].id();
+        store.apply_store_command(crate::session::Command::SelectTab { id: first_id });
+        assert_eq!(store.active_tab_index(), 0);
+        assert_eq!(store.state().route(), Route::Browse);
+
+        // Open new tabs up to MAX_TABS.
+        let docs = olyvo_domain::CloudPath::parse("drive:docs").expect("path");
+        for _ in 0..10 {
+            store.apply_store_command(crate::session::Command::NewTabAt(docs.clone()));
+        }
+        assert_eq!(store.tabs().len(), crate::session::MAX_TABS);
+
+        // Closing down to 1 tab never removes the last remaining tab.
+        while store.tabs().len() > 1 {
+            let id = store.tabs()[0].id();
+            store.apply_store_command(crate::session::Command::CloseTab { id });
+        }
+        assert_eq!(store.tabs().len(), 1);
+        let remaining = store.tabs()[0].id();
+        store.apply_store_command(crate::session::Command::CloseTab { id: remaining });
+        assert_eq!(store.tabs().len(), 1);
+
+        // Opening another tab gives independent listing ownership.
+        let pics = olyvo_domain::CloudPath::parse("drive:pics").expect("path");
+        let effects = store.apply_store_command(crate::session::Command::NewTabAt(pics));
+        assert_eq!(store.tabs().len(), 2);
+        assert_eq!(store.active_tab_index(), 1);
+        let crate::session::Effect::List { owner, request, .. } = effects[0].clone() else {
+            panic!("NewTabAt must emit List");
+        };
+        assert_eq!(owner, store.tabs()[1].id());
+        let owner_idx = store.tab_index_by_id(owner).expect("owner tab");
+        store.apply_event_in_tab(
+            owner_idx,
+            crate::session::Event::ListingFinished {
+                request,
+                result: Ok(vec![olyvo_domain::CloudEntry {
+                    name: "photo.jpg".into(),
+                    is_dir: false,
+                    bytes: Some(128),
+                    mime_type: None,
+                    modified_at: None,
+                }]),
+            },
+        );
+        assert_eq!(
+            store.tabs()[1]
+                .state()
+                .pane(crate::session::PaneId::Primary)
+                .visible_names(),
+            vec!["photo.jpg".to_owned()]
+        );
+        assert!(
+            store.tabs()[0]
+                .state()
+                .pane(crate::session::PaneId::Primary)
+                .visible_names()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn copy_clipboard_captures_selection_and_resolves_cross_tab_paste_target() {
+        use crate::session::{ClickModifiers, Command, PaneId, Route};
+
+        let mut store = super::SessionStore::new(Route::Browse);
+        let src_dir = olyvo_domain::CloudPath::parse("drive_a:photos").expect("src");
+        let effects = store.apply_store_command(Command::Navigate {
+            pane: PaneId::Primary,
+            path: src_dir.clone(),
+        });
+        let crate::session::Effect::List { request, .. } = effects[0].clone() else {
+            panic!("list expected");
+        };
+        store.apply_event_in_tab(
+            0,
+            crate::session::Event::ListingFinished {
+                request,
+                result: Ok(vec![olyvo_domain::CloudEntry {
+                    name: "img.jpg".into(),
+                    is_dir: false,
+                    bytes: Some(512),
+                    mime_type: None,
+                    modified_at: None,
+                }]),
+            },
+        );
+        store.apply_store_command(Command::ClickRow {
+            pane: PaneId::Primary,
+            row: 0,
+            modifiers: ClickModifiers {
+                command: false,
+                shift: false,
+            },
+        });
+
+        assert!(store.copy_active_selection());
+        let dst_dir = olyvo_domain::CloudPath::parse("onedrive_b:archive").expect("dst");
+        store.apply_store_command(Command::NewTabAt(dst_dir.clone()));
+
+        let (clip, target) = store
+            .paste_target_for_pane(PaneId::Primary)
+            .expect("paste target available in destination tab");
+        assert_eq!(clip.source, src_dir);
+        assert_eq!(clip.items.len(), 1);
+        assert_eq!(clip.items[0].name, "img.jpg");
+        assert_eq!(target, dst_dir);
+    }
+}
