@@ -524,13 +524,14 @@ impl OlyvoApp {
         (left, width)
     }
 
-    fn render_welcome_card(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_welcome_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::current(cx);
         let state = self.store.read(cx).state();
         let conn = state.connection();
         let missing_rclone = matches!(conn, Connection::MissingRclone | Connection::Broken(_));
         let store_add = self.store.clone();
         let store_probe = self.store.clone();
+        let welcome_entity = cx.entity().downgrade();
 
         v_flex()
             .flex_1()
@@ -595,6 +596,26 @@ impl OlyvoApp {
                             .gap_2()
                             .when(missing_rclone, |this| {
                                 this.child(
+                                    Button::new("welcome-copy-install-command")
+                                        .outline()
+                                        .icon(IconName::Copy)
+                                        .label("复制安装命令")
+                                        .tooltip("复制 brew install rclone 到剪贴板")
+                                        .accessibility_label("复制 rclone 安装命令")
+                                        .on_click(move |_, _, cx| {
+                                            let welcome_entity = welcome_entity.clone();
+                                            cx.defer(move |cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    crate::models::setup_model::INSTALL_COMMAND
+                                                        .to_owned(),
+                                                ));
+                                                let _ = welcome_entity.update(cx, |app, cx| {
+                                                    app.push_toast("已复制 rclone 安装命令", cx);
+                                                });
+                                            });
+                                        }),
+                                )
+                                .child(
                                     Button::new("welcome-reprobe")
                                         .primary()
                                         .icon(IconName::RefreshCw)

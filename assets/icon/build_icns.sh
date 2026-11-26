@@ -22,8 +22,13 @@ BASE="$WORK/base.png"
 /usr/bin/sips -s format png -Z 1024 "$SVG" --out "$BASE" >/dev/null
 for size in 16 32 128 256 512; do
   /usr/bin/sips -z "$size" "$size" "$BASE" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-  doubled=$((size * 2))
-  /usr/bin/sips -z "$doubled" "$doubled" "$BASE" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  # Keep Retina representations through 256px. Larger @2x rasterisations add
+  # hundreds of KB without improving the sizes macOS actually requests for the
+  # app icon, and pushed the generated icns above the V4 350 KB budget.
+  if [ "$size" -le 128 ]; then
+    doubled=$((size * 2))
+    /usr/bin/sips -z "$doubled" "$doubled" "$BASE" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  fi
 done
 
 /usr/bin/iconutil -c icns "$ICONSET" -o "$OUT"
