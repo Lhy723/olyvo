@@ -427,6 +427,32 @@ fn keyboard_navigation_moves_and_extends_the_selection() {
 }
 
 #[test]
+fn request_preview_emits_shell_effect_only_for_files() {
+    let mut state = SessionState::new(Route::Browse);
+    let parent = CloudPath::parse("drive:docs").unwrap();
+    let file = entry("report.pdf", false, Some(10));
+    let effects = state.apply(Command::RequestPreview {
+        parent: parent.clone(),
+        entry: file.clone(),
+    });
+    assert_eq!(
+        effects,
+        vec![Effect::OpenPreview {
+            parent,
+            entry: file
+        }]
+    );
+    assert!(
+        state
+            .apply(Command::RequestPreview {
+                parent: CloudPath::parse("drive:docs").unwrap(),
+                entry: entry("folder", true, None),
+            })
+            .is_empty()
+    );
+}
+
+#[test]
 fn select_all_covers_every_visible_row() {
     let (mut session, _) = loaded_session(synthetic_entries(10_000));
     session.apply(Command::SelectAll {

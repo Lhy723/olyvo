@@ -3,7 +3,7 @@ use crate::models::feedback::{render_failure_panel, search_failure};
 use crate::models::index_model::IndexFailure;
 use crate::models::search_model::{
     LiveEntry, SEARCH_GROUP_CAP, SearchActionFailure, SearchGroup, SearchNotice, SearchResults,
-    find_live_entry, hit_cloud_path, hit_parent_path,
+    find_live_entry, hit_cloud_path, hit_parent_path, preview_from_hit,
 };
 use crate::session::{Command, SidebarRemote, WorkspaceView};
 use crate::theme::palette::{Palette, tabular_figures};
@@ -453,6 +453,7 @@ impl CommandSearchOverlay {
         let open_hit = hit.clone();
         let copy_hit = hit.clone();
         let path_hit = hit.clone();
+        let preview_hit = hit.clone();
         let is_dir = hit.is_dir;
 
         h_flex()
@@ -514,6 +515,32 @@ impl CommandSearchOverlay {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
+                    .when_some(preview_from_hit(&preview_hit), |this, (parent, entry)| {
+                        this.child(
+                            Button::new(SharedString::from(format!(
+                                "cmd-search-preview-{}-{}",
+                                hit.account, hit.path
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Eye)
+                            .label("预览")
+                            .tooltip("打开共享预览")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| {
+                                        store.dispatch(
+                                            Command::RequestPreview {
+                                                parent: parent.clone(),
+                                                entry: entry.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!(
                             "cmd-search-reveal-{}-{}",

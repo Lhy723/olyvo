@@ -806,6 +806,13 @@ impl SessionState {
                 Vec::new()
             }
             Command::RevealHit { pane, hit } => self.reveal_hit(pane, hit),
+            Command::RequestPreview { parent, entry } => {
+                if entry.is_dir {
+                    Vec::new()
+                } else {
+                    vec![Effect::OpenPreview { parent, entry }]
+                }
+            }
             Command::LoadRecent => self.load_recent(),
             Command::DismissIndexFailure => {
                 self.index_failure = None;

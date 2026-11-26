@@ -100,6 +100,11 @@ pub enum Command {
         pane: PaneId,
         hit: SearchHit,
     },
+    /// Ask the shell to open the shared PreviewSheet for any view.
+    RequestPreview {
+        parent: CloudPath,
+        entry: CloudEntry,
+    },
     LoadRecent,
     DismissIndexFailure,
     Probe,
@@ -169,6 +174,10 @@ pub enum Effect {
     },
     Recent {
         request: RecentRequestId,
+    },
+    OpenPreview {
+        parent: CloudPath,
+        entry: CloudEntry,
     },
     ProbeQuotas {
         generation: u64,

@@ -21,9 +21,14 @@ use crate::models::download_model::DownloadResult;
 use crate::services::thumbnail_service::{ThumbnailState, ThumbnailStore};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::format::{format_modified, human_bytes, kind_icon_and_label};
+use crate::views::sheets::preview_helpers::{
+    MarkdownBlock, MarkdownSpan, next_rotation, parse_markdown, pretty_json, step_index,
+    structured_kind, zoom_step,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -38,6 +43,7 @@ use olyvo_rclone::{AppOwnedConfigPath, RcloneClient};
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,6 +184,16 @@ pub(crate) struct PreviewSheet {
     content: PreviewContent,
     cancel: Arc<AtomicBool>,
     copied_text: bool,
+    load_generation: u64,
+    siblings: Vec<CloudEntry>,
+    sibling_index: Option<usize>,
+    image_source: Option<PathBuf>,
+    image_zoom: f32,
+    image_actual: bool,
+    image_rotation: u32,
+    image_notice: Option<String>,
+    text_structured: bool,
+    image_focus: FocusHandle,
     on_download: PreviewDownloadHandler,
     on_written: Option<PreviewWrittenHandler>,
 }
@@ -226,6 +242,7 @@ impl PreviewSheet {
     ) -> Self {
         let kind = classify_preview_kind(&entry.name);
         let cancel = Arc::new(AtomicBool::new(false));
+        let image_focus = cx.focus_handle();
         let mut sheet = Self {
             parent: parent.clone(),
             entry: entry.clone(),
@@ -233,6 +250,16 @@ impl PreviewSheet {
             content: PreviewContent::Loading,
             cancel: Arc::clone(&cancel),
             copied_text: false,
+            load_generation: 0,
+            siblings: Vec::new(),
+            sibling_index: None,
+            image_source: None,
+            image_zoom: 1.0,
+            image_actual: false,
+            image_rotation: 0,
+            image_notice: None,
+            text_structured: false,
+            image_focus,
             on_download,
             on_written,
         };
@@ -249,6 +276,7 @@ impl PreviewSheet {
             && fs::metadata(&local_path).is_ok_and(|m| m.len() > 0)
         {
             let entry_name = entry.name.clone();
+            let generation = sheet.load_generation;
             let work = cx.background_spawn(async move {
                 let bytes = read_file_prefix(&local_path, HEAD_META_MAX_BYTES).unwrap_or_default();
                 let meta = parse_media_metadata(&entry_name, &bytes);
@@ -257,6 +285,10 @@ impl PreviewSheet {
             cx.spawn(async move |this, cx| {
                 let (local_path, meta) = work.await;
                 let _ = this.update(cx, |s, cx| {
+                    if s.load_generation != generation {
+                        return;
+                    }
+                    s.image_source = Some(local_path.clone());
                     s.content = PreviewContent::Image {
                         local_path,
                         owned_temp_dir: None,
@@ -266,6 +298,7 @@ impl PreviewSheet {
                 });
             })
             .detach();
+            sheet.spawn_sibling_lookup(cx);
             return sheet;
         }
 
@@ -281,6 +314,8 @@ impl PreviewSheet {
         cancel: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
         let work =
             cx.background_spawn(
                 async move { load_preview_content(&file_path, &entry, kind, &cancel) },
@@ -288,19 +323,90 @@ impl PreviewSheet {
         cx.spawn(async move |this, cx| {
             let loaded = work.await;
             let _ = this.update(cx, |s, cx| {
-                s.content = loaded.into();
+                if s.load_generation != generation {
+                    return;
+                }
+                match loaded {
+                    LoadedPreview::Image {
+                        local_path,
+                        owned_temp_dir,
+                        meta,
+                    } => {
+                        s.image_source = Some(local_path.clone());
+                        s.content = PreviewContent::Image {
+                            local_path,
+                            owned_temp_dir,
+                            meta,
+                        };
+                    }
+                    other => s.content = other.into(),
+                }
                 cx.notify();
             });
         })
         .detach();
+        if kind == PreviewKind::Image {
+            self.spawn_sibling_lookup(cx);
+        }
+    }
+
+    fn spawn_sibling_lookup(&mut self, cx: &mut Context<Self>) {
+        let parent = self.parent.clone();
+        let current_name = self.entry.name.clone();
+        let view_entity = cx.entity().downgrade();
+        let work = cx.background_spawn(async move {
+            crate::infra::rclone_backend::list_location(&parent).unwrap_or_default()
+        });
+        cx.spawn(async move |_this, cx| {
+            let entries = work.await;
+            cx.update(|cx| {
+                let Some(view) = view_entity.upgrade() else {
+                    return;
+                };
+                view.update(cx, |sheet, cx| {
+                    sheet.siblings = entries
+                        .into_iter()
+                        .filter(|entry| classify_preview_kind(&entry.name) == PreviewKind::Image)
+                        .collect();
+                    sheet.sibling_index = sheet
+                        .siblings
+                        .iter()
+                        .position(|entry| entry.name == current_name);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn step_sibling(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(index) = step_index(self.siblings.len(), self.sibling_index, delta) else {
+            return;
+        };
+        let Some(entry) = self.siblings.get(index).cloned() else {
+            return;
+        };
+        self.entry = entry;
+        self.sibling_index = Some(index);
+        self.image_notice = None;
+        self.reload_preview(cx);
     }
 
     fn reload_preview(&mut self, cx: &mut Context<Self>) {
         let Ok(file_path) = self.parent.join(&self.entry.name) else {
             return;
         };
-        self.cancel.store(false, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.content.release();
         self.content = PreviewContent::Loading;
+        self.image_source = None;
+        self.image_zoom = 1.0;
+        self.image_actual = false;
+        self.image_rotation = 0;
+        self.image_notice = None;
+        self.text_structured = false;
+        self.copied_text = false;
         cx.notify();
         self.spawn_load(
             file_path,
@@ -309,6 +415,90 @@ impl PreviewSheet {
             Arc::clone(&self.cancel),
             cx,
         );
+    }
+
+    fn adjust_image_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let has_dimensions = matches!(
+            &self.content,
+            PreviewContent::Image { meta, .. } if meta.dimensions.is_some()
+        );
+        if !has_dimensions {
+            self.image_notice = Some("无法证明图片原始尺寸，当前保持适应窗口。".to_owned());
+            cx.notify();
+            return;
+        }
+        self.image_actual = true;
+        self.image_zoom = zoom_step(self.image_zoom, delta);
+        self.image_notice = None;
+        cx.notify();
+    }
+
+    fn reset_image_zoom(&mut self, cx: &mut Context<Self>) {
+        self.image_actual = false;
+        self.image_zoom = 1.0;
+        self.image_notice = None;
+        cx.notify();
+    }
+
+    fn toggle_image_actual(&mut self, cx: &mut Context<Self>) {
+        let has_dimensions = matches!(
+            &self.content,
+            PreviewContent::Image { meta, .. } if meta.dimensions.is_some()
+        );
+        if !has_dimensions {
+            self.image_notice = Some("无法证明图片原始尺寸，不能切换到 1:1。".to_owned());
+            cx.notify();
+            return;
+        }
+        self.image_actual = !self.image_actual;
+        self.image_zoom = 1.0;
+        self.image_notice = None;
+        cx.notify();
+    }
+
+    fn rotate_image(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(source) = self.image_source.clone() else {
+            return;
+        };
+        let rotation = next_rotation(self.image_rotation, delta);
+        let meta = match &self.content {
+            PreviewContent::Image { meta, .. } => meta.clone(),
+            _ => return,
+        };
+        let work = cx.background_spawn(async move {
+            if rotation == 0 {
+                Ok((source, None))
+            } else {
+                rotate_private_copy(&source, rotation).map(|(dir, path)| (path, Some(dir)))
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |sheet, cx| {
+                let Ok((local_path, owned_temp_dir)) = result else {
+                    sheet.image_notice = Some("图片旋转失败，云端文件未修改。".to_owned());
+                    cx.notify();
+                    return;
+                };
+                sheet.content.release();
+                sheet.image_rotation = rotation;
+                sheet.content = PreviewContent::Image {
+                    local_path,
+                    owned_temp_dir,
+                    meta,
+                };
+                sheet.image_notice = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_structured_text(&mut self, cx: &mut Context<Self>) {
+        if structured_kind(&self.entry.name).is_some() {
+            self.text_structured = !self.text_structured;
+            cx.notify();
+        }
     }
 
     fn trigger_quick_look(&mut self, cx: &mut Context<Self>) {
@@ -656,6 +846,38 @@ fn download_to_private_temp(
     Ok((dir, target))
 }
 
+fn rotate_private_copy(source: &Path, degrees: u32) -> Result<(PathBuf, PathBuf), String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "olyvo-preview-rotate-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).map_err(|_| "无法创建私有旋转预览目录。".to_owned())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let target = dir.join("rotated.png");
+    let output = Command::new("/usr/bin/sips")
+        .args(["-r", &degrees.to_string()])
+        .arg(source)
+        .arg("--out")
+        .arg(&target)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|_| "系统图片旋转工具不可用。".to_owned())?;
+    if !output.status.success() || !target.is_file() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err("图片旋转失败。".to_owned());
+    }
+    let _ = olyvo_journal::ensure_private_file_mode(&target);
+    Ok((dir, target))
+}
+
 fn download_and_quick_look(
     file_path: &CloudPath,
     entry: &CloudEntry,
@@ -733,111 +955,261 @@ impl Render for PreviewSheet {
                     ),
             );
 
-        let body: AnyElement =
-            match &self.content {
-                PreviewContent::Loading => v_flex()
+        let body: AnyElement = match &self.content {
+            PreviewContent::Loading => v_flex()
+                .w_full()
+                .h(px(320.))
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Spinner::new().small())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("正在加载云端预览内容…"),
+                )
+                .into_any_element(),
+            PreviewContent::Image {
+                local_path, meta, ..
+            } => {
+                let mut pills = h_flex().w_full().flex_wrap().gap_1p5();
+                if let Some(res) = meta.resolution_label() {
+                    pills = pills.child(meta_badge(res, &p));
+                }
+                if let Some(cam) = meta.camera_label() {
+                    pills = pills.child(meta_badge(cam, &p));
+                }
+                if let Some(dt) = &meta.taken_at {
+                    pills = pills.child(meta_badge(format!("拍摄 {dt}"), &p));
+                }
+                if let Some(params) = meta.shooting_params_label() {
+                    pills = pills.child(meta_badge(params, &p));
+                }
+                if let Some(gps) = &meta.gps_coords {
+                    pills = pills.child(meta_badge(gps.clone(), &p));
+                }
+                let mut image = img(local_path.clone()).object_fit(ObjectFit::Contain);
+                if self.image_actual
+                    && let Some((width, height)) = meta.dimensions
+                {
+                    image = image
+                        .w(px(width as f32 * self.image_zoom))
+                        .h(px(height as f32 * self.image_zoom));
+                } else {
+                    image = image.w_full().h_full();
+                }
+                let can_previous =
+                    step_index(self.siblings.len(), self.sibling_index, -1).is_some();
+                let can_next = step_index(self.siblings.len(), self.sibling_index, 1).is_some();
+                let image_focus = self.image_focus.clone();
+                let toolbar = h_flex()
                     .w_full()
-                    .h(px(320.))
+                    .flex_wrap()
                     .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(Spinner::new().small())
+                    .gap_1()
+                    .child(
+                        Button::new("preview-image-prev")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronLeft)
+                            .disabled(!can_previous)
+                            .accessibility_label("上一张图片")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_sibling(-1, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("preview-image-next")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronRight)
+                            .disabled(!can_next)
+                            .accessibility_label("下一张图片")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_sibling(1, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("preview-image-zoom-out")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Minus)
+                            .accessibility_label("缩小图片")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adjust_image_zoom(-0.25, cx);
+                            })),
+                    )
                     .child(
                         div()
                             .text_xs()
+                            .font_features(tabular_figures())
                             .text_color(p.text_muted)
-                            .child("正在加载云端预览内容…"),
+                            .child(if self.image_actual {
+                                format!("{:.0}%", self.image_zoom * 100.0)
+                            } else {
+                                "适应窗口".to_owned()
+                            }),
                     )
-                    .into_any_element(),
-                PreviewContent::Image {
-                    local_path, meta, ..
-                } => {
-                    let mut pills = h_flex().w_full().flex_wrap().gap_1p5();
-                    if let Some(res) = meta.resolution_label() {
-                        pills = pills.child(meta_badge(res, &p));
-                    }
-                    if let Some(cam) = meta.camera_label() {
-                        pills = pills.child(meta_badge(cam, &p));
-                    }
-                    if let Some(dt) = &meta.taken_at {
-                        pills = pills.child(meta_badge(format!("拍摄 {dt}"), &p));
-                    }
-                    if let Some(params) = meta.shooting_params_label() {
-                        pills = pills.child(meta_badge(params, &p));
-                    }
-                    if let Some(gps) = &meta.gps_coords {
-                        pills = pills.child(meta_badge(gps.clone(), &p));
-                    }
-                    v_flex()
-                        .w_full()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(380.))
-                                .rounded(px(10.))
-                                .bg(p.sidebar_bg)
-                                .border_1()
-                                .border_color(p.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .overflow_hidden()
-                                .p_2()
-                                .child(
-                                    img(local_path.clone())
-                                        .w_full()
-                                        .h_full()
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                                .with_animation(
-                                    "preview-image-reveal",
-                                    Animation::new(crate::motion::effective_duration_ms(
-                                        crate::motion::MICRO_MS,
-                                        crate::motion::effective_reduce_motion(
-                                            crate::infra::settings::MotionPreference::System,
-                                            cx.reduce_motion(),
-                                        ),
-                                    ))
-                                    .with_easing(gpui_kit::ease_out_quint()),
-                                    |el, d| el.opacity(d.clamp(0.0, 1.0)),
-                                ),
-                        )
-                        .when(!meta.is_empty(), |col| col.child(pills))
-                        .into_any_element()
-                }
-                PreviewContent::Text {
-                    text,
-                    truncated,
-                    line_count,
-                    saved_banner,
-                } => {
-                    let text_copy = text.clone();
-                    let editable = !*truncated;
-                    let mut col = v_flex().w_full().gap_2();
-                    if let Some(banner) = saved_banner {
-                        col = col.child(Alert::info("preview-text-status", banner.clone()));
-                    }
-                    if let Some(notice) = text_truncation_notice(*truncated, *line_count) {
-                        col = col.child(Alert::info("preview-text-trunc", notice));
-                    }
-                    col.child(
+                    .child(
+                        Button::new("preview-image-zoom-in")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .accessibility_label("放大图片")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adjust_image_zoom(0.25, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("preview-image-fit")
+                            .ghost()
+                            .xsmall()
+                            .label("适应")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_image_zoom(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("preview-image-actual")
+                            .ghost()
+                            .xsmall()
+                            .label("1:1")
+                            .selected(self.image_actual)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_image_actual(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("preview-image-rotate-left")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RotateCcw)
+                            .accessibility_label("逆时针旋转 90 度")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rotate_image(-90, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("preview-image-rotate-right")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RotateCw)
+                            .accessibility_label("顺时针旋转 90 度")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rotate_image(90, cx);
+                            })),
+                    );
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .child(toolbar)
+                    .child(
                         div()
-                            .id("preview-text-scroll")
+                            .id("preview-image-stage")
                             .w_full()
-                            .h(px(360.))
-                            .overflow_y_scroll()
-                            .p_3()
+                            .h(px(380.))
                             .rounded(px(10.))
                             .bg(p.sidebar_bg)
                             .border_1()
                             .border_color(p.border)
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(p.text)
-                            .child(SharedString::from(text.clone())),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .track_focus(&image_focus)
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                image_focus.focus(window, cx);
+                            }))
+                            .p_2()
+                            .child(image)
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                                let delta = match event.delta {
+                                    ScrollDelta::Pixels(point) => point.y / px(40.),
+                                    ScrollDelta::Lines(point) => point.y,
+                                };
+                                if delta.abs() > 0.01 {
+                                    this.adjust_image_zoom(-delta * 0.1, cx);
+                                }
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.modifiers.secondary(cx) {
+                                    match event.keystroke.key.as_str() {
+                                        "+" | "=" => this.adjust_image_zoom(0.25, cx),
+                                        "-" => this.adjust_image_zoom(-0.25, cx),
+                                        "0" => this.reset_image_zoom(cx),
+                                        _ => {}
+                                    }
+                                } else {
+                                    match event.keystroke.key.as_str() {
+                                        "left" => this.step_sibling(-1, cx),
+                                        "right" => this.step_sibling(1, cx),
+                                        _ => {}
+                                    }
+                                }
+                            }))
+                            .with_animation(
+                                "preview-image-reveal",
+                                Animation::new(crate::motion::effective_duration_ms(
+                                    crate::motion::MICRO_MS,
+                                    crate::motion::effective_reduce_motion(
+                                        crate::infra::settings::MotionPreference::System,
+                                        cx.reduce_motion(),
+                                    ),
+                                ))
+                                .with_easing(gpui_kit::ease_out_quint()),
+                                |el, d| el.opacity(d.clamp(0.0, 1.0)),
+                            ),
                     )
-                    .child(
+                    .when_some(self.image_notice.clone(), |col, notice| {
+                        col.child(div().text_xs().text_color(p.amber).child(notice))
+                    })
+                    .when(!meta.is_empty(), |col| col.child(pills))
+                    .into_any_element()
+            }
+            PreviewContent::Text {
+                text,
+                truncated,
+                line_count,
+                saved_banner,
+            } => {
+                let text_copy = text.clone();
+                let editable = !*truncated;
+                let mut col = v_flex().w_full().gap_2();
+                if let Some(banner) = saved_banner {
+                    col = col.child(Alert::info("preview-text-status", banner.clone()));
+                }
+                if let Some(notice) = text_truncation_notice(*truncated, *line_count) {
+                    col = col.child(Alert::info("preview-text-trunc", notice));
+                }
+                let structured = structured_kind(&self.entry.name);
+                let show_structured = self.text_structured && structured.is_some();
+                let body = if show_structured {
+                    match structured {
+                        Some(crate::views::sheets::preview_helpers::StructuredKind::Markdown) => {
+                            render_markdown_blocks(parse_markdown(text), &p, &mono)
+                                .into_any_element()
+                        }
+                        Some(crate::views::sheets::preview_helpers::StructuredKind::Json) => {
+                            match pretty_json(text) {
+                                Ok(pretty) => {
+                                    source_text_view(pretty, &p, &mono).into_any_element()
+                                }
+                                Err(message) => v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(Alert::warning("preview-json-invalid", message))
+                                    .child(source_text_view(text.clone(), &p, &mono))
+                                    .into_any_element(),
+                            }
+                        }
+                        None => source_text_view(text.clone(), &p, &mono).into_any_element(),
+                    }
+                } else {
+                    source_text_view(text.clone(), &p, &mono).into_any_element()
+                };
+                col = col.child(body);
+                col.child(
                         h_flex()
                             .justify_between()
                             .items_center()
@@ -853,7 +1225,25 @@ impl Render for PreviewSheet {
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .when(editable, |row| {
+                                    .when_some(structured, |row, kind| {
+                                        row.child(
+                                            Button::new("preview-text-mode")
+                                                .ghost()
+                                                .small()
+                                                .label(match kind {
+                                                    crate::views::sheets::preview_helpers::StructuredKind::Markdown => {
+                                                        if show_structured { "查看源码" } else { "结构化阅读" }
+                                                    }
+                                                    crate::views::sheets::preview_helpers::StructuredKind::Json => {
+                                                        if show_structured { "查看源码" } else { "美化 JSON" }
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_structured_text(cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(editable && !show_structured, |row| {
                                         row.child(
                                             Button::new("preview-edit-text")
                                                 .primary()
@@ -891,236 +1281,238 @@ impl Render for PreviewSheet {
                             ),
                     )
                     .into_any_element()
-                }
-                PreviewContent::Editing(session) => {
-                    let backup_hint = format!(
-                        "已写入 0600 编辑前备份：{}；回写前将校验云端文件是否被外部修改。",
-                        session.backup.path.display()
-                    );
-                    let is_saving = matches!(session.phase, EditPhase::Saving);
-                    let mut col = v_flex().w_full().gap_2p5();
-                    match &session.phase {
-                        EditPhase::Editing => {
-                            col = col.child(Alert::info("preview-edit-backup-note", backup_hint));
-                        }
-                        EditPhase::Saving => {
-                            col = col.child(
-                                h_flex()
-                                    .w_full()
-                                    .p_2p5()
-                                    .gap_2()
-                                    .items_center()
-                                    .rounded(px(8.))
-                                    .bg(p.elevated_bg)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .child(Spinner::new().small())
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_muted)
-                                            .child("正在校验云端基线并写回更新…"),
-                                    ),
-                            );
-                        }
-                        EditPhase::Conflict { reason, .. } => {
-                            col =
-                                col.child(
-                                    v_flex()
+            }
+            PreviewContent::Editing(session) => {
+                let backup_hint = format!(
+                    "已写入 0600 编辑前备份：{}；回写前将校验云端文件是否被外部修改。",
+                    session.backup.path.display()
+                );
+                let is_saving = matches!(session.phase, EditPhase::Saving);
+                let mut col = v_flex().w_full().gap_2p5();
+                match &session.phase {
+                    EditPhase::Editing => {
+                        col = col.child(Alert::info("preview-edit-backup-note", backup_hint));
+                    }
+                    EditPhase::Saving => {
+                        col = col.child(
+                            h_flex()
+                                .w_full()
+                                .p_2p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(p.elevated_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .child(Spinner::new().small())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("正在校验云端基线并写回更新…"),
+                                ),
+                        );
+                    }
+                    EditPhase::Conflict { reason, .. } => {
+                        col = col.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(p.elevated_bg)
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .child(
+                                    Alert::warning("preview-edit-conflict", reason.clone())
+                                        .title("检测到远端并发修改，已阻止覆盖"),
+                                )
+                                .child(
+                                    h_flex()
                                         .w_full()
+                                        .items_center()
                                         .gap_2()
-                                        .p_3()
-                                        .rounded(px(10.))
-                                        .bg(p.elevated_bg)
-                                        .border_1()
-                                        .border_color(p.border_strong)
                                         .child(
-                                            Alert::warning("preview-edit-conflict", reason.clone())
-                                                .title("检测到远端并发修改，已阻止覆盖"),
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&session.save_as_input).small()),
                                         )
                                         .child(
-                                            h_flex()
-                                                .w_full()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(div().flex_1().min_w_0().child(
-                                                    Input::new(&session.save_as_input).small(),
-                                                ))
-                                                .child(
-                                                    Button::new("preview-edit-save-as")
-                                                        .primary()
-                                                        .small()
-                                                        .label("另存为新文件")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.save_edit(true, cx);
-                                                        })),
-                                                ),
+                                            Button::new("preview-edit-save-as")
+                                                .primary()
+                                                .small()
+                                                .label("另存为新文件")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_edit(true, cx);
+                                                })),
                                         ),
-                                );
-                        }
-                        EditPhase::SaveError(msg) => {
-                            col = col.child(
-                                Alert::error("preview-edit-err", msg.clone()).title("未能写回云端"),
-                            );
-                        }
+                                ),
+                        );
                     }
-
-                    col.child(
-                        div()
-                            .w_full()
-                            .h(px(350.))
-                            .rounded(px(10.))
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(p.border)
-                            .child(Editor::new(&session.editor).h(px(350.)).disabled(is_saving)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                Button::new("preview-edit-discard")
-                                    .ghost()
-                                    .small()
-                                    .disabled(is_saving)
-                                    .label("退出编辑（保留本地备份）")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let text = match &this.content {
-                                            PreviewContent::Editing(s) => {
-                                                s.editor.read(cx).value().to_string()
-                                            }
-                                            _ => String::new(),
-                                        };
-                                        let lines = text.lines().count();
-                                        this.content = PreviewContent::Text {
-                                            text,
-                                            truncated: false,
-                                            line_count: lines,
-                                            saved_banner: Some(
-                                                "已退出编辑模式，未对云端文件执行写入。".to_owned(),
-                                            ),
-                                        };
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("preview-edit-save")
-                                    .primary()
-                                    .small()
-                                    .disabled(is_saving)
-                                    .label(if is_saving {
-                                        "正在回写…"
-                                    } else {
-                                        "校验并回写云端"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_edit(false, cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
+                    EditPhase::SaveError(msg) => {
+                        col = col.child(
+                            Alert::error("preview-edit-err", msg.clone()).title("未能写回云端"),
+                        );
+                    }
                 }
-                PreviewContent::NativeCard {
-                    meta,
-                    action_status,
-                    opening_ql,
-                } => {
-                    let mut details = v_flex().w_full().gap_1p5();
-                    if let Some(res) = meta.resolution_label() {
-                        details = details.child(meta_row("分辨率", res, &p));
-                    }
-                    if let Some(dur) = meta.duration_label() {
-                        details = details.child(meta_row("时长", dur, &p));
-                    }
-                    if let Some(title) = &meta.audio_title {
-                        details = details.child(meta_row("标题", title.clone(), &p));
-                    }
-                    if let Some(artist) = &meta.audio_artist {
-                        details = details.child(meta_row("艺术家", artist.clone(), &p));
-                    }
-                    if let Some(album) = &meta.audio_album {
-                        details = details.child(meta_row("专辑", album.clone(), &p));
-                    }
-                    v_flex()
+
+                col.child(
+                    div()
                         .w_full()
-                        .p_5()
-                        .gap_3()
-                        .items_center()
+                        .h(px(350.))
                         .rounded(px(10.))
-                        .bg(p.sidebar_bg)
+                        .overflow_hidden()
                         .border_1()
                         .border_color(p.border)
-                        .child(Icon::new(icon).large().text_color(p.accent_text))
-                        .child(div().text_sm().font_medium().text_color(p.text).child(
-                            match self.kind {
-                                PreviewKind::QuickLookNative => {
-                                    "该格式支持调用 macOS 原生快速查看（PDF / 音视频 / Office）"
-                                }
-                                _ => "该二进制或归档文件无法直接文本预览",
-                            },
-                        ))
-                        .when(!meta.is_empty(), |col| {
-                            col.child(
-                                v_flex()
-                                    .w_full()
-                                    .max_w(px(360.))
-                                    .p_2p5()
-                                    .rounded(px(8.))
-                                    .bg(p.card_bg)
-                                    .border_1()
-                                    .border_color(p.border)
-                                    .child(details),
-                            )
-                        })
+                        .child(Editor::new(&session.editor).h(px(350.)).disabled(is_saving)),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
                         .child(
-                            Button::new("preview-quick-look-btn")
-                                .primary()
-                                .icon(IconName::Eye)
-                                .disabled(*opening_ql)
-                                .label(if *opening_ql {
-                                    "正在打开快速查看…"
-                                } else {
-                                    "调用系统快速查看 (Quick Look)"
-                                })
-                                .accessibility_label(if *opening_ql {
-                                    "正在打开快速查看…"
-                                } else {
-                                    "调用系统快速查看 (Quick Look)"
-                                })
+                            Button::new("preview-edit-discard")
+                                .ghost()
+                                .small()
+                                .disabled(is_saving)
+                                .label("退出编辑（保留本地备份）")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_quick_look(cx);
+                                    let text = match &this.content {
+                                        PreviewContent::Editing(s) => {
+                                            s.editor.read(cx).value().to_string()
+                                        }
+                                        _ => String::new(),
+                                    };
+                                    let lines = text.lines().count();
+                                    this.content = PreviewContent::Text {
+                                        text,
+                                        truncated: false,
+                                        line_count: lines,
+                                        saved_banner: Some(
+                                            "已退出编辑模式，未对云端文件执行写入。".to_owned(),
+                                        ),
+                                    };
+                                    cx.notify();
                                 })),
                         )
-                        .when_some(action_status.as_ref(), |col, status| {
-                            col.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(status.clone()),
-                            )
-                        })
-                        .into_any_element()
-                }
-                PreviewContent::Error(msg) => v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .child(Alert::error("preview-load-err", msg.clone()).title("无法加载预览"))
-                    .child(
-                        h_flex().justify_end().child(
-                            Button::new("preview-retry-load")
+                        .child(
+                            Button::new("preview-edit-save")
                                 .primary()
                                 .small()
-                                .icon(IconName::RefreshCw)
-                                .label("重新加载预览")
+                                .disabled(is_saving)
+                                .label(if is_saving {
+                                    "正在回写…"
+                                } else {
+                                    "校验并回写云端"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reload_preview(cx);
+                                    this.save_edit(false, cx);
                                 })),
                         ),
+                )
+                .into_any_element()
+            }
+            PreviewContent::NativeCard {
+                meta,
+                action_status,
+                opening_ql,
+            } => {
+                let mut details = v_flex().w_full().gap_1p5();
+                if let Some(res) = meta.resolution_label() {
+                    details = details.child(meta_row("分辨率", res, &p));
+                }
+                if let Some(dur) = meta.duration_label() {
+                    details = details.child(meta_row("时长", dur, &p));
+                }
+                if let Some(title) = &meta.audio_title {
+                    details = details.child(meta_row("标题", title.clone(), &p));
+                }
+                if let Some(artist) = &meta.audio_artist {
+                    details = details.child(meta_row("艺术家", artist.clone(), &p));
+                }
+                if let Some(album) = &meta.audio_album {
+                    details = details.child(meta_row("专辑", album.clone(), &p));
+                }
+                v_flex()
+                    .w_full()
+                    .p_5()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(10.))
+                    .bg(p.sidebar_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(Icon::new(icon).large().text_color(p.accent_text))
+                    .child(div().text_sm().font_medium().text_color(p.text).child(
+                        match self.kind {
+                            PreviewKind::QuickLookNative => {
+                                "该格式支持调用 macOS 原生快速查看（PDF / 音视频 / Office）"
+                            }
+                            _ => "该二进制或归档文件无法直接文本预览",
+                        },
+                    ))
+                    .when(!meta.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(360.))
+                                .p_2p5()
+                                .rounded(px(8.))
+                                .bg(p.card_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .child(details),
+                        )
+                    })
+                    .child(
+                        Button::new("preview-quick-look-btn")
+                            .primary()
+                            .icon(IconName::Eye)
+                            .disabled(*opening_ql)
+                            .label(if *opening_ql {
+                                "正在打开快速查看…"
+                            } else {
+                                "调用系统快速查看 (Quick Look)"
+                            })
+                            .accessibility_label(if *opening_ql {
+                                "正在打开快速查看…"
+                            } else {
+                                "调用系统快速查看 (Quick Look)"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_quick_look(cx);
+                            })),
                     )
-                    .into_any_element(),
-            };
+                    .when_some(action_status.as_ref(), |col, status| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(status.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
+            PreviewContent::Error(msg) => v_flex()
+                .w_full()
+                .gap_2p5()
+                .child(Alert::error("preview-load-err", msg.clone()).title("无法加载预览"))
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new("preview-retry-load")
+                            .primary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("重新加载预览")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reload_preview(cx);
+                            })),
+                    ),
+                )
+                .into_any_element(),
+        };
 
         v_flex().w_full().gap_3().child(header_card).child(body)
     }
@@ -1177,6 +1569,107 @@ impl Render for PreviewSheetFooter {
                     }),
             )
     }
+}
+
+fn source_text_view(text: String, p: &Palette, mono: &SharedString) -> Stateful<Div> {
+    div()
+        .id("preview-text-scroll")
+        .w_full()
+        .h(px(360.))
+        .overflow_y_scroll()
+        .p_3()
+        .rounded(px(10.))
+        .bg(p.sidebar_bg)
+        .border_1()
+        .border_color(p.border)
+        .font_family(mono.clone())
+        .text_xs()
+        .text_color(p.text)
+        .child(SharedString::from(text))
+}
+
+fn markdown_spans(spans: Vec<MarkdownSpan>, p: &Palette, mono: &SharedString) -> Div {
+    let mut row = h_flex().flex_wrap().min_w_0().gap_1();
+    for span in spans {
+        row = row.child(match span {
+            MarkdownSpan::Text(text) => div().text_xs().text_color(p.text).child(text),
+            MarkdownSpan::Code(code) => div()
+                .px_1()
+                .rounded(px(3.))
+                .bg(p.elevated_bg)
+                .font_family(mono.clone())
+                .text_xs()
+                .text_color(p.accent_text)
+                .child(code),
+        });
+    }
+    row
+}
+
+fn render_markdown_blocks(
+    blocks: Vec<MarkdownBlock>,
+    p: &Palette,
+    mono: &SharedString,
+) -> Stateful<Div> {
+    let mut view = v_flex()
+        .id("preview-markdown-scroll")
+        .w_full()
+        .h(px(360.))
+        .overflow_y_scroll()
+        .p_3()
+        .rounded(px(10.))
+        .bg(p.sidebar_bg)
+        .border_1()
+        .border_color(p.border)
+        .gap_2();
+    for (index, block) in blocks.into_iter().enumerate() {
+        view = view.child(match block {
+            MarkdownBlock::Heading(level, spans) => div()
+                .id(SharedString::from(format!("preview-md-heading-{index}")))
+                .text_size(match level {
+                    1 => px(20.),
+                    2 => px(17.),
+                    3 => px(15.),
+                    _ => px(13.),
+                })
+                .font_semibold()
+                .text_color(p.text)
+                .child(markdown_spans(spans, p, mono)),
+            MarkdownBlock::Paragraph(spans) => div()
+                .id(SharedString::from(format!("preview-md-paragraph-{index}")))
+                .child(markdown_spans(spans, p, mono)),
+            MarkdownBlock::List(items) => {
+                let mut list = v_flex()
+                    .id(SharedString::from(format!("preview-md-list-{index}")))
+                    .w_full()
+                    .gap_1();
+                for (item_index, spans) in items.into_iter().enumerate() {
+                    list = list.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "preview-md-item-{index}-{item_index}"
+                            )))
+                            .w_full()
+                            .gap_2()
+                            .child(div().text_xs().text_color(p.accent_text).child("•"))
+                            .child(markdown_spans(spans, p, mono)),
+                    );
+                }
+                list
+            }
+            MarkdownBlock::Code(code) => div()
+                .id(SharedString::from(format!("preview-md-code-{index}")))
+                .w_full()
+                .p_2()
+                .rounded(px(6.))
+                .bg(p.elevated_bg)
+                .font_family(mono.clone())
+                .text_xs()
+                .text_color(p.text)
+                .child(code),
+        });
+    }
+    view
 }
 
 fn meta_badge(text: String, p: &Palette) -> Div {

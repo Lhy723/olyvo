@@ -16,6 +16,7 @@ use crate::models::index_model::IndexSnapshot;
 use crate::models::recent_model::{RECENT_UI_LIMIT, RecentDay, RecentResults, RecentRow};
 use crate::models::search_model::{
     LiveEntry, SearchActionFailure, SearchNotice, find_live_entry, hit_parent_path,
+    preview_from_hit,
 };
 use crate::services::transfer_service::TransferHistory;
 use crate::session::{Command, RecentStatus, SidebarRemote, WorkspaceView};
@@ -288,7 +289,8 @@ impl RecentView {
 
         let reveal_hit = hit.clone();
         let open_hit = hit.clone();
-        let copy_hit = hit;
+        let copy_hit = hit.clone();
+        let preview_hit = hit;
         let is_dir = row.is_dir;
 
         h_flex()
@@ -366,6 +368,32 @@ impl RecentView {
                     .gap_1()
                     .opacity(0.)
                     .group_hover("recent-file-row", |s| s.opacity(1.))
+                    .when_some(preview_from_hit(&preview_hit), |this, (parent, entry)| {
+                        this.child(
+                            Button::new(SharedString::from(format!(
+                                "recent-row-preview-{}-{}",
+                                row.account, row.path
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Eye)
+                            .label("预览")
+                            .tooltip("打开共享预览")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| {
+                                        store.dispatch(
+                                            Command::RequestPreview {
+                                                parent: parent.clone(),
+                                                entry: entry.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!(
                             "recent-row-reveal-{}-{}",

@@ -6,7 +6,7 @@
 //! counts and enum tokens only, never an account query, filename or path.
 
 use olyvo_catalog::{SearchHit, SearchResponse};
-use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem, DomainError};
+use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem, DomainError, format_unix_utc_signed};
 use std::fmt;
 use std::time::Duration;
 
@@ -227,6 +227,26 @@ pub fn hit_cloud_path(hit: &SearchHit) -> Result<CloudPath, DomainError> {
     hit_parent_path(hit)?.join(&hit.name)
 }
 
+/// Read-only preview identity for index-backed rows. Directories still reveal
+/// in Browse; files can open the shared PreviewSheet without a view-owned shell
+/// callback. Metadata is only a starting hint — PreviewSheet reads live bytes.
+pub fn preview_from_hit(hit: &SearchHit) -> Option<(CloudPath, CloudEntry)> {
+    if hit.is_dir {
+        return None;
+    }
+    let parent = hit_parent_path(hit).ok()?;
+    Some((
+        parent,
+        CloudEntry {
+            name: hit.name.clone(),
+            is_dir: false,
+            bytes: hit.size_bytes,
+            mime_type: None,
+            modified_at: hit.modified_at.map(format_unix_utc_signed),
+        },
+    ))
+}
+
 /// Builds the copy request from a fresh listing of the hit's parent folder.
 /// The index supplies only the account and the name to look up; every field
 /// the transfer sees comes from the live listing.
@@ -258,7 +278,7 @@ mod tests {
     use super::{
         LiveEntry, SEARCH_GROUP_CAP, SearchActionFailure, SearchNotice, SearchResults,
         copy_plan_from_listing, find_live_entry, group_search_hits, hit_cloud_path,
-        hit_parent_path,
+        hit_parent_path, preview_from_hit,
     };
     use olyvo_catalog::{RankTier, SearchHit, SearchResponse};
     use olyvo_domain::{CloudEntry, CloudPath};
@@ -297,6 +317,16 @@ mod tests {
             mime_type: None,
             modified_at: None,
         }
+    }
+
+    #[test]
+    fn preview_from_hit_uses_parent_and_never_previews_directories() {
+        let file = hit("drive", "docs/report.pdf", false);
+        let (parent, entry) = preview_from_hit(&file).expect("file preview");
+        assert_eq!(parent.to_string(), "drive:docs");
+        assert_eq!(entry.name, "report.pdf");
+        assert_eq!(entry.bytes, Some(10));
+        assert!(preview_from_hit(&hit("drive", "docs", true)).is_none());
     }
 
     #[test]

@@ -184,7 +184,6 @@ pub(crate) struct FileListView {
     type_ahead_last_at: Option<Instant>,
     context_menu: Option<ContextMenuState>,
     on_open_file: OpenFileHandler,
-    on_preview_file: OpenFileHandler,
     on_rename_file: OpenFileHandler,
     on_copy_selected: CopyRequestHandler,
     on_inspect_selected: InspectRequestHandler,
@@ -200,7 +199,6 @@ impl FileListView {
         thumbnails: Entity<ThumbnailStore>,
         row_density: RowDensity,
         on_open_file: OpenFileHandler,
-        on_preview_file: OpenFileHandler,
         on_rename_file: OpenFileHandler,
         on_copy_selected: CopyRequestHandler,
         on_inspect_selected: InspectRequestHandler,
@@ -234,7 +232,6 @@ impl FileListView {
             type_ahead_last_at: None,
             context_menu: None,
             on_open_file,
-            on_preview_file,
             on_rename_file,
             on_copy_selected,
             on_inspect_selected,
@@ -425,7 +422,7 @@ impl FileListView {
         .detach();
     }
 
-    fn open_or_enter_row(&self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_or_enter_row(&self, row_ix: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let (location, entry) = {
             let state = self.store.read(cx).state();
             let pane = state.pane(self.pane);
@@ -454,7 +451,7 @@ impl FileListView {
                 },
                 cx,
             );
-            (self.on_preview_file)(parent, entry, window, cx);
+            self.dispatch(Command::RequestPreview { parent, entry }, cx);
         }
     }
 

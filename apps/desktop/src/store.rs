@@ -63,6 +63,8 @@ pub(crate) struct SessionStore {
     listing_cache: crate::infra::listing_cache::DirListingCache,
     /// Cross-tab / cross-pane session copy clipboard for `⌘C` / `⌘V` workflows.
     clipboard: Option<CopyClipboard>,
+    /// UI-only effect drained by the shell after the store emits `Changed`.
+    preview_request: Option<(olyvo_domain::CloudPath, CloudEntry)>,
 }
 
 impl Drop for SessionStore {
@@ -95,6 +97,7 @@ impl SessionStore {
             quick_oauth_cancel: None,
             listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
+            preview_request: None,
         }
     }
 
@@ -126,6 +129,7 @@ impl SessionStore {
             quick_oauth_cancel: None,
             listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
+            preview_request: None,
         }
     }
 
@@ -143,6 +147,10 @@ impl SessionStore {
 
     pub(crate) fn state(&self) -> &SessionState {
         self.active_tab().state()
+    }
+
+    pub(crate) fn take_preview_request(&mut self) -> Option<(olyvo_domain::CloudPath, CloudEntry)> {
+        self.preview_request.take()
     }
 
     pub(crate) fn tabs(&self) -> &[crate::session::TabState] {
@@ -613,6 +621,9 @@ impl SessionStore {
                     let token = CancelToken::new();
                     self.recent_tokens.insert(request.0, token.clone());
                     self.catalog.recent(request.0, RECENT_UI_LIMIT, token);
+                }
+                Effect::OpenPreview { parent, entry } => {
+                    self.preview_request = Some((parent, entry));
                 }
                 Effect::Accounts(effect) => self.run_accounts_effect(effect, cx),
                 Effect::Setup { owner, effect } => self.run_setup_effect(owner, effect, cx),

@@ -162,7 +162,6 @@ impl OlyvoApp {
                     thumbnails.clone(),
                     row_density,
                     make_open_file(),
-                    make_preview_file(),
                     make_rename_file(),
                     make_copy_selected(),
                     make_inspect_selected(),
@@ -177,7 +176,6 @@ impl OlyvoApp {
                     thumbnails.clone(),
                     row_density,
                     make_open_file(),
-                    make_preview_file(),
                     make_rename_file(),
                     make_copy_selected(),
                     make_inspect_selected(),
@@ -475,6 +473,11 @@ impl OlyvoApp {
             &store,
             window,
             |this, store, _ev: &StoreEvent, window, cx| {
+                if let Some((parent, entry)) =
+                    store.update(cx, |store, _| store.take_preview_request())
+                {
+                    this.browse_preview(parent, entry, window, cx);
+                }
                 store.update(cx, |s, cx| s.auto_open_initial_remote(cx));
                 // Closing the palette removes the only focused element; without
                 // returning focus to the pane, global shortcuts (⌘K, Space, F2,

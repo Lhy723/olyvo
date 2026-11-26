@@ -89,6 +89,8 @@ impl OlyvoApp {
         if entry.is_dir {
             return;
         }
+        let pane = self.store.read(cx).state().active_pane();
+        self.focus_pane(pane, window, cx);
         let this = cx.entity().downgrade();
         let on_download: preview_sheet::PreviewDownloadHandler = {
             let this = this.clone();

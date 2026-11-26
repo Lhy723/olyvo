@@ -1,7 +1,7 @@
 use super::HomeSummaryViewModel;
 use super::HomeView;
 use crate::models::index_model::IndexFailure;
-use crate::models::search_model::hit_cloud_path;
+use crate::models::search_model::{hit_cloud_path, preview_from_hit};
 use crate::session::{Command, WorkspaceView};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::command_search::format_epoch_utc;
@@ -230,13 +230,9 @@ impl HomeView {
         cx.notify();
     }
 
-    /// One indexed row with the two actions Home can honestly perform.
-    ///
-    /// Home owns no preview handler: the preview sheet needs the shell's
-    /// thumbnail store and download callback, so a "preview" button here would
-    /// be a button that cannot do what it says. The row reveals the file in
-    /// Browse instead, where the existing Space binding previews it, and the
-    /// card header says so.
+    /// One indexed row with read-only preview, reveal and copy-path actions.
+    /// Preview goes through the session command so the shell owns the shared
+    /// thumbnail store and download callbacks.
     fn render_insight_row(
         &self,
         row: &InsightFileRow,
@@ -245,6 +241,7 @@ impl HomeView {
     ) -> Div {
         let reveal = row.hit.clone();
         let copy = row.hit.clone();
+        let preview = row.hit.clone();
         let key = format!("{}/{}", row.hit.account, row.hit.path);
         h_flex()
             .w_full()
@@ -295,6 +292,27 @@ impl HomeView {
                 h_flex()
                     .flex_shrink_0()
                     .gap_1()
+                    .when_some(preview_from_hit(&preview), |this, (parent, entry)| {
+                        this.child(
+                            Button::new(SharedString::from(format!("home-insight-preview-{key}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Eye)
+                                .label("预览")
+                                .accessibility_label(format!("预览 {}", row.name))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| {
+                                        store.dispatch(
+                                            Command::RequestPreview {
+                                                parent: parent.clone(),
+                                                entry: entry.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!("home-insight-reveal-{key}")))
                             .ghost()
