@@ -290,6 +290,17 @@ impl OlyvoApp {
                 });
             })
         };
+        let make_retry_failed_task = || {
+            let this = weak_app.clone();
+            Rc::new(move |id: TaskId, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| {
+                    let task = app.service.tasks().find(|task| task.id == id).cloned();
+                    if let Some(task) = task {
+                        app.retry_failed_task(task, window, cx);
+                    }
+                });
+            })
+        };
         let make_open_receipt = || {
             let this = weak_app.clone();
             Rc::new(
@@ -303,6 +314,7 @@ impl OlyvoApp {
             TransfersView::new(
                 make_cancel(),
                 make_retry_task(),
+                make_retry_failed_task(),
                 make_open_receipt(),
                 retry_record_for_transfers,
             )

@@ -487,6 +487,7 @@ impl Render for ReceiptSheet {
 
 fn task_state_style(state: TaskState, palette: &Palette) -> (IconName, Hsla) {
     match state {
+        TaskState::Queued => (IconName::Clock, palette.amber),
         TaskState::Running => (IconName::CircleDashed, palette.accent_text),
         TaskState::Completed => (IconName::CircleCheck, palette.success),
         TaskState::Failed => (IconName::CircleX, palette.danger),
@@ -580,14 +581,19 @@ fn render_item(
 pub(crate) fn open_receipt_sheet(
     snapshot: TaskSnapshot,
     on_retry: Option<RetryHandler>,
+    on_retry_failed: Option<RetryHandler>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let allow_retry = on_retry.is_some() && can_retry(&snapshot);
+    let failed_count = snapshot.failed_retry_items().len();
+    let allow_retry_failed = on_retry_failed.is_some() && failed_count > 0;
     let footer_retry = on_retry;
+    let footer_retry_failed = on_retry_failed;
     let sheet = cx.new(|_| ReceiptSheet::new(snapshot));
     window.open_dialog(cx, move |dialog, _window, _cx| {
         let retry_handler = footer_retry.clone();
+        let retry_failed_handler = footer_retry_failed.clone();
         dialog
             .title("复制回执")
             .w(px(720.))
@@ -597,6 +603,21 @@ pub(crate) fn open_receipt_sheet(
                     .w_full()
                     .justify_end()
                     .gap_2()
+                    .when(allow_retry_failed, |this| {
+                        this.child(
+                            Button::new("receipt-sheet-footer-retry-failed")
+                                .primary()
+                                .icon(IconName::RefreshCw)
+                                .label(format!("仅重试失败 {failed_count} 项"))
+                                .tooltip("只重新审批失败项；已复制和跳过项不会重试")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    if let Some(handler) = &retry_failed_handler {
+                                        handler(window, cx);
+                                    }
+                                }),
+                        )
+                    })
                     .when(allow_retry, |this| {
                         this.child(
                             Button::new("receipt-sheet-footer-retry")

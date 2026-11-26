@@ -42,7 +42,7 @@ use olyvo_transfer::{
     TransferPhase, TransferPlan, TransferProgress, plan,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc,
         mpsc::{self, Receiver},
@@ -71,6 +71,8 @@ pub(crate) const PLAN_LIST_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Task rows kept in the dock. Older terminal rows fall off first.
 const MAX_TASKS: usize = 16;
+/// Approved work waiting behind the single running transfer.
+const MAX_QUEUED_TASKS: usize = 8;
 
 /// UI-neutral capability snapshot consumed by preview, dock and receipt text.
 /// Every field is copied only from an explicit probe result; a failed probe
@@ -371,6 +373,7 @@ pub(crate) fn load_history(journal: Option<Arc<TransferJournal>>) -> TransferHis
 /// Lifecycle of one owned task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskState {
+    Queued,
     Running,
     Completed,
     Failed,
@@ -380,6 +383,7 @@ pub(crate) enum TaskState {
 impl TaskState {
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Queued => "排队中",
             Self::Running => "进行中",
             Self::Completed => "已完成",
             Self::Failed => "未完成",
@@ -388,7 +392,7 @@ impl TaskState {
     }
 
     pub(crate) fn is_terminal(self) -> bool {
-        !matches!(self, Self::Running)
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -458,6 +462,8 @@ pub(crate) struct TaskSnapshot {
     pub(crate) source: CloudPath,
     pub(crate) destination: CloudPath,
     pub(crate) state: TaskState,
+    /// One-based number of approved tasks ahead while queued.
+    pub(crate) queue_position: Option<usize>,
     pub(crate) phase: Option<TransferPhase>,
     pub(crate) files_total: usize,
     pub(crate) dirs_total: usize,
@@ -499,6 +505,10 @@ impl TaskSnapshot {
         self.state == TaskState::Running
     }
 
+    pub(crate) fn is_queued(&self) -> bool {
+        self.state == TaskState::Queued
+    }
+
     pub(crate) fn is_terminal(&self) -> bool {
         self.state.is_terminal()
     }
@@ -515,13 +525,18 @@ impl TaskSnapshot {
         format!("已处理 {}/{}", self.done(), self.total())
     }
 
-    pub(crate) fn phase_label(&self) -> &'static str {
+    pub(crate) fn phase_label(&self) -> String {
         match self.phase {
-            Some(TransferPhase::CreatingDirectories) => "正在创建文件夹",
-            Some(TransferPhase::Copying) => "正在复制",
-            Some(TransferPhase::Verifying) => "正在校验",
-            None if self.is_running() => "正在准备",
-            None => "已结束",
+            Some(TransferPhase::CreatingDirectories) => "正在创建文件夹".to_owned(),
+            Some(TransferPhase::Copying) => "正在复制".to_owned(),
+            Some(TransferPhase::Verifying) => "正在校验".to_owned(),
+            None if self.is_queued() => match self.queue_position {
+                Some(1) => "排队中 · 前方 1 个任务".to_owned(),
+                Some(position) => format!("排队中 · 前方 {position} 个任务"),
+                None => "排队中".to_owned(),
+            },
+            None if self.is_running() => "正在准备".to_owned(),
+            None => "已结束".to_owned(),
         }
     }
 
@@ -585,7 +600,24 @@ impl TaskSnapshot {
     /// dialog and re-list the destination, so nothing is retried without
     /// consent.
     pub(crate) fn retryable(&self) -> bool {
-        !self.is_running() && self.state != TaskState::Completed && !self.roots.is_empty()
+        self.is_terminal() && self.state != TaskState::Completed && !self.roots.is_empty()
+    }
+
+    /// Failed receipt rows only. Sizes stay unknown so the approval dialog
+    /// re-lists the live source instead of trusting stale index metadata.
+    pub(crate) fn failed_retry_items(&self) -> Vec<CopyPreviewItem> {
+        self.receipt()
+            .map(|receipt| {
+                receipt
+                    .failed_items()
+                    .map(|item| CopyPreviewItem {
+                        name: item.relative_path().to_owned(),
+                        is_dir: item.is_dir(),
+                        bytes: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Retry affordance driven by the receipt's error template: when the
@@ -613,6 +645,7 @@ impl TaskSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartFailure {
     NoJournal,
+    QueueFull,
     WorkerUnavailable,
 }
 
@@ -621,6 +654,9 @@ impl StartFailure {
         match self {
             Self::NoJournal => {
                 "无法定位本地数据目录，复制不可用：没有本地记录就不会写入云端。请检查 HOME 环境变量后重启应用。"
+            }
+            Self::QueueFull => {
+                "排队任务已达到 8 个上限，本次没有写入任何云端文件。请等待现有任务完成或取消排队任务。"
             }
             Self::WorkerUnavailable => {
                 "无法启动后台复制线程。请重启应用后重试；本次没有写入任何云端文件。"
@@ -636,13 +672,36 @@ pub(crate) struct PollReport {
     pub(crate) finished: Vec<TaskSnapshot>,
 }
 
+type QueuedRun =
+    Box<dyn FnOnce(Arc<TransferJournal>, CancelToken, NotifySender<ServiceEvent>) + Send>;
+
+struct QueuedTransfer {
+    id: TaskId,
+    run: QueuedRun,
+}
+
 /// Owns every copy task that was approved in this app session.
 pub(crate) struct TransferService {
     journal: Option<Arc<TransferJournal>>,
     tasks: Vec<TaskRecord>,
+    queue: VecDeque<QueuedTransfer>,
     events: Receiver<ServiceEvent>,
     sender: NotifySender<ServiceEvent>,
     next_task: TaskId,
+}
+
+fn spawn_queued_run(
+    id: TaskId,
+    run: QueuedRun,
+    journal: Arc<TransferJournal>,
+    cancel: CancelToken,
+    sender: NotifySender<ServiceEvent>,
+) -> Result<(), String> {
+    thread::Builder::new()
+        .name(format!("olyvo-transfer-{id}"))
+        .spawn(move || run(journal, cancel, sender))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 impl TransferService {
@@ -662,6 +721,7 @@ impl TransferService {
         Self {
             journal,
             tasks: Vec::new(),
+            queue: VecDeque::new(),
             events,
             sender: NotifySender::new(sender),
             next_task: 1,
@@ -712,42 +772,44 @@ impl TransferService {
         let Some(journal) = self.journal.clone() else {
             return Err(StartFailure::NoJournal);
         };
+        self.start_next_queued(Instant::now());
+        if self.queue.len() >= MAX_QUEUED_TASKS {
+            return Err(StartFailure::QueueFull);
+        }
         let id = self.next_task;
         self.next_task = self.next_task.wrapping_add(1);
         // Read the probed capability before the backend moves to the worker
         // thread. Only an explicitly observed SHA-256 can support that receipt.
         let capabilities =
             capabilities.unwrap_or_else(|| capability_snapshot(backend.capabilities(), false));
-        let record = TaskRecord::begin(id, &approved, capabilities);
+        let mut record = TaskRecord::begin(id, &approved, capabilities);
         let cancel = record.cancel.clone();
+        let queued = self.active_count() > 0;
+        if queued {
+            record.snapshot.state = TaskState::Queued;
+            record.snapshot.queue_position = Some(self.queue.len() + 1);
+        }
         self.tasks.push(record);
-        let sender = self.sender.clone();
-        let spawned = thread::Builder::new()
-            .name(format!("olyvo-transfer-{id}"))
-            .spawn(move || {
-                let observer = ServiceObserver {
-                    task: id,
-                    sender: sender.clone(),
-                };
-                let outcome =
-                    approved.execute_with_observer(&backend, journal.as_ref(), &cancel, &observer);
-                let _ = sender.send(ServiceEvent {
-                    task: id,
-                    event: TaskEvent::Finished(Box::new(outcome)),
-                });
+        let run: QueuedRun = Box::new(move |journal, cancel, sender| {
+            let observer = ServiceObserver {
+                task: id,
+                sender: sender.clone(),
+            };
+            let outcome =
+                approved.execute_with_observer(&backend, journal.as_ref(), &cancel, &observer);
+            let _ = sender.send(ServiceEvent {
+                task: id,
+                event: TaskEvent::Finished(Box::new(outcome)),
             });
-        if let Err(error) = spawned {
-            if let Some(record) = self
-                .tasks
-                .iter_mut()
-                .find(|record| record.snapshot.id == id)
-            {
-                record.snapshot.state = TaskState::Failed;
-                record.snapshot.journal_error = Some(format!(
-                    "{}（{error}）",
-                    StartFailure::WorkerUnavailable.message()
-                ));
-            }
+        });
+        if queued {
+            self.queue.push_back(QueuedTransfer { id, run });
+            return Ok(id);
+        }
+        let sender = self.sender.clone();
+        if let Err(error) = spawn_queued_run(id, run, journal, cancel, sender) {
+            self.mark_worker_failure(id, error);
+            self.start_next_queued(Instant::now());
             return Err(StartFailure::WorkerUnavailable);
         }
         Ok(id)
@@ -763,6 +825,16 @@ impl TransferService {
         else {
             return false;
         };
+        if record.snapshot.is_queued() {
+            record.cancel.cancel();
+            record.snapshot.state = TaskState::Cancelled;
+            record.snapshot.queue_position = None;
+            record.snapshot.cancelling = false;
+            record.finished_at = Some(Instant::now());
+            self.queue.retain(|task| task.id != id);
+            self.refresh_queue_positions();
+            return true;
+        }
         if !record.snapshot.is_running() || record.snapshot.cancelling {
             return false;
         }
@@ -798,6 +870,7 @@ impl TransferService {
                 report.finished.push(snapshot);
             }
         }
+        self.start_next_queued(now);
         for record in &mut self.tasks {
             // A terminal task froze its elapsed time at the terminal event; a
             // running task advances once per second on every poll.
@@ -834,6 +907,69 @@ impl TransferService {
     #[cfg(test)]
     pub(crate) fn history(&self) -> TransferHistory {
         TransferHistory::load(self.journal.as_deref())
+    }
+
+    fn refresh_queue_positions(&mut self) {
+        for (index, task) in self.queue.iter().enumerate() {
+            if let Some(record) = self
+                .tasks
+                .iter_mut()
+                .find(|record| record.snapshot.id == task.id)
+            {
+                record.snapshot.queue_position = Some(index + 1);
+            }
+        }
+    }
+
+    fn mark_worker_failure(&mut self, id: TaskId, error: String) {
+        if let Some(record) = self
+            .tasks
+            .iter_mut()
+            .find(|record| record.snapshot.id == id)
+        {
+            record.snapshot.state = TaskState::Failed;
+            record.snapshot.queue_position = None;
+            record.snapshot.journal_error = Some(format!(
+                "{}（{error}）",
+                StartFailure::WorkerUnavailable.message()
+            ));
+            record.finished_at = Some(Instant::now());
+        }
+    }
+
+    fn start_next_queued(&mut self, now: Instant) {
+        if self.active_count() > 0 {
+            self.refresh_queue_positions();
+            return;
+        }
+        let Some(journal) = self.journal.clone() else {
+            return;
+        };
+        while let Some(task) = self.queue.pop_front() {
+            let Some(record) = self
+                .tasks
+                .iter_mut()
+                .find(|record| record.snapshot.id == task.id)
+            else {
+                continue;
+            };
+            record.snapshot.state = TaskState::Running;
+            record.snapshot.queue_position = None;
+            record.snapshot.phase = None;
+            record.snapshot.cancelling = false;
+            record.cancel_requested_at = None;
+            record.started = now;
+            record.finished_at = None;
+            let cancel = record.cancel.clone();
+            let sender = self.sender.clone();
+            if let Err(error) = spawn_queued_run(task.id, task.run, journal.clone(), cancel, sender)
+            {
+                self.mark_worker_failure(task.id, error);
+                continue;
+            }
+            self.refresh_queue_positions();
+            return;
+        }
     }
 
     fn prune(&mut self) {

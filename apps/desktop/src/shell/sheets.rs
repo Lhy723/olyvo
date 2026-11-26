@@ -344,6 +344,29 @@ impl OlyvoApp {
         self.open_copy_plan(request, journal_available, window, cx);
     }
 
+    pub(super) fn retry_failed_task(
+        &mut self,
+        task: TaskSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = task.failed_retry_items();
+        if items.is_empty() {
+            return;
+        }
+        let journal_available = self.service.journal_available();
+        self.open_copy_plan(
+            TransferRequest {
+                source: task.source.clone(),
+                destination: task.destination.clone(),
+                items,
+            },
+            journal_available,
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn open_task_receipt(
         &mut self,
         task: TaskSnapshot,
@@ -359,7 +382,22 @@ impl OlyvoApp {
                 });
             }) as RetryHandler
         });
-        receipt_sheet::open_receipt_sheet(task, retry, window, cx);
+        let failed_items = task.failed_retry_items();
+        let retry_failed = (!failed_items.is_empty()).then(|| {
+            let this = cx.entity().downgrade();
+            let journal_available = self.service.journal_available();
+            let request = TransferRequest {
+                source: task.source.clone(),
+                destination: task.destination.clone(),
+                items: failed_items,
+            };
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_copy_plan(request.clone(), journal_available, window, cx);
+                });
+            }) as RetryHandler
+        });
+        receipt_sheet::open_receipt_sheet(task, retry, retry_failed, window, cx);
     }
 
     pub(super) fn render_sheet_overlay(

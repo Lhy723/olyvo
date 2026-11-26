@@ -76,6 +76,7 @@ pub(crate) fn display_progress_percent(task: &TaskSnapshot) -> Option<u8> {
         return raw_progress_percent(task).map(|p| p.min(99));
     }
     match task.state {
+        TaskState::Queued => None,
         TaskState::Running => raw_progress_percent(task).map(|p| p.min(99)),
         TaskState::Completed => {
             if task.failed == 0 && task.pending == 0 {
@@ -119,6 +120,7 @@ pub(crate) fn status_chip_label_for_task(task: &TaskSnapshot) -> &'static str {
 /// Maps a [`TaskState`] directly to its status chip label.
 pub(crate) fn status_chip_label(state: TaskState) -> &'static str {
     match state {
+        TaskState::Queued => "排队中",
         TaskState::Running => "进行中",
         TaskState::Completed => "已完成",
         TaskState::Failed => "未完成",
@@ -263,6 +265,7 @@ impl TransferPillView {
     fn render_progress_bar(&self, task: &TaskSnapshot, palette: &Palette) -> Option<Div> {
         let pct = display_progress_percent(task)?;
         let bar_color = match task.state {
+            TaskState::Queued => palette.amber,
             TaskState::Running if task.cancelling => palette.amber,
             TaskState::Running => palette.accent,
             TaskState::Completed => palette.success,
@@ -294,6 +297,7 @@ impl TransferPillView {
             palette.amber
         } else {
             match task.state {
+                TaskState::Queued => palette.amber,
                 TaskState::Running => palette.accent_text,
                 TaskState::Completed => palette.success,
                 TaskState::Failed => palette.danger,
@@ -306,18 +310,22 @@ impl TransferPillView {
             .unwrap_or_default();
 
         let mut actions = h_flex().flex_shrink_0().items_center().gap_1();
-        if task.is_running() {
+        if task.is_running() || task.is_queued() {
             let mut cancel_btn = Button::new(SharedString::from(format!("pill-cancel-{id}")))
                 .danger()
                 .xsmall()
                 .icon(IconName::X)
                 .label(if task.cancelling {
                     "正在取消…"
+                } else if task.is_queued() {
+                    "取消排队"
                 } else {
                     "取消"
                 })
                 .accessibility_label(if task.cancelling {
                     format!("正在取消传输 {id}")
+                } else if task.is_queued() {
+                    format!("取消排队任务 {id}")
                 } else {
                     format!("取消传输 {id}")
                 })
@@ -695,6 +703,7 @@ mod tests {
             source: CloudPath::parse("drive:docs").unwrap(),
             destination: CloudPath::parse("backup:docs").unwrap(),
             state,
+            queue_position: None,
             phase: Some(TransferPhase::Copying),
             files_total: 10,
             dirs_total: 0,

@@ -49,6 +49,7 @@ impl TaskRecord {
             source: approved.manifest().source.clone(),
             destination: approved.manifest().destination.clone(),
             state: TaskState::Running,
+            queue_position: None,
             phase: None,
             files_total: approved.manifest().files.len(),
             dirs_total: approved.manifest().empty_directories.len(),

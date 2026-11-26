@@ -381,6 +381,109 @@ impl ApprovalSurface {
 }
 
 #[test]
+fn approved_tasks_run_fifo_and_queued_cancel_costs_no_child() {
+    let dir = temp_dir("fifo-cancel");
+    let mut service = service_with_journal(&dir);
+    let backend = FakeBackend::default();
+    backend.file("drive:a.txt", 5);
+    backend.file("drive:b.txt", 7);
+    backend.set_delay(Duration::from_millis(40));
+    let approve = |name: &str, bytes: u64| {
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root(name, Some(bytes))],
+        };
+        plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve()
+    };
+    let first = service.start(approve("a.txt", 5), backend.clone()).unwrap();
+    let second = service.start(approve("b.txt", 7), backend.clone()).unwrap();
+    assert_eq!(service.task(first).unwrap().state, TaskState::Running);
+    assert_eq!(service.task(second).unwrap().state, TaskState::Queued);
+    assert_eq!(service.task(second).unwrap().queue_position, Some(1));
+    let started_before_cancel = backend.started();
+
+    assert!(service.cancel(second));
+    assert_eq!(service.task(second).unwrap().state, TaskState::Cancelled);
+    assert_eq!(service.active_count(), 1);
+    assert_eq!(
+        backend.started(),
+        started_before_cancel,
+        "queued cancel must not spawn a child"
+    );
+    let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+    assert_eq!(finished.id, first);
+    assert_eq!(finished.state, TaskState::Completed);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn next_approved_task_starts_only_after_the_running_task_finishes() {
+    let dir = temp_dir("fifo-order");
+    let mut service = service_with_journal(&dir);
+    let backend = FakeBackend::default();
+    backend.file("drive:a.txt", 5);
+    backend.file("drive:b.txt", 7);
+    backend.set_delay(Duration::from_millis(40));
+    let approve = |name: &str, bytes: u64| {
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root(name, Some(bytes))],
+        };
+        plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve()
+    };
+    let first = service.start(approve("a.txt", 5), backend.clone()).unwrap();
+    let second = service.start(approve("b.txt", 7), backend.clone()).unwrap();
+    let first_done = run_until_terminal(&mut service, Duration::from_secs(5));
+    assert_eq!(first_done.id, first);
+    assert_eq!(service.task(second).unwrap().state, TaskState::Running);
+    let second_done = run_until_terminal(&mut service, Duration::from_secs(5));
+    assert_eq!(second_done.id, second);
+    assert_eq!(
+        backend.copy_calls(),
+        vec!["backup:a.txt".to_owned(), "backup:b.txt".to_owned()]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_retry_items_exclude_copied_and_skipped_rows() {
+    let dir = temp_dir("failed-retry-items");
+    let mut service = service_with_journal(&dir);
+    let backend = FakeBackend::default();
+    backend.file("drive:a.txt", 5);
+    backend.file("drive:b.txt", 7);
+    backend
+        .state
+        .lock()
+        .unwrap()
+        .fail_copy
+        .push("backup:b.txt".to_owned());
+    let request = TransferRequest {
+        source: cloud("drive:"),
+        destination: cloud("backup:"),
+        items: vec![file_root("a.txt", Some(5)), file_root("b.txt", Some(7))],
+    };
+    let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+        .unwrap()
+        .approve();
+    service.start(approved, backend).unwrap();
+    let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+    assert_eq!(finished.copied, 1);
+    assert_eq!(finished.failed, 1);
+    let retry = finished.failed_retry_items();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].name, "b.txt");
+    assert_eq!(retry[0].bytes, None, "retry must re-list live size");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_running_task_finishes_after_its_approval_surface_is_dropped() {
     let dir = temp_dir("ownership");
     let mut service = service_with_journal(&dir);

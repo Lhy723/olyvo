@@ -289,6 +289,7 @@ impl Render for ReceiptView {
 fn task_state_style(state: TaskState, cx: &App) -> (IconName, Hsla) {
     let theme = cx.theme();
     match state {
+        TaskState::Queued => (IconName::Clock, theme.warning),
         TaskState::Running => (IconName::CircleDashed, theme.primary),
         TaskState::Completed => (IconName::CircleCheck, theme.success),
         TaskState::Failed => (IconName::CircleX, theme.danger),

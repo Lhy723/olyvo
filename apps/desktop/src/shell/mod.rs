@@ -1103,6 +1103,7 @@ mod tests {
                 source: CloudPath::parse("drive:src").unwrap(),
                 destination: dest.clone(),
                 state: TaskState::Completed,
+                queue_position: None,
                 phase: None,
                 files_total: 1,
                 dirs_total: 0,

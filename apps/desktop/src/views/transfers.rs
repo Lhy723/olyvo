@@ -34,6 +34,7 @@ const MAX_VISIBLE_RECORDS: usize = 60;
 
 pub(crate) type TransferCancelHandler = Rc<dyn Fn(TaskId, &mut App)>;
 pub(crate) type TransferRetryTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut App)>;
+pub(crate) type TransferRetryFailedTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut App)>;
 pub(crate) type TransferOpenReceiptHandler = Rc<dyn Fn(TaskSnapshot, &mut Window, &mut App)>;
 pub(crate) type TransferRetryRecordHandler = Rc<dyn Fn(CopyRecord, &mut Window, &mut App)>;
 
@@ -123,6 +124,7 @@ pub(crate) fn task_state_presentation(
         return (IconName::CircleDashed, palette.amber, "正在取消…");
     }
     match task.state {
+        TaskState::Queued => (IconName::Clock, palette.amber, "排队中"),
         TaskState::Running => (IconName::CircleDashed, palette.accent_text, "进行中"),
         TaskState::Completed => (IconName::CircleCheck, palette.success, "已完成"),
         TaskState::Failed => (IconName::CircleX, palette.danger, "未完成"),
@@ -206,6 +208,7 @@ pub(crate) struct TransfersView {
     filter: TransferFilter,
     on_cancel: TransferCancelHandler,
     on_retry_task: TransferRetryTaskHandler,
+    on_retry_failed_task: TransferRetryFailedTaskHandler,
     on_open_receipt: TransferOpenReceiptHandler,
     on_retry_record: TransferRetryRecordHandler,
 }
@@ -214,6 +217,7 @@ impl TransfersView {
     pub(crate) fn new(
         on_cancel: TransferCancelHandler,
         on_retry_task: TransferRetryTaskHandler,
+        on_retry_failed_task: TransferRetryFailedTaskHandler,
         on_open_receipt: TransferOpenReceiptHandler,
         on_retry_record: TransferRetryRecordHandler,
     ) -> Self {
@@ -223,6 +227,7 @@ impl TransfersView {
             filter: TransferFilter::All,
             on_cancel,
             on_retry_task,
+            on_retry_failed_task,
             on_open_receipt,
             on_retry_record,
         }
@@ -283,9 +288,11 @@ impl TransfersView {
                     .child(SharedString::from(format!("已用 {}s", task.elapsed_secs))),
             );
 
-        if task.is_running() {
+        if task.is_running() || task.is_queued() {
             let cancel_label = if task.cancelling {
                 "正在取消…"
+            } else if task.is_queued() {
+                "取消排队"
             } else {
                 "取消"
             };
@@ -295,9 +302,15 @@ impl TransfersView {
                 .icon(IconName::X)
                 .label(cancel_label)
                 .disabled(task.cancelling)
-                .tooltip("终止传输并等待 rclone 子进程退出回收后才确认已取消")
+                .tooltip(if task.is_queued() {
+                    "取消排队，不会启动子进程"
+                } else {
+                    "终止传输并等待 rclone 子进程退出回收后才确认已取消"
+                })
                 .accessibility_label(if task.cancelling {
                     format!("正在取消传输 {id}")
+                } else if task.is_queued() {
+                    format!("取消排队任务 {id}")
                 } else {
                     format!("取消传输 {id}")
                 });
@@ -308,6 +321,19 @@ impl TransfersView {
             }
             header = header.child(cancel_btn);
         } else {
+            let failed_retry_count = task.failed_retry_items().len();
+            if failed_retry_count > 0 {
+                header = header.child(
+                    Button::new(SharedString::from(format!("transfers-retry-failed-{id}")))
+                        .xsmall()
+                        .icon(IconName::RefreshCw)
+                        .label(format!("仅重试失败 {failed_retry_count} 项"))
+                        .tooltip("只把失败项重新加入审批；已复制与跳过项不会重试")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            (this.on_retry_failed_task)(id, window, cx);
+                        })),
+                );
+            }
             if task.retry_affordance() {
                 header = header.child(
                     Button::new(SharedString::from(format!("transfers-retry-task-{id}")))
@@ -939,6 +965,7 @@ mod tests {
             source: CloudPath::parse("drive:Projects").unwrap(),
             destination: CloudPath::parse("backup:Projects").unwrap(),
             state: TaskState::Completed,
+            queue_position: None,
             phase: None,
             files_total: 1,
             dirs_total: 0,
