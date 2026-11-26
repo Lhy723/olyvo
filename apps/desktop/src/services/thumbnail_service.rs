@@ -223,6 +223,10 @@ impl ThumbnailStore {
         );
     }
 
+    pub(crate) fn stats(&self) -> (usize, u64) {
+        (self.entries.len(), self.total_bytes())
+    }
+
     #[cfg(test)]
     pub(crate) fn cached_len(&self) -> usize {
         self.entries.len()

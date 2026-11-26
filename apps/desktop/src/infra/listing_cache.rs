@@ -133,6 +133,10 @@ impl DirListingCache {
         self.total_entries = self.entries.values().map(|item| item.entries.len()).sum();
     }
 
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        (self.entries.len(), self.total_entries)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()

@@ -1384,6 +1384,10 @@ impl SessionStore {
         self.listing_cache.peek(path, std::time::Instant::now())
     }
 
+    pub(crate) fn listing_cache_stats(&self) -> (usize, usize) {
+        self.listing_cache.stats()
+    }
+
     pub(crate) fn invalidate_listing_cache_path(&mut self, path: &olyvo_domain::CloudPath) {
         self.listing_cache.invalidate_path(path);
     }

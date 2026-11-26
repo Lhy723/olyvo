@@ -89,6 +89,30 @@ enum LoadedPreview {
     Error(String),
 }
 
+impl PreviewContent {
+    /// Releases every heavyweight buffer immediately. Image temp directories
+    /// and edit backups are private Olyvo artifacts; conflict backups follow the
+    /// same keep rule as `Drop`.
+    fn release(&mut self) {
+        match self {
+            Self::Image {
+                owned_temp_dir: Some(dir),
+                ..
+            } => {
+                let _ = fs::remove_dir_all(dir);
+            }
+            Self::Editing(session)
+                if !session.keep_backup_on_drop
+                    && !matches!(session.phase, EditPhase::Conflict { .. }) =>
+            {
+                let _ = fs::remove_dir_all(&session.backup.dir);
+            }
+            _ => {}
+        }
+        *self = Self::Loading;
+    }
+}
+
 impl From<LoadedPreview> for PreviewContent {
     fn from(loaded: LoadedPreview) -> Self {
         match loaded {
@@ -161,19 +185,7 @@ pub(crate) struct PreviewSheet {
 impl Drop for PreviewSheet {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if let PreviewContent::Image {
-            owned_temp_dir: Some(dir),
-            ..
-        } = &self.content
-        {
-            let _ = fs::remove_dir_all(dir);
-        }
-        if let PreviewContent::Editing(session) = &self.content
-            && !session.keep_backup_on_drop
-            && !matches!(session.phase, EditPhase::Conflict { .. })
-        {
-            let _ = fs::remove_dir_all(&session.backup.dir);
-        }
+        self.content.release();
     }
 }
 
@@ -1132,6 +1144,8 @@ impl Render for PreviewSheetFooter {
         let parent = sheet.parent.clone();
         let entry = sheet.entry.clone();
         let on_download = sheet.on_download.clone();
+        let download_state = self.state.clone();
+        let close_state = self.state.clone();
 
         h_flex()
             .w_full()
@@ -1144,6 +1158,7 @@ impl Render for PreviewSheetFooter {
                     .icon(IconName::ExternalLink)
                     .label("下载并用默认应用打开")
                     .on_click(move |_, window, cx| {
+                        download_state.update(cx, |sheet, _| sheet.content.release());
                         window.close_dialog(cx);
                         on_download(parent.clone(), entry.clone(), window, cx);
                     }),
@@ -1153,7 +1168,13 @@ impl Render for PreviewSheetFooter {
                     .primary()
                     .small()
                     .label("关闭")
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                    .on_click(move |_, window, cx| {
+                        close_state.update(cx, |sheet, _| {
+                            sheet.content.release();
+                            sheet.copied_text = false;
+                        });
+                        window.close_dialog(cx);
+                    }),
             )
     }
 }
@@ -1211,7 +1232,10 @@ pub(crate) fn open_preview_sheet(
 
 #[cfg(test)]
 mod tests {
-    use super::{default_conflict_save_as_name, editor_language_for_name, text_truncation_notice};
+    use super::{
+        PreviewContent, default_conflict_save_as_name, editor_language_for_name,
+        text_truncation_notice,
+    };
 
     #[test]
     fn text_truncation_notice_only_appears_when_truncated() {
@@ -1219,6 +1243,33 @@ mod tests {
         let msg = text_truncation_notice(true, 1200).expect("notice when truncated");
         assert!(msg.contains("512 KB"));
         assert!(msg.contains("1200 行"));
+    }
+
+    #[test]
+    fn closing_releases_image_temp_dir_and_text_buffer() {
+        let dir =
+            std::env::temp_dir().join(format!("olyvo-preview-release-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let local_path = dir.join("preview.png");
+        std::fs::write(&local_path, b"image").expect("temp image");
+        let mut image = PreviewContent::Image {
+            local_path,
+            owned_temp_dir: Some(dir.clone()),
+            meta: Default::default(),
+        };
+        image.release();
+        assert!(!dir.exists(), "private preview directory must be removed");
+        assert!(matches!(image, PreviewContent::Loading));
+
+        let mut text = PreviewContent::Text {
+            text: "x".repeat(512 * 1024),
+            truncated: false,
+            line_count: 1,
+            saved_banner: None,
+        };
+        text.release();
+        assert!(matches!(text, PreviewContent::Loading));
     }
 
     #[test]

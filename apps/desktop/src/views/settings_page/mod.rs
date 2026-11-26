@@ -13,6 +13,7 @@ use crate::infra::settings::{
 };
 use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::ConfigCommand;
+use crate::services::thumbnail_service::ThumbnailStore;
 use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
 use crate::store::{SessionStore, connection_label, connection_status_token};
 use crate::theme::palette::{Palette, tabular_figures};
@@ -399,6 +400,7 @@ fn sort_dir_from_key(raw: &str) -> SortDirection {
 /// (`&App` / `&mut App`) without colliding with `SettingsView::render` borrows.
 struct SettingsBridge {
     store: Entity<SessionStore>,
+    thumbnails: Entity<ThumbnailStore>,
     theme_pref: ThemePreference,
     row_density: RowDensity,
     motion_pref: MotionPreference,
@@ -537,13 +539,22 @@ impl SettingsBridge {
     /// version, the remote *count* and aggregate counters leave the UI — no
     /// name, path or query is ever handed to the exporter.
     fn export_diagnostics(bridge: Entity<Self>, cx: &mut App) {
-        let (status, version, remotes) = {
+        let (status, version, remotes, runtime) = {
             let b = bridge.read(cx);
             let state = b.store.read(cx).state();
+            let (listing_directories, listing_entries) = b.store.read(cx).listing_cache_stats();
+            let (thumbnail_count, thumbnail_bytes) = b.thumbnails.read(cx).stats();
             (
                 connection_status_token(state.connection()),
                 state.rclone_version().map(str::to_owned),
                 state.configured_remote_names().len(),
+                diagnostics::RuntimeStats {
+                    rss_bytes: diagnostics::current_rss_bytes(),
+                    listing_directories,
+                    listing_entries,
+                    thumbnail_count,
+                    thumbnail_bytes,
+                },
             )
         };
         let data_dir = olyvo_journal::default_data_dir();
@@ -556,12 +567,13 @@ impl SettingsBridge {
             let Some(data_dir) = data_dir else {
                 return Err("no_data_dir");
             };
-            let text = diagnostics::build_export(
+            let text = diagnostics::build_export_with_runtime(
                 Some(&data_dir),
                 status,
                 version.as_deref(),
                 remotes,
                 uptime,
+                runtime,
             );
             diagnostics::write_export(&data_dir, &text)
                 .map(|path| (text, path))
@@ -604,6 +616,7 @@ pub(crate) struct SettingsView {
 impl SettingsView {
     pub(crate) fn new(
         store: Entity<SessionStore>,
+        thumbnails: Entity<ThumbnailStore>,
         initial: SettingsInitialPrefs,
         callbacks: SettingsCallbacks,
         cx: &mut Context<Self>,
@@ -611,6 +624,7 @@ impl SettingsView {
         let store_for_bridge = store.clone();
         let bridge = cx.new(move |_| SettingsBridge {
             store: store_for_bridge,
+            thumbnails,
             theme_pref: initial.theme_pref,
             row_density: initial.row_density,
             motion_pref: initial.motion_pref,

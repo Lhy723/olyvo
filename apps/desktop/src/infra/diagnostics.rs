@@ -56,17 +56,78 @@ pub(crate) fn process_uptime() -> Duration {
     PROCESS_START.get_or_init(Instant::now).elapsed()
 }
 
+/// Current resident bytes on macOS, read through the kernel's task-info API.
+/// Other platforms report `None` rather than inventing a number.
+#[cfg(target_os = "macos")]
+pub(crate) fn current_rss_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct TimeValue {
+        seconds: i32,
+        microseconds: i32,
+    }
+    #[repr(C)]
+    struct TaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: TimeValue,
+        system_time: TimeValue,
+        policy: i32,
+        suspend_count: i32,
+    }
+    unsafe extern "C" {
+        fn mach_task_self() -> u32;
+        fn mach_task_info(
+            task: u32,
+            flavor: i32,
+            info: *mut std::ffi::c_void,
+            count: *mut u32,
+        ) -> i32;
+    }
+    let mut info = TaskBasicInfo {
+        virtual_size: 0,
+        resident_size: 0,
+        resident_size_max: 0,
+        user_time: TimeValue {
+            seconds: 0,
+            microseconds: 0,
+        },
+        system_time: TimeValue {
+            seconds: 0,
+            microseconds: 0,
+        },
+        policy: 0,
+        suspend_count: 0,
+    };
+    let mut count = (std::mem::size_of::<TaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+    let result = unsafe {
+        mach_task_info(
+            mach_task_self(),
+            20,
+            (&mut info as *mut TaskBasicInfo).cast(),
+            &mut count,
+        )
+    };
+    (result == 0).then_some(info.resident_size)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn current_rss_bytes() -> Option<u64> {
+    None
+}
+
 /// File-name prefix for an exported summary inside the data directory.
 pub(crate) const EXPORT_FILE_PREFIX: &str = "olyvo-diagnostics-";
 
 /// Shown to the user before export. Every entry is a fact the builder reads.
-pub(crate) const INCLUDED_ITEMS: [&str; 6] = [
+pub(crate) const INCLUDED_ITEMS: [&str; 7] = [
     "Olyvo 版本、操作系统与 CPU 架构",
     "rclone 状态与版本号",
     "已配置 remote 的数量与后端类型分布（不含名称）",
     "本地索引聚合统计：账号/条目/目录数量与扫描状态计数（零文件名与路径）",
     "传输日志聚合计数：运行状态、条目状态与错误/校验问题数量（零路径与项目名）",
     "关键阶段耗时：本次运行时长、索引最近一次扫描距今时间",
+    "运行水位：RSS、目录缓存目录/条目数、缩略图张数/字节数（仅纯数字）",
 ];
 
 /// Shown to the user before export — the hard exclusion list.
@@ -93,6 +154,7 @@ struct Facts {
     backends: BTreeMap<Option<String>, usize>,
     catalog: CatalogFact,
     journal: JournalFact,
+    runtime: RuntimeStats,
     generated_at: u64,
 }
 
@@ -123,14 +185,44 @@ struct JournalFact {
     ignored_events: usize,
 }
 
+/// Aggregate-only runtime counters. No field can carry a path, filename,
+/// account, query or provider text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RuntimeStats {
+    pub rss_bytes: Option<u64>,
+    pub listing_directories: usize,
+    pub listing_entries: usize,
+    pub thumbnail_count: usize,
+    pub thumbnail_bytes: u64,
+}
+
 /// Builds the export text from a private data directory (if one exists) and the
 /// already-known rclone/UI state. Never creates, migrates or repairs anything.
+#[cfg(test)]
 pub(crate) fn build_export(
     data_dir: Option<&Path>,
     rclone_status: &'static str,
     rclone_version: Option<&str>,
     configured_remotes: usize,
     uptime: Duration,
+) -> String {
+    build_export_with_runtime(
+        data_dir,
+        rclone_status,
+        rclone_version,
+        configured_remotes,
+        uptime,
+        RuntimeStats::default(),
+    )
+}
+
+pub(crate) fn build_export_with_runtime(
+    data_dir: Option<&Path>,
+    rclone_status: &'static str,
+    rclone_version: Option<&str>,
+    configured_remotes: usize,
+    uptime: Duration,
+    runtime: RuntimeStats,
 ) -> String {
     let facts = Facts {
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -146,6 +238,7 @@ pub(crate) fn build_export(
             absent: true,
             ..JournalFact::default()
         }),
+        runtime,
         generated_at: now_unix_secs(),
     };
     render(&facts)
@@ -204,6 +297,23 @@ fn render(facts: &Facts) -> String {
     out.push_str(&format!(
         "本次运行时长: {}\n",
         format_duration_compact(facts.uptime)
+    ));
+
+    out.push_str("\n[运行水位]\n");
+    out.push_str(&format!(
+        "RSS: {}\n",
+        facts
+            .runtime
+            .rss_bytes
+            .map_or_else(|| "不可用".to_owned(), |bytes| format!("{bytes} bytes"))
+    ));
+    out.push_str(&format!(
+        "目录缓存: {} 个目录 · {} 个条目\n",
+        facts.runtime.listing_directories, facts.runtime.listing_entries
+    ));
+    out.push_str(&format!(
+        "缩略图缓存: {} 张 · {} bytes\n",
+        facts.runtime.thumbnail_count, facts.runtime.thumbnail_bytes
     ));
 
     out.push_str("\n[rclone]\n");
@@ -509,7 +619,10 @@ fn describe_timestamp(at: Option<i64>, now: u64) -> String {
 mod tests {
     // Explicit imports only: a glob import would shadow `#[test]` with GPUI's
     // re-exported test macro.
-    use super::{EXPORT_FILE_PREFIX, build_export, sanitize_version_token, write_export};
+    use super::{
+        EXPORT_FILE_PREFIX, RuntimeStats, build_export, build_export_with_runtime,
+        sanitize_version_token, write_export,
+    };
     use olyvo_domain::{
         CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState, format_bytes_iec,
         format_unix_utc,
@@ -676,6 +789,36 @@ mod tests {
         let export = build_export(Some(&nested), "尚未配置云盘", None, 0, Duration::ZERO);
         assert!(!nested.exists());
         assert!(export.contains("数据库: 不存在"), "{export}");
+    }
+
+    #[test]
+    fn runtime_watermarks_are_numeric_and_cannot_carry_sentinels() {
+        let runtime = RuntimeStats {
+            rss_bytes: Some(123_456),
+            listing_directories: 7,
+            listing_entries: 8_910,
+            thumbnail_count: 11,
+            thumbnail_bytes: 12_345,
+        };
+        let export =
+            build_export_with_runtime(None, "已就绪", Some("v1.76.0"), 0, Duration::ZERO, runtime);
+        assert!(export.contains("RSS: 123456 bytes"), "{export}");
+        assert!(
+            export.contains("目录缓存: 7 个目录 · 8910 个条目"),
+            "{export}"
+        );
+        assert!(
+            export.contains("缩略图缓存: 11 张 · 12345 bytes"),
+            "{export}"
+        );
+        for sentinel in [
+            FILE_SENTINEL,
+            PATH_SENTINEL,
+            REMOTE_SENTINEL,
+            USER_PATH_SENTINEL,
+        ] {
+            assert!(!export.contains(sentinel), "{sentinel} leaked");
+        }
     }
 
     #[test]

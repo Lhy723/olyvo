@@ -450,6 +450,7 @@ impl OlyvoApp {
             cx.new(|cx| {
                 let mut view = SettingsView::new(
                     store.clone(),
+                    thumbnails.clone(),
                     SettingsInitialPrefs {
                         theme_pref,
                         row_density,
