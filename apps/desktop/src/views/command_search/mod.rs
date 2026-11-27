@@ -17,7 +17,7 @@
 use crate::infra::settings::MotionPreference;
 use crate::models::index_model::{IndexFailure, IndexPhase, IndexScan, IndexSnapshot};
 use crate::models::search_model::SearchStatus;
-use crate::motion::{OVERLAY_MS, effective_reduce_motion, overlay_transition};
+use crate::motion::{OVERLAY_MS, effective_reduce_motion, micro_transition, overlay_transition};
 use crate::session::{ActiveSheet, Command, SidebarRemote};
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, SEARCH_MODAL_WIDTH, tabular_figures};
@@ -585,6 +585,32 @@ impl Render for CommandSearchOverlay {
         // so `ext:pdf` never highlights the extension inside a filename.
         let keyword = cleared_query(&query);
         let notice = search.notice();
+        let result_count = search.results().map_or(0, |results| {
+            results
+                .groups
+                .iter()
+                .map(|group| group.hits.len())
+                .sum::<usize>()
+        });
+        let first_result = search
+            .results()
+            .and_then(|results| results.groups.first())
+            .and_then(|group| group.hits.first())
+            .map(|hit| format!("{}:{}", hit.account, hit.path));
+        let results_phase = transition(
+            SharedString::from(format!(
+                "cmd-search-results-{query}-{:?}-{result_count}-{first_result:?}",
+                search.status()
+            )),
+            if search.status() == SearchStatus::Ready {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            micro_transition(reduce_motion),
+            window,
+            cx,
+        );
         let export_rows = search.results().map_or_else(Vec::new, |results| {
             results
                 .groups
@@ -657,8 +683,12 @@ impl Render for CommandSearchOverlay {
                 }
                 SearchStatus::Ready => {
                     if let Some(results) = search.results() {
-                        content = content
-                            .child(self.render_results_body(results, &keyword, &remotes, cx));
+                        content = content.child(
+                            div()
+                                .opacity(results_phase)
+                                .mt(px((1.0 - results_phase) * 4.0))
+                                .child(self.render_results_body(results, &keyword, &remotes, cx)),
+                        );
                     }
                 }
                 SearchStatus::Idle => {

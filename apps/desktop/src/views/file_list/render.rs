@@ -1,4 +1,6 @@
 use super::*;
+use crate::motion::{effective_reduce_motion, micro_transition};
+use gpui_kit::base::transition;
 
 impl FileListView {
     fn render_error_card(
@@ -110,18 +112,35 @@ impl Render for FileListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.recompute_rows_if_needed(cx);
         let p = Palette::current(cx);
-        let (has_location, error, is_loading, filter_empty, view_mode, prefill) = {
+        let (has_location, error, is_loading, filter, view_mode, prefill) = {
             let state = self.store.read(cx).state();
             let pane = state.pane(self.pane);
             (
                 pane.location().is_some(),
                 pane.error().cloned(),
                 pane.is_loading(),
-                pane.filter().is_empty(),
+                pane.filter().to_owned(),
                 state.browse_view_mode(),
                 pane.prefill_notice(),
             )
         };
+
+        let filter_empty = filter.is_empty();
+        let chip = doc_filter(self.pane);
+        let reduce_motion = effective_reduce_motion(
+            crate::infra::settings::MotionPreference::System,
+            cx.reduce_motion(),
+        );
+        let content_phase = transition(
+            SharedString::from(format!(
+                "browse-content-{}-{view_mode:?}-{chip:?}-{filter}",
+                self.pane.key()
+            )),
+            1.0_f32,
+            micro_transition(reduce_motion),
+            window,
+            cx,
+        );
 
         let selection_status = {
             let state = self.store.read(cx).state();
@@ -153,7 +172,6 @@ impl Render for FileListView {
         };
         let pane_id = self.pane;
         let has_prefill = prefill.is_some();
-        let chip = doc_filter(pane_id);
         let header = (view_mode == BrowseViewMode::List).then(|| self.render_column_header(&p, cx));
 
         let body: AnyElement = if !has_location {
@@ -266,12 +284,6 @@ impl Render for FileListView {
                     .into_any_element()
             }
         } else {
-            let reduce_motion = crate::motion::effective_reduce_motion(
-                crate::infra::settings::MotionPreference::System,
-                cx.reduce_motion(),
-            );
-            let anim_dur =
-                crate::motion::effective_duration_ms(crate::motion::MICRO_MS, reduce_motion);
             let mode_content: AnyElement = match view_mode {
                 BrowseViewMode::List => {
                     // Only a grid steps by row; every other view is one per step.
@@ -371,23 +383,7 @@ impl Render for FileListView {
                 .flex()
                 .flex_col()
                 .child(mode_content);
-            if anim_dur > Duration::ZERO {
-                stage
-                    .with_animation(
-                        SharedString::from(format!(
-                            "browse-mode-anim-{}-{view_mode:?}",
-                            pane_id.key()
-                        )),
-                        Animation::new(anim_dur).with_easing(gpui_kit::ease_out_quint()),
-                        |el, delta| {
-                            let d = delta.clamp(0.0, 1.0);
-                            el.opacity(0.45 + 0.55 * d).pt(px((1.0 - d) * 4.0))
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                stage.into_any_element()
-            }
+            stage.into_any_element()
         };
 
         let clipboard_bar = if has_location {
@@ -537,7 +533,14 @@ impl Render for FileListView {
                         ),
                 )
             })
-            .child(body)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .opacity(content_phase)
+                    .mt(px((1.0 - content_phase) * 4.0))
+                    .child(body),
+            )
             .when_some(clipboard_bar, |this, bar| this.child(bar))
             .when_some(selection_status, |this, status| this.child(status))
             .when_some(context_overlay, |this, menu| this.child(menu))

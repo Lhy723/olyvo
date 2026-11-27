@@ -1,11 +1,13 @@
 use super::HomeView;
 use super::overview::HomeSummaryViewModel;
+use crate::motion::{effective_reduce_motion, micro_transition};
 use crate::session::Command;
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::command_search::FilterChip;
 use crate::views::components::section_card;
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::chart::{BarChart, PieChart};
 use gpui_kit::component::{
     Sizable as _, StyledExt as _, button::Button, h_flex, spinner::Spinner, v_flex,
@@ -382,9 +384,20 @@ impl HomeView {
         &self,
         vm: &HomeSummaryViewModel,
         palette: &Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let active_metric = vm.effective_pie_metric(self.selected_pie_metric);
+        let phase = transition(
+            SharedString::from(format!("home-pie-{}", active_metric.label())),
+            1.0_f32,
+            micro_transition(effective_reduce_motion(
+                crate::infra::settings::MotionPreference::System,
+                cx.reduce_motion(),
+            )),
+            window,
+            cx,
+        );
         let slices = vm.slices_for(active_metric).to_vec();
 
         let mut metric_tabs = h_flex()
@@ -537,13 +550,15 @@ impl HomeView {
         }
 
         card.child(
-            h_flex()
-                .w_full()
-                .h(px(210.))
-                .items_center()
-                .gap_4()
-                .child(div().w(px(190.)).h(px(190.)).flex_shrink_0().child(pie))
-                .child(legend),
+            div().opacity(phase).mt(px((1.0 - phase) * 4.0)).child(
+                h_flex()
+                    .w_full()
+                    .h(px(210.))
+                    .items_center()
+                    .gap_4()
+                    .child(div().w(px(190.)).h(px(190.)).flex_shrink_0().child(pie))
+                    .child(legend),
+            ),
         )
         .when(
             active_metric == HomePieMetric::FileTypes && vm.insight_snapshot_label,

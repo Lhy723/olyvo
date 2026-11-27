@@ -147,7 +147,7 @@ impl HomeView {
 }
 
 impl Render for HomeView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let mut vm = {
             let state = self.store.read(cx).state();
@@ -279,7 +279,7 @@ impl Render for HomeView {
                     .w_full()
                     .gap_3()
                     .child(self.render_bar_chart_card(&vm, &palette, cx))
-                    .child(self.render_pie_chart_card(&vm, &palette, cx)),
+                    .child(self.render_pie_chart_card(&vm, &palette, window, cx)),
             );
 
             // Storage insights (V3-5B): the same local index snapshot the chart
