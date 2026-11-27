@@ -4,6 +4,22 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V7 Wave 1–2 acceptance scorecard (2026-11-27)
+
+Four atomic commits: `8ab189e` (V7-1A), `c14b962` (V7-1B), `60fab93` (V7-2A), `HEAD` (V7-2B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
+
+| Metric | Final result | Evidence / boundary |
+| --- | --- | --- |
+| Workspace tests | **1,078 passed / 3 ignored** | Default desktop **452 passed / 2 ignored**; `keychain-oauth` desktop **469 passed / 2 ignored**. |
+| Largest non-test desktop implementation | **1,190 (`views/sheets/preview_sheet/mod.rs`)** | **0** files over 1,200; CopySheet summary moved to its own submodule. |
+| Startup observability | Done in code and sentinel test | Four fixed numeric millisecond labels in diagnostics; no paths/secrets; provider schemas and history remain off the first-frame path. |
+| Catalog maintenance | Done in code and integration tests | Explicit orphan pruning + VACUUM, running-scan refusal, before/after bytes, active rows preserved, 0700/0600 retained, Settings Toast. |
+| Packaging | arm64 path exercised; x86_64 parameter implemented | `OLYVO_ARCH` selects Rust target/artifact/DMG name and validates binary/rclone architecture; Info.plist has version/copyright metadata. x86_64 target was not installed, so no cross-build is claimed. |
+| Folder Diff hashes | Done in code and pure/UI tests | Strongest common SHA-256/MD5/QuickXorHash, ASCII case normalization, per-row parallel on-demand probes, cancel/stale guards, no batch requests. |
+| CopySheet estimates | Done in code and pure tests | Pending/skipped known and unknown totals; theoretical duration only with explicit KiB/s limit and all pending sizes known. |
+
+**Still unobserved on real macOS/cloud:** diagnostics startup export, Catalog compaction button/Toast and real space release, x86_64 package, Folder Diff hash click/cancel/result presentation, CopySheet summary/estimate presentation, and VoiceOver. No screen or live user-database observation is claimed.
+
 ## V7-2A — Folder Diff on-demand hash comparison (2026-11-27)
 
 - **DONE in code and focused tests; GUI/real-cloud unobserved.** `olyvo_domain::compare_hash_maps` is pure, normalizes algorithm/digest ASCII case, ignores unusable empty digests and selects the strongest common algorithm in the order `SHA-256` > `MD5` > `QuickXorHash`. Four domain tests cover priority, normalization, matching/differing evidence and no common algorithm.

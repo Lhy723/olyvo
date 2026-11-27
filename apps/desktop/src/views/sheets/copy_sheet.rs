@@ -31,9 +31,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_domain::{CloudPath, CopyPreviewItem};
+use olyvo_domain::{
+    CloudPath, CopyPlanSummary, CopyPreviewItem, format_bytes_human_up_to_gb,
+    format_duration_compact,
+};
 use olyvo_transfer::{ApprovedTransfer, CancelToken, TransferPlan};
 use std::rc::Rc;
+
+mod summary;
 
 /// Exact single-place non-destructive copy policy callout (spec §5.3.9).
 pub(crate) const SAFETY_POLICY_NOTICE: &str = "安全策略：默认跳过同名文件，绝不覆盖或删除原文件。";
@@ -698,7 +703,7 @@ impl CopySheet {
             }
             PlanState::Ready(plan, capabilities) => {
                 body = body
-                    .child(plan_stats(plan, palette))
+                    .child(summary::plan_stats(plan, self.bandwidth_limit, palette))
                     .child(safety_policy_banner(palette))
                     .child(capability_section(capabilities, palette))
                     .child(
@@ -921,44 +926,6 @@ fn path_chip(label: &'static str, path: &CloudPath, palette: &Palette, cx: &App)
                 .text_color(palette.text)
                 .child(SharedString::from(path.to_string())),
         )
-}
-
-fn plan_stats(plan: &TransferPlan, palette: &Palette) -> Div {
-    let manifest = plan.manifest();
-    h_flex()
-        .w_full()
-        .items_end()
-        .gap_4()
-        .px_3()
-        .py_2()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.elevated_bg)
-        .child(stat(
-            "文件",
-            SharedString::from(manifest.files.len().to_string()),
-            palette,
-        ))
-        .child(stat(
-            "空文件夹",
-            SharedString::from(manifest.empty_directories.len().to_string()),
-            palette,
-        ))
-        .child(stat(
-            "同名跳过",
-            SharedString::from(manifest.conflicts().len().to_string()),
-            palette,
-        ))
-        .child(div().flex_1())
-        .child(stat(
-            "总大小",
-            manifest
-                .total_bytes()
-                .map(format_bytes)
-                .unwrap_or_else(|| SharedString::from("大小未知")),
-            palette,
-        ))
 }
 
 fn safety_policy_banner(palette: &Palette) -> Div {

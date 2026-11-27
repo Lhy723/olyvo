@@ -889,6 +889,65 @@ impl TransferManifest {
     }
 }
 
+/// Honest copy/skip aggregates for approval UI. Known byte totals never hide
+/// unknown-size files; callers can label them as partial rather than inventing
+/// a complete transfer size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyPlanSummary {
+    pub pending_files: usize,
+    pub pending_known_bytes: u64,
+    pub pending_unknown_files: usize,
+    pub skipped_items: usize,
+    pub skipped_known_bytes: u64,
+    pub skipped_unknown_files: usize,
+}
+
+impl CopyPlanSummary {
+    pub fn from_manifest(manifest: &TransferManifest) -> Self {
+        let mut summary = Self {
+            skipped_items: manifest.conflicts().len(),
+            ..Self::default()
+        };
+        for file in &manifest.files {
+            match file.status {
+                CopyItemStatus::Pending => {
+                    summary.pending_files += 1;
+                    match file.bytes {
+                        Some(bytes) => {
+                            summary.pending_known_bytes =
+                                summary.pending_known_bytes.saturating_add(bytes)
+                        }
+                        None => summary.pending_unknown_files += 1,
+                    }
+                }
+                CopyItemStatus::Skipped => match file.bytes {
+                    Some(bytes) => {
+                        summary.skipped_known_bytes =
+                            summary.skipped_known_bytes.saturating_add(bytes)
+                    }
+                    None => summary.skipped_unknown_files += 1,
+                },
+                CopyItemStatus::Copied | CopyItemStatus::Failed => {}
+            }
+        }
+        summary
+    }
+
+    /// Theoretical lower bound under an explicit KiB/s ceiling. Unknown sizes
+    /// and an absent limit both return `None`; this is not a network estimate.
+    pub fn minimum_duration_seconds(&self, limit_kibps: Option<u32>) -> Option<u64> {
+        let limit = limit_kibps.filter(|limit| *limit > 0)?;
+        if self.pending_unknown_files > 0 {
+            return None;
+        }
+        Some(
+            self.pending_known_bytes
+                .saturating_add(u64::from(limit).saturating_mul(1024).saturating_sub(1))
+                / u64::from(limit).saturating_mul(1024).max(1),
+        )
+    }
+}
+
 fn manifest_root<'a>(
     roots: &'a [CopyPreviewItem],
     relative_path: &str,
@@ -2808,6 +2867,76 @@ mod tests {
             status,
             verification,
         }
+    }
+
+    #[test]
+    fn copy_plan_summary_separates_pending_and_skipped_known_and_unknown_sizes() {
+        let manifest = build_manifest(
+            vec![folder_root("docs")],
+            vec![
+                marked_file(
+                    "docs/pending.bin",
+                    Some(2048),
+                    CopyItemStatus::Pending,
+                    VerificationLevel::None,
+                ),
+                marked_file(
+                    "docs/unknown.bin",
+                    None,
+                    CopyItemStatus::Pending,
+                    VerificationLevel::None,
+                ),
+                marked_file(
+                    "docs/skip.bin",
+                    Some(1024),
+                    CopyItemStatus::Skipped,
+                    VerificationLevel::None,
+                ),
+                marked_file(
+                    "docs/skip-unknown.bin",
+                    None,
+                    CopyItemStatus::Skipped,
+                    VerificationLevel::None,
+                ),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let summary = CopyPlanSummary::from_manifest(&manifest);
+        assert_eq!(summary.pending_files, 2);
+        assert_eq!(summary.pending_known_bytes, 2048);
+        assert_eq!(summary.pending_unknown_files, 1);
+        assert_eq!(summary.skipped_items, 2);
+        assert_eq!(summary.skipped_known_bytes, 1024);
+        assert_eq!(summary.skipped_unknown_files, 1);
+        assert_eq!(summary.minimum_duration_seconds(None), None);
+        assert_eq!(summary.minimum_duration_seconds(Some(2048)), None);
+    }
+
+    #[test]
+    fn copy_plan_duration_lower_bound_requires_a_limit_and_all_known_sizes() {
+        let manifest = build_manifest(
+            vec![folder_root("docs")],
+            vec![
+                marked_file(
+                    "docs/a.bin",
+                    Some(3 * 1024 * 1024),
+                    CopyItemStatus::Pending,
+                    VerificationLevel::None,
+                ),
+                marked_file(
+                    "docs/b.bin",
+                    Some(1024 * 1024),
+                    CopyItemStatus::Pending,
+                    VerificationLevel::None,
+                ),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let summary = CopyPlanSummary::from_manifest(&manifest);
+        assert_eq!(summary.minimum_duration_seconds(None), None);
+        assert_eq!(summary.minimum_duration_seconds(Some(2048)), Some(2));
     }
 
     #[test]
