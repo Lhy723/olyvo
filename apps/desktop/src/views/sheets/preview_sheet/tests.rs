@@ -1,5 +1,35 @@
+use super::find::{PreviewEscapeAction, cycle_match, find_matches, preview_escape_action};
 use super::text_view::text_truncation_notice;
 use super::{PreviewContent, default_conflict_save_as_name, editor_language_for_name};
+
+#[test]
+fn text_find_matches_ascii_case_insensitively_and_cjk_with_utf8_ranges() {
+    let text = "RoadMap 路线 ROADMAP 路线";
+    let english = find_matches(text, "roadmap");
+    assert_eq!(english.len(), 2);
+    assert_eq!(&text[english[0].start..english[0].end], "RoadMap");
+    assert_eq!(&text[english[1].start..english[1].end], "ROADMAP");
+
+    let chinese = find_matches("中文测试中文", "中文");
+    assert_eq!(chinese.len(), 2);
+    assert_eq!(&"中文测试中文"[chinese[0].start..chinese[0].end], "中文");
+    assert!(find_matches(text, "").is_empty());
+    assert!(find_matches(text, "missing").is_empty());
+}
+
+#[test]
+fn text_find_cycles_in_both_directions_and_escape_closes_find_first() {
+    assert_eq!(cycle_match(0, None, true), None);
+    assert_eq!(cycle_match(3, None, true), Some(0));
+    assert_eq!(cycle_match(3, None, false), Some(2));
+    assert_eq!(cycle_match(3, Some(2), true), Some(0));
+    assert_eq!(cycle_match(3, Some(0), false), Some(2));
+    assert_eq!(preview_escape_action(true), PreviewEscapeAction::CloseFind);
+    assert_eq!(
+        preview_escape_action(false),
+        PreviewEscapeAction::CloseSheet
+    );
+}
 
 #[test]
 fn text_truncation_notice_only_appears_when_truncated() {

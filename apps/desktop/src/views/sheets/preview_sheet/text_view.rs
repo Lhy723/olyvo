@@ -3,7 +3,7 @@ use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::sheets::preview_helpers::{parse_markdown, pretty_json, structured_kind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, StyledExt as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -14,6 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::find::TextFindState;
 use super::markdown::render_markdown_blocks;
 use super::{EditPhase, PreviewContent, PreviewSheet};
 
@@ -32,7 +33,6 @@ pub(super) fn render_text_view(
     else {
         unreachable!()
     };
-    let text_copy = text.clone();
     let editable = !truncated;
     let mut col = v_flex().w_full().gap_2();
     if let Some(banner) = saved_banner {
@@ -40,6 +40,56 @@ pub(super) fn render_text_view(
     }
     if let Some(notice) = text_truncation_notice(*truncated, *line_count) {
         col = col.child(Alert::info("preview-text-trunc", notice));
+    }
+    if sheet.find_open {
+        col = col.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .p_2()
+                .rounded(px(8.))
+                .bg(p.elevated_bg)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div().w(px(280.)).child(
+                        Input::new(&sheet.find_input).small().prefix(
+                            Icon::new(IconName::Search)
+                                .xsmall()
+                                .text_color(p.text_muted),
+                        ),
+                    ),
+                )
+                .child(
+                    div()
+                        .min_w(px(70.))
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(sheet.find.label()),
+                )
+                .child(
+                    Button::new("preview-find-previous")
+                        .ghost()
+                        .small()
+                        .label("上一个")
+                        .on_click(cx.listener(|this, _, _, cx| this.step_find(false, cx))),
+                )
+                .child(
+                    Button::new("preview-find-next")
+                        .ghost()
+                        .small()
+                        .label("下一个")
+                        .on_click(cx.listener(|this, _, _, cx| this.step_find(true, cx))),
+                )
+                .child(
+                    Button::new("preview-find-close")
+                        .ghost()
+                        .small()
+                        .label("关闭查找")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
+                ),
+        );
     }
     let structured = structured_kind(&sheet.entry.name);
     let show_structured = sheet.text_structured && structured.is_some();
@@ -50,19 +100,50 @@ pub(super) fn render_text_view(
             }
             Some(crate::views::sheets::preview_helpers::StructuredKind::Json) => {
                 match pretty_json(text) {
-                    Ok(pretty) => source_text_view(pretty, p, mono).into_any_element(),
+                    Ok(pretty) => source_text_view(
+                        pretty,
+                        p,
+                        mono,
+                        sheet.word_wrap,
+                        &sheet.find,
+                        &sheet.text_scroll,
+                    )
+                    .into_any_element(),
                     Err(message) => v_flex()
                         .w_full()
                         .gap_2()
                         .child(Alert::warning("preview-json-invalid", message))
-                        .child(source_text_view(text.clone(), p, mono))
+                        .child(source_text_view(
+                            text.clone(),
+                            p,
+                            mono,
+                            sheet.word_wrap,
+                            &sheet.find,
+                            &sheet.text_scroll,
+                        ))
                         .into_any_element(),
                 }
             }
-            None => source_text_view(text.clone(), p, mono).into_any_element(),
+            None => source_text_view(
+                text.clone(),
+                p,
+                mono,
+                sheet.word_wrap,
+                &sheet.find,
+                &sheet.text_scroll,
+            )
+            .into_any_element(),
         }
     } else {
-        source_text_view(text.clone(), p, mono).into_any_element()
+        source_text_view(
+            text.clone(),
+            p,
+            mono,
+            sheet.word_wrap,
+            &sheet.find,
+            &sheet.text_scroll,
+        )
+        .into_any_element()
     };
     col = col.child(body);
     col.child(
@@ -112,6 +193,19 @@ pub(super) fn render_text_view(
                                         )
                                     })
                                     .child(
+                                        Button::new("preview-find-open")
+                                            .ghost().small().icon(IconName::Search).label("查找")
+                                            .accessibility_label("查找文本")
+                                            .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+                                    )
+                                    .child(
+                                        Button::new("preview-word-wrap")
+                                            .ghost().small()
+                                            .label(if sheet.word_wrap { "自动换行：开" } else { "自动换行：关" })
+                                            .selected(sheet.word_wrap)
+                                            .on_click(cx.listener(|this, _, _, cx| this.toggle_word_wrap(cx))),
+                                    )
+                                    .child(
                                         Button::new("preview-copy-text")
                                             .ghost()
                                             .small()
@@ -119,19 +213,15 @@ pub(super) fn render_text_view(
                                             .label(if sheet.copied_text {
                                                 "已复制文本"
                                             } else {
-                                                "复制文本内容"
+                                                "复制全部内容"
                                             })
                                             .accessibility_label(if sheet.copied_text {
                                                 "已复制文本"
                                             } else {
-                                                "复制文本内容"
+                                                "复制全部内容"
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    text_copy.clone(),
-                                                ));
-                                                this.copied_text = true;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.copy_all_text(window, cx);
                                             })),
                                     ),
                             ),
@@ -387,12 +477,20 @@ pub(crate) fn text_truncation_notice(truncated: bool, line_count: usize) -> Opti
     })
 }
 
-fn source_text_view(text: String, p: &Palette, mono: &SharedString) -> Stateful<Div> {
-    div()
+fn source_text_view(
+    text: String,
+    p: &Palette,
+    mono: &SharedString,
+    word_wrap: bool,
+    find: &TextFindState,
+    scroll: &ScrollHandle,
+) -> Stateful<Div> {
+    let mut view = div()
         .id("preview-text-scroll")
         .w_full()
         .h(px(360.))
         .overflow_y_scroll()
+        .track_scroll(scroll)
         .p_3()
         .rounded(px(10.))
         .bg(p.sidebar_bg)
@@ -400,6 +498,40 @@ fn source_text_view(text: String, p: &Palette, mono: &SharedString) -> Stateful<
         .border_color(p.border)
         .font_family(mono.clone())
         .text_xs()
-        .text_color(p.text)
-        .child(SharedString::from(text))
+        .text_color(p.text);
+    if !word_wrap {
+        view = view.whitespace_nowrap();
+    }
+    let ranges = find.ranges();
+    if ranges.is_empty() {
+        return view.child(SharedString::from(text));
+    }
+    let active = find.active();
+    let mut cursor = 0;
+    for range in ranges {
+        if range.start < cursor || range.end > text.len() {
+            continue;
+        }
+        if range.start > cursor {
+            view = view.child(SharedString::from(text[cursor..range.start].to_owned()));
+        }
+        let highlighted = div()
+            .bg(if active == Some(*range) {
+                p.accent_soft
+            } else {
+                p.hover_bg
+            })
+            .text_color(if active == Some(*range) {
+                p.accent_text
+            } else {
+                p.text
+            })
+            .child(SharedString::from(text[range.start..range.end].to_owned()));
+        view = view.child(highlighted);
+        cursor = range.end;
+    }
+    if cursor < text.len() {
+        view = view.child(SharedString::from(text[cursor..].to_owned()));
+    }
+    view
 }

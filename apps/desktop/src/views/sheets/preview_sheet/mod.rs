@@ -24,13 +24,14 @@ use crate::views::format::{format_modified, human_bytes, kind_icon_and_label};
 use crate::views::sheets::preview_helpers::{
     next_rotation, step_index, structured_kind, zoom_step,
 };
+use crate::views::sheets::preview_sheet::find::TextFindState;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{EditorState, InputState},
+    input::{EditorState, InputEvent, InputState},
     spinner::Spinner,
     v_flex,
 };
@@ -45,6 +46,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod find;
 mod image_view;
 mod markdown;
 mod text_view;
@@ -56,6 +58,13 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) type PreviewDownloadHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
 pub(crate) type PreviewWrittenHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut App)>;
+pub(crate) type PreviewNoticeHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+pub(crate) struct PreviewCallbacks {
+    pub on_download: PreviewDownloadHandler,
+    pub on_written: Option<PreviewWrittenHandler>,
+    pub on_notice: PreviewNoticeHandler,
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum EditPhase {
@@ -192,9 +201,16 @@ pub(crate) struct PreviewSheet {
     pub(super) image_rotation: u32,
     pub(super) image_notice: Option<String>,
     pub(super) text_structured: bool,
+    pub(super) word_wrap: bool,
+    pub(super) find_open: bool,
+    pub(super) find: TextFindState,
+    pub(super) find_input: Entity<InputState>,
+    pub(super) text_scroll: ScrollHandle,
     pub(super) image_focus: FocusHandle,
     on_download: PreviewDownloadHandler,
     on_written: Option<PreviewWrittenHandler>,
+    on_notice: PreviewNoticeHandler,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Drop for PreviewSheet {
@@ -239,6 +255,8 @@ impl PreviewSheet {
         self.sibling_index = None;
         self.image_source = None;
         self.image_notice = None;
+        self.find_open = false;
+        self.find.clear();
         cx.notify();
     }
 
@@ -246,13 +264,29 @@ impl PreviewSheet {
         parent: CloudPath,
         entry: CloudEntry,
         thumbnails: Entity<ThumbnailStore>,
-        on_download: PreviewDownloadHandler,
-        on_written: Option<PreviewWrittenHandler>,
+        callbacks: PreviewCallbacks,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let kind = classify_preview_kind(&entry.name);
         let cancel = Arc::new(AtomicBool::new(false));
         let image_focus = cx.focus_handle();
+        let find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("查找文本（中英文不区分大小写）"));
+        let find_subscription = cx.subscribe_in(
+            &find_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    this.update_find(&query, cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_find(!shift, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
         let mut sheet = Self {
             parent: parent.clone(),
             entry: entry.clone(),
@@ -269,9 +303,16 @@ impl PreviewSheet {
             image_rotation: 0,
             image_notice: None,
             text_structured: false,
+            word_wrap: false,
+            find_open: false,
+            find: TextFindState::default(),
+            find_input,
+            text_scroll: ScrollHandle::default(),
             image_focus,
-            on_download,
-            on_written,
+            on_download: callbacks.on_download,
+            on_written: callbacks.on_written,
+            on_notice: callbacks.on_notice,
+            _subscriptions: vec![find_subscription],
         };
 
         let Ok(file_path) = parent.join(&entry.name) else {
@@ -417,6 +458,8 @@ impl PreviewSheet {
         self.image_notice = None;
         self.text_structured = false;
         self.copied_text = false;
+        self.find_open = false;
+        self.find.clear();
         cx.notify();
         self.spawn_load(
             file_path,
@@ -510,6 +553,69 @@ impl PreviewSheet {
             self.text_structured = !self.text_structured;
             cx.notify();
         }
+    }
+
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.content, PreviewContent::Text { .. }) {
+            return;
+        }
+        self.text_structured = false;
+        self.find_open = true;
+        if let PreviewContent::Text { text, .. } = &self.content {
+            let query = self.find_input.read(cx).value().to_string();
+            self.find.update(text, &query);
+        }
+        let handle = self.find_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_find(&mut self, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find.clear();
+        cx.notify();
+    }
+
+    pub(super) fn update_find(&mut self, query: &str, cx: &mut Context<Self>) {
+        if let PreviewContent::Text { text, .. } = &self.content {
+            self.find.update(text, query);
+        } else {
+            self.find.clear();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(found) = self.find.step(forward) else {
+            cx.notify();
+            return;
+        };
+        if let PreviewContent::Text { text, .. } = &self.content {
+            let line = text[..found.start.min(text.len())]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count();
+            self.text_scroll
+                .set_offset(point(px(0.), px(-(line as f32 * 18.0))));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_word_wrap(&mut self, cx: &mut Context<Self>) {
+        self.word_wrap = !self.word_wrap;
+        cx.notify();
+    }
+
+    pub(super) fn copy_all_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match &self.content {
+            PreviewContent::Text { text, .. } => text.clone(),
+            PreviewContent::Editing(session) => session.editor.read(cx).value().to_string(),
+            _ => return,
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_text = true;
+        (self.on_notice)("已复制全部文本", window, cx);
+        cx.notify();
     }
 
     pub(super) fn trigger_quick_look(&mut self, cx: &mut Context<Self>) {
@@ -973,7 +1079,24 @@ impl Render for PreviewSheet {
                 .into_any_element(),
         };
 
-        v_flex().w_full().gap_3().child(header_card).child(body)
+        v_flex()
+            .id("preview-sheet-root")
+            .w_full()
+            .gap_3()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    match find::preview_escape_action(this.find_open) {
+                        find::PreviewEscapeAction::CloseFind => this.close_find(cx),
+                        find::PreviewEscapeAction::CloseSheet => window.close_dialog(cx),
+                    }
+                    cx.stop_propagation();
+                } else if event.keystroke.modifiers.secondary(cx) && event.keystroke.key == "f" {
+                    this.open_find(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(header_card)
+            .child(body)
     }
 }
 
@@ -1034,13 +1157,11 @@ pub(crate) fn open_preview_sheet(
     parent: CloudPath,
     entry: CloudEntry,
     thumbnails: Entity<ThumbnailStore>,
-    on_download: PreviewDownloadHandler,
-    on_written: Option<PreviewWrittenHandler>,
+    callbacks: PreviewCallbacks,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let sheet =
-        cx.new(|cx| PreviewSheet::start(parent, entry, thumbnails, on_download, on_written, cx));
+    let sheet = cx.new(|cx| PreviewSheet::start(parent, entry, thumbnails, callbacks, window, cx));
     crate::infra::memory_reclaim::register_preview(sheet.downgrade());
     let footer = cx.new(|cx| PreviewSheetFooter::new(sheet.clone(), cx));
     window.open_dialog(cx, move |dialog, _window, _cx| {

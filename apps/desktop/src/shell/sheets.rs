@@ -124,18 +124,29 @@ impl OlyvoApp {
                 });
             })
         };
-        let on_written: preview_sheet::PreviewWrittenHandler =
+        let on_written: preview_sheet::PreviewWrittenHandler = {
+            let this = this.clone();
             Rc::new(move |mut_parent, _updated, cx| {
                 let _ = this.update(cx, |app, cx| {
                     app.refresh_after_remote_mutation(&mut_parent, cx);
                 });
-            });
+            })
+        };
+        let on_notice: preview_sheet::PreviewNoticeHandler = {
+            let this = this.clone();
+            Rc::new(move |text, _window, cx| {
+                let _ = this.update(cx, |app, cx| app.push_toast(text, cx));
+            })
+        };
         preview_sheet::open_preview_sheet(
             parent,
             entry,
             self.thumbnails.clone(),
-            on_download,
-            Some(on_written),
+            preview_sheet::PreviewCallbacks {
+                on_download,
+                on_written: Some(on_written),
+                on_notice,
+            },
             window,
             cx,
         );
