@@ -15,7 +15,7 @@ use crate::session::{Command, ConfigScope};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::tokens::{SPACE_MD, SPACE_SM};
 use crate::theme::{INSPECTOR_WIDTH, Palette, tabular_figures};
-use crate::views::components::compact_section_card;
+use crate::views::components::{FingerprintNoticeHandler, FingerprintView, compact_section_card};
 use crate::views::format::{
     format_modified, human_bytes, kind_icon_and_label, selection_summary_label,
 };
@@ -46,6 +46,14 @@ enum MediaProbeState {
 pub(crate) type InspectorDownloadHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
 pub(crate) type InspectorCopyHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
+pub(crate) struct InspectorActions {
+    pub on_preview: InspectorDownloadHandler,
+    pub on_download: InspectorDownloadHandler,
+    pub on_rename: InspectorDownloadHandler,
+    pub on_copy: InspectorCopyHandler,
+    pub on_notice: FingerprintNoticeHandler,
+}
+
 /// Formats a concise multi-item total size label. Returns `None` when any item
 /// is a folder or has unknown byte size so totals are never guessed.
 pub(crate) fn selection_total_label(entries: &[CloudEntry]) -> SharedString {
@@ -71,6 +79,7 @@ pub(crate) struct InspectorView {
     on_download: InspectorDownloadHandler,
     on_rename: InspectorDownloadHandler,
     on_copy: InspectorCopyHandler,
+    fingerprint: Entity<FingerprintView>,
     media_cache: HashMap<CloudPath, MediaProbeState>,
     tech_expanded: bool,
     copied_path_feedback: bool,
@@ -81,10 +90,7 @@ impl InspectorView {
     pub(crate) fn new(
         store: Entity<SessionStore>,
         thumbnails: Entity<ThumbnailStore>,
-        on_preview: InspectorDownloadHandler,
-        on_download: InspectorDownloadHandler,
-        on_rename: InspectorDownloadHandler,
-        on_copy: InspectorCopyHandler,
+        actions: InspectorActions,
         cx: &mut Context<Self>,
     ) -> Self {
         let sub = cx.subscribe(&store, |this, _store, _event: &StoreEvent, cx| {
@@ -94,13 +100,15 @@ impl InspectorView {
         let thumb_sub = cx.subscribe(&thumbnails, |_, _, _ev: &ThumbnailEvent, cx| {
             cx.notify();
         });
+        let fingerprint = cx.new(|cx| FingerprintView::new(None, actions.on_notice.clone(), cx));
         Self {
             store,
             thumbnails,
-            on_preview,
-            on_download,
-            on_rename,
-            on_copy,
+            on_preview: actions.on_preview,
+            on_download: actions.on_download,
+            on_rename: actions.on_rename,
+            on_copy: actions.on_copy,
+            fingerprint,
             media_cache: HashMap::new(),
             tech_expanded: false,
             copied_path_feedback: false,
@@ -225,6 +233,15 @@ impl Render for InspectorView {
             window,
             cx,
         );
+        let fingerprint_path = selection.as_ref().and_then(|(path, entries)| {
+            (entries.len() == 1 && !entries[0].is_dir)
+                .then(|| path.join(&entries[0].name).ok())
+                .flatten()
+        });
+        self.fingerprint.update(cx, |view, cx| {
+            view.set_path(fingerprint_path, cx);
+        });
+
         let (copy_possible, config_scope) = {
             let s = self.store.read(cx).state();
             (
@@ -658,6 +675,8 @@ impl Render for InspectorView {
                     )
                 }),
         );
+
+        panel = panel.child(self.fingerprint.clone());
 
         // Collapsible "技术信息"
         if let Some((path, entries)) = &selection {

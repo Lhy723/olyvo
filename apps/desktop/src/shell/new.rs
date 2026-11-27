@@ -214,14 +214,23 @@ impl OlyvoApp {
                 })
             };
             let thumbs = thumbnails.clone();
+            let on_notice: crate::views::components::FingerprintNoticeHandler = {
+                let this = weak_app.clone();
+                Rc::new(move |text, _window, cx| {
+                    let _ = this.update(cx, |app, cx| app.push_toast(text, cx));
+                })
+            };
             cx.new(|cx| {
                 InspectorView::new(
                     store.clone(),
                     thumbs,
-                    on_preview,
-                    on_dl,
-                    on_rename,
-                    on_cp,
+                    crate::views::inspector::InspectorActions {
+                        on_preview,
+                        on_download: on_dl,
+                        on_rename,
+                        on_copy: on_cp,
+                        on_notice,
+                    },
                     cx,
                 )
             })
@@ -806,10 +815,10 @@ impl OlyvoApp {
             ],
             _async_tasks: vec![transfer_task, download_task, catalog_task],
         };
+        app.load_saved_searches(cx);
         app.store.update(cx, |store, cx| {
             store.configure_auto_index(prefs.auto_index_refresh, cx);
         });
-        app.load_saved_searches(cx);
         app.update_window_focus(window.is_window_active(), cx);
         app.refresh_history(cx);
         // A fresh window has no focused element; without this, global

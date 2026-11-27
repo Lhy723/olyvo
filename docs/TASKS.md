@@ -58,6 +58,28 @@ Four atomic commits: `04832d9` (V6-1A), `b5fb019` (V6-1B), `e765632` (V6-2A), `H
 - **Tests:** injected `Instant` values pin the exact 300-second threshold, duplicate blur handling, one-shot behavior, refocus reset and busy deferral without sleeps or host CPU timing; cache tests prove current-directory preservation and expired-row accounting; thumbnail tests prove ready/loading/files survive while failures are removed.
 - **Still unverified:** live macOS focus/refocus delivery after five minutes and before/after RSS. No GUI or memory-size observation is claimed.
 
+## V6 Wave 3–5 acceptance scorecard (2026-11-27)
+
+Six atomic commits: `5c957eb` (V6-3A), `eb96381` (V6-3B), `3c78b3e` (V6-4A), `3c8e773` (V6-4B), `766b2b5` (V6-5A), `HEAD` (V6-5B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
+
+| Metric | Final result | Evidence / boundary |
+| --- | --- | --- |
+| Workspace tests | **1,063 passed / 3 ignored** | Default desktop **446 passed / 2 ignored**; `keychain-oauth` desktop **463 passed / 2 ignored**. |
+| Largest non-test desktop implementation | **1,190 (`views/sheets/preview_sheet/mod.rs`)** | **0** files over 1,200 lines. |
+| StatusBar / highlights / quotas | Done in code and pure tests | 28px footer; pane/index/bandwidth/density state; UTF-8 Chinese/English/Emoji highlighting; exact 85%/95% quota thresholds and no fake zero progress. |
+| Micro transitions | Done in code | Browse mode/filter, Home chart and ⌘K results use 135ms Arc ease-out; Reduce Motion tests prove single-frame completion. |
+| Tab loop | Done in code and boundary tests | Eight-entry memory-only LIFO, `⇧⌘T`, duplicate/close/close-other/close-right, MAX_TABS and one-tab invariants. |
+| List widths / Help filter | Done in code and tests | Clamped drag, double-click reset, locked 0600 persistence, startup restore, Chinese/key shortcut filtering. |
+| Saved Searches | Done in code and security tests | Explicit-save-only atomic 0600 JSON, 12-item cap, dedup/corrupt fallback/delete, collapsible sidebar, diagnostics sentinel non-leak. |
+| File fingerprints | Done in code and adapter tests | Explicit per-file `lsjson --hash --stat`, 15s timeout/cancel kill+reap, multi-algorithm/empty-hash parsing, no raw stderr, Inspector/Preview copy Toast. |
+
+**Wave 6A 15-minute human macOS / real-cloud script remains open:**
+1. Finder-launch the latest Full `.app`; confirm bundled rclone in diagnostics and record cold-start RSS.
+2. Browse a 10k directory; record RSS; drag/reset List and Miller columns; use breadcrumb/chips; test `⌘1..⌘9`, `⌘W` and `⇧⌘T`.
+3. Home image drill-down to highlighted ⌘K results; preview five images and record RSS; exercise text/Markdown/JSON `⌘F`, wrap and one explicit Inspector fingerprint; close Preview and record RSS.
+4. Set 2 MB/s bandwidth; run Folder Diff filters/recursive cancel; generate safe copy plans and verify FIFO priority; inspect receipts/Toasts; export CSV/Markdown and reveal in Finder.
+5. Close to Dock and record final RSS; reopen; run VoiceOver across sidebar, StatusBar and ⌘K. No real-screen, real-cloud or live RSS observation is claimed.
+
 ## V6-4A — tab close/reopen loop (2026-11-27)
 
 - **DONE in code and unit tests; GUI unobserved.** `SessionState` keeps an eight-entry, memory-only `VecDeque<TabSnapshot>` mirrored by `SessionStore`; it is not part of `UiPrefs` or any persisted settings shape.

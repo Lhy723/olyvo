@@ -20,6 +20,7 @@ use crate::infra::safe_write::{
 use crate::models::download_model::DownloadResult;
 use crate::services::thumbnail_service::{ThumbnailState, ThumbnailStore};
 use crate::theme::palette::Palette;
+use crate::views::components::FingerprintView;
 use crate::views::format::{format_modified, human_bytes, kind_icon_and_label};
 use crate::views::sheets::preview_helpers::{
     next_rotation, step_index, structured_kind, zoom_step,
@@ -211,6 +212,7 @@ pub(crate) struct PreviewSheet {
     on_download: PreviewDownloadHandler,
     on_written: Option<PreviewWrittenHandler>,
     on_notice: PreviewNoticeHandler,
+    fingerprint: Entity<FingerprintView>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -289,6 +291,9 @@ impl PreviewSheet {
                 InputEvent::Focus | InputEvent::Blur => {}
             },
         );
+        let fingerprint_path = parent.join(&entry.name).ok();
+        let fingerprint =
+            cx.new(|cx| FingerprintView::new(fingerprint_path, callbacks.on_notice.clone(), cx));
         let mut sheet = Self {
             parent: parent.clone(),
             entry: entry.clone(),
@@ -315,6 +320,7 @@ impl PreviewSheet {
             on_download: callbacks.on_download,
             on_written: callbacks.on_written,
             on_notice: callbacks.on_notice,
+            fingerprint,
             _subscriptions: vec![find_subscription],
         };
 
@@ -1102,6 +1108,7 @@ impl Render for PreviewSheet {
                 }
             }))
             .child(header_card)
+            .child(self.fingerprint.clone())
             .child(body)
     }
 }

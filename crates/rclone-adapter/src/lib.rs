@@ -7,6 +7,7 @@ mod app_owned;
 mod backend_catalog;
 mod capability;
 mod discovery;
+mod fingerprint;
 mod managed;
 mod parse;
 mod process;
@@ -25,6 +26,7 @@ pub use backend_catalog::{
 pub use capability::{
     Availability, BackendCapabilities, CapabilityProbeError, CaseSensitivity, HashKind,
 };
+pub use fingerprint::FileFingerprint;
 pub use managed::{
     ManagedAccessToken, ManagedAccount, ManagedEnvBuilder, ManagedEnvironment, ManagedError,
     ManagedProbe, ManagedProvider, ManagedRclone,

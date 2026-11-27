@@ -4,6 +4,7 @@ pub(crate) mod app_owned_config;
 pub(crate) mod app_owned_meta;
 pub(crate) mod async_signal;
 pub(crate) mod diagnostics;
+pub(crate) mod fingerprint;
 #[allow(dead_code)]
 pub(crate) mod list_export;
 pub(crate) mod listing_cache;
