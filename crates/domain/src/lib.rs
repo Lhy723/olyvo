@@ -14,8 +14,9 @@ mod fmt_util;
 mod receipt;
 
 pub use diff::{
-    FolderCopyPlan, FolderDiffEntry, FolderDiffSummary, RecursiveDiffEntry,
-    RecursiveFolderDiffSummary, RelativeDiffFile, compare_directories, compare_relative_files,
+    FolderCopyPlan, FolderDiffEntry, FolderDiffSummary, HashComparison, RecursiveDiffEntry,
+    RecursiveFolderDiffSummary, RelativeDiffFile, compare_directories, compare_hash_maps,
+    compare_relative_files,
 };
 pub use export::{ExportFormat, ExportRow, render_csv, render_markdown};
 pub use fmt_util::{

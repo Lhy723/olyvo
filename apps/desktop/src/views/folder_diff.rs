@@ -22,9 +22,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{
     CloudPath, ExportFormat, ExportRow, FolderCopyPlan, FolderDiffEntry, FolderDiffSummary,
-    RecursiveDiffEntry, RecursiveFolderDiffSummary, compare_directories,
+    HashComparison, RecursiveDiffEntry, RecursiveFolderDiffSummary, compare_directories,
+    compare_hash_maps,
 };
+use olyvo_rclone::RcloneFailure;
 use std::{
+    collections::HashMap,
     rc::Rc,
     sync::{
         Arc,
@@ -62,6 +65,37 @@ struct DiffRow {
     modified_differs: bool,
     type_label: &'static str,
     modified_at: Option<String>,
+    left_path: Option<CloudPath>,
+    right_path: Option<CloudPath>,
+}
+
+#[derive(Debug, Clone)]
+enum HashProbeState {
+    Loading { cancel: Arc<AtomicBool> },
+    Ready(HashComparison),
+    Failed(&'static str),
+    Cancelled,
+}
+
+fn hash_probe_message(state: &HashProbeState) -> Option<String> {
+    match state {
+        HashProbeState::Loading { cancel } => Some(if cancel.load(Ordering::Relaxed) {
+            "正在取消并等待两侧子进程回收…".to_owned()
+        } else {
+            "正在并行核对两侧哈希（最长 15 秒）…".to_owned()
+        }),
+        HashProbeState::Ready(HashComparison::ContentMatches(algorithm)) => {
+            Some(format!("内容一致（仅元数据不同 · {algorithm}）"))
+        }
+        HashProbeState::Ready(HashComparison::ContentDiffers(algorithm)) => {
+            Some(format!("内容已变化（{algorithm} 不一致）"))
+        }
+        HashProbeState::Ready(HashComparison::NoCommonAlgorithm) => {
+            Some("无法通过哈希比对".to_owned())
+        }
+        HashProbeState::Failed(reason) => Some(format!("无法通过哈希比对（{reason}）")),
+        HashProbeState::Cancelled => Some("已取消哈希核对；没有修改任何云端文件。".to_owned()),
+    }
 }
 
 struct DiffResults {
@@ -99,6 +133,8 @@ impl DiffResults {
                     modified_differs: false,
                     type_label: kind_icon_and_label(entry).1,
                     modified_at: entry.modified_at.clone(),
+                    left_path: None,
+                    right_path: None,
                 },
                 FolderDiffEntry::OnlyInRight(entry) => DiffRow {
                     name: entry.name.clone(),
@@ -109,6 +145,8 @@ impl DiffResults {
                     modified_differs: false,
                     type_label: kind_icon_and_label(entry).1,
                     modified_at: entry.modified_at.clone(),
+                    left_path: None,
+                    right_path: None,
                 },
                 FolderDiffEntry::SizeMismatch {
                     left: left_entry,
@@ -124,6 +162,8 @@ impl DiffResults {
                     modified_differs: *modified_differs,
                     type_label: kind_icon_and_label(left_entry).1,
                     modified_at: left_entry.modified_at.clone(),
+                    left_path: left.join(&left_entry.name).ok(),
+                    right_path: right.join(&right_entry.name).ok(),
                 },
                 FolderDiffEntry::Identical { left, .. } => DiffRow {
                     name: left.name.clone(),
@@ -134,6 +174,8 @@ impl DiffResults {
                     modified_differs: false,
                     type_label: kind_icon_and_label(left).1,
                     modified_at: left.modified_at.clone(),
+                    left_path: None,
+                    right_path: None,
                 },
             })
             .collect();
@@ -161,6 +203,8 @@ impl DiffResults {
                     modified_differs: false,
                     type_label: "文件",
                     modified_at: file.modified_at.clone(),
+                    left_path: None,
+                    right_path: None,
                 },
                 RecursiveDiffEntry::OnlyInRight(file) => DiffRow {
                     name: file.relative_path.clone(),
@@ -171,6 +215,8 @@ impl DiffResults {
                     modified_differs: false,
                     type_label: "文件",
                     modified_at: file.modified_at.clone(),
+                    left_path: None,
+                    right_path: None,
                 },
                 RecursiveDiffEntry::MetadataMismatch {
                     left: left_file,
@@ -186,6 +232,8 @@ impl DiffResults {
                     modified_differs: *modified_differs,
                     type_label: "文件",
                     modified_at: left_file.modified_at.clone(),
+                    left_path: left.join_relative(&left_file.relative_path).ok(),
+                    right_path: right.join_relative(&right_file.relative_path).ok(),
                 },
                 RecursiveDiffEntry::Identical(file) => DiffRow {
                     name: file.relative_path.clone(),
@@ -196,6 +244,8 @@ impl DiffResults {
                     modified_differs: false,
                     type_label: "文件",
                     modified_at: file.modified_at.clone(),
+                    left_path: None,
+                    right_path: None,
                 },
             })
             .collect();
@@ -225,6 +275,7 @@ pub(crate) struct FolderDiffView {
     recursive: bool,
     recursive_cancel: Option<Arc<AtomicBool>>,
     load_generation: u64,
+    hash_probes: HashMap<String, HashProbeState>,
     filter: DiffFilter,
     show_identical: bool,
     keyword: String,
@@ -237,6 +288,11 @@ impl Drop for FolderDiffView {
     fn drop(&mut self) {
         if let Some(cancel) = &self.recursive_cancel {
             cancel.store(true, Ordering::Relaxed);
+        }
+        for state in self.hash_probes.values() {
+            if let HashProbeState::Loading { cancel } = state {
+                cancel.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -270,6 +326,7 @@ impl FolderDiffView {
             recursive: false,
             recursive_cancel: None,
             load_generation: 0,
+            hash_probes: HashMap::new(),
             filter: DiffFilter::All,
             show_identical: false,
             keyword: String::new(),
@@ -286,6 +343,12 @@ impl FolderDiffView {
             cancel.store(true, Ordering::Relaxed);
         }
         self.recursive_cancel = None;
+        for state in self.hash_probes.values() {
+            if let HashProbeState::Loading { cancel } = state {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.hash_probes.clear();
         self.recursive = recursive;
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
@@ -373,6 +436,97 @@ impl FolderDiffView {
         self.start_load(!self.recursive, cx);
     }
 
+    fn probe_hashes(&mut self, name: String, cx: &mut Context<Self>) {
+        if matches!(
+            self.hash_probes.get(&name),
+            Some(HashProbeState::Loading { .. })
+        ) {
+            return;
+        }
+        let paths = match &self.load {
+            DiffLoad::Ready(results) => results
+                .rows
+                .iter()
+                .find(|row| row.name == name)
+                .and_then(|row| Some((row.left_path.clone()?, row.right_path.clone()?))),
+            _ => None,
+        };
+        let Some((left_path, right_path)) = paths else {
+            self.hash_probes.insert(
+                name,
+                HashProbeState::Failed("文件路径无效；无法发起只读核对"),
+            );
+            cx.notify();
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.hash_probes.insert(
+            name.clone(),
+            HashProbeState::Loading {
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        cx.notify();
+        let generation = self.load_generation;
+        let this = cx.entity().downgrade();
+        // V6-5B's desktop wrapper calls `probe_file_hashes_cancellable` with
+        // a 15-second per-probe budget, shared cancellation and null stderr.
+        // Spawn both before awaiting either so the reads run in parallel.
+        let left_cancel = Arc::clone(&cancel);
+        let left_work = cx.background_spawn(async move {
+            crate::infra::fingerprint::probe_file_fingerprint(&left_path, &left_cancel)
+        });
+        let right_cancel = Arc::clone(&cancel);
+        let right_work = cx.background_spawn(async move {
+            crate::infra::fingerprint::probe_file_fingerprint(&right_path, &right_cancel)
+        });
+        cx.spawn(async move |_this, cx| {
+            let left = left_work.await;
+            let right = right_work.await;
+            cx.update(|cx| {
+                let Some(view) = this.upgrade() else { return };
+                view.update(cx, |view, cx| {
+                    if view.load_generation != generation {
+                        return;
+                    }
+                    let Some(HashProbeState::Loading { cancel: active }) =
+                        view.hash_probes.get(&name)
+                    else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(active, &cancel) {
+                        return;
+                    }
+                    let state = match (left, right) {
+                        (Ok(left), Ok(right)) => {
+                            HashProbeState::Ready(compare_hash_maps(&left.hashes, &right.hashes))
+                        }
+                        (Err(RcloneFailure::Cancelled), _) | (_, Err(RcloneFailure::Cancelled)) => {
+                            HashProbeState::Cancelled
+                        }
+                        (Err(RcloneFailure::TimedOut { .. }), _)
+                        | (_, Err(RcloneFailure::TimedOut { .. })) => {
+                            HashProbeState::Failed("核对超时；请稍后重试")
+                        }
+                        _ => HashProbeState::Failed("读取失败；请检查网络、授权或后端支持后重试"),
+                    };
+                    view.hash_probes.insert(name, state);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_hash_probe(&mut self, name: String, cx: &mut Context<Self>) {
+        if let Some(HashProbeState::Loading { cancel }) = self.hash_probes.get_mut(&name) {
+            cancel.store(true, Ordering::Relaxed);
+            cx.notify();
+            return;
+        }
+        self.probe_hashes(name, cx);
+    }
+
     fn copy_plan(&self, left_to_right: bool) -> Option<FolderCopyPlan> {
         match &self.load {
             DiffLoad::Ready(results) => {
@@ -428,7 +582,13 @@ impl FolderDiffView {
             )
     }
 
-    fn group(title: &str, rows: &[&DiffRow], palette: &Palette) -> Div {
+    fn group(
+        &self,
+        title: &str,
+        rows: &[&DiffRow],
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut group = section_card(palette).child(
             div()
                 .text_sm()
@@ -437,13 +597,14 @@ impl FolderDiffView {
                 .child(title.to_owned()),
         );
         for row in rows.iter().take(MAX_GROUP_ROWS) {
-            group =
-                group.child(match row.kind {
-                    RowKind::OnlyLeft | RowKind::OnlyRight | RowKind::Identical => {
-                        Self::row(&row.name, row.left_bytes.or(row.right_bytes), palette)
-                            .into_any_element()
-                    }
-                    RowKind::Mismatch => v_flex()
+            group = group.child(match row.kind {
+                RowKind::OnlyLeft | RowKind::OnlyRight | RowKind::Identical => {
+                    Self::row(&row.name, row.left_bytes.or(row.right_bytes), palette)
+                        .into_any_element()
+                }
+                RowKind::Mismatch => {
+                    let state = self.hash_probes.get(&row.name);
+                    let mut mismatch = v_flex()
                         .w_full()
                         .gap_0p5()
                         .child(Self::row(&row.name, row.left_bytes, palette))
@@ -457,9 +618,59 @@ impl FolderDiffView {
                                 row.size_differs,
                                 row.modified_differs,
                             ),
-                        ))
-                        .into_any_element(),
-                });
+                        ));
+                    if let Some(message) = state.and_then(hash_probe_message) {
+                        let color = match state {
+                            Some(HashProbeState::Ready(HashComparison::ContentMatches(_))) => {
+                                palette.success
+                            }
+                            Some(HashProbeState::Ready(HashComparison::ContentDiffers(_)))
+                            | Some(HashProbeState::Failed(_)) => palette.danger,
+                            _ => palette.text_muted,
+                        };
+                        mismatch =
+                            mismatch.child(div().px_2().text_xs().text_color(color).child(message));
+                    }
+                    let cancelling = matches!(
+                        state,
+                        Some(HashProbeState::Loading { cancel }) if cancel.load(Ordering::Relaxed)
+                    );
+                    let paths_available = row.left_path.is_some() && row.right_path.is_some();
+                    let label = if !paths_available {
+                        "无法核对"
+                    } else {
+                        match state {
+                            Some(HashProbeState::Loading { cancel })
+                                if cancel.load(Ordering::Relaxed) =>
+                            {
+                                "正在取消…"
+                            }
+                            Some(HashProbeState::Loading { .. }) => "取消核对",
+                            Some(_) => "重新核对哈希",
+                            None => "核对哈希",
+                        }
+                    };
+                    let name = row.name.clone();
+                    mismatch
+                        .child(
+                            h_flex().px_2().justify_end().child(
+                                Button::new(SharedString::from(format!(
+                                    "folder-diff-hash-{}",
+                                    row.name
+                                )))
+                                .ghost()
+                                .small()
+                                .label(label)
+                                .disabled(!paths_available || cancelling)
+                                .accessibility_label(format!("{label}：{}", row.name))
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.toggle_hash_probe(name.clone(), cx),
+                                )),
+                            ),
+                        )
+                        .into_any_element()
+                }
+            });
         }
         if rows.len() > MAX_GROUP_ROWS {
             group = group.child(
@@ -476,6 +687,7 @@ impl FolderDiffView {
     }
 
     fn animated_group(
+        &self,
         title: String,
         rows: &[&DiffRow],
         palette: &Palette,
@@ -492,7 +704,7 @@ impl FolderDiffView {
             window,
             cx,
         );
-        Self::group(&title, rows, palette)
+        self.group(&title, rows, palette, cx)
             .opacity(phase)
             .mt(px((1.0 - phase) * 4.0))
     }
@@ -553,6 +765,9 @@ impl Render for FolderDiffView {
                 } else {
                     "仅对比两侧当前目录的实时列表，不递归、不自动写入。大小或修改时间不同的同名项默认跳过。"
                 }))
+                .child(div().text_xs().text_color(palette.text_muted).child(
+                    "“核对哈希”仅在点击后并行读取该行两侧文件；单侧最长 15 秒，可取消，不会自动批量探测。",
+                ))
                 .child(
                     h_flex().w_full().flex_wrap().items_center().gap_2()
                         .child(
@@ -698,14 +913,14 @@ impl Render for FolderDiffView {
                         "folder-diff-no-overwrite",
                         "复制仍会进入现有预览审批，并使用 --ignore-existing。同名大小/修改时间不同的文件不会自动覆盖。",
                     ))
-                    .child(Self::animated_group(format!("仅左侧存在（{}）", only_left.len()), &only_left, &palette, window, cx))
-                    .child(Self::animated_group(format!("仅右侧存在（{}）", only_right.len()), &only_right, &palette, window, cx))
-                    .child(Self::animated_group(format!("同名但大小/修改时间不同（{}）", mismatched.len()), &mismatched, &palette, window, cx));
+                    .child(self.animated_group(format!("仅左侧存在（{}）", only_left.len()), &only_left, &palette, window, cx))
+                    .child(self.animated_group(format!("仅右侧存在（{}）", only_right.len()), &only_right, &palette, window, cx))
+                    .child(self.animated_group(format!("同名但大小/修改时间不同（{}）", mismatched.len()), &mismatched, &palette, window, cx));
                 if !identical_all.is_empty()
                     && (self.show_identical || identical_phase > 0.01)
                 {
                     content = content.child(
-                        Self::group("完全一致", &identical_all, &palette)
+                        self.group("完全一致", &identical_all, &palette, cx)
                             .opacity(identical_phase)
                             .mt(px((1.0 - identical_phase) * 4.0)),
                     );
@@ -733,7 +948,102 @@ pub(crate) fn open_folder_diff_sheet(
 
 #[cfg(test)]
 mod tests {
-    use olyvo_domain::{CloudEntry, CloudPath, compare_directories};
+    use super::{DiffResults, HashProbeState, RowKind, hash_probe_message};
+    use olyvo_domain::{
+        CloudEntry, CloudPath, HashComparison, compare_directories, compare_relative_files,
+    };
+
+    #[test]
+    fn mismatch_rows_carry_exact_paths_for_on_demand_hash_probes() {
+        let left = CloudPath::parse("drive:dir").unwrap();
+        let right = CloudPath::parse("backup:copy").unwrap();
+        let file = |name: &str, bytes| CloudEntry {
+            name: name.into(),
+            is_dir: false,
+            bytes,
+            mime_type: None,
+            modified_at: None,
+        };
+        let direct = DiffResults::direct(
+            compare_directories(
+                &[file("same.txt", Some(1)), file("left.txt", Some(1))],
+                &[file("same.txt", Some(2)), file("right.txt", Some(2))],
+            ),
+            &left,
+            &right,
+        );
+        let mismatch = direct
+            .rows
+            .iter()
+            .find(|row| row.kind == RowKind::Mismatch)
+            .unwrap();
+        assert_eq!(
+            mismatch.left_path.as_ref().map(CloudPath::to_string),
+            Some("drive:dir/same.txt".to_owned())
+        );
+        assert_eq!(
+            mismatch.right_path.as_ref().map(CloudPath::to_string),
+            Some("backup:copy/same.txt".to_owned())
+        );
+        assert!(
+            direct
+                .rows
+                .iter()
+                .filter(|row| row.kind != RowKind::Mismatch)
+                .all(|row| row.left_path.is_none() && row.right_path.is_none())
+        );
+
+        let relative = |bytes| olyvo_domain::RelativeDiffFile {
+            relative_path: "sub/same.txt".to_owned(),
+            bytes,
+            modified_at: None,
+        };
+        let recursive = DiffResults::recursive(
+            compare_relative_files(&[relative(Some(1))], &[relative(Some(2))], false),
+            &left,
+            &right,
+        );
+        let mismatch = recursive
+            .rows
+            .iter()
+            .find(|row| row.kind == RowKind::Mismatch)
+            .unwrap();
+        assert_eq!(
+            mismatch.left_path.as_ref().map(CloudPath::to_string),
+            Some("drive:dir/sub/same.txt".to_owned())
+        );
+        assert_eq!(
+            mismatch.right_path.as_ref().map(CloudPath::to_string),
+            Some("backup:copy/sub/same.txt".to_owned())
+        );
+    }
+
+    #[test]
+    fn hash_probe_messages_report_only_observed_evidence() {
+        assert_eq!(
+            hash_probe_message(&HashProbeState::Ready(HashComparison::ContentMatches(
+                "SHA-256".to_owned()
+            )))
+            .as_deref(),
+            Some("内容一致（仅元数据不同 · SHA-256）")
+        );
+        assert_eq!(
+            hash_probe_message(&HashProbeState::Ready(HashComparison::ContentDiffers(
+                "MD5".to_owned()
+            )))
+            .as_deref(),
+            Some("内容已变化（MD5 不一致）")
+        );
+        assert_eq!(
+            hash_probe_message(&HashProbeState::Ready(HashComparison::NoCommonAlgorithm))
+                .as_deref(),
+            Some("无法通过哈希比对")
+        );
+        assert_eq!(
+            hash_probe_message(&HashProbeState::Failed("核对超时；请稍后重试")).as_deref(),
+            Some("无法通过哈希比对（核对超时；请稍后重试）")
+        );
+    }
 
     #[test]
     fn desktop_copy_plan_excludes_mismatches_and_directories() {

@@ -4,6 +4,13 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V7-2A — Folder Diff on-demand hash comparison (2026-11-27)
+
+- **DONE in code and focused tests; GUI/real-cloud unobserved.** `olyvo_domain::compare_hash_maps` is pure, normalizes algorithm/digest ASCII case, ignores unusable empty digests and selects the strongest common algorithm in the order `SHA-256` > `MD5` > `QuickXorHash`. Four domain tests cover priority, normalization, matching/differing evidence and no common algorithm.
+- Every direct or recursive mismatch row carries exact left/right cloud paths and an explicit “核对哈希” button. A click spawns both V6-5B fingerprint probes before awaiting either; each keeps the existing 15-second timeout, shared cancellation and null stderr. Reload/close cancels outstanding probes and stale results are discarded by load generation plus cancellation-token identity.
+- The row reports only `内容一致（仅元数据不同 · 算法）`, `内容已变化（算法 不一致）`, or `无法通过哈希比对` (including timeout/read failure). No automatic or batch hash request exists, and copy approval/overwrite behavior is unchanged.
+- **Evidence:** focused domain/desktop tests, desktop full suite, scaffold and domain/desktop clippy pass. `folder_diff.rs` remains below the 1,200-line implementation cap. No real provider hash result, click/cancel flow or screen observation is claimed.
+
 ## V5 Wave 3–5 acceptance scorecard (2026-11-27)
 
 Five atomic commits: `ae5e6c1` (V5-3A), `d7e8e05` (V5-3B), `880bc60` (V5-4A), `9400d7e` (V5-4B), `HEAD` (V5-5A). Every commit passed `scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo test -p olyvo-desktop --features keychain-oauth`.

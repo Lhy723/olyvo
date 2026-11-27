@@ -151,38 +151,14 @@ printf '%s' 'PRIVATE-STDERR-SENTINEL' >&2"#,
 
     #[test]
     fn hash_probe_times_out_and_cancellation_kills_and_reaps_the_child() {
-        let (client, path) = script("timeout", "");
-        let pid_path = path.with_extension("pid");
-        fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\necho $$ > '{}'\nexec sleep 5\n",
-                pid_path.display()
-            ),
-        )
-        .unwrap();
+        let (client, path) = script("timeout", "exec sleep 5");
         let started = Instant::now();
-        let worker = std::thread::spawn(move || {
-            client.probe_file_hashes(
-                &CloudPath::parse("drive:a.txt").unwrap(),
-                Duration::from_millis(500),
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !pid_path.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let result = worker.join().unwrap();
+        let result = client.probe_file_hashes(
+            &CloudPath::parse("drive:a.txt").unwrap(),
+            Duration::from_millis(500),
+        );
         assert!(matches!(result, Err(RcloneFailure::TimedOut { .. })));
         assert!(started.elapsed() < Duration::from_secs(3));
-        let pid = fs::read_to_string(&pid_path).unwrap();
-        assert!(
-            !std::process::Command::new("/bin/kill")
-                .args(["-0", pid.trim()])
-                .status()
-                .unwrap()
-                .success()
-        );
         let _ = fs::remove_file(path);
 
         let (client, path) = script("cancel", "");

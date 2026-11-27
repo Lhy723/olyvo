@@ -444,3 +444,10 @@ Remove `--features keychain-oauth` gating and the `DisabledAccountGateway`, rest
 - **UI/accessibility:** `TransfersView` renders a pure-icon `ArrowUpToLine` button only when `TaskSnapshot::can_prioritize()` is true, with the Chinese accessibility label `优先执行排队任务 {id}` and a tooltip stating that the current task is not interrupted.
 - **Re-entrancy:** the shell callback defers both the service reorder and `sync_transfer_views` by one turn with `cx.defer`, because the click listener still borrows `TransfersView` and the refresh updates that same entity.
 - **Evidence:** the three-task service regression proves execution order **1 → 3 → 2**, unchanged running-task state, no additional worker start and no child reap during reorder. This is an in-memory scheduling preference only: it is not journaled, not restored after restart and not exposed through the CLI. On-screen interaction remains unobserved.
+
+## Decision note — on-demand Folder Diff hash evidence (2026-11-27)
+
+- **Explicit consent:** hash reads are per-row user actions. Rendering, filtering or refreshing a Folder Diff never starts a probe, and there is no batch entry point.
+- **Evidence rule:** `olyvo_domain::compare_hash_maps` uses only a common usable algorithm, ordered `SHA-256` > `MD5` > `QuickXorHash`, with ASCII case-insensitive algorithm/digest comparison. No common algorithm, an empty digest or a failed/timed-out probe is labeled unable to compare; it is never promoted to content equality.
+- **Process boundary:** each click starts the left and right V6-5B fingerprint probes in parallel through the desktop infra wrapper. The existing 15-second per-probe timeout, cancellation kill+reap and null stderr remain the only process behavior. Reload/close cancels outstanding reads and generation/token guards discard stale responses.
+- **Scope:** this adds read-only evidence to Folder Diff mismatch rows only. It does not change copy approval, conflict policy, receipts or `CopySheet`.

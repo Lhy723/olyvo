@@ -27,6 +27,46 @@ pub struct FolderCopyPlan {
     pub items: Vec<crate::CopyPreviewItem>,
 }
 
+/// Result of comparing the strongest hash algorithm supported by both sides.
+/// Algorithm names are canonicalized; hash digests are compared without ASCII
+/// case sensitivity. Unknown algorithms never count as common evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HashComparison {
+    ContentMatches(String),
+    ContentDiffers(String),
+    NoCommonAlgorithm,
+}
+
+/// Compares provider-reported hashes without I/O. The strongest common
+/// algorithm wins: SHA-256, then MD5, then QuickXorHash. Empty digests are not
+/// usable evidence and are ignored.
+pub fn compare_hash_maps(
+    left: &BTreeMap<String, String>,
+    right: &BTreeMap<String, String>,
+) -> HashComparison {
+    for algorithm in ["SHA-256", "MD5", "QuickXorHash"] {
+        let Some(left_hash) = hash_value(left, algorithm) else {
+            continue;
+        };
+        let Some(right_hash) = hash_value(right, algorithm) else {
+            continue;
+        };
+        return if left_hash.eq_ignore_ascii_case(right_hash) {
+            HashComparison::ContentMatches(algorithm.to_owned())
+        } else {
+            HashComparison::ContentDiffers(algorithm.to_owned())
+        };
+    }
+    HashComparison::NoCommonAlgorithm
+}
+
+fn hash_value<'a>(hashes: &'a BTreeMap<String, String>, algorithm: &str) -> Option<&'a str> {
+    hashes.iter().find_map(|(name, digest)| {
+        let digest = digest.trim();
+        (!digest.is_empty() && name.trim().eq_ignore_ascii_case(algorithm)).then_some(digest)
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderDiffSummary {
     pub entries: Vec<FolderDiffEntry>,
@@ -290,6 +330,72 @@ mod tests {
             mime_type: None,
             modified_at: modified_at.map(str::to_owned),
         }
+    }
+
+    fn hashes(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(algorithm, digest)| ((*algorithm).to_owned(), (*digest).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn hash_comparison_prefers_sha256_over_weaker_common_algorithms() {
+        let left = hashes(&[
+            ("SHA-256", "same"),
+            ("MD5", "left"),
+            ("QuickXorHash", "left"),
+        ]);
+        let right = hashes(&[
+            ("SHA-256", "same"),
+            ("MD5", "right"),
+            ("QuickXorHash", "right"),
+        ]);
+        assert_eq!(
+            compare_hash_maps(&left, &right),
+            HashComparison::ContentMatches("SHA-256".to_owned())
+        );
+    }
+
+    #[test]
+    fn hash_comparison_normalizes_algorithm_and_digest_case() {
+        let left = hashes(&[("sha-256", "AbCdEf"), ("MD5", "different")]);
+        let right = hashes(&[("SHA-256", "aBcDeF"), ("md5", "DIFFERENT")]);
+        assert_eq!(
+            compare_hash_maps(&left, &right),
+            HashComparison::ContentMatches("SHA-256".to_owned())
+        );
+        assert_eq!(
+            compare_hash_maps(
+                &hashes(&[("QuickXorHash", "AbCd")]),
+                &hashes(&[("quickxorhash", "aBcD")]),
+            ),
+            HashComparison::ContentMatches("QuickXorHash".to_owned())
+        );
+    }
+
+    #[test]
+    fn hash_comparison_reports_content_differs_with_strongest_common_algorithm() {
+        let left = hashes(&[("MD5", "AbCd"), ("QuickXorHash", "same")]);
+        let right = hashes(&[("md5", "aBcE"), ("quickxorhash", "same")]);
+        assert_eq!(
+            compare_hash_maps(&left, &right),
+            HashComparison::ContentDiffers("MD5".to_owned())
+        );
+    }
+
+    #[test]
+    fn hash_comparison_reports_no_common_algorithm_without_usable_evidence() {
+        let left = hashes(&[("SHA-256", "left"), ("QuickXorHash", "")]);
+        let right = hashes(&[("MD5", "right"), ("QuickXorHash", "   ")]);
+        assert_eq!(
+            compare_hash_maps(&left, &right),
+            HashComparison::NoCommonAlgorithm
+        );
+        assert_eq!(
+            compare_hash_maps(&BTreeMap::new(), &BTreeMap::new()),
+            HashComparison::NoCommonAlgorithm
+        );
     }
 
     #[test]
