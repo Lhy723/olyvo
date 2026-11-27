@@ -47,6 +47,12 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
             },
             ShortcutRow {
                 category: "导航与搜索",
+                action: "切换标签（第 1–8 个 / 最后一个）",
+                glyph: "⌘1…⌘8 / ⌘9",
+                keystroke: "Cmd-1..8 / Cmd-9",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
                 action: "折叠/展开侧栏",
                 glyph: "⌘\\",
                 keystroke: "Cmd-\\",
@@ -137,6 +143,12 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
                 action: "全局跨云搜索",
                 glyph: "Ctrl+K",
                 keystroke: "Ctrl-K",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "切换标签（第 1–8 个 / 最后一个）",
+                glyph: "Ctrl+1…8 / Ctrl+9",
+                keystroke: "Ctrl-1..8 / Ctrl-9",
             },
             ShortcutRow {
                 category: "导航与搜索",
@@ -423,8 +435,8 @@ mod tests {
     fn help_sheet_lists_cmd_k_as_active_not_coming_soon() {
         let mac_rows = active_shortcuts(true);
         let other_rows = active_shortcuts(false);
-        assert_eq!(mac_rows.len(), 15);
-        assert_eq!(other_rows.len(), 15);
+        assert_eq!(mac_rows.len(), 16);
+        assert_eq!(other_rows.len(), 16);
 
         let mac_cmd_k = mac_rows
             .iter()
@@ -447,6 +459,7 @@ mod tests {
                 "HelpSheet must never label active shortcuts as '即将支持': {summary}"
             );
             assert!(summary.contains("全局跨云搜索"));
+            assert!(summary.contains("切换标签"));
             assert!(summary.contains("折叠/展开侧栏"));
             assert!(summary.contains("文件详情抽屉"));
             assert!(summary.contains("当前目录筛选"));

@@ -4,22 +4,26 @@
 //! rebuilds the remote list, and `SidebarCollapsible::Offcanvas` collapses
 //! cleanly to `0px` (`⌘\`) without losing keyboard clarity.
 
+use crate::models::accounts_model::AccountsCommand;
 use crate::motion::{effective_spring, micro_transition};
 use crate::session::{
     ActiveSheet, Command, ProbeStatus, RemoteSource, SidebarRemote, WorkspaceView,
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, SIDEBAR_WIDTH, tabular_figures};
+use crate::views::command_search::account_token;
 use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
 };
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use olyvo_domain::CloudPath;
 use std::rc::Rc;
 
 /// Returns the semantic `(dot_color, status_label)` for an account's honest
@@ -39,6 +43,16 @@ pub(crate) fn remote_icon(remote: &SidebarRemote) -> IconName {
         RemoteSource::AppOwned => IconName::Database,
         RemoteSource::Imported => IconName::Folder,
     }
+}
+
+fn remote_root(raw_name: &str) -> Option<CloudPath> {
+    let short = raw_name.strip_prefix("app/").unwrap_or(raw_name);
+    let root = CloudPath::root(short).ok()?;
+    Some(if raw_name.starts_with("app/") {
+        root.in_app_config()
+    } else {
+        root
+    })
 }
 
 pub(crate) struct SidebarView {
@@ -366,12 +380,94 @@ impl Render for SidebarView {
                             .flex_shrink_0()
                             .into_any_element()
                     })
-                    .on_click(move |_, _, cx| {
-                        let target = raw_name.clone();
-                        store.update(cx, |s, cx| {
-                            s.dispatch(Command::SetWorkspaceView(WorkspaceView::Browse), cx);
-                            s.dispatch(Command::SelectAccount(target), cx);
-                        });
+                    .on_click({
+                        let store = store.clone();
+                        let raw_name = raw_name.clone();
+                        move |_, _, cx| {
+                            let target = raw_name.clone();
+                            store.update(cx, |s, cx| {
+                                s.dispatch(Command::SetWorkspaceView(WorkspaceView::Browse), cx);
+                                s.dispatch(Command::SelectAccount(target), cx);
+                            });
+                        }
+                    })
+                    .context_menu({
+                        let raw_name = raw_name.clone();
+                        let backend = remote.backend.clone();
+                        let source = remote.source;
+                        move |menu, _, _cx| {
+                            let store_new = store.clone();
+                            let raw_new = raw_name.clone();
+                            let store_search = store.clone();
+                            let raw_search = raw_name.clone();
+                            let store_refresh = store.clone();
+                            let raw_refresh = raw_name.clone();
+                            let store_index = store.clone();
+                            let raw_index = raw_name.clone();
+                            let store_rename = store.clone();
+                            let raw_rename = raw_name.clone();
+                            let backend_rename = backend.clone();
+                            menu.item(PopupMenuItem::new("在新标签页打开").on_click(
+                                move |_, _, cx| {
+                                    if let Some(path) = remote_root(&raw_new) {
+                                        store_new.update(cx, |store, cx| {
+                                            store.dispatch(Command::NewTabAt(path), cx);
+                                        });
+                                    }
+                                },
+                            ))
+                            .item(PopupMenuItem::new("仅在此云盘中搜索").on_click(
+                                move |_, _, cx| {
+                                    let query = account_token(&raw_search);
+                                    store_search.update(cx, |store, cx| {
+                                        store.dispatch(Command::OpenSearchWithQuery(query), cx);
+                                    });
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("刷新状态与配额").on_click(move |_, _, cx| {
+                                    store_refresh.update(cx, |store, cx| {
+                                        store.dispatch(
+                                            Command::ProbeSingleRemote(raw_refresh.clone()),
+                                            cx,
+                                        );
+                                        store.dispatch(
+                                            Command::RefreshRemoteQuota(raw_refresh.clone()),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new("立即增量索引").on_click(move |_, _, cx| {
+                                    store_index.update(cx, |store, cx| {
+                                        store.dispatch(
+                                            Command::Accounts(AccountsCommand::SetIndexing {
+                                                remote: raw_index.clone(),
+                                                enabled: true,
+                                            }),
+                                            cx,
+                                        );
+                                        store.start_index_scan(cx);
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new("重命名显示名")
+                                    .disabled(!matches!(source, RemoteSource::AppOwned))
+                                    .on_click(move |_, _, cx| {
+                                        store_rename.update(cx, |store, cx| {
+                                            store.dispatch(
+                                                Command::RenameRemoteLabel {
+                                                    raw_name: raw_rename.clone(),
+                                                    backend: backend_rename.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        }
                     })
             }));
         }
@@ -581,7 +677,7 @@ impl Render for SidebarView {
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_indicator, remote_icon};
+    use super::{probe_indicator, remote_icon, remote_root};
     use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
     use crate::theme::Palette;
     use gpui_kit::assets::IconName;
@@ -621,5 +717,12 @@ mod tests {
         };
         assert_eq!(remote_icon(&oauth).path(), IconName::Cloud.path());
         assert_eq!(remote_icon(&app_owned).path(), IconName::Database.path());
+    }
+
+    #[test]
+    fn remote_context_menu_roots_cover_imported_and_app_owned_scopes() {
+        assert_eq!(remote_root("drive").unwrap().to_string(), "drive:");
+        assert_eq!(remote_root("app/nas").unwrap().to_string(), "app/nas:");
+        assert!(remote_root("app/").is_none());
     }
 }

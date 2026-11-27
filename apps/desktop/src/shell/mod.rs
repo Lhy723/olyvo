@@ -1031,6 +1031,15 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_toggle_sidebar))
             .on_action(cx.listener(Self::on_action_new_tab))
             .on_action(cx.listener(Self::on_action_close_tab))
+            .on_action(cx.listener(Self::on_action_select_tab_1))
+            .on_action(cx.listener(Self::on_action_select_tab_2))
+            .on_action(cx.listener(Self::on_action_select_tab_3))
+            .on_action(cx.listener(Self::on_action_select_tab_4))
+            .on_action(cx.listener(Self::on_action_select_tab_5))
+            .on_action(cx.listener(Self::on_action_select_tab_6))
+            .on_action(cx.listener(Self::on_action_select_tab_7))
+            .on_action(cx.listener(Self::on_action_select_tab_8))
+            .on_action(cx.listener(Self::on_action_select_tab_9))
             .on_action(cx.listener(Self::on_action_quit))
             .on_action(cx.listener(Self::on_action_toggle_dock))
             .on_action(cx.listener(Self::on_action_cancel_transfer))
@@ -1097,6 +1106,7 @@ impl Render for OlyvoApp {
 
 #[cfg(test)]
 mod tests {
+    use super::shortcuts::tab_index_for_digit;
     use super::{PollActions, compute_split_ratio, needs_elapsed_ticker, poll_actions};
     use crate::services::transfer_service::{
         PollReport, TaskSnapshot, TaskState, TransferCapabilities,
@@ -1110,6 +1120,17 @@ mod tests {
         assert!(needs_elapsed_ticker(true, false));
         assert!(needs_elapsed_ticker(false, true));
         assert!(needs_elapsed_ticker(true, true));
+    }
+
+    #[test]
+    fn tab_digits_clamp_to_existing_tabs_and_nine_selects_last() {
+        assert_eq!(tab_index_for_digit(1, 3), Some(0));
+        assert_eq!(tab_index_for_digit(3, 3), Some(2));
+        assert_eq!(tab_index_for_digit(4, 3), None);
+        assert_eq!(tab_index_for_digit(8, 3), None);
+        assert_eq!(tab_index_for_digit(9, 3), Some(2));
+        assert_eq!(tab_index_for_digit(9, 0), None);
+        assert_eq!(tab_index_for_digit(0, 3), None);
     }
 
     #[test]

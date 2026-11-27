@@ -35,6 +35,15 @@ actions!(
         ToggleSidebar,
         NewTab,
         CloseTab,
+        SelectTab1,
+        SelectTab2,
+        SelectTab3,
+        SelectTab4,
+        SelectTab5,
+        SelectTab6,
+        SelectTab7,
+        SelectTab8,
+        SelectTab9,
         ToggleDock,
         CancelActiveTransfer,
         RetryTransfer,
@@ -91,9 +100,7 @@ fn main() {
         Theme::change(load_theme_mode(), None, cx);
         theme::apply_theme_tuning(cx);
         let is_mac = cx.platform_info().is_mac();
-        // DESIGN.md keyboard map: routes keep Cmd-1/2/3; pane focus uses
-        // Cmd-Option-1/2 so the two maps never collide.
-        let route_keys = route_keystrokes(is_mac);
+        // Cmd/Ctrl-1..8 select tabs by position; 9 selects the last tab.
         let (refresh, inspector, back, forward, settings, dock, filter) = shell_keystrokes(is_mac);
         let (focus_primary, focus_secondary) = pane_focus_keystrokes(is_mac);
         cx.bind_keys([
@@ -120,9 +127,15 @@ fn main() {
             KeyBinding::new(filter, FocusFilter, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(settings, OpenSettings, None),
             KeyBinding::new(show_help_keystroke(is_mac), ShowHelp, None),
-            KeyBinding::new(route_keys[0], GoHome, None),
-            KeyBinding::new(route_keys[1], GoBrowse, None),
-            KeyBinding::new(route_keys[2], GoSearch, None),
+            KeyBinding::new(if is_mac { "cmd-1" } else { "ctrl-1" }, SelectTab1, None),
+            KeyBinding::new(if is_mac { "cmd-2" } else { "ctrl-2" }, SelectTab2, None),
+            KeyBinding::new(if is_mac { "cmd-3" } else { "ctrl-3" }, SelectTab3, None),
+            KeyBinding::new(if is_mac { "cmd-4" } else { "ctrl-4" }, SelectTab4, None),
+            KeyBinding::new(if is_mac { "cmd-5" } else { "ctrl-5" }, SelectTab5, None),
+            KeyBinding::new(if is_mac { "cmd-6" } else { "ctrl-6" }, SelectTab6, None),
+            KeyBinding::new(if is_mac { "cmd-7" } else { "ctrl-7" }, SelectTab7, None),
+            KeyBinding::new(if is_mac { "cmd-8" } else { "ctrl-8" }, SelectTab8, None),
+            KeyBinding::new(if is_mac { "cmd-9" } else { "ctrl-9" }, SelectTab9, None),
             KeyBinding::new(search_keystroke(is_mac), FocusSearch, None),
             KeyBinding::new(focus_primary, FocusPrimaryPane, None),
             KeyBinding::new(focus_secondary, FocusSecondaryPane, None),
@@ -236,14 +249,6 @@ type ShellKeystrokes = (
     &'static str,
 );
 
-fn route_keystrokes(is_mac: bool) -> [&'static str; 3] {
-    if is_mac {
-        ["cmd-1", "cmd-2", "cmd-3"]
-    } else {
-        ["ctrl-1", "ctrl-2", "ctrl-3"]
-    }
-}
-
 /// DESIGN.md: Cmd-K is the global search entry from every route.
 fn search_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-k" } else { "ctrl-k" }
@@ -328,15 +333,25 @@ mod tests {
     use super::{
         cancel_transfer_keystroke, close_tab_keystroke, copy_selection_keystroke,
         new_tab_keystroke, pane_focus_keystrokes, paste_items_keystroke, retry_transfer_keystroke,
-        route_keystrokes, search_keystroke, select_all_keystroke, shell_keystrokes,
-        show_help_keystroke, toggle_sidebar_keystroke,
+        search_keystroke, select_all_keystroke, shell_keystrokes, show_help_keystroke,
+        toggle_sidebar_keystroke,
     };
     use gpui_kit::Keystroke;
 
     #[test]
     fn every_registered_shortcut_parses() {
         for is_mac in [true, false] {
-            for raw in route_keystrokes(is_mac) {
+            let tab_keys = if is_mac {
+                [
+                    "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+                ]
+            } else {
+                [
+                    "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
+                    "ctrl-9",
+                ]
+            };
+            for raw in tab_keys {
                 assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
             }
             let (refresh, inspector, back, forward, settings, dock, filter) =

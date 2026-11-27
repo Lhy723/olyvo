@@ -477,6 +477,32 @@ impl AddCloudView {
         }
     }
 
+    pub(crate) fn begin_rename_remote(
+        &mut self,
+        raw_name: String,
+        backend: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let short_name = raw_name
+            .strip_prefix("app/")
+            .unwrap_or(&raw_name)
+            .to_owned();
+        let state = self.store.read(cx).state().clone();
+        let current_label = state
+            .app_owned_meta()
+            .get(&short_name)
+            .and_then(|meta| meta.label.clone())
+            .unwrap_or_default();
+        self.editing_label_remote =
+            Some((short_name, backend.unwrap_or_else(|| "custom".to_owned())));
+        self.editing_label_value = current_label.clone();
+        self.editing_label_input.update(cx, |input, cx| {
+            input.set_value(&current_label, window, cx);
+        });
+        self.set_tab(AddCloudTab::ConnectedAndRollback, cx);
+    }
+
     pub(crate) fn set_tab(&mut self, tab: AddCloudTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
         match tab {

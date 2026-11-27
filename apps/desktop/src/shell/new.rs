@@ -524,6 +524,13 @@ impl OlyvoApp {
                     this.command_search
                         .update(cx, |search, cx| search.open_with_query(query, window, cx));
                 }
+                if let Some((raw_name, backend)) =
+                    store.update(cx, |store, _| store.take_rename_request())
+                {
+                    this.add_cloud_view.update(cx, |view, cx| {
+                        view.begin_rename_remote(raw_name, backend, window, cx);
+                    });
+                }
                 store.update(cx, |s, cx| s.auto_open_initial_remote(cx));
                 // Closing the palette removes the only focused element; without
                 // returning focus to the pane, global shortcuts (⌘K, Space, F2,

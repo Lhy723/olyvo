@@ -35,11 +35,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use history::SearchHistory;
 use olyvo_domain::{CloudEntry, CloudPath};
 use std::cell::Cell;
 use std::rc::Rc;
 
 mod filters;
+mod history;
 mod results;
 #[cfg(test)]
 mod tests;
@@ -109,6 +111,8 @@ pub(crate) struct CommandSearchOverlay {
     /// account dropdown.
     folder_only: bool,
     account_menu_open: bool,
+    history: SearchHistory,
+    applying_history: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -142,12 +146,17 @@ impl CommandSearchOverlay {
                 InputEvent::Change => {
                     let value = input.read(cx).value().to_string();
                     if value != this.store.read(cx).state().search().query() {
+                        if !this.applying_history {
+                            this.history.reset_cursor();
+                        }
                         this.store.update(cx, |store, cx| {
                             store.dispatch(Command::SetSearchQuery(value), cx);
                         });
                     }
                 }
                 InputEvent::PressEnter { .. } => {
+                    let query = this.store.read(cx).state().search().query().to_owned();
+                    this.history.record(&query);
                     let results = this.store.read(cx).state().search().results().cloned();
                     if let Some(first_hit) = results
                         .as_ref()
@@ -185,6 +194,8 @@ impl CommandSearchOverlay {
             motion_pref: MotionPreference::System,
             folder_only: false,
             account_menu_open: false,
+            history: SearchHistory::default(),
+            applying_history: false,
             _subscriptions: vec![input_sub, store_sub],
         }
     }
@@ -221,6 +232,8 @@ impl CommandSearchOverlay {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.current_query(cx);
+        self.history.record(&query);
         self.clear_input_focus(window, cx);
         self.revalidating_key = None;
         self.account_menu_open = false;
@@ -243,6 +256,23 @@ impl CommandSearchOverlay {
             .update(cx, |input, cx| input.set_value(query, window, cx));
         // The chip row is mouse-driven; hand the caret back so typing continues.
         self.focus_input(window, cx);
+    }
+
+    fn history_step(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current_query(cx).trim().is_empty() {
+            return;
+        }
+        let query = if older {
+            self.history.previous()
+        } else {
+            self.history.next()
+        };
+        let Some(query) = query else {
+            return;
+        };
+        self.applying_history = true;
+        self.apply_query(query, window, cx);
+        self.applying_history = false;
     }
 
     fn render_opt_in_card(
@@ -679,13 +709,29 @@ impl Render for CommandSearchOverlay {
                     // square corners over the card's 12 px radius.
                     .bg(palette.card_bg)
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search_input).cleanable(true).prefix(
-                                Icon::new(IconName::Search)
-                                    .small()
-                                    .text_color(palette.text_muted),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                match event.keystroke.key.as_str() {
+                                    "up" if this.current_query(cx).trim().is_empty() => {
+                                        this.history_step(true, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "down" if this.current_query(cx).trim().is_empty() => {
+                                        this.history_step(false, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                            .child(
+                                Input::new(&self.search_input).cleanable(true).prefix(
+                                    Icon::new(IconName::Search)
+                                        .small()
+                                        .text_color(palette.text_muted),
+                                ),
                             ),
-                        ),
                     )
                     .child(
                         Button::new("cmd-search-close-btn")

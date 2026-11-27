@@ -19,6 +19,19 @@ fn retry_candidate(tasks: &[TaskSnapshot]) -> Option<&TaskSnapshot> {
     tasks.iter().rev().find(|task| task.retry_affordance())
 }
 
+/// `1..=8` select their positional tab when it exists; `9` always selects the
+/// last tab. No tab count means no selection.
+pub(super) fn tab_index_for_digit(digit: u8, tab_count: usize) -> Option<usize> {
+    match digit {
+        1..=8 => {
+            let index = usize::from(digit - 1);
+            (index < tab_count).then_some(index)
+        }
+        9 => tab_count.checked_sub(1),
+        _ => None,
+    }
+}
+
 impl OlyvoApp {
     // Action handlers
     pub(super) fn on_action_open_selected(
@@ -126,6 +139,91 @@ impl OlyvoApp {
     ) {
         let active_id = self.store.read(cx).active_tab_id();
         self.dispatch(Command::CloseTab { id: active_id }, cx);
+    }
+
+    fn select_tab_digit(&mut self, digit: u8, cx: &mut Context<Self>) {
+        let selected = {
+            let store = self.store.read(cx);
+            let tabs = store.tabs();
+            tab_index_for_digit(digit, tabs.len()).map(|index| tabs[index].id())
+        };
+        let Some(id) = selected else {
+            return;
+        };
+        self.dispatch(Command::SelectTab { id }, cx);
+    }
+
+    pub(super) fn on_action_select_tab_1(
+        &mut self,
+        _: &crate::SelectTab1,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(1, cx);
+    }
+    pub(super) fn on_action_select_tab_2(
+        &mut self,
+        _: &crate::SelectTab2,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(2, cx);
+    }
+    pub(super) fn on_action_select_tab_3(
+        &mut self,
+        _: &crate::SelectTab3,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(3, cx);
+    }
+    pub(super) fn on_action_select_tab_4(
+        &mut self,
+        _: &crate::SelectTab4,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(4, cx);
+    }
+    pub(super) fn on_action_select_tab_5(
+        &mut self,
+        _: &crate::SelectTab5,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(5, cx);
+    }
+    pub(super) fn on_action_select_tab_6(
+        &mut self,
+        _: &crate::SelectTab6,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(6, cx);
+    }
+    pub(super) fn on_action_select_tab_7(
+        &mut self,
+        _: &crate::SelectTab7,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(7, cx);
+    }
+    pub(super) fn on_action_select_tab_8(
+        &mut self,
+        _: &crate::SelectTab8,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(8, cx);
+    }
+    pub(super) fn on_action_select_tab_9(
+        &mut self,
+        _: &crate::SelectTab9,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_tab_digit(9, cx);
     }
 
     /// Cmd-Q. GPUI installs no application menu, so the standard macOS quit

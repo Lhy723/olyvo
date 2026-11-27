@@ -155,6 +155,11 @@ pub enum Command {
     ProbeSingleRemote(String),
     /// Live, bounded health inspection of every configured account.
     HealthCheckAll,
+    /// Ask the shell to open Add Cloud's display-label editor.
+    RenameRemoteLabel {
+        raw_name: String,
+        backend: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
