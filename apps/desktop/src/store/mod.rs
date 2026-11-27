@@ -71,6 +71,11 @@ pub(crate) struct SessionStore {
     /// UI-only palette open request carrying a structured query.
     search_request: Option<String>,
     rename_request: Option<(String, Option<String>)>,
+    export_request: Option<(
+        Vec<olyvo_domain::ExportRow>,
+        olyvo_domain::ExportFormat,
+        bool,
+    )>,
     /// Prevents overlapping all-account inspections and their Toast summaries.
     health_check_running: bool,
 }
@@ -108,6 +113,7 @@ impl SessionStore {
             preview_request: None,
             search_request: None,
             rename_request: None,
+            export_request: None,
             health_check_running: false,
         }
     }
@@ -143,6 +149,7 @@ impl SessionStore {
             preview_request: None,
             search_request: None,
             rename_request: None,
+            export_request: None,
             health_check_running: false,
         }
     }
@@ -173,6 +180,16 @@ impl SessionStore {
 
     pub(crate) fn take_rename_request(&mut self) -> Option<(String, Option<String>)> {
         self.rename_request.take()
+    }
+
+    pub(crate) fn take_export_request(
+        &mut self,
+    ) -> Option<(
+        Vec<olyvo_domain::ExportRow>,
+        olyvo_domain::ExportFormat,
+        bool,
+    )> {
+        self.export_request.take()
     }
 
     pub(crate) fn tabs(&self) -> &[crate::session::TabState] {
@@ -325,6 +342,10 @@ impl SessionStore {
 
     pub(crate) fn apply_store_command(&mut self, command: Command) -> Vec<Effect> {
         match command {
+            Command::ExportListing { rows, format, save } => {
+                self.export_request = Some((rows, format, save));
+                Vec::new()
+            }
             Command::RenameRemoteLabel { raw_name, backend } => {
                 self.rename_request = Some((raw_name, backend));
                 self.apply_command_global(Command::SetWorkspaceView(WorkspaceView::AddCloud))

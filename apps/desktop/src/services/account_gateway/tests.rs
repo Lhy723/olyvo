@@ -4,7 +4,7 @@ use olyvo_oauth::{BrowserError, HttpResponse, OAuthError, TransportError};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::Mutex as StdMutex,
     thread,
 };
@@ -126,9 +126,15 @@ impl BrowserOpener for CallbackBrowser {
         };
         thread::spawn(move || {
             let request = format!("GET /callback?{query} HTTP/1.1\r\nHost: {host}\r\n\r\n");
-            let mut stream = match TcpStream::connect(address) {
-                Ok(stream) => stream,
-                Err(_) => return,
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut stream = loop {
+                match TcpStream::connect(address) {
+                    Ok(stream) => break stream,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
             };
             let _ = stream.write_all(request.as_bytes());
             let mut response = String::new();
@@ -346,10 +352,15 @@ fn missing_client_id_and_redirect_never_open_a_browser() {
 #[test]
 fn state_mismatch_is_reported_without_exchanging_a_code() {
     let http = MockHttp::default();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("reserve an available loopback port")
+        .local_addr()
+        .unwrap()
+        .port();
     let gw = RealAccountGateway::with_transport(
         http.clone(),
         Box::new(MemoryStore::new()),
-        settings_on_port(49161),
+        settings_on_port(port),
         Box::new(RecordingProbe::default()),
         BrowserHandle::new(CallbackBrowser {
             mode: CallbackMode::StateMismatch,

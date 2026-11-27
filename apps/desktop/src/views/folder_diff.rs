@@ -3,12 +3,15 @@
 
 use crate::motion::micro_transition;
 use crate::services::transfer_service::TransferRequest;
+use crate::session::Command;
+use crate::store::SessionStore;
 use crate::theme::{Palette, tabular_figures};
 use crate::views::components::{empty_or_error_panel, inline_status_panel, section_card};
-use crate::views::format::human_bytes;
+use crate::views::format::{human_bytes, kind_icon_and_label};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::transition;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
@@ -18,8 +21,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{
-    CloudPath, FolderCopyPlan, FolderDiffEntry, FolderDiffSummary, RecursiveDiffEntry,
-    RecursiveFolderDiffSummary, compare_directories,
+    CloudPath, ExportFormat, ExportRow, FolderCopyPlan, FolderDiffEntry, FolderDiffSummary,
+    RecursiveDiffEntry, RecursiveFolderDiffSummary, compare_directories,
 };
 use std::{
     rc::Rc,
@@ -57,6 +60,8 @@ struct DiffRow {
     right_bytes: Option<u64>,
     size_differs: bool,
     modified_differs: bool,
+    type_label: &'static str,
+    modified_at: Option<String>,
 }
 
 struct DiffResults {
@@ -67,6 +72,19 @@ struct DiffResults {
 }
 
 impl DiffResults {
+    fn export_rows(&self) -> Vec<ExportRow> {
+        self.rows
+            .iter()
+            .map(|row| ExportRow {
+                name: row.name.rsplit('/').next().unwrap_or(&row.name).to_owned(),
+                relative_path: row.name.clone(),
+                kind: row.type_label.to_owned(),
+                size_bytes: row.left_bytes.or(row.right_bytes),
+                modified_at: row.modified_at.clone(),
+            })
+            .collect()
+    }
+
     fn direct(summary: FolderDiffSummary, left: &CloudPath, right: &CloudPath) -> Self {
         let rows = summary
             .entries
@@ -79,6 +97,8 @@ impl DiffResults {
                     right_bytes: None,
                     size_differs: false,
                     modified_differs: false,
+                    type_label: kind_icon_and_label(entry).1,
+                    modified_at: entry.modified_at.clone(),
                 },
                 FolderDiffEntry::OnlyInRight(entry) => DiffRow {
                     name: entry.name.clone(),
@@ -87,6 +107,8 @@ impl DiffResults {
                     right_bytes: entry.bytes,
                     size_differs: false,
                     modified_differs: false,
+                    type_label: kind_icon_and_label(entry).1,
+                    modified_at: entry.modified_at.clone(),
                 },
                 FolderDiffEntry::SizeMismatch {
                     left: left_entry,
@@ -100,6 +122,8 @@ impl DiffResults {
                     right_bytes: right_entry.bytes,
                     size_differs: *size_differs,
                     modified_differs: *modified_differs,
+                    type_label: kind_icon_and_label(left_entry).1,
+                    modified_at: left_entry.modified_at.clone(),
                 },
                 FolderDiffEntry::Identical { left, .. } => DiffRow {
                     name: left.name.clone(),
@@ -108,6 +132,8 @@ impl DiffResults {
                     right_bytes: left.bytes,
                     size_differs: false,
                     modified_differs: false,
+                    type_label: kind_icon_and_label(left).1,
+                    modified_at: left.modified_at.clone(),
                 },
             })
             .collect();
@@ -133,6 +159,8 @@ impl DiffResults {
                     right_bytes: None,
                     size_differs: false,
                     modified_differs: false,
+                    type_label: "文件",
+                    modified_at: file.modified_at.clone(),
                 },
                 RecursiveDiffEntry::OnlyInRight(file) => DiffRow {
                     name: file.relative_path.clone(),
@@ -141,6 +169,8 @@ impl DiffResults {
                     right_bytes: file.bytes,
                     size_differs: false,
                     modified_differs: false,
+                    type_label: "文件",
+                    modified_at: file.modified_at.clone(),
                 },
                 RecursiveDiffEntry::MetadataMismatch {
                     left: left_file,
@@ -154,6 +184,8 @@ impl DiffResults {
                     right_bytes: right_file.bytes,
                     size_differs: *size_differs,
                     modified_differs: *modified_differs,
+                    type_label: "文件",
+                    modified_at: left_file.modified_at.clone(),
                 },
                 RecursiveDiffEntry::Identical(file) => DiffRow {
                     name: file.relative_path.clone(),
@@ -162,6 +194,8 @@ impl DiffResults {
                     right_bytes: file.bytes,
                     size_differs: false,
                     modified_differs: false,
+                    type_label: "文件",
+                    modified_at: file.modified_at.clone(),
                 },
             })
             .collect();
@@ -184,6 +218,7 @@ enum DiffLoad {
 }
 
 pub(crate) struct FolderDiffView {
+    store: Entity<SessionStore>,
     left: CloudPath,
     right: CloudPath,
     load: DiffLoad,
@@ -208,6 +243,7 @@ impl Drop for FolderDiffView {
 
 impl FolderDiffView {
     pub(crate) fn new(
+        store: Entity<SessionStore>,
         left: CloudPath,
         right: CloudPath,
         on_copy: FolderDiffCopyHandler,
@@ -227,6 +263,7 @@ impl FolderDiffView {
             },
         );
         let mut view = Self {
+            store,
             left,
             right,
             load: DiffLoad::Loading,
@@ -573,6 +610,8 @@ impl Render for FolderDiffView {
                 );
                 let left_count = results.left_to_right.as_ref().map_or(0, |plan| plan.items.len());
                 let right_count = results.right_to_left.as_ref().map_or(0, |plan| plan.items.len());
+                let export_rows = results.export_rows();
+                let store_export = self.store.clone();
                 let mut content = v_flex().w_full().gap_3()
                     .child(
                         h_flex().w_full().flex_wrap().items_center().gap_2()
@@ -601,6 +640,45 @@ impl Render for FolderDiffView {
                     ).title("结果不完整")))
                     .child(
                         h_flex().w_full().flex_wrap().items_center().gap_2()
+                            .child({
+                                let store = store_export.clone();
+                                let rows = export_rows.clone();
+                                Button::new("folder-diff-export-list")
+                                    .ghost().small().icon(IconName::Download).label("导出清单")
+                                    .accessibility_label("导出目录对比清单")
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let mut menu = menu;
+                                        for (format, save) in [
+                                            (ExportFormat::Csv, false),
+                                            (ExportFormat::Csv, true),
+                                            (ExportFormat::Markdown, false),
+                                            (ExportFormat::Markdown, true),
+                                        ] {
+                                            let store = store.clone();
+                                            let rows = rows.clone();
+                                            let label = format!(
+                                                "{} {}",
+                                                if save { "保存" } else { "复制" },
+                                                format.label()
+                                            );
+                                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                                move |_, _, cx| {
+                                                    store.update(cx, |store, cx| {
+                                                        store.dispatch(
+                                                            Command::ExportListing {
+                                                                rows: rows.clone(),
+                                                                format,
+                                                                save,
+                                                            },
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            ));
+                                        }
+                                        menu
+                                    })
+                            })
                             .child(
                                 Button::new("folder-diff-copy-left").primary().small()
                                     .icon(IconName::ArrowRight)
@@ -640,13 +718,14 @@ impl Render for FolderDiffView {
 }
 
 pub(crate) fn open_folder_diff_sheet(
+    store: Entity<SessionStore>,
     left: CloudPath,
     right: CloudPath,
     on_copy: FolderDiffCopyHandler,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let view = cx.new(|cx| FolderDiffView::new(left, right, on_copy, window, cx));
+    let view = cx.new(|cx| FolderDiffView::new(store, left, right, on_copy, window, cx));
     window.open_dialog(cx, move |dialog, _window, _cx| {
         dialog.title("对比两栏目录").w(px(760.)).child(view.clone())
     });

@@ -78,6 +78,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod export;
 mod new;
 mod sheets;
 mod shortcuts;

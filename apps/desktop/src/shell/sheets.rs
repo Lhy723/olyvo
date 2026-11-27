@@ -100,7 +100,14 @@ impl OlyvoApp {
                     app.open_copy_plan(request, journal_available, window, cx);
                 });
             });
-        crate::views::folder_diff::open_folder_diff_sheet(left, right, on_copy, window, cx);
+        crate::views::folder_diff::open_folder_diff_sheet(
+            self.store.clone(),
+            left,
+            right,
+            on_copy,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn browse_preview(

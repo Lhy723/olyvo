@@ -196,14 +196,17 @@ mod tests {
             )
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !pid_file.exists() && Instant::now() < deadline {
+        let pid = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            if Instant::now() >= deadline {
+                panic!("child did not publish a pid before the test deadline");
+            }
             thread::sleep(Duration::from_millis(5));
-        }
-        let pid: i32 = fs::read_to_string(&pid_file)
-            .expect("child started")
-            .trim()
-            .parse()
-            .unwrap();
+        };
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(worker.join().unwrap(), Err(RecursiveDiffFailure::Cancelled));
         // `kill(pid, 0)` fails once the child has been reaped.

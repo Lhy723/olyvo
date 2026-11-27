@@ -10,7 +10,7 @@ use crate::models::index_model::{IndexAction, IndexFailure, IndexSnapshot, ScanO
 use crate::models::search_model::{SearchNotice, SearchRequestId, SearchResults};
 use crate::models::setup_model::{SetupCommand, SetupEffect};
 use olyvo_catalog::SearchHit;
-use olyvo_domain::{CloudEntry, CloudPath};
+use olyvo_domain::{CloudEntry, CloudPath, ExportFormat, ExportRow};
 use std::collections::BTreeMap;
 
 #[allow(dead_code)]
@@ -159,6 +159,12 @@ pub enum Command {
     RenameRemoteLabel {
         raw_name: String,
         backend: Option<String>,
+    },
+    /// Copy or save a privacy-safe listing snapshot selected by the user.
+    ExportListing {
+        rows: Vec<ExportRow>,
+        format: ExportFormat,
+        save: bool,
     },
 }
 

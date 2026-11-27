@@ -3,16 +3,18 @@ use crate::infra::settings::BrowseViewMode;
 use crate::motion::{effective_duration_ms, effective_reduce_motion};
 use crate::session::{Command, PaneId, PaneLayout, WorkspaceView};
 use crate::theme::Palette;
+use crate::views::export::rows_from_entries;
 use crate::views::format::kind_icon_and_label;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_domain::CloudEntry;
+use olyvo_domain::{CloudEntry, ExportFormat};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
@@ -675,6 +677,12 @@ impl WorkspaceHeaderView {
         let view_mode = state.browse_view_mode();
         let inspector_open = state.inspector_open();
         let filter_open = state.folder_filter_open() || !pane_state.filter().is_empty();
+        let export_rows = pane_state.location().map_or_else(Vec::new, |parent| {
+            rows_from_entries(
+                parent,
+                (0..pane_state.rows_count()).filter_map(|index| pane_state.visible_row(index)),
+            )
+        });
         let is_spinning = self
             .refresh_spin_until
             .is_some_and(|until| Instant::now() < until);
@@ -797,6 +805,43 @@ impl WorkspaceHeaderView {
                         .on_click(move |_, window, cx| handler(window, cx)),
                 )
             })
+        })
+        .child({
+            let store = self.store.clone();
+            let rows = export_rows;
+            Button::new("hdr-export-list")
+                .ghost()
+                .small()
+                .icon(IconName::Download)
+                .label("导出清单")
+                .accessibility_label("导出当前目录清单")
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    for (format, save) in [
+                        (ExportFormat::Csv, false),
+                        (ExportFormat::Csv, true),
+                        (ExportFormat::Markdown, false),
+                        (ExportFormat::Markdown, true),
+                    ] {
+                        let store = store.clone();
+                        let rows = rows.clone();
+                        let label =
+                            format!("{} {}", if save { "保存" } else { "复制" }, format.label());
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            store.update(cx, |store, cx| {
+                                store.dispatch(
+                                    Command::ExportListing {
+                                        rows: rows.clone(),
+                                        format,
+                                        save,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }));
+                    }
+                    menu
+                })
         })
         .child(
             Button::new("hdr-toggle-inspector")

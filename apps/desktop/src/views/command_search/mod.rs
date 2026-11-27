@@ -30,13 +30,14 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     spinner::Spinner,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use history::SearchHistory;
-use olyvo_domain::{CloudEntry, CloudPath};
+use olyvo_domain::{CloudEntry, CloudPath, ExportFormat};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -46,6 +47,8 @@ mod results;
 #[cfg(test)]
 mod tests;
 
+#[allow(unused_imports)]
+pub(crate) use crate::views::export::row_from_hit;
 #[allow(unused_imports)]
 pub(crate) use crate::views::format::{format_epoch_utc, human_bytes as format_bytes_label};
 #[allow(unused_imports)]
@@ -582,6 +585,14 @@ impl Render for CommandSearchOverlay {
         // so `ext:pdf` never highlights the extension inside a filename.
         let keyword = cleared_query(&query);
         let notice = search.notice();
+        let export_rows = search.results().map_or_else(Vec::new, |results| {
+            results
+                .groups
+                .iter()
+                .flat_map(|group| group.hits.iter())
+                .map(row_from_hit)
+                .collect::<Vec<_>>()
+        });
 
         let mut content = v_flex().w_full().gap_3().p_4();
 
@@ -733,6 +744,48 @@ impl Render for CommandSearchOverlay {
                                 ),
                             ),
                     )
+                    .child({
+                        let store = self.store.clone();
+                        let rows = export_rows;
+                        Button::new("cmd-search-export-list")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Download)
+                            .label("导出清单")
+                            .accessibility_label("导出搜索结果清单")
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu;
+                                for (format, save) in [
+                                    (ExportFormat::Csv, false),
+                                    (ExportFormat::Csv, true),
+                                    (ExportFormat::Markdown, false),
+                                    (ExportFormat::Markdown, true),
+                                ] {
+                                    let store = store.clone();
+                                    let rows = rows.clone();
+                                    let label = format!(
+                                        "{} {}",
+                                        if save { "保存" } else { "复制" },
+                                        format.label()
+                                    );
+                                    menu = menu.item(PopupMenuItem::new(label).on_click(
+                                        move |_, _, cx| {
+                                            store.update(cx, |store, cx| {
+                                                store.dispatch(
+                                                    Command::ExportListing {
+                                                        rows: rows.clone(),
+                                                        format,
+                                                        save,
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            })
+                    })
                     .child(
                         Button::new("cmd-search-close-btn")
                             .ghost()

@@ -5,6 +5,7 @@ pub(crate) mod app_owned_meta;
 pub(crate) mod async_signal;
 pub(crate) mod diagnostics;
 #[allow(dead_code)]
+pub(crate) mod list_export;
 pub(crate) mod listing_cache;
 #[allow(dead_code)]
 pub(crate) mod media_meta;

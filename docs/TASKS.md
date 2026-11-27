@@ -4,6 +4,25 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V5 Wave 3–5 acceptance scorecard (2026-11-27)
+
+Five atomic commits: `ae5e6c1` (V5-3A), `d7e8e05` (V5-3B), `880bc60` (V5-4A), `9400d7e` (V5-4B), `HEAD` (V5-5A). Every commit passed `scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo test -p olyvo-desktop --features keychain-oauth`.
+
+| Metric | V5 Wave 1–2 baseline | Wave 3–5 final result | Acceptance note |
+| --- | --- | --- | --- |
+| Workspace tests | 1,003 passed / 3 ignored | **1,019 passed / 3 ignored** | Default desktop **407 passed / 2 ignored**; `keychain-oauth` desktop **424 passed / 2 ignored**. |
+| Largest non-test desktop implementation | 1,197 (`shell/mod.rs`) | **1,198 (`shell/mod.rs`)** | **0** files over 1,200 lines. |
+| Home → search | No type drill-down | File-type slices open ⌘K with matching chips | Image/video/document/audio/archive/code covered; `Other` opens unfiltered search. GUI unobserved. |
+| MillerColumns | Fixed equal columns | Per-tab clamped ratios, drag/reset, 250 ms full-path hover | Pure clamp/restore/dwell tests pass; drag/tooltip GUI unobserved. |
+| Motion | Existing shared 135 ms primitive | Tab/pin/Diff/Inspector micro transitions | Arc endpoint/monotonic and Reduce Motion tests pass; visual smoothness unobserved. |
+| Keyboard/sidebar/history | No numeric tab shortcuts or context menu | ⌘1–⌘8 / ⌘9, five-action remote menu, eight-entry memory-only history | Clamp/Help/dedup/cap/zero-I/O tests pass; real keyboard/menu/IME behavior unobserved. |
+| Preview find | No in-page find | ⌘F, UTF-8 ASCII/CJK matches, cyclic navigation, layered Esc, wrap, copy-all Toast | Pure match/cycle/Esc tests pass; real focus/scroll/IME behavior unobserved. |
+| Safe list export | None | CSV/Markdown copy/save from Browse/search/Diff; new 0600 files; Finder Toast | Formula/escaping/unknown-size/relative-path/no-overwrite tests pass; picker/Folder/real export unobserved. |
+
+**Task status:** V5-3A, V5-3B, V5-4A, V5-4B and V5-5A are **DONE in code and unit tests**. Search history has no persistence path; exports contain only name, remote-relative path, type, size and modification time; no credentials, tokens, account names or local config paths are added. No Cargo direct dependency was added; Wave 6B ADR-gated writes remain unstarted.
+
+**Wave 6A human macOS / real-cloud acceptance still open:** breadcrumb quick-switch and Esc/outside-click; five-stage RSS sampling; Preview 2.0 plus V5-4B find/wrap/copy; FIFO plus bandwidth limiting; Toast/focus-ring/shortcut/multi-select behavior; Folder Diff 2.0 safe copy and recursive cancel; Miller drag/hover; Home type drill-down; sidebar context menu; memory search history with Chinese IME; CSV/Markdown file picker, 0600 output and Finder reveal; VoiceOver pass. No screen observation is claimed for these items.
+
 ## V5 Wave 1–2 acceptance scorecard (2026-11-26)
 
 Six atomic commits: `2dab151` (V5-1A Part 1), `0bb68a1` (V5-1A Part 2), `519db04` (V5-1B), `b36f89a` (V5-2A), `e4b1b8d` (V5-2B), `HEAD` (V5-2C). Every commit passed `scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo test -p olyvo-desktop --features keychain-oauth`.
