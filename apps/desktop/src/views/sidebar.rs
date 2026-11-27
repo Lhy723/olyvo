@@ -4,7 +4,7 @@
 //! rebuilds the remote list, and `SidebarCollapsible::Offcanvas` collapses
 //! cleanly to `0px` (`⌘\`) without losing keyboard clarity.
 
-use crate::motion::effective_spring;
+use crate::motion::{effective_spring, micro_transition};
 use crate::session::{
     ActiveSheet, Command, ProbeStatus, RemoteSource, SidebarRemote, WorkspaceView,
 };
@@ -12,6 +12,7 @@ use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, SIDEBAR_WIDTH, tabular_figures};
 use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
@@ -99,22 +100,41 @@ impl SidebarView {
                     .suffix({
                         let path_for_unpin = pin.path.clone();
                         let handler = self.on_pin_intent.clone();
-                        move |_window, _cx| {
+                        move |window, cx| {
                             let path = path_for_unpin.clone();
                             let handler = handler.clone();
-                            Button::new(SharedString::from(format!(
-                                "sidebar-unpin-{}",
-                                path.relative_path()
-                            )))
-                            .icon(IconName::Close)
-                            .ghost()
-                            .xsmall()
-                            .tooltip("取消置顶")
-                            .accessibility_label("取消置顶")
-                            .on_click(move |_, window, cx| {
-                                handler(PinIntent::Unpin(path.clone()), window, cx);
-                            })
-                            .into_any_element()
+                            let phase = transition(
+                                (
+                                    SharedString::from(format!(
+                                        "sidebar-pin-row-{}",
+                                        path.relative_path()
+                                    )),
+                                    "opacity",
+                                ),
+                                1.0_f32,
+                                micro_transition(cx.reduce_motion()),
+                                window,
+                                cx,
+                            );
+                            div()
+                                .opacity(phase)
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "sidebar-unpin-{}",
+                                        path.relative_path()
+                                    )))
+                                    .icon(IconName::Close)
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("取消置顶")
+                                    .accessibility_label("取消置顶")
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            handler(PinIntent::Unpin(path.clone()), window, cx);
+                                        },
+                                    ),
+                                )
+                                .into_any_element()
                         }
                     })
                     .on_click(move |_, window, cx| {
@@ -134,19 +154,39 @@ impl SidebarView {
                     }),
             );
         }
+        let pin_key = self
+            .pinned
+            .iter()
+            .map(|pin| pin.path.to_string())
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
         Some(
             SidebarGroup::new("常用位置")
-                .suffix(move |_, _cx| {
+                .suffix(move |window, cx| {
                     let handler = handler_for_add.clone();
-                    Button::new("sidebar-pin-current")
-                        .icon(IconName::Plus)
-                        .ghost()
-                        .xsmall()
-                        .tooltip("置顶当前文件夹")
-                        .accessibility_label("置顶当前文件夹")
-                        .on_click(move |_, window, cx| {
-                            handler(PinIntent::PinActivePane, window, cx);
-                        })
+                    let phase = transition(
+                        (
+                            SharedString::from(format!("sidebar-pins-{pin_key}")),
+                            "opacity",
+                        ),
+                        1.0_f32,
+                        micro_transition(cx.reduce_motion()),
+                        window,
+                        cx,
+                    );
+                    div()
+                        .opacity(phase)
+                        .child(
+                            Button::new("sidebar-pin-current")
+                                .icon(IconName::Plus)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("置顶当前文件夹")
+                                .accessibility_label("置顶当前文件夹")
+                                .on_click(move |_, window, cx| {
+                                    handler(PinIntent::PinActivePane, window, cx);
+                                }),
+                        )
                         .into_any_element()
                 })
                 .child(menu),

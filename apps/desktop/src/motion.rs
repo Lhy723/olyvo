@@ -115,8 +115,9 @@ pub(crate) fn overlay_transition(reduce_motion: bool) -> Transition {
 #[cfg(test)]
 mod tests {
     use super::{
-        HOVER_DWELL_MS, MICRO_MS, OVERLAY_MS, SPINNER_DELAY_MS, effective_duration_ms,
-        effective_reduce_motion, effective_spring, micro_duration, overlay_duration, panel_spring,
+        HOVER_DWELL_MS, MICRO_MS, OVERLAY_MS, SPINNER_DELAY_MS, arc_ease_out,
+        effective_duration_ms, effective_reduce_motion, effective_spring, micro_duration,
+        overlay_duration, panel_spring,
     };
     use crate::infra::settings::MotionPreference;
     use gpui_kit::{SpringConfig, SpringState};
@@ -200,6 +201,19 @@ mod tests {
                 Duration::from_millis(160)
             );
             assert!(effective_spring(reduce).is_some());
+        }
+    }
+
+    #[test]
+    fn arc_ease_out_is_endpoint_safe_and_monotonic() {
+        let easing = arc_ease_out();
+        assert_eq!(easing.sample(0.0), 0.0);
+        assert_eq!(easing.sample(1.0), 1.0);
+        let mut previous = 0.0;
+        for step in 1..=100 {
+            let value = easing.sample(step as f32 / 100.0);
+            assert!(value >= previous, "micro transitions must not reverse");
+            previous = value;
         }
     }
 

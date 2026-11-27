@@ -7,6 +7,7 @@
 use crate::infra::media_meta::{
     MediaMetadata, parse_media_metadata, supports_header_metadata_probe,
 };
+use crate::motion::micro_transition;
 use crate::services::thumbnail_service::{
     ThumbnailEvent, ThumbnailState, ThumbnailStore, is_eligible_for_thumbnail,
 };
@@ -19,6 +20,7 @@ use crate::views::format::{
     format_modified, human_bytes, kind_icon_and_label, selection_summary_label,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -188,7 +190,7 @@ impl InspectorView {
 }
 
 impl Render for InspectorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.store.read(cx).state();
         if !state.inspector_open() {
             return div().into_any_element();
@@ -201,6 +203,28 @@ impl Render for InspectorView {
                 .selection_entries_with_path()
                 .map(|(path, entries)| (path.clone(), entries))
         };
+        let selection_key = selection
+            .as_ref()
+            .map_or_else(String::new, |(path, entries)| {
+                format!(
+                    "{path}\u{1f}{}",
+                    entries
+                        .iter()
+                        .map(|entry| entry.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\u{1f}")
+                )
+            });
+        let selection_phase = transition(
+            (
+                SharedString::from(format!("inspector-selection-{selection_key}")),
+                "opacity",
+            ),
+            1.0_f32,
+            micro_transition(cx.reduce_motion()),
+            window,
+            cx,
+        );
         let (copy_possible, config_scope) = {
             let s = self.store.read(cx).state();
             (
@@ -694,7 +718,7 @@ impl Render for InspectorView {
             );
         }
 
-        panel.into_any_element()
+        panel.opacity(selection_phase).into_any_element()
     }
 }
 

@@ -6,7 +6,9 @@
 //! window be moved by the empty part of the bar.
 
 use super::*;
-use crate::motion::{MICRO_MS, effective_duration_ms, effective_reduce_motion, micro_transition};
+use crate::motion::{
+    MICRO_MS, arc_ease_out, effective_duration_ms, effective_reduce_motion, micro_transition,
+};
 use gpui_kit::base::{Interpolate, transition};
 
 impl OlyvoApp {
@@ -48,11 +50,24 @@ impl OlyvoApp {
         };
         let can_close = tabs.len() > 1;
         let can_add = tabs.len() < crate::session::MAX_TABS;
+        // A count/selection-keyed phase gives both new and removed tabs one
+        // shared 135ms Arc ease-out pulse instead of a hard list snap.
+        let tab_bar_phase = transition(
+            (
+                SharedString::from(format!("workspace-tabs-{}-{}", tabs.len(), active_id.0)),
+                "opacity",
+            ),
+            1.0_f32,
+            micro_transition(reduce_motion),
+            window,
+            cx,
+        );
         let store_sidebar = self.store.clone();
         let store_new = self.store.clone();
 
         h_flex()
             .id("workspace-tab-bar")
+            .opacity(tab_bar_phase)
             .w_full()
             .h(px(36.))
             .flex_shrink_0()
@@ -154,10 +169,11 @@ impl OlyvoApp {
                         )
                     });
                 if tab_anim_dur > Duration::ZERO {
+                    let easing = arc_ease_out();
                     pill.with_animation(
                         SharedString::from(format!("tab-enter-{}", tab_id.0)),
                         gpui_kit::Animation::new(tab_anim_dur)
-                            .with_easing(gpui_kit::ease_out_quint()),
+                            .with_easing(move |progress| easing.sample(progress)),
                         |el, d| el.opacity(d.clamp(0.0, 1.0)),
                     )
                     .into_any_element()

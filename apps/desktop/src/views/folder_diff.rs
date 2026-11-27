@@ -1,11 +1,13 @@
 //! Read-only Folder Diff 2.0: direct or bounded recursive comparison, keyword
 //! and kind filters, and safe single-sided copy projections.
 
+use crate::motion::micro_transition;
 use crate::services::transfer_service::TransferRequest;
 use crate::theme::{Palette, tabular_figures};
 use crate::views::components::{empty_or_error_panel, inline_status_panel, section_card};
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
@@ -436,6 +438,28 @@ impl FolderDiffView {
         group
     }
 
+    fn animated_group(
+        title: String,
+        rows: &[&DiffRow],
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let phase = transition(
+            (
+                SharedString::from(format!("folder-diff-group-{title}")),
+                "opacity",
+            ),
+            1.0_f32,
+            micro_transition(cx.reduce_motion()),
+            window,
+            cx,
+        );
+        Self::group(&title, rows, palette)
+            .opacity(phase)
+            .mt(px((1.0 - phase) * 4.0))
+    }
+
     fn filtered_rows<'a>(&self, results: &'a DiffResults) -> Vec<&'a DiffRow> {
         let needle = self.keyword.trim().to_lowercase();
         results
@@ -476,7 +500,7 @@ impl FolderDiffView {
 }
 
 impl Render for FolderDiffView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let loading_recursive = self.recursive && matches!(self.load, DiffLoad::Loading);
         let mut body = v_flex().w_full().gap_3().child(
@@ -539,7 +563,14 @@ impl Render for FolderDiffView {
                 let only_left: Vec<_> = rows.iter().copied().filter(|row| row.kind == RowKind::OnlyLeft).collect();
                 let only_right: Vec<_> = rows.iter().copied().filter(|row| row.kind == RowKind::OnlyRight).collect();
                 let mismatched: Vec<_> = rows.iter().copied().filter(|row| row.kind == RowKind::Mismatch).collect();
-                let identical: Vec<_> = rows.iter().copied().filter(|row| row.kind == RowKind::Identical).collect();
+                let identical_all: Vec<_> = results.rows.iter().filter(|row| row.kind == RowKind::Identical).collect();
+                let identical_phase = transition(
+                    ("folder-diff-identical-opacity", "opacity"),
+                    if self.show_identical { 1.0_f32 } else { 0.0_f32 },
+                    micro_transition(cx.reduce_motion()),
+                    window,
+                    cx,
+                );
                 let left_count = results.left_to_right.as_ref().map_or(0, |plan| plan.items.len());
                 let right_count = results.right_to_left.as_ref().map_or(0, |plan| plan.items.len());
                 let mut content = v_flex().w_full().gap_3()
@@ -589,11 +620,17 @@ impl Render for FolderDiffView {
                         "folder-diff-no-overwrite",
                         "复制仍会进入现有预览审批，并使用 --ignore-existing。同名大小/修改时间不同的文件不会自动覆盖。",
                     ))
-                    .child(Self::group(&format!("仅左侧存在（{}）", only_left.len()), &only_left, &palette))
-                    .child(Self::group(&format!("仅右侧存在（{}）", only_right.len()), &only_right, &palette))
-                    .child(Self::group(&format!("同名但大小/修改时间不同（{}）", mismatched.len()), &mismatched, &palette));
-                if !identical.is_empty() {
-                    content = content.child(Self::group("完全一致", &identical, &palette));
+                    .child(Self::animated_group(format!("仅左侧存在（{}）", only_left.len()), &only_left, &palette, window, cx))
+                    .child(Self::animated_group(format!("仅右侧存在（{}）", only_right.len()), &only_right, &palette, window, cx))
+                    .child(Self::animated_group(format!("同名但大小/修改时间不同（{}）", mismatched.len()), &mismatched, &palette, window, cx));
+                if !identical_all.is_empty()
+                    && (self.show_identical || identical_phase > 0.01)
+                {
+                    content = content.child(
+                        Self::group("完全一致", &identical_all, &palette)
+                            .opacity(identical_phase)
+                            .mt(px((1.0 - identical_phase) * 4.0)),
+                    );
                 }
                 content.into_any_element()
             }
