@@ -178,7 +178,6 @@ impl FileListView {
             let pane = state.pane(pane_id);
             (pane.selection().clone(), pane.location().cloned())
         };
-        let dwell_ready = self.dwell_ready_row;
 
         let mut items = Vec::with_capacity(range.len());
         for painted_ix in range {
@@ -187,19 +186,19 @@ impl FileListView {
             let Some((row, ix)) = self.display_row(painted_ix) else {
                 continue;
             };
+            let dwell_ready = self.dwell_ready_target == Some(HoverTarget::Row(ix));
             let is_selected = selection.contains(row.name.as_ref());
             let is_focused = selection.focus() == Some(row.name.as_ref());
             let group_name = SharedString::from(format!("row-grp-{}-{ix}", pane_id.key()));
             let row_id = SharedString::from(format!("file-row-{}-{}", pane_id.key(), row.name));
             let icon_color = if row.is_dir { p.accent } else { p.text_muted };
-            let full_tooltip = if dwell_ready == Some(ix) {
-                Some(SharedString::from(format!(
-                    "{} · {}",
-                    row.name, row.kind_label
-                )))
-            } else {
-                None
-            };
+            let full_tooltip = dwell_ready.then(|| {
+                location
+                    .as_ref()
+                    .and_then(|parent| parent.join(row.name.as_ref()).ok())
+                    .map(|path| SharedString::from(path.to_string()))
+                    .unwrap_or_else(|| row.name.clone())
+            });
 
             let open_id = SharedString::from(format!("row-open-{}-{ix}", pane_id.key()));
             let copy_id = SharedString::from(format!("row-copy-{}-{ix}", pane_id.key()));
@@ -464,10 +463,13 @@ impl FileListView {
                 );
 
             if let Some(tip) = full_tooltip {
-                let _ = location.as_ref();
-                row_el = row_el.tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                });
+                row_el = row_el
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    // The view already enforced HOVER_DWELL_MS; do not add
+                    // GPUI's default 500 ms tooltip delay on top of it.
+                    .tooltip_show_delay(Duration::ZERO);
             }
 
             items.push(row_el.into_any_element());

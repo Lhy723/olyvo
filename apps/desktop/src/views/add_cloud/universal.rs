@@ -51,14 +51,7 @@ impl AddCloudView {
         match config.catalog.status() {
             ConfigStatus::Idle => {
                 body = body.child(toolbar).child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .p_4()
-                        .rounded(px(10.))
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border)
+                    compact_section_card(palette, SPACE_LG, SPACE_SM)
                         .child(
                             div()
                                 .text_size(px(13.))
@@ -86,24 +79,10 @@ impl AddCloudView {
                 );
             }
             ConfigStatus::Loading => {
-                body = body.child(toolbar).child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .p_4()
-                        .rounded(px(10.))
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(Spinner::new().small())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("正在读取本机 rclone 的全部后端 schema…"),
-                        ),
-                );
+                body = body.child(toolbar).child(inline_status_panel(
+                    "正在读取本机 rclone 的全部后端 schema…",
+                    palette,
+                ));
             }
             ConfigStatus::Error => {
                 let message = config
@@ -111,9 +90,14 @@ impl AddCloudView {
                     .failure()
                     .map(|failure| failure.message())
                     .unwrap_or("无法读取后端列表。");
-                body = body.child(toolbar).child(
-                    Alert::error("universal-catalog-error", message).title("后端列表不可用"),
-                );
+                body = body.child(toolbar).child(empty_or_error_panel(
+                    "universal-catalog-error",
+                    "后端列表不可用",
+                    message,
+                    None,
+                    None,
+                    palette,
+                ));
             }
             ConfigStatus::Ready => match &config.draft {
                 None => {
@@ -176,14 +160,7 @@ impl AddCloudView {
             }
             if has_templates {
                 container = container.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .p_4()
-                        .rounded(px(12.))
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border)
+                    section_card(palette)
                         .child(
                             div()
                                 .text_xs()
@@ -234,15 +211,7 @@ impl AddCloudView {
                 )
             });
 
-        let mut list = v_flex()
-            .w_full()
-            .gap_1p5()
-            .p_4()
-            .rounded(px(12.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
-            .child(header_row);
+        let mut list = section_card(palette).child(header_row);
 
         if rows.is_empty() {
             list = list.child(
@@ -275,17 +244,8 @@ impl AddCloudView {
                 let backend = row.name.clone();
                 let title = backend_title(&backend);
                 list = list.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
+                    record_row_card(palette, px(6.))
                         .justify_between()
-                        .gap_3()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(8.))
-                        .bg(palette.card_bg)
-                        .border_1()
-                        .border_color(palette.border)
                         .hover(|s| s.bg(palette.hover_bg))
                         .child(
                             v_flex()
@@ -354,14 +314,7 @@ impl AddCloudView {
             .map(|t| t.guidance)
             .unwrap_or("按 schema 填写连接字段；高级或可选字段可在下方展开。");
 
-        let mut form = v_flex()
-            .w_full()
-            .gap_4()
-            .p_5()
-            .rounded(px(12.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
+        let mut form = section_card(palette).gap_4()
             .child(
                 h_flex()
                     .w_full()
@@ -405,7 +358,7 @@ impl AddCloudView {
                                     .text_color(palette.text)
                                     .child(backend_title(&draft.backend)),
                             )
-                            .child(badge_chip(
+                            .child(colored_badge(
                                 &draft.backend,
                                 palette.accent_soft,
                                 palette.accent_text,
@@ -603,7 +556,7 @@ impl AddCloudView {
                         )
                         .child(div().flex_1().min_w_0().child(editor))
                         .when_some(secret_status, |row, status| {
-                            row.child(badge_chip(
+                            row.child(colored_badge(
                                 status,
                                 if status == "已设置" {
                                     palette.success_soft
@@ -702,14 +655,8 @@ impl AddCloudView {
             &self.secret_values,
         );
 
-        let mut panel = v_flex()
-            .w_full()
+        let mut panel = section_card(palette)
             .gap_3()
-            .p_3p5()
-            .rounded(px(10.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
             .child(
                 h_flex()
                     .w_full()
@@ -758,14 +705,7 @@ impl AddCloudView {
                     .child(vm.target_notice),
             );
 
-        let mut fields_box = v_flex()
-            .w_full()
-            .gap_1p5()
-            .p_3()
-            .rounded(px(8.))
-            .bg(palette.card_bg)
-            .border_1()
-            .border_color(palette.border);
+        let mut fields_box = record_card(palette, SPACE_MD, SPACE_XS);
         for row in &vm.rows {
             fields_box = fields_box.child(
                 h_flex()
@@ -783,7 +723,7 @@ impl AddCloudView {
                             .child(row.label.clone()),
                     )
                     .child(if row.secret {
-                        badge_chip(
+                        colored_badge(
                             &row.display_value,
                             if row.is_set {
                                 palette.success_soft
@@ -835,14 +775,8 @@ impl AddCloudView {
         {
             let copy_cmd = command.clone();
             panel = panel.child(
-                v_flex()
-                    .w_full()
+                notice_card(palette, NoticeTone::Warning)
                     .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(palette.card_bg)
-                    .border_1()
-                    .border_color(palette.amber)
                     .child(
                         div()
                             .font_family(mono)

@@ -14,6 +14,7 @@ pub(crate) const SPACE_LG: Pixels = px(16.);
 pub(crate) const RADIUS_SM: Pixels = px(6.);
 pub(crate) const RADIUS_MD: Pixels = px(8.);
 pub(crate) const RADIUS_LG: Pixels = px(12.);
+pub(crate) const RADIUS_PILL: Pixels = px(999.);
 
 pub(crate) const FONT_XS: Pixels = px(11.);
 pub(crate) const FONT_SM: Pixels = px(12.);

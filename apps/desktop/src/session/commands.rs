@@ -91,6 +91,8 @@ pub enum Command {
     SetInspector(bool),
     ToggleDock,
     SetSearchQuery(String),
+    /// Opens the global palette with a structured query for Home drill-down.
+    OpenSearchWithQuery(String),
     BeginSearch {
         request: SearchRequestId,
     },

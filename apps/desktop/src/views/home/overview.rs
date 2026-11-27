@@ -202,6 +202,7 @@ impl HomeSummaryViewModel {
                     value: account.entry_count as f32,
                     detail: SharedString::from(format!("{} 个文件", account.entry_count)),
                     color_slot: ix,
+                    kind: None,
                 });
             }
             let index_label = if !snapshot.enabled {
@@ -253,6 +254,7 @@ impl HomeSummaryViewModel {
                 value: b.used as f32,
                 detail: human_bytes(b.used),
                 color_slot: b.slot,
+                kind: None,
             })
             .collect();
 
@@ -263,6 +265,7 @@ impl HomeSummaryViewModel {
                 value: connected_remotes as f32,
                 detail: SharedString::from(format!("{connected_remotes} 个")),
                 color_slot: 1, // success green
+                kind: None,
             });
         }
         if unprobed_remotes > 0 {
@@ -271,6 +274,7 @@ impl HomeSummaryViewModel {
                 value: unprobed_remotes as f32,
                 detail: SharedString::from(format!("{unprobed_remotes} 个")),
                 color_slot: 4, // subtle/muted
+                kind: None,
             });
         }
         if failed_remotes > 0 {
@@ -279,6 +283,7 @@ impl HomeSummaryViewModel {
                 value: failed_remotes as f32,
                 detail: SharedString::from(format!("{failed_remotes} 个")),
                 color_slot: 3, // danger rose
+                kind: None,
             });
         }
 
@@ -328,6 +333,7 @@ impl HomeSummaryViewModel {
                     },
                     detail: SharedString::from(detail),
                     color_slot: slot,
+                    kind: Some(totals.kind),
                 });
             }
             top_files = snapshot

@@ -2,6 +2,7 @@ use super::HomeView;
 use super::overview::HomeSummaryViewModel;
 use crate::session::Command;
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::views::command_search::FilterChip;
 use crate::views::components::section_card;
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
@@ -50,6 +51,34 @@ pub(crate) const fn kind_label(kind: FileKind) -> &'static str {
         FileKind::Archive => "压缩包",
         FileKind::Code => "代码",
         FileKind::Other => "其他",
+    }
+}
+
+pub(super) fn kind_chip(kind: FileKind) -> Option<FilterChip> {
+    match kind {
+        FileKind::Image => Some(FilterChip::Image),
+        FileKind::Video => Some(FilterChip::Video),
+        FileKind::Audio => Some(FilterChip::Audio),
+        FileKind::Document => Some(FilterChip::Document),
+        FileKind::Archive => Some(FilterChip::Archive),
+        FileKind::Code => Some(FilterChip::Code),
+        FileKind::Other => None,
+    }
+}
+
+impl HomeView {
+    pub(super) fn drilldown_kind(
+        &self,
+        kind: FileKind,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = kind_chip(kind)
+            .and_then(FilterChip::token)
+            .unwrap_or_default();
+        self.store.update(cx, |store, cx| {
+            store.dispatch(Command::OpenSearchWithQuery(query), cx)
+        });
     }
 }
 
@@ -108,6 +137,8 @@ pub(crate) struct PieSliceDatum {
     pub value: f32,
     pub detail: SharedString,
     pub color_slot: usize,
+    /// Present only for file-type slices.
+    pub kind: Option<FileKind>,
 }
 
 impl HomeView {
@@ -307,7 +338,10 @@ impl HomeView {
                         )
                         .child(div().text_xs().text_color(palette.text_muted).child(
                             if active_metric == HomePieMetric::FileTypes {
-                                vm.file_type_total.clone()
+                                SharedString::from(format!(
+                                    "{} · 点击类型打开 ⌘K 并筛选",
+                                    vm.file_type_total
+                                ))
                             } else {
                                 SharedString::from(
                                     "按已用空间、索引文件数、文件类型或连通状态占比展示",
@@ -354,42 +388,52 @@ impl HomeView {
 
         let mut legend = v_flex().flex_1().min_w_0().gap_2().justify_center();
         for slice in &slices {
-            legend = legend.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .size(px(8.))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(Self::slot_color(slice.color_slot, palette)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(palette.text)
-                                    .child(slice.label.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_features(tabular_figures())
-                            .text_color(palette.text_muted)
-                            .child(slice.detail.clone()),
-                    ),
-            );
+            let kind = slice.kind;
+            let row = h_flex()
+                .id(SharedString::from(format!(
+                    "home-pie-legend-{}",
+                    slice.label
+                )))
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(8.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(Self::slot_color(slice.color_slot, palette)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(slice.label.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_features(tabular_figures())
+                        .text_color(palette.text_muted)
+                        .child(slice.detail.clone()),
+                );
+            legend = legend.child(row.when(active_metric == HomePieMetric::FileTypes, |row| {
+                row.cursor_pointer()
+                    .hover(|row| row.bg(palette.hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.drilldown_kind(kind.unwrap_or(FileKind::Other), window, cx);
+                    }))
+            }));
         }
 
         card.child(

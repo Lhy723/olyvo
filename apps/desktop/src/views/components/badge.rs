@@ -1,9 +1,9 @@
 use crate::theme::Palette;
 use crate::theme::palette::tabular_figures;
-use crate::theme::tokens::RADIUS_SM;
+use crate::theme::tokens::{RADIUS_PILL, RADIUS_SM};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, h_flex};
+use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex};
 use gpui_kit::*;
 use gpui_kit::{App, ClickEvent, Div, SharedString, Window, div};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +15,26 @@ pub(crate) enum BadgeTone {
     Danger,
     Neutral,
 }
+
+/// Shared compact badge for view-specific semantic colors that are already
+/// resolved from the active palette.
+pub(crate) fn colored_badge(
+    label: impl Into<SharedString>,
+    background: gpui_kit::Hsla,
+    foreground: gpui_kit::Hsla,
+) -> Div {
+    div()
+        .flex_shrink_0()
+        .px_2()
+        .py_0p5()
+        .rounded(RADIUS_PILL)
+        .bg(background)
+        .text_size(px(11.))
+        .font_medium()
+        .text_color(foreground)
+        .child(label.into())
+}
+
 pub(crate) fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, cx: &App) -> Div {
     let palette = Palette::current(cx);
     let (foreground, background) = match tone {

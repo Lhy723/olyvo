@@ -224,41 +224,38 @@ impl SettingsView {
 
         let safety_guardrail = SettingItem::render(|_options, _window, cx| {
             let palette = Palette::current(cx);
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap_3()
-                .p_3()
-                .rounded(px(10.))
-                .bg(palette.success_soft)
-                .border_1()
-                .border_color(palette.border_strong)
-                .child(
-                    div().mt_0p5().flex_shrink_0().child(
-                        Icon::new(IconName::ShieldCheck)
-                            .small()
-                            .text_color(palette.success),
-                    ),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text)
-                                .child("不可绕过的只读与不覆盖安全防线"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("Olyvo v1 仅使用 rclone copy / copyto --ignore-existing 与非破坏性 mkdir 创建计划内空目录。严禁 sync、delete、move、purge 或覆盖同名文件；任何跨云盘写入都必须经过逐文件预览确认，并在启动前将任务持久化到本机日志。"),
+            notice_card(&palette, NoticeTone::Success).child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div().mt_0p5().flex_shrink_0().child(
+                            Icon::new(IconName::ShieldCheck)
+                                .small()
+                                .text_color(palette.success),
                         ),
-                )
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text)
+                                    .child("不可绕过的只读与不覆盖安全防线"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("Olyvo v1 仅使用 rclone copy / copyto --ignore-existing 与非破坏性 mkdir 创建计划内空目录。严禁 sync、delete、move、purge 或覆盖同名文件；任何跨云盘写入都必须经过逐文件预览确认，并在启动前将任务持久化到本机日志。"),
+                            ),
+                    ),
+            )
         })
         .keywords(["安全", "只读", "copy", "ignore-existing", "不覆盖"]);
 

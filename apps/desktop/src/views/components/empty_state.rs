@@ -33,6 +33,14 @@ pub(crate) fn empty_panel(
                 .child(hint.into()),
         )
 }
+pub(crate) fn inline_empty_state(message: impl Into<SharedString>, palette: &Palette) -> Div {
+    div()
+        .w_full()
+        .py_3()
+        .text_xs()
+        .text_color(palette.text_muted)
+        .child(message.into())
+}
 pub(crate) fn compact_empty_box(message: impl Into<SharedString>, palette: &Palette) -> Div {
     v_flex()
         .w_full()

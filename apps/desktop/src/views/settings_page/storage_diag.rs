@@ -116,14 +116,7 @@ impl SettingsView {
 
             if confirming && let Some(report) = &scan {
                 box_ui = box_ui.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(palette.danger_soft)
-                        .border_1()
-                        .border_color(palette.danger)
+                    notice_card(&palette, NoticeTone::Danger)
                         .child(
                             div()
                                 .text_xs()
@@ -342,14 +335,7 @@ impl SettingsView {
                     &palette,
                 ))
                 .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .p_3()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.elevated_bg)
+                    record_card(&palette, SPACE_MD, SPACE_XS)
                         .child(
                             div()
                                 .text_xs()

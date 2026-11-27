@@ -5,8 +5,8 @@
 
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
 use super::{
-    HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match, project_rows,
-    release_rows_on_tab_change,
+    HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match,
+    hover_dwell_ready, project_rows, release_rows_on_tab_change,
 };
 use crate::infra::settings::RowDensity;
 use crate::session::TabId;
@@ -49,8 +49,32 @@ fn row_display_data_precomputes_dir_placeholder_and_file_size() {
 }
 
 #[test]
-fn hover_dwell_threshold_is_250ms_and_spinner_delay_is_300ms() {
+fn full_path_tooltip_waits_for_the_250ms_hover_dwell() {
+    let started = std::time::Instant::now();
     assert_eq!(HOVER_DWELL_MS, 250);
+    assert!(!hover_dwell_ready(
+        Some(started),
+        started + std::time::Duration::from_millis(249)
+    ));
+    assert!(hover_dwell_ready(
+        Some(started),
+        started + std::time::Duration::from_millis(250)
+    ));
+    assert!(hover_dwell_ready(
+        Some(started),
+        started + std::time::Duration::from_millis(251)
+    ));
+    assert!(!hover_dwell_ready(
+        None,
+        started + std::time::Duration::from_secs(1)
+    ));
+    assert!(!hover_dwell_ready(
+        Some(started),
+        started
+            .checked_sub(std::time::Duration::from_millis(1))
+            .unwrap()
+    ));
+
     assert_eq!(SPINNER_DELAY_MS, 300);
     assert_eq!(RowDensity::Comfortable.row_height_px(), 36.);
     assert_eq!(RowDensity::Compact.row_height_px(), 28.);

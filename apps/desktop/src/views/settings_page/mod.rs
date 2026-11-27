@@ -18,6 +18,10 @@ use crate::services::thumbnail_service::ThumbnailStore;
 use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
 use crate::store::{SessionStore, connection_label, connection_status_token};
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::theme::tokens::{SPACE_MD, SPACE_SM, SPACE_XS};
+use crate::views::components::{
+    NoticeTone, empty_or_error_panel, inline_empty_state, notice_card, record_card, record_row_card,
+};
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::group_box::GroupBoxVariant;

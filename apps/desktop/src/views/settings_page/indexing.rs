@@ -51,33 +51,26 @@ impl SettingsView {
 
             if let Some((action, failure)) = index_failure {
                 let b_dismiss = b_status.clone();
-                panel = panel.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Alert::error(
-                                    "settings-index-failure",
-                                    SharedString::from(action.message(failure)),
-                                )
-                                .title("索引操作未成功"),
-                            ),
-                        )
-                        .child(
-                            Button::new("settings-index-failure-dismiss")
-                                .ghost()
-                                .small()
-                                .label("知道了")
-                                .on_click(move |_, _, cx| {
-                                    let s = b_dismiss.read(cx).store.clone();
-                                    s.update(cx, |st, cx| {
-                                        st.dispatch(Command::DismissIndexFailure, cx);
-                                    });
-                                }),
-                        ),
-                );
+                panel = panel.child(empty_or_error_panel(
+                    "settings-index-failure",
+                    "索引操作未成功",
+                    SharedString::from(action.message(failure)),
+                    None,
+                    Some(
+                        Button::new("settings-index-failure-dismiss")
+                            .ghost()
+                            .small()
+                            .label("知道了")
+                            .on_click(move |_, _, cx| {
+                                let s = b_dismiss.read(cx).store.clone();
+                                s.update(cx, |st, cx| {
+                                    st.dispatch(Command::DismissIndexFailure, cx);
+                                });
+                            })
+                            .into_any_element(),
+                    ),
+                    &palette,
+                ));
             }
 
             let summary_text = format!(
@@ -140,16 +133,8 @@ impl SettingsView {
             if let Some(scan) = &scanning {
                 let b_cancel = b_status.clone();
                 panel = panel.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
+                    record_row_card(&palette, SPACE_SM)
                         .justify_between()
-                        .gap_2()
-                        .p_2p5()
-                        .rounded(px(8.))
-                        .bg(palette.card_bg)
-                        .border_1()
-                        .border_color(palette.border)
                         .child(
                             h_flex()
                                 .min_w_0()
@@ -213,14 +198,7 @@ impl SettingsView {
                 let b_confirm = b_status.clone();
                 let b_abort = b_status.clone();
                 panel = panel.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(8.))
-                        .bg(palette.danger_soft)
-                        .border_1()
-                        .border_color(palette.danger)
+                    notice_card(&palette, NoticeTone::Danger)
                         .child(
                             div()
                                 .text_xs()
@@ -290,8 +268,9 @@ impl SettingsView {
 
             let mut list = v_flex().w_full().gap_2();
             if sidebar_remotes.is_empty() {
-                list = list.child(div().text_xs().text_color(palette.text_muted).child(
+                list = list.child(inline_empty_state(
                     "尚未配置任何云盘；在「添加网盘」中连接云盘后，可在此按账号独立开关索引。",
+                    &palette,
                 ));
             } else {
                 for remote in &sidebar_remotes {
@@ -303,17 +282,8 @@ impl SettingsView {
                     let b_row = b_accounts.clone();
 
                     list = list.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
+                        record_row_card(&palette, SPACE_MD)
                             .justify_between()
-                            .gap_3()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.))
-                            .bg(palette.card_bg)
-                            .border_1()
-                            .border_color(palette.border)
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -393,13 +363,7 @@ impl SettingsView {
 
         let privacy_item = SettingItem::render(|_options, _window, cx| {
             let palette = Palette::current(cx);
-            div()
-                .w_full()
-                .p_3()
-                .rounded(px(8.))
-                .bg(palette.card_bg)
-                .border_1()
-                .border_color(palette.border)
+            record_card(&palette, SPACE_MD, px(0.))
                 .text_xs()
                 .text_color(palette.text_muted)
                 .child(INDEX_PRIVACY_SUMMARY)

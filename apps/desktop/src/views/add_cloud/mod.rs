@@ -30,6 +30,12 @@ use crate::session::{
 };
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::theme::tokens::{RADIUS_MD, RADIUS_PILL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
+use crate::views::components::{
+    BadgeTone, NoticeTone, colored_badge, compact_section_card, empty_or_error_panel,
+    inline_empty_state, inline_status_panel, notice_card, record_card, record_row_card,
+    section_card, status_badge,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
@@ -838,14 +844,7 @@ impl Render for AddCloudView {
                     .on_click(cx.listener(|this, _, _, cx| this.return_home(cx))),
             );
 
-        let mut tabs_bar = h_flex()
-            .w_full()
-            .gap_1p5()
-            .p_1()
-            .rounded(px(11.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border);
+        let mut tabs_bar = record_card(&palette, SPACE_XS, SPACE_XS);
         for tab in AddCloudTab::ALL {
             let active = self.active_tab == tab;
             tabs_bar = tabs_bar.child(
@@ -854,7 +853,7 @@ impl Render for AddCloudView {
                     .flex_1()
                     .h(px(34.))
                     .px_3()
-                    .rounded(px(8.))
+                    .rounded(RADIUS_MD)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -940,19 +939,6 @@ fn field_label(id: &OptionId) -> String {
         "pass" | "password" => "密码 (pass)".into(),
         _ => id.label(),
     }
-}
-
-fn badge_chip(label: &str, bg: Hsla, fg: Hsla) -> Div {
-    div()
-        .flex_shrink_0()
-        .px_2()
-        .py_0p5()
-        .rounded(px(999.))
-        .bg(bg)
-        .text_size(px(11.))
-        .font_medium()
-        .text_color(fg)
-        .child(SharedString::from(label.to_owned()))
 }
 
 mod manage;

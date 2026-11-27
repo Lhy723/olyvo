@@ -1,8 +1,29 @@
 // Explicit imports only: parent `gpui_kit::*` glob shadows `#[test]`.
 use super::{HomePieMetric, HomeSummaryViewModel};
 use crate::services::transfer_service::TransferHistory;
+use crate::session::ActiveSheet;
 use crate::session::{Command, Connection, Effect, Event, RemoteQuotaState, Route, SessionState};
+use crate::views::command_search::FilterChip;
+use olyvo_catalog::FileKind;
 use olyvo_rclone::StorageQuota;
+
+#[test]
+fn file_type_drilldown_uses_the_matching_search_chip_and_opens_the_palette() {
+    for (kind, chip) in [
+        (FileKind::Image, FilterChip::Image),
+        (FileKind::Video, FilterChip::Video),
+        (FileKind::Document, FilterChip::Document),
+        (FileKind::Code, FilterChip::Code),
+    ] {
+        assert_eq!(super::charts::kind_chip(kind), Some(chip));
+        let query = chip.token().expect("kind chip has a structured token");
+        let mut state = SessionState::new(Route::Home);
+        state.apply(Command::OpenSearchWithQuery(query.clone()));
+        assert_eq!(state.search().query(), query);
+        assert_eq!(state.active_sheet(), ActiveSheet::CommandSearch);
+    }
+    assert_eq!(super::charts::kind_chip(FileKind::Other), None);
+}
 
 #[test]
 fn home_summary_reports_honest_quotas_without_inventing_missing_totals() {

@@ -775,6 +775,11 @@ impl SessionState {
                 Vec::new()
             }
             Command::SetSearchQuery(query) => self.set_search_query(query),
+            Command::OpenSearchWithQuery(query) => {
+                let mut effects = self.set_search_query(query);
+                effects.extend(self.apply(Command::OpenSheet(ActiveSheet::CommandSearch)));
+                effects
+            }
             Command::BeginSearch { request } => self.begin_search(request),
             Command::RetrySearch => self.retry_search(),
             Command::SetSearchNotice(notice) => {

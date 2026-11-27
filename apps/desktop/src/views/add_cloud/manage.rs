@@ -113,13 +113,10 @@ impl AddCloudView {
             );
 
         if remotes.is_empty() {
-            list_card = list_card.child(
-                div()
-                    .py_3()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("还没有任何已配置的云盘。请在「快捷连接 OAuth」或「全部 71 种协议」中添加，或在本机 rclone 中配置后刷新。"),
-            );
+            list_card = list_card.child(inline_empty_state(
+                "还没有任何已配置的云盘。请在「快捷连接 OAuth」或「全部 71 种协议」中添加，或在本机 rclone 中配置后刷新。",
+                palette,
+            ));
         } else {
             for remote in &remotes {
                 list_card = list_card.child(self.render_remote_row(remote, state, palette, cx));
@@ -129,14 +126,7 @@ impl AddCloudView {
         if let Some(pending_delete) = sink.pending_delete() {
             let pending_delete = pending_delete.to_owned();
             list_card = list_card.child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(palette.danger_soft)
-                    .border_1()
-                    .border_color(palette.danger)
+                notice_card(palette, NoticeTone::Danger)
                     .child(
                         div()
                             .text_xs()
@@ -191,14 +181,7 @@ impl AddCloudView {
                 .unwrap_or("暂无可恢复的 0600 备份快照（仅在应用独占配置被写入或删除前自动生成）。")
         };
 
-        let mut rollback_card = v_flex()
-            .w_full()
-            .gap_2()
-            .p_3p5()
-            .rounded(px(10.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
+        let mut rollback_card = compact_section_card(palette, SPACE_MD, SPACE_SM)
             .child(
                 div()
                     .text_size(px(13.))
@@ -230,14 +213,7 @@ impl AddCloudView {
 
         if sink.pending_rollback() {
             rollback_card = rollback_card.child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(palette.amber_soft)
-                    .border_1()
-                    .border_color(palette.amber)
+                notice_card(palette, NoticeTone::Warning)
                     .child(
                         div()
                             .text_xs()
@@ -294,20 +270,17 @@ impl AddCloudView {
             .find(|a| a.remote == remote.raw_name);
         let needs_reauth = managed.is_some_and(|a| a.needs_reauth);
 
-        let (probe_label, probe_bg, probe_fg) = match remote.probe_status {
-            ProbeStatus::Connected => {
-                ("已连接 (live probe)", palette.success_soft, palette.success)
-            }
+        let (probe_label, probe_tone) = match remote.probe_status {
+            ProbeStatus::Connected => ("已连接 (live probe)", BadgeTone::Success),
             ProbeStatus::Failed => (
                 if needs_reauth {
                     "需要重新授权"
                 } else {
                     "探测失败"
                 },
-                palette.danger_soft,
-                palette.danger,
+                BadgeTone::Danger,
             ),
-            ProbeStatus::Unprobed => ("未探测", palette.hover_bg, palette.text_muted),
+            ProbeStatus::Unprobed => ("未探测", BadgeTone::Neutral),
         };
 
         let source_label = match remote.source {
@@ -465,52 +438,47 @@ impl AddCloudView {
             None => format!("{source_label} · {}", remote.raw_name),
         };
 
-        let mut card = v_flex()
-            .w_full()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded(px(8.))
-            .bg(palette.card_bg)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(13.))
-                                            .font_semibold()
-                                            .text_color(palette.text)
-                                            .child(SharedString::from(remote.display_name.clone())),
-                                    )
-                                    .child(badge_chip(probe_label, probe_bg, probe_fg)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(actions),
-            );
+        let mut card = record_card(palette, SPACE_SM, SPACE_SM).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_semibold()
+                                        .text_color(palette.text)
+                                        .child(SharedString::from(remote.display_name.clone())),
+                                )
+                                .child(
+                                    status_badge(probe_label, probe_tone, cx)
+                                        .flex_shrink_0()
+                                        .font_medium(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(subtitle),
+                        ),
+                )
+                .child(actions),
+        );
 
         if let Some((edit_remote, edit_backend)) = editing_target {
             let parsed_label = validate_friendly_label(&self.editing_label_value);

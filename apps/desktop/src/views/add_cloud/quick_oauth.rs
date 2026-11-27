@@ -16,24 +16,9 @@ impl AddCloudView {
         let mono = cx.theme().mono_font_family.clone();
 
         let provider_meta = |provider: AccountProvider| match provider {
-            AccountProvider::Google => (
-                "只读浏览",
-                palette.success_soft,
-                palette.success,
-                "安全浏览与跨云复制读取",
-            ),
-            AccountProvider::OneDrive => (
-                "可读写",
-                palette.accent_soft,
-                palette.accent_text,
-                "支持读取与跨云复制写入",
-            ),
-            AccountProvider::Dropbox => (
-                "可读写",
-                palette.accent_soft,
-                palette.accent_text,
-                "支持读取与跨云复制写入",
-            ),
+            AccountProvider::Google => ("只读浏览", BadgeTone::Success, "安全浏览与跨云复制读取"),
+            AccountProvider::OneDrive => ("可读写", BadgeTone::Accent, "支持读取与跨云复制写入"),
+            AccountProvider::Dropbox => ("可读写", BadgeTone::Accent, "支持读取与跨云复制写入"),
         };
 
         let active_step: u8 = match &quick.phase {
@@ -51,7 +36,7 @@ impl AddCloudView {
                 .gap_1p5()
                 .px_2p5()
                 .py_1()
-                .rounded(px(999.))
+                .rounded(RADIUS_PILL)
                 .border_1()
                 .border_color(if is_current {
                     palette.accent
@@ -66,7 +51,7 @@ impl AddCloudView {
                 .child(
                     div()
                         .size(px(18.))
-                        .rounded(px(999.))
+                        .rounded(RADIUS_PILL)
                         .bg(if is_current || is_done {
                             palette.accent
                         } else {
@@ -123,24 +108,21 @@ impl AddCloudView {
         let mut selector_row = h_flex().w_full().gap_2p5();
         for provider in AccountProvider::ALL {
             let is_active = provider == active_provider;
-            let (badge_label, badge_bg, badge_fg, role_desc) = provider_meta(provider);
+            let (badge_label, badge_tone, role_desc) = provider_meta(provider);
             selector_row = selector_row.child(
-                div()
+                record_card(palette, SPACE_MD, px(0.))
                     .id(SharedString::from(format!(
                         "oauth-card-{}",
                         provider.as_str()
                     )))
                     .flex_1()
                     .min_w_0()
-                    .p_3()
-                    .rounded(px(10.))
                     .cursor_pointer()
                     .bg(if is_active {
                         palette.selected_bg
                     } else {
                         palette.elevated_bg
                     })
-                    .border_1()
                     .border_color(if is_active {
                         palette.accent
                     } else {
@@ -168,7 +150,11 @@ impl AddCloudView {
                                             palette.text_muted
                                         },
                                     ))
-                                    .child(badge_chip(badge_label, badge_bg, badge_fg)),
+                                    .child(
+                                        status_badge(badge_label, badge_tone, cx)
+                                            .flex_shrink_0()
+                                            .font_medium(),
+                                    ),
                             )
                             .child(
                                 div()
@@ -205,14 +191,7 @@ impl AddCloudView {
             && label_error.is_none()
             && !missing_client_id_for_secret;
 
-        let step1_card = v_flex()
-            .w_full()
-            .gap_2p5()
-            .p_3p5()
-            .rounded(px(10.))
-            .bg(palette.card_bg)
-            .border_1()
-            .border_color(palette.border)
+        let step1_card = compact_section_card(palette, SPACE_MD, SPACE_SM)
             .child(
                 div()
                     .text_xs()
@@ -222,92 +201,80 @@ impl AddCloudView {
             )
             .child(selector_row);
 
-        let mut step2_card = v_flex()
-            .w_full()
-            .gap_3()
-            .p_3p5()
-            .rounded(px(10.))
-            .bg(palette.elevated_bg)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child(if quick.reauth_remote.is_some() {
-                                format!("第 2 步 · 重新授权 {}", active_provider.label())
-                            } else {
-                                format!(
-                                    "第 2 步 · 为 {} 起个名字并授权登录",
-                                    active_provider.label()
-                                )
-                            }),
-                    )
-                    .child(
-                        Button::new("oauth-toggle-advanced")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.show_oauth_advanced)
-                            .icon(if self.show_oauth_advanced {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .label(if self.show_oauth_advanced {
-                                "收起高级与安全选项"
-                            } else {
-                                "高级与安全说明"
-                            })
-                            .accessibility_label(if self.show_oauth_advanced {
-                                "收起高级与安全选项"
-                            } else {
-                                "高级与安全说明"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_oauth_advanced = !this.show_oauth_advanced;
-                                cx.notify();
-                            })),
-                    ),
-            );
+        let mut step2_card = compact_section_card(palette, SPACE_MD, SPACE_MD).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text)
+                        .child(if quick.reauth_remote.is_some() {
+                            format!("第 2 步 · 重新授权 {}", active_provider.label())
+                        } else {
+                            format!(
+                                "第 2 步 · 为 {} 起个名字并授权登录",
+                                active_provider.label()
+                            )
+                        }),
+                )
+                .child(
+                    Button::new("oauth-toggle-advanced")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.show_oauth_advanced)
+                        .icon(if self.show_oauth_advanced {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .label(if self.show_oauth_advanced {
+                            "收起高级与安全选项"
+                        } else {
+                            "高级与安全说明"
+                        })
+                        .accessibility_label(if self.show_oauth_advanced {
+                            "收起高级与安全选项"
+                        } else {
+                            "高级与安全说明"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_oauth_advanced = !this.show_oauth_advanced;
+                            cx.notify();
+                        })),
+                ),
+        );
 
         if let Some(target_remote) = &quick.reauth_remote {
             step2_card = step2_card.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2p5()
-                    .py_2()
-                    .rounded(px(8.))
-                    .bg(palette.accent_soft)
-                    .border_1()
-                    .border_color(palette.accent)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text)
-                            .child(format!("重授权目标：{target_remote}（先备份再更新凭证）")),
-                    )
-                    .child(
-                        Button::new("oauth-cancel-reauth-target")
-                            .ghost()
-                            .small()
-                            .label("改为新增连接")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch_config(
-                                    ConfigCommand::CancelQuickOAuthReauthTarget,
-                                    cx,
-                                );
-                            })),
-                    ),
+                notice_card(palette, NoticeTone::Accent).child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(format!("重授权目标：{target_remote}（先备份再更新凭证）")),
+                        )
+                        .child(
+                            Button::new("oauth-cancel-reauth-target")
+                                .ghost()
+                                .small()
+                                .label("改为新增连接")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dispatch_config(
+                                        ConfigCommand::CancelQuickOAuthReauthTarget,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
             );
         } else {
             step2_card = step2_card.child(
@@ -381,14 +348,7 @@ impl AddCloudView {
 
         if self.show_oauth_advanced {
             step2_card = step2_card.child(
-                v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(palette.card_bg)
-                    .border_1()
-                    .border_color(palette.border)
+                record_card(palette, SPACE_MD, SPACE_SM)
                     .when(quick.reauth_remote.is_none(), |col| {
                         col.child(
                             v_flex()
@@ -540,17 +500,9 @@ impl AddCloudView {
                         let mut chips = h_flex().w_full().flex_wrap().gap_1p5();
                         for scope in scopes_to_show {
                             chips = chips.child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(6.))
-                                    .bg(palette.elevated_bg)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .text_xs()
+                                status_badge(scope, BadgeTone::Neutral, cx)
                                     .font_family(mono.clone())
-                                    .text_color(palette.accent_text)
-                                    .child(scope),
+                                    .text_color(palette.accent_text),
                             );
                         }
                         card.child(chips)
@@ -639,96 +591,80 @@ impl AddCloudView {
                     None => String::new(),
                 };
                 body = body.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .p_3p5()
-                        .rounded(px(10.))
-                        .bg(palette.card_bg)
-                        .border_1()
-                        .border_color(palette.accent)
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .child(Spinner::new().small())
-                                .child(div().min_w_0().text_xs().text_color(palette.text).child(
-                                    format!(
-                                        "第 3 步 · 请在系统浏览器中完成 {} 授权{target_note}…",
-                                        provider.label(),
-                                    ),
-                                )),
-                        )
-                        .child(
-                            Button::new("oauth-waiting-cancel")
-                                .ghost()
-                                .small()
-                                .icon(IconName::X)
-                                .label("取消")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dispatch_config(ConfigCommand::CancelQuickOAuth, cx);
-                                })),
-                        ),
+                    notice_card(palette, NoticeTone::Accent).child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Spinner::new().small())
+                                    .child(div().min_w_0().text_xs().text_color(palette.text).child(
+                                        format!(
+                                            "第 3 步 · 请在系统浏览器中完成 {} 授权{target_note}…",
+                                            provider.label(),
+                                        ),
+                                    )),
+                            )
+                            .child(
+                                Button::new("oauth-waiting-cancel")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::X)
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dispatch_config(ConfigCommand::CancelQuickOAuth, cx);
+                                    })),
+                            ),
+                    ),
                 );
             }
             QuickOAuthPhase::Failed { provider, failure } => {
                 let retry_provider = *provider;
-                body = body.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .p_3p5()
-                        .rounded(px(10.))
-                        .bg(palette.card_bg)
-                        .border_1()
-                        .border_color(palette.danger)
-                        .child(
-                            Alert::error("add-cloud-oauth-error", failure.message())
-                                .title(format!("{} 授权未完成", provider.label())),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("oauth-error-retry")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::RefreshCw)
-                                        .label("重试授权")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.start_quick_oauth(retry_provider, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("oauth-error-dismiss")
-                                        .ghost()
-                                        .small()
-                                        .label("关闭提示")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dispatch_config(
-                                                ConfigCommand::DismissQuickOAuthNotice,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        ),
-                );
+                body = body.child(empty_or_error_panel(
+                    "add-cloud-oauth-error",
+                    format!("{} 授权未完成", provider.label()),
+                    failure.message(),
+                    None,
+                    Some(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("oauth-error-retry")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("重试授权")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_quick_oauth(retry_provider, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("oauth-error-dismiss")
+                                    .ghost()
+                                    .small()
+                                    .label("关闭提示")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dispatch_config(
+                                            ConfigCommand::DismissQuickOAuthNotice,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .into_any_element(),
+                    ),
+                    palette,
+                ));
             }
             QuickOAuthPhase::Connected { provider, remote } => {
                 let browse_remote = remote.clone();
                 body = body.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2p5()
-                        .p_4()
-                        .rounded(px(10.))
-                        .bg(palette.card_bg)
-                        .border_1()
-                        .border_color(palette.success)
+                    notice_card(palette, NoticeTone::Success)
                         .child(
                             Alert::info(
                                 "add-cloud-oauth-connected",

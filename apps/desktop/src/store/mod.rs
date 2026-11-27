@@ -11,7 +11,7 @@
 use crate::models::search_model::SearchRequestId;
 use crate::services::catalog::CatalogService;
 use crate::session::{
-    Command, Effect, Event, PaneId, Route, SessionState, TabState, WorkspaceView,
+    ActiveSheet, Command, Effect, Event, PaneId, Route, SessionState, TabState, WorkspaceView,
 };
 use gpui_kit::{Context, EventEmitter};
 use olyvo_catalog::CancelToken;
@@ -68,6 +68,8 @@ pub(crate) struct SessionStore {
     clipboard: Option<CopyClipboard>,
     /// UI-only effect drained by the shell after the store emits `Changed`.
     preview_request: Option<(olyvo_domain::CloudPath, CloudEntry)>,
+    /// UI-only palette open request carrying a structured query.
+    search_request: Option<String>,
     /// Prevents overlapping all-account inspections and their Toast summaries.
     health_check_running: bool,
 }
@@ -103,6 +105,7 @@ impl SessionStore {
             listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
             preview_request: None,
+            search_request: None,
             health_check_running: false,
         }
     }
@@ -136,6 +139,7 @@ impl SessionStore {
             listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
             preview_request: None,
+            search_request: None,
             health_check_running: false,
         }
     }
@@ -158,6 +162,10 @@ impl SessionStore {
 
     pub(crate) fn take_preview_request(&mut self) -> Option<(olyvo_domain::CloudPath, CloudEntry)> {
         self.preview_request.take()
+    }
+
+    pub(crate) fn take_search_request(&mut self) -> Option<String> {
+        self.search_request.take()
     }
 
     pub(crate) fn tabs(&self) -> &[crate::session::TabState] {
@@ -310,6 +318,14 @@ impl SessionStore {
 
     pub(crate) fn apply_store_command(&mut self, command: Command) -> Vec<Effect> {
         match command {
+            Command::OpenSearchWithQuery(query) => {
+                self.search_request = Some(query.clone());
+                let mut effects = self.apply_command_global(Command::SetSearchQuery(query));
+                effects.extend(
+                    self.apply_command_global(Command::OpenSheet(ActiveSheet::CommandSearch)),
+                );
+                effects
+            }
             Command::NewTab => self.open_new_tab(None),
             Command::NewTabAt(path) => self.open_new_tab(Some(path)),
             Command::CloseTab { id } => {

@@ -194,6 +194,13 @@ impl CommandSearchOverlay {
         cx.notify();
     }
 
+    /// Synchronizes an externally supplied structured query before focusing.
+    pub(crate) fn open_with_query(&self, query: String, window: &mut Window, cx: &mut App) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.focus_input(window, cx);
+    }
+
     /// Focuses the search input and marks the IME focus guard active.
     pub(crate) fn focus_input(&self, window: &mut Window, cx: &mut App) {
         self.focus_guard.mark_focused();

@@ -24,6 +24,13 @@ pub(crate) const DOCUMENT_EXTENSIONS: [&str; 13] = [
     "pdf", "md", "txt", "rtf", "doc", "docx", "xls", "xlsx", "csv", "tsv", "ppt", "pptx", "key",
 ];
 pub(crate) const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "mkv", "webm", "avi"];
+pub(crate) const AUDIO_EXTENSIONS: [&str; 8] =
+    ["mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "aiff"];
+pub(crate) const ARCHIVE_EXTENSIONS: [&str; 7] = ["zip", "rar", "7z", "tar", "gz", "bz2", "xz"];
+pub(crate) const CODE_EXTENSIONS: [&str; 16] = [
+    "rs", "py", "js", "jsx", "ts", "tsx", "java", "c", "cc", "cpp", "h", "hpp", "go", "rb", "php",
+    "swift",
+];
 /// Size presets, matching `size:>10mb` / `size:>100mb`.
 pub(crate) const SIZE_10MB: u64 = 10 * 1024 * 1024;
 pub(crate) const SIZE_100MB: u64 = 100 * 1024 * 1024;
@@ -42,6 +49,9 @@ pub(crate) enum FilterChip {
     Image,
     Document,
     Video,
+    Audio,
+    Archive,
+    Code,
     Above10Mb,
     Above100Mb,
     Within7Days,
@@ -50,12 +60,15 @@ pub(crate) enum FilterChip {
 
 impl FilterChip {
     /// Every chip, in render order.
-    pub(crate) const ROW: [Self; 9] = [
+    pub(crate) const ROW: [Self; 12] = [
         Self::All,
         Self::Folder,
         Self::Image,
         Self::Document,
         Self::Video,
+        Self::Audio,
+        Self::Archive,
+        Self::Code,
         Self::Above10Mb,
         Self::Above100Mb,
         Self::Within7Days,
@@ -69,6 +82,9 @@ impl FilterChip {
             Self::Image => "图片",
             Self::Document => "文档",
             Self::Video => "视频",
+            Self::Audio => "音频",
+            Self::Archive => "压缩包",
+            Self::Code => "代码",
             Self::Above10Mb => ">10MB",
             Self::Above100Mb => ">100MB",
             Self::Within7Days => "7天内",
@@ -80,9 +96,13 @@ impl FilterChip {
     /// chip.
     pub(crate) fn dimension(self) -> Option<QueryFilterKey> {
         match self {
-            Self::All | Self::Image | Self::Document | Self::Video => {
-                Some(QueryFilterKey::Extensions)
-            }
+            Self::All
+            | Self::Image
+            | Self::Document
+            | Self::Video
+            | Self::Audio
+            | Self::Archive
+            | Self::Code => Some(QueryFilterKey::Extensions),
             Self::Folder => None,
             Self::Above10Mb | Self::Above100Mb => Some(QueryFilterKey::Size),
             Self::Within7Days | Self::Within30Days => Some(QueryFilterKey::After),
@@ -94,6 +114,9 @@ impl FilterChip {
             Self::Image => &IMAGE_EXTENSIONS,
             Self::Document => &DOCUMENT_EXTENSIONS,
             Self::Video => &VIDEO_EXTENSIONS,
+            Self::Audio => &AUDIO_EXTENSIONS,
+            Self::Archive => &ARCHIVE_EXTENSIONS,
+            Self::Code => &CODE_EXTENSIONS,
             _ => &[],
         }
     }
@@ -102,9 +125,12 @@ impl FilterChip {
     /// client-side `文件夹`.
     pub(crate) fn token(self) -> Option<String> {
         match self {
-            Self::Image | Self::Document | Self::Video => {
-                Some(format!("ext:{}", self.extensions().join(",")))
-            }
+            Self::Image
+            | Self::Document
+            | Self::Video
+            | Self::Audio
+            | Self::Archive
+            | Self::Code => Some(format!("ext:{}", self.extensions().join(","))),
             Self::Above10Mb => Some("size:>10mb".to_owned()),
             Self::Above100Mb => Some("size:>100mb".to_owned()),
             Self::Within7Days => Some("after:7d".to_owned()),
@@ -126,7 +152,12 @@ pub(crate) fn chip_is_active(
     match chip {
         FilterChip::Folder => folder_only,
         FilterChip::All => !has_extension_token && !folder_only,
-        FilterChip::Image | FilterChip::Document | FilterChip::Video => {
+        FilterChip::Image
+        | FilterChip::Document
+        | FilterChip::Video
+        | FilterChip::Audio
+        | FilterChip::Archive
+        | FilterChip::Code => {
             let wanted = chip.extensions();
             tokens.iter().any(|token| match &token.filter {
                 QueryFilter::Extensions(list) => {
@@ -265,15 +296,22 @@ pub(crate) fn filter_pill_label(token: &QueryFilterToken, remotes: &[SidebarRemo
             format!("账号: {}", resolve_account_display(account, remotes))
         }
         QueryFilter::Extensions(list) => {
-            let matching_chip = [FilterChip::Image, FilterChip::Document, FilterChip::Video]
-                .into_iter()
-                .find(|chip| {
-                    let wanted = chip.extensions();
-                    list.len() == wanted.len()
-                        && wanted
-                            .iter()
-                            .all(|extension| list.iter().any(|value| value == extension))
-                });
+            let matching_chip = [
+                FilterChip::Image,
+                FilterChip::Document,
+                FilterChip::Video,
+                FilterChip::Audio,
+                FilterChip::Archive,
+                FilterChip::Code,
+            ]
+            .into_iter()
+            .find(|chip| {
+                let wanted = chip.extensions();
+                list.len() == wanted.len()
+                    && wanted
+                        .iter()
+                        .all(|extension| list.iter().any(|value| value == extension))
+            });
             match matching_chip {
                 Some(chip) => format!("类型: {}", chip.label()),
                 None => format!("扩展名: {}", list.join(", ")),
@@ -413,7 +451,7 @@ impl CommandSearchOverlay {
         );
         for (index, chip) in FilterChip::ROW.into_iter().enumerate() {
             // A dot separates the kind group from the size and time presets.
-            if index == 5 || index == 7 {
+            if index == 8 || index == 10 {
                 chips = chips.child(
                     div()
                         .px_1()

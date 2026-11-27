@@ -520,6 +520,10 @@ impl OlyvoApp {
                 {
                     this.browse_preview(parent, entry, window, cx);
                 }
+                if let Some(query) = store.update(cx, |store, _| store.take_search_request()) {
+                    this.command_search
+                        .update(cx, |search, cx| search.open_with_query(query, window, cx));
+                }
                 store.update(cx, |s, cx| s.auto_open_initial_remote(cx));
                 // Closing the palette removes the only focused element; without
                 // returning focus to the pane, global shortcuts (⌘K, Space, F2,

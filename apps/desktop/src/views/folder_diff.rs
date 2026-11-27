@@ -3,7 +3,7 @@
 
 use crate::services::transfer_service::TransferRequest;
 use crate::theme::{Palette, tabular_figures};
-use crate::views::components::section_card;
+use crate::views::components::{empty_or_error_panel, inline_status_panel, section_card};
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -11,9 +11,7 @@ use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
-    h_flex,
-    spinner::Spinner,
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -512,18 +510,26 @@ impl Render for FolderDiffView {
         );
 
         body = body.child(match &self.load {
-            DiffLoad::Loading => v_flex().h(px(240.)).w_full().items_center().justify_center().gap_2()
-                .child(Spinner::new().small())
-                .child(div().text_xs().text_color(palette.text_muted).child(if self.recursive {
+            DiffLoad::Loading => inline_status_panel(
+                if self.recursive {
                     "正在流式读取两侧文件树…"
                 } else {
                     "正在读取两侧当前目录…"
-                }))
-                .into_any_element(),
-            DiffLoad::Failed => Alert::error(
+                },
+                &palette,
+            )
+            .h(px(240.))
+            .justify_center()
+            .into_any_element(),
+            DiffLoad::Failed => empty_or_error_panel(
                 "folder-diff-load-failed",
+                "目录对比失败",
                 "无法读取两侧目录。没有开始任何复制；请检查网络或授权后重试。",
-            ).title("目录对比失败").into_any_element(),
+                None,
+                None,
+                &palette,
+            )
+            .into_any_element(),
             DiffLoad::Cancelled => Alert::warning(
                 "folder-diff-cancelled",
                 "递归对比已取消，子进程已回收；没有开始任何复制。",

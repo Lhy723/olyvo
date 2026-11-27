@@ -16,6 +16,7 @@ use crate::theme::{
     INSPECTOR_WIDTH, SIDEBAR_WIDTH,
     palette::{Palette, empty_state, tabular_figures},
 };
+use crate::views::file_list::miller_state::{MillerColumnRatios, MillerViewMemory};
 use crate::views::format::{format_modified, selection_summary_label};
 use crate::views::header::{DocFilter, doc_filter, set_doc_filter};
 use gpui_kit::StatefulInteractiveElement as _;
@@ -31,6 +32,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath};
 use std::{
+    cell::Cell,
     ops::Range,
     rc::Rc,
     time::{Duration, Instant},
@@ -65,6 +67,14 @@ pub(crate) fn should_show_skeleton(
     })
 }
 
+/// Whether a hover has lasted long enough to reveal its full-path tooltip.
+/// `saturating_duration_since` keeps clock skew from producing a false ready.
+pub(crate) fn hover_dwell_ready(started_at: Option<Instant>, now: Instant) -> bool {
+    started_at.is_some_and(|started| {
+        now.saturating_duration_since(started) >= Duration::from_millis(HOVER_DWELL_MS)
+    })
+}
+
 pub(crate) type OpenFileHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
 pub(crate) type CopyRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
 pub(crate) type InspectRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
@@ -82,6 +92,23 @@ struct ThumbBoxOptions {
 struct ContextMenuState {
     row_ix: Option<usize>,
     position: Point<Pixels>,
+}
+
+/// One dwell timer serves both current rows and Miller ancestor paths. The
+/// target identity prevents an old timer from opening a tooltip for a row that
+/// has since been replaced by another path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HoverTarget {
+    Row(usize),
+    Path(CloudPath),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MillerDragState {
+    tab: TabId,
+    divider: usize,
+    start_x: f32,
+    start_ratios: MillerColumnRatios,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,8 +153,13 @@ pub(crate) struct FileListView {
     active_tab: Option<TabId>,
     signature: Option<SnapshotSignature>,
     loading_started_at: Option<Instant>,
-    hovered_row: Option<usize>,
-    dwell_ready_row: Option<usize>,
+    hover_target: Option<HoverTarget>,
+    dwell_ready_target: Option<HoverTarget>,
+    hover_started_at: Option<Instant>,
+    /// Process-local only: tab -> Miller column proportions. No settings write.
+    miller_memory: MillerViewMemory,
+    miller_drag: Option<MillerDragState>,
+    miller_geometry: Rc<Cell<Option<Bounds<Pixels>>>>,
     type_ahead_buffer: String,
     type_ahead_last_at: Option<Instant>,
     context_menu: Option<ContextMenuState>,
@@ -175,8 +207,12 @@ impl FileListView {
             active_tab: None,
             signature: None,
             loading_started_at: None,
-            hovered_row: None,
-            dwell_ready_row: None,
+            hover_target: None,
+            dwell_ready_target: None,
+            hover_started_at: None,
+            miller_memory: MillerViewMemory::default(),
+            miller_drag: None,
+            miller_geometry: Rc::new(Cell::new(None)),
             type_ahead_buffer: String::new(),
             type_ahead_last_at: None,
             context_menu: None,
@@ -251,15 +287,27 @@ impl FileListView {
         self.display = None;
         self.active_tab = None;
         self.signature = None;
-        self.hovered_row = None;
-        self.dwell_ready_row = None;
+        self.hover_target = None;
+        self.dwell_ready_target = None;
+        self.hover_started_at = None;
         self.context_menu = None;
         cx.notify();
     }
 
     fn recompute_rows_if_needed(&mut self, cx: &App) {
         let tab = self.store.read(cx).active_tab_id();
-        release_rows_on_tab_change(tab, &mut self.active_tab, &mut self.rows, &mut self.display);
+        let tab_changed = release_rows_on_tab_change(
+            tab,
+            &mut self.active_tab,
+            &mut self.rows,
+            &mut self.display,
+        );
+        if tab_changed {
+            self.hover_target = None;
+            self.dwell_ready_target = None;
+            self.hover_started_at = None;
+            self.miller_drag = None;
+        }
         let state = self.store.read(cx).state();
         let pane = state.pane(self.pane);
         let visible_count = pane.rows_count();
@@ -300,8 +348,9 @@ impl FileListView {
         self.display = project_rows(chip, &session_rows).map(Rc::new);
         if location_changed {
             self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-            self.hovered_row = None;
-            self.dwell_ready_row = None;
+            self.hover_target = None;
+            self.dwell_ready_target = None;
+            self.hover_started_at = None;
         }
     }
 
@@ -358,25 +407,41 @@ impl FileListView {
     }
 
     fn on_row_hover(&mut self, row_ix: usize, hovered: bool, cx: &mut Context<Self>) {
+        self.on_hover_target(HoverTarget::Row(row_ix), hovered, cx);
+    }
+
+    fn on_path_hover(&mut self, path: CloudPath, hovered: bool, cx: &mut Context<Self>) {
+        self.on_hover_target(HoverTarget::Path(path), hovered, cx);
+    }
+
+    fn on_hover_target(&mut self, target: HoverTarget, hovered: bool, cx: &mut Context<Self>) {
         if !hovered {
-            if self.hovered_row == Some(row_ix) {
-                self.hovered_row = None;
-                self.dwell_ready_row = None;
+            if self.hover_target.as_ref() == Some(&target) {
+                self.hover_target = None;
+                self.dwell_ready_target = None;
+                self.hover_started_at = None;
                 cx.notify();
             }
             return;
         }
-        if self.hovered_row == Some(row_ix) {
+        if self.hover_target.as_ref() == Some(&target) {
             return;
         }
-        self.hovered_row = Some(row_ix);
-        self.dwell_ready_row = None;
+        self.hover_target = Some(target.clone());
+        self.dwell_ready_target = None;
+        let started_at = Instant::now();
+        self.hover_started_at = Some(started_at);
+        cx.notify();
+
         let dwell = Duration::from_millis(HOVER_DWELL_MS);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(dwell).await;
             let _ = this.update(cx, |view, cx| {
-                if view.hovered_row == Some(row_ix) {
-                    view.dwell_ready_row = Some(row_ix);
+                if view.hover_target.as_ref() == Some(&target)
+                    && view.hover_started_at == Some(started_at)
+                    && hover_dwell_ready(Some(started_at), Instant::now())
+                {
+                    view.dwell_ready_target = Some(target);
                     cx.notify();
                 }
             });
@@ -634,6 +699,7 @@ impl FileListView {
 mod gallery_view;
 mod grid_view;
 mod list_view;
+mod miller_state;
 mod miller_view;
 
 #[cfg(test)]
