@@ -62,7 +62,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 10] = [
         title: "切换舒适/紧凑行高",
         description: "在舒适与紧凑列表密度之间切换",
         english: "toggle comfortable compact row height density",
-        aliases: "行高 密度 列表 qhssjjg hg hgld",
+        aliases: "行高 密度 列表 qhssjchg hg hgld",
     },
     CommandActionSpec {
         action: CommandAction::NewTab,
@@ -104,14 +104,14 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 10] = [
         title: "打开添加云盘",
         description: "连接新的云端账号或网盘",
         english: "open add cloud drive connect",
-        aliases: "添加网盘 连接账号 dtj typ tj wp lj zh",
+        aliases: "添加网盘 连接账号 dktjyp dtj typ tjyp tj wp lj zh",
     },
     CommandActionSpec {
         action: CommandAction::ExportDiagnostics,
         title: "导出脱敏诊断",
         description: "生成可分享诊断摘要并复制到剪贴板",
         english: "export redacted diagnostics report",
-        aliases: "诊断摘要 分享排障 dctmzd z zys pz",
+        aliases: "诊断摘要 分享排障 dctmzd zys pz",
     },
     CommandActionSpec {
         action: CommandAction::CompactIndex,
@@ -224,12 +224,41 @@ mod tests {
             filter_commands("dark theme"),
             vec![CommandAction::ToggleTheme]
         );
+        assert_eq!(
+            filter_commands("qhssjchg"),
+            vec![CommandAction::ToggleRowDensity],
+            "the corrected density initials must match"
+        );
+        assert!(
+            filter_commands("dktjyp").contains(&CommandAction::OpenAddCloud),
+            "open-add-cloud must be reachable by its full initials"
+        );
+        assert!(
+            filter_commands("tjyp").contains(&CommandAction::OpenAddCloud),
+            "open-add-cloud must be reachable by 添加云盘 initials"
+        );
         assert!(
             filter_commands("dctm").contains(&CommandAction::ExportDiagnostics),
             "diagnostics aliases must remain reachable"
         );
         assert_eq!(filter_commands("zlysk"), vec![CommandAction::CompactIndex]);
         assert!(filter_commands("not-a-command").is_empty());
+    }
+
+    #[test]
+    fn a_single_letter_z_alias_no_longer_spuriously_matches_diagnostics() {
+        // The old `ExportDiagnostics` alias list carried a bare `z`, so one
+        // typed letter could claim the command. Every alias term is now at
+        // least two characters; a reintroduced single-letter `z` would bring the
+        // false match back.
+        assert!(
+            CommandAction::ExportDiagnostics
+                .spec()
+                .aliases
+                .split_whitespace()
+                .all(|alias| alias.chars().count() >= 2),
+            "the single-letter `z` alias must not come back"
+        );
     }
 
     #[test]

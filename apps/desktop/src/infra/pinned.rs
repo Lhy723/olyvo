@@ -7,6 +7,7 @@
 //! hand-edited file degrades to an empty list: losing the pins is annoying,
 //! refusing to start is not acceptable.
 
+use crate::infra::private_fs::write_private_atomic;
 use olyvo_domain::CloudPath;
 use std::{
     fs, io,
@@ -131,8 +132,8 @@ impl PinnedStore {
         Ok(true)
     }
 
-    /// Writes the list with `0600`. The directory itself is already `0700` (the
-    /// journal creates it), so the file is the only new artefact.
+    /// Writes the list with `0600` through the shared atomic writer: the `0700`
+    /// directory and the synced sibling-then-rename dance are handled there.
     fn save(&self) -> io::Result<()> {
         let stored: Vec<serde_json::Value> = self
             .entries
@@ -147,19 +148,7 @@ impl PinnedStore {
             .collect();
         let json = serde_json::to_string_pretty(&stored)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if let Some(parent) = self.file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Write to a sibling first so a crash cannot leave half a JSON document.
-        let temp = self.file.with_extension("json.tmp");
-        fs::write(&temp, json.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&temp, &self.file)?;
-        Ok(())
+        write_private_atomic(&self.file, json.as_bytes())
     }
 }
 

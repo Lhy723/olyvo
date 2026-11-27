@@ -8,13 +8,12 @@
 //! token or search term has a field to live in — and the diagnostics export
 //! never reads this file.
 
+use crate::infra::private_fs::write_private_atomic;
 use crate::infra::settings::TabSnapshot;
 use crate::session::{MAX_TABS, PaneLayout, Route};
 use olyvo_domain::CloudPath;
-use olyvo_journal::{ensure_data_dir, ensure_private_file_mode};
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -191,43 +190,6 @@ impl WorkspaceStore {
         bytes.push(b'\n');
         write_private_atomic(&self.file, &bytes)
     }
-}
-
-/// Sibling `0600` temp file + `sync_all` + rename: a crash can never leave half
-/// a JSON document, and the destination is never world-readable.
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing data directory"))?;
-    ensure_data_dir(parent)?;
-    let temp = parent.join(format!(
-        ".{WORKSPACES_FILE_NAME}.{}.{}.tmp",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
-    let result = (|| {
-        ensure_private_file_mode(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn parse_workspace(value: &serde_json::Value) -> Option<Workspace> {

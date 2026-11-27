@@ -4,10 +4,9 @@
 //! it through a synced `0600` sibling and an atomic rename; corrupt input is an
 //! empty list with a warning flag rather than a startup failure.
 
-use olyvo_journal::{ensure_data_dir, ensure_private_file_mode};
+use crate::infra::private_fs::write_private_atomic;
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -152,11 +151,6 @@ impl SavedSearchStore {
     }
 
     fn write(&self, entries: &[SavedSearch]) -> io::Result<()> {
-        let parent = self
-            .file
-            .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing data directory"))?;
-        ensure_data_dir(parent)?;
         let values: Vec<serde_json::Value> = entries
             .iter()
             .map(|entry| {
@@ -170,36 +164,7 @@ impl SavedSearchStore {
         let mut bytes = serde_json::to_vec_pretty(&values)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         bytes.push(b'\n');
-        let temp = parent.join(format!(
-            ".{SAVED_SEARCHES_FILE_NAME}.{}.{}.tmp",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        let result = (|| {
-            ensure_private_file_mode(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            drop(file);
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-        drop(file);
-        if let Err(error) = fs::rename(&temp, &self.file) {
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-        Ok(())
+        write_private_atomic(&self.file, &bytes)
     }
 }
 

@@ -1,29 +1,16 @@
 //! User-triggered private list export writes. Files are always new (`create_new`)
 //! and `0600`; an existing path is never silently overwritten.
 
+use crate::infra::private_fs::write_private_new;
 use olyvo_domain::ExportFormat;
-use std::{
-    fs::OpenOptions,
-    io::{self, Write},
-    path::Path,
-};
+use std::{io, path::Path};
 
 pub(crate) fn suggested_name(format: ExportFormat) -> String {
     format!("olyvo-list-{}", format.extension())
 }
 
 pub(crate) fn write_private(path: &Path, contents: &str) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(contents.as_bytes())?;
-    file.flush()?;
-    Ok(())
+    write_private_new(path, contents.as_bytes())
 }
 
 #[cfg(test)]

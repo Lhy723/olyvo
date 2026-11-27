@@ -13,6 +13,7 @@ pub(crate) mod media_meta;
 pub(crate) mod memory_reclaim;
 pub(crate) mod orphan_sweep;
 pub(crate) mod pinned;
+pub(crate) mod private_fs;
 pub(crate) mod rclone_backend;
 pub(crate) mod safe_write;
 pub(crate) mod saved_searches;

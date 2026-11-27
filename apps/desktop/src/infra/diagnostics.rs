@@ -29,6 +29,7 @@
 //! Exports are written `0600` inside the existing private `0700` data directory
 //! with `create_new`, so an export can never overwrite a user file.
 
+use crate::infra::private_fs::write_private_new;
 use olyvo_catalog::CatalogStatus;
 use olyvo_domain::{
     CopyRecordState, format_bytes_iec, format_duration_compact, format_unix_utc, now_unix_secs,
@@ -36,8 +37,7 @@ use olyvo_domain::{
 use olyvo_journal::{JOURNAL_FILE_NAME, TransferJournal};
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
-    io::{self, Write as _},
+    io,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -311,20 +311,8 @@ pub(crate) fn write_export(data_dir: &Path, text: &str) -> io::Result<PathBuf> {
             "{EXPORT_FILE_PREFIX}{}-{attempt}.txt",
             now_unix_secs()
         ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
-            Ok(mut file) => {
-                file.write_all(text.as_bytes())?;
-                file.flush()?;
-                let _ = olyvo_journal::ensure_private_file_mode(&candidate);
-                return Ok(candidate);
-            }
+        match write_private_new(&candidate, text.as_bytes()) {
+            Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 attempt = attempt.saturating_add(1);
                 if attempt > 32 {
