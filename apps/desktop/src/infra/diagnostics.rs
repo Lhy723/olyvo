@@ -38,13 +38,72 @@ use std::{
     fs::OpenOptions,
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 /// Process start, recorded once from `main` so the export can state an honest
 /// uptime instead of "time since the settings page was opened".
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+
+/// Numeric-only cold-start stage timings. No path, command or provider text can
+/// enter this struct, and it is never persisted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StartupTimings {
+    pub settings_load_ms: u64,
+    pub journal_fold_ms: u64,
+    pub window_open_ms: u64,
+    pub first_probe_ms: u64,
+}
+
+static STARTUP_TIMINGS: Mutex<StartupTimings> = Mutex::new(StartupTimings {
+    settings_load_ms: 0,
+    journal_fold_ms: 0,
+    window_open_ms: 0,
+    first_probe_ms: 0,
+});
+
+pub(crate) fn add_settings_load_ms(duration: Duration) {
+    let mut timings = STARTUP_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+    timings.settings_load_ms = timings
+        .settings_load_ms
+        .saturating_add(duration.as_millis() as u64);
+}
+
+pub(crate) fn record_journal_fold_ms(duration: Duration) {
+    STARTUP_TIMINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .journal_fold_ms = duration.as_millis() as u64;
+}
+
+pub(crate) fn record_window_open_ms(duration: Duration) {
+    STARTUP_TIMINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .window_open_ms = duration.as_millis() as u64;
+}
+
+pub(crate) fn record_first_probe_ms(duration: Duration) {
+    STARTUP_TIMINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first_probe_ms = duration.as_millis() as u64;
+}
+
+pub(crate) fn startup_timings() -> StartupTimings {
+    *STARTUP_TIMINGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn render_startup_timings(timings: &StartupTimings) -> String {
+    format!(
+        "\n[启动耗时]\nsettings_load_ms: {}\njournal_fold_ms: {}\nwindow_open_ms: {}\nfirst_probe_ms: {}\n",
+        timings.settings_load_ms,
+        timings.journal_fold_ms,
+        timings.window_open_ms,
+        timings.first_probe_ms,
+    )
+}
 
 /// Records process start for the export's uptime line. Idempotent.
 pub(crate) fn mark_process_start() {
@@ -150,6 +209,7 @@ struct Facts {
     catalog: CatalogFact,
     journal: JournalFact,
     runtime: RuntimeStats,
+    startup: StartupTimings,
     generated_at: u64,
 }
 
@@ -234,6 +294,7 @@ pub(crate) fn build_export_with_runtime(
             ..JournalFact::default()
         }),
         runtime,
+        startup: startup_timings(),
         generated_at: now_unix_secs(),
     };
     render(&facts)
@@ -294,6 +355,7 @@ fn render(facts: &Facts) -> String {
         format_duration_compact(facts.uptime)
     ));
 
+    out.push_str(&render_startup_timings(&facts.startup));
     out.push_str("\n[运行水位]\n");
     out.push_str(&format!(
         "RSS: {}\n",
@@ -615,8 +677,8 @@ mod tests {
     // Explicit imports only: a glob import would shadow `#[test]` with GPUI's
     // re-exported test macro.
     use super::{
-        EXPORT_FILE_PREFIX, RuntimeStats, build_export, build_export_with_runtime,
-        current_rss_bytes, sanitize_version_token, write_export,
+        EXPORT_FILE_PREFIX, RuntimeStats, StartupTimings, build_export, build_export_with_runtime,
+        current_rss_bytes, render_startup_timings, sanitize_version_token, write_export,
     };
     use olyvo_domain::{
         CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState, format_bytes_iec,
@@ -662,6 +724,44 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn startup_timing_section_contains_only_fixed_numeric_labels() {
+        let section = render_startup_timings(&StartupTimings {
+            settings_load_ms: 7,
+            journal_fold_ms: 3,
+            window_open_ms: 19,
+            first_probe_ms: 23,
+        });
+        assert!(section.contains("[启动耗时]"));
+        for (label, value) in [
+            ("settings_load_ms", 7),
+            ("journal_fold_ms", 3),
+            ("window_open_ms", 19),
+            ("first_probe_ms", 23),
+        ] {
+            let line = format!("{label}: {value}");
+            assert!(section.lines().any(|candidate| candidate == line));
+        }
+        for sentinel in [
+            FILE_SENTINEL,
+            PATH_SENTINEL,
+            REMOTE_SENTINEL,
+            QUERY_SENTINEL,
+            SAVED_TITLE_SENTINEL,
+            SAVED_QUERY_SENTINEL,
+            TOKEN_SENTINEL,
+            SECRET_SENTINEL,
+            STDERR_SENTINEL,
+            EMAIL_SENTINEL,
+            USER_PATH_SENTINEL,
+        ] {
+            assert!(
+                !section.contains(sentinel),
+                "startup timings leaked {sentinel}"
+            );
         }
     }
 

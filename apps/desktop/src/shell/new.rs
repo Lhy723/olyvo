@@ -8,13 +8,16 @@
 //! focus to the active pane so global shortcuts work on a fresh window.
 
 use super::*;
+use crate::infra::diagnostics;
 
 impl OlyvoApp {
     /// `pub(crate)` rather than `pub(super)`: the only caller is
     /// `main.rs`, which sits at the crate root — above this module — so a
     /// `pub(super)` (visible in `shell`) constructor is unreachable (E0624).
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, prefs: UiPrefs) -> Self {
+        let settings_started = std::time::Instant::now();
         let app_settings = settings::load_app_settings();
+        diagnostics::add_settings_load_ms(settings_started.elapsed());
         let saved_searches_data_dir = olyvo_journal::default_data_dir();
         let theme_pref = app_settings.theme;
         let list_column_widths = cx.new(|_| app_settings.list_column_widths);
@@ -51,6 +54,7 @@ impl OlyvoApp {
             }
         }
 
+        diagnostics::record_first_probe_ms(diagnostics::process_uptime());
         store.update(cx, |s, cx| {
             s.dispatch(Command::Probe, cx);
             s.dispatch(Command::Config(ConfigCommand::RefreshManagedRemotes), cx);
@@ -61,7 +65,9 @@ impl OlyvoApp {
         let (catalog_tx, mut catalog_rx) = AsyncSignal::pair();
         store.read(cx).set_catalog_notifier(catalog_tx);
 
+        let journal_started = std::time::Instant::now();
         let service = TransferService::open_default_with_signal(transfer_tx);
+        diagnostics::record_journal_fold_ms(journal_started.elapsed());
         let downloads = DownloadService::new_with_signal(download_tx);
 
         let sidebar = cx.new(|cx| SidebarView::new(store.clone(), cx));

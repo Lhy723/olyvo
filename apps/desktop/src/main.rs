@@ -98,7 +98,9 @@ fn main() {
         init(cx);
         gpui_kit::component::set_locale("zh-CN");
         theme::register_root_plugin(cx);
+        let settings_started = std::time::Instant::now();
         Theme::change(load_theme_mode(), None, cx);
+        diagnostics::add_settings_load_ms(settings_started.elapsed());
         theme::apply_theme_tuning(cx);
         let is_mac = cx.platform_info().is_mac();
         // Cmd/Ctrl-1..8 select tabs by position; 9 selects the last tab.
@@ -206,7 +208,9 @@ fn main() {
 }
 
 fn open_main_window(cx: &mut App) {
+    let settings_started = std::time::Instant::now();
     let prefs = settings::load_ui_prefs();
+    diagnostics::add_settings_load_ms(settings_started.elapsed());
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(
             size(px(prefs.width), px(prefs.height)),
@@ -225,6 +229,7 @@ fn open_main_window(cx: &mut App) {
         app_owns_titlebar_drag: true,
         ..Default::default()
     };
+    let window_started = std::time::Instant::now();
     open_window(options, cx, move |window, cx| {
         let root = cx.new(|cx| OlyvoApp::new(window, cx, prefs));
         // The Dock-only reclaim pass needs a way back to this window's caches;
@@ -233,6 +238,7 @@ fn open_main_window(cx: &mut App) {
         root
     })
     .expect("Failed to create Olyvo window");
+    diagnostics::record_window_open_ms(window_started.elapsed());
     LIVE_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     cx.activate(true);
 }
