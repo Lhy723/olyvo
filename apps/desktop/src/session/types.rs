@@ -3,7 +3,7 @@
 use crate::models::index_model::IndexFailure;
 use crate::models::recent_model::RecentResults;
 use crate::models::search_model::{SearchNotice, SearchRequestId, SearchResults, SearchStatus};
-use olyvo_domain::{CloudPath, CopyPreviewItem};
+use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -188,6 +188,8 @@ pub enum ActiveSheet {
     Help,
     /// `⌘⇧G` path jump; closes back to the active pane like the other modals.
     GoToPath,
+    /// Read-only side-by-side comparison of the two selected pane files.
+    FileCompare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,6 +464,51 @@ impl CopyUnavailable {
             Self::NoSelection => "先选择要复制的项目。",
         }
     }
+}
+
+/// One side of the read-only "对比所选两文件" card: the folder being browsed
+/// plus the single file selected inside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCompareTarget {
+    pub parent: CloudPath,
+    pub entry: CloudEntry,
+}
+
+impl FileCompareTarget {
+    /// Full cloud path of the selected file. `None` only when the entry name is
+    /// not a legal path component, which never reaches a probe.
+    pub fn path(&self) -> Option<CloudPath> {
+        self.parent.join(&self.entry.name).ok()
+    }
+}
+
+/// The two files the compare card shows side by side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileComparePair {
+    pub left: FileCompareTarget,
+    pub right: FileCompareTarget,
+}
+
+/// Activation gate for "对比所选两文件": the two-pane layout, with exactly one
+/// *file* selected on each side.
+///
+/// The two names need not match — comparing `report_v1.pdf` with
+/// `report_final.pdf` is the whole point of the card. A folder selection, an
+/// empty or multi-row selection, or the single-pane layout returns `None` so
+/// the toolbar button stays disabled instead of opening an empty comparison.
+pub fn compare_pair_gate(
+    layout: PaneLayout,
+    left: Option<FileCompareTarget>,
+    right: Option<FileCompareTarget>,
+) -> Option<FileComparePair> {
+    if layout != PaneLayout::TwoPane {
+        return None;
+    }
+    let (left, right) = (left?, right?);
+    if left.entry.is_dir || right.entry.is_dir {
+        return None;
+    }
+    Some(FileComparePair { left, right })
 }
 
 /// Local transfer facts owned by the session: the dock and banner read these.

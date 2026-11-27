@@ -842,6 +842,9 @@ impl WorkspaceHeaderView {
         let can_compare = layout == PaneLayout::TwoPane
             && state.pane(PaneId::Primary).location().is_some()
             && state.pane(PaneId::Secondary).location().is_some();
+        // Same gate the sheet itself uses: two panes, one *file* selected on
+        // each side. Names need not match.
+        let can_compare_files = state.file_compare_pair().is_some();
         let view_mode = state.browse_view_mode();
         let sort = pane_state.sort();
         let inspector_open = state.inspector_open();
@@ -861,6 +864,7 @@ impl WorkspaceHeaderView {
         let store_layout = self.store.clone();
         let store_inspector = self.store.clone();
         let on_compare_folders = self.on_compare_folders.clone();
+        let on_compare_files = self.on_compare_files.clone();
 
         // Built before the remaining controls because it needs `&mut Context`
         // for its click listeners; the store borrow above is finished by now.
@@ -972,6 +976,23 @@ impl WorkspaceHeaderView {
                         .disabled(!can_compare)
                         .tooltip("只读对比两侧当前目录；复制仍需审批")
                         .accessibility_label("对比两栏目录")
+                        .on_click(move |_, window, cx| handler(window, cx)),
+                )
+            })
+            .when_some(on_compare_files, |this, handler| {
+                this.child(
+                    Button::new("hdr-compare-files")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Columns2)
+                        .label("对比所选两文件")
+                        .disabled(!can_compare_files)
+                        .tooltip(if can_compare_files {
+                            "只读并排对比左右两栏各选中的 1 个文件（文件名不必相同）"
+                        } else {
+                            "在左右两栏各选中 1 个文件（不能是文件夹）后可用"
+                        })
+                        .accessibility_label("对比所选两文件")
                         .on_click(move |_, window, cx| handler(window, cx)),
                 )
             })

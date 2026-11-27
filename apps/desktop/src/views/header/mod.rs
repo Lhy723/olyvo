@@ -38,6 +38,7 @@ pub(crate) use controls::{
 
 pub(crate) type CopyToOtherHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 pub(crate) type CompareFoldersHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type CompareFilesHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub(crate) struct WorkspaceHeaderView {
     store: Entity<SessionStore>,
@@ -48,6 +49,7 @@ pub(crate) struct WorkspaceHeaderView {
     motion_pref: MotionPreference,
     on_copy_to_other: Option<CopyToOtherHandler>,
     on_compare_folders: Option<CompareFoldersHandler>,
+    on_compare_files: Option<CompareFilesHandler>,
     /// Shared by the single-pane renderer and both dual-pane card headers.
     /// Interior mutability keeps those render paths on one implementation
     /// without routing every click back through this entity.
@@ -60,6 +62,7 @@ impl WorkspaceHeaderView {
         store: Entity<SessionStore>,
         on_copy_to_other: Option<CopyToOtherHandler>,
         on_compare_folders: Option<CompareFoldersHandler>,
+        on_compare_files: Option<CompareFilesHandler>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -129,6 +132,7 @@ impl WorkspaceHeaderView {
             motion_pref: MotionPreference::System,
             on_copy_to_other,
             on_compare_folders,
+            on_compare_files,
             breadcrumb_menu: Rc::new(RefCell::new(None)),
             _subscriptions: subscriptions,
         }

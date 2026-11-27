@@ -1,5 +1,7 @@
 pub(crate) mod copy_sheet;
 pub(crate) mod download_sheet;
+pub(crate) mod file_compare_sheet;
+mod file_compare_state;
 pub(crate) mod go_to_path_sheet;
 pub(crate) mod help_sheet;
 pub(crate) mod preview_helpers;

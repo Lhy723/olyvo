@@ -4,6 +4,21 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V8 Wave 4–5 acceptance scorecard (2026-11-27)
+
+Four atomic commits: `654ef25` (V8-4A), `90c195b` (V8-4B), `5f88c7c` (V8-5A), `HEAD` (V8-5B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
+
+| Metric | Final result | Evidence / boundary |
+| --- | --- | --- |
+| Workspace tests | **1,149 passed / 3 ignored** | Default desktop **517 passed / 2 ignored**; `keychain-oauth` desktop **534 passed / 2 ignored**. |
+| Largest non-test desktop implementation | **1,190 (`views/sheets/preview_sheet/mod.rs`)** | **0** files over 1,200; `file_compare_sheet.rs` **394**, state split into a 296-line module. |
+| Home continue / empty states | Done in code and tests | ≤3 newest preset/search shortcuts, zero node when empty; soft icon disc and one-action hierarchy with WCAG contrast test. |
+| Precise transitions | Done in code and tests | Hash verdict, path highlight and quota bar use Reduce Motion-aware micro transitions; ids replay only on a real switch. |
+| Multi-select / sorting | Done in code and tests | ≥2-row path copy and selection-only export; three sort chords with visible direction, HelpSheet and accessibility updated; pane-focus chord moved. |
+| Side-by-side compare | Done in code and tests | Two-pane one-file gate without name matching, unknown-safe byte delta, on-demand bounded media, explicit parallel hash/cancel, read-only, Esc focus. |
+
+**Wave 6A human macOS/cloud checklist still open:** 20-minute V6/V7/V8 script; five-stage RSS plus `[启动耗时]`; real-cloud hash and media comparison; Home quick continue with empty/non-empty stores; visual/WCAG empty states; transition smoothness and Reduce Motion; multi-select menu, selection export/Finder and moved sort/pane chords; file compare with different names, cancel/timeout and Esc; VoiceOver pass.
+
 ## V8 Wave 1–3 acceptance scorecard (2026-11-27)
 
 Five atomic commits: `96cc9ca` (V8-1A), `17cfb62` (V8-1B), `cf26bed` (V8-2A), `a260734` (V8-3A), `HEAD` (V8-3B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.

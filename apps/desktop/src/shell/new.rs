@@ -123,11 +123,18 @@ impl OlyvoApp {
                 let _ = this.update(cx, |app, cx| app.open_folder_diff(window, cx));
             })
         };
+        let on_compare_files = {
+            let this = weak_app.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| app.open_file_compare(window, cx));
+            })
+        };
         let header = cx.new(|cx| {
             WorkspaceHeaderView::new(
                 store.clone(),
                 Some(on_copy_to_other),
                 Some(on_compare_folders),
+                Some(on_compare_files),
                 window,
                 cx,
             )
@@ -804,6 +811,7 @@ impl OlyvoApp {
             command_search,
             help_sheet,
             go_to_path_sheet: None,
+            file_compare_sheet: None,
             service,
             downloads,
             active_download_dirs,

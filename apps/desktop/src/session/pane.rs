@@ -193,6 +193,21 @@ impl PaneState {
         Some((self.location.as_ref()?, self.selected_entries()))
     }
 
+    /// The selection as a single file, if it is exactly one non-folder row.
+    ///
+    /// Folder rows, an empty selection and a multi-row selection all yield
+    /// `None`: the file compare card compares two files, never a folder.
+    pub fn selection_file_target(&self) -> Option<FileCompareTarget> {
+        let (parent, entries) = self.selection_entries_with_path()?;
+        match entries.as_slice() {
+            [entry] if !entry.is_dir => Some(FileCompareTarget {
+                parent: parent.clone(),
+                entry: entry.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     pub fn visible_names(&self) -> Vec<String> {
         self.visible
             .iter()

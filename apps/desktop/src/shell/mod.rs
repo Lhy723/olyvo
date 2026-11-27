@@ -55,6 +55,7 @@ use crate::views::recent::{RecentRetryRecordHandler, RecentView};
 use crate::views::settings_page::{SettingsCallbacks, SettingsInitialPrefs, SettingsView};
 use crate::views::sheets::copy_sheet::{self, ApproveTransferHandler};
 use crate::views::sheets::download_sheet::{self, DownloadSheetHandle};
+use crate::views::sheets::file_compare_sheet::{FileCompareSheet, build_file_compare_sheet};
 use crate::views::sheets::go_to_path_sheet::GoToPathSheet;
 use crate::views::sheets::help_sheet::HelpSheet;
 use crate::views::sheets::preview_sheet;
@@ -141,7 +142,10 @@ pub(super) fn focus_after_sheet_close(
 ) -> Option<PaneId> {
     (matches!(
         previous,
-        ActiveSheet::CommandSearch | ActiveSheet::Help | ActiveSheet::GoToPath
+        ActiveSheet::CommandSearch
+            | ActiveSheet::Help
+            | ActiveSheet::GoToPath
+            | ActiveSheet::FileCompare
     ) && current == ActiveSheet::None)
         .then_some(active_pane)
 }
@@ -197,6 +201,8 @@ pub(crate) struct OlyvoApp {
     help_sheet: Entity<HelpSheet>,
     /// Built on every `⌘⇧G` so it always prefills the active pane's path.
     go_to_path_sheet: Option<Entity<GoToPathSheet>>,
+    /// Built on demand from the two single-file pane selections.
+    file_compare_sheet: Option<Entity<FileCompareSheet>>,
     service: TransferService,
     downloads: DownloadService,
     active_download_dirs: Arc<Mutex<BTreeSet<PathBuf>>>,

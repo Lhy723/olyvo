@@ -455,6 +455,18 @@ impl SessionState {
         self.pane(self.destination()).location()
     }
 
+    /// The pair behind the "对比所选两文件" toolbar action: two panes, one file
+    /// selected in each. Folder, empty and multi-row selections are excluded by
+    /// [`compare_pair_gate`], so a disabled button can never open a card that
+    /// compares the wrong things.
+    pub fn file_compare_pair(&self) -> Option<FileComparePair> {
+        compare_pair_gate(
+            self.pane_layout,
+            self.pane(PaneId::Primary).selection_file_target(),
+            self.pane(PaneId::Secondary).selection_file_target(),
+        )
+    }
+
     pub fn route(&self) -> Route {
         self.route
     }

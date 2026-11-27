@@ -97,6 +97,16 @@ impl OlyvoApp {
         self.dispatch(Command::OpenSheet(ActiveSheet::GoToPath), cx);
     }
 
+    pub(super) fn open_file_compare(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let pair = self.store.read(cx).state().file_compare_pair();
+        let Some(pair) = pair else {
+            return;
+        };
+        let sheet = build_file_compare_sheet(self.store.clone(), pair, cx);
+        self.file_compare_sheet = Some(sheet);
+        self.dispatch(Command::OpenSheet(ActiveSheet::FileCompare), cx);
+    }
+
     pub(super) fn open_folder_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (left, right) = {
             let state = self.store.read(cx).state();
@@ -532,7 +542,10 @@ impl OlyvoApp {
         // animation callback survives to fade the modal in.
         let appear = transition(
             "arc-sheet-appear",
-            if active_sheet == ActiveSheet::Help {
+            if matches!(
+                active_sheet,
+                ActiveSheet::Help | ActiveSheet::GoToPath | ActiveSheet::FileCompare
+            ) {
                 1.0_f32
             } else {
                 0.0_f32
@@ -545,6 +558,10 @@ impl OlyvoApp {
             ActiveSheet::Help => self.help_sheet.clone().into_any_element(),
             ActiveSheet::GoToPath => {
                 let sheet = self.go_to_path_sheet.as_ref()?;
+                sheet.clone().into_any_element()
+            }
+            ActiveSheet::FileCompare => {
+                let sheet = self.file_compare_sheet.as_ref()?;
                 sheet.clone().into_any_element()
             }
             ActiveSheet::None | ActiveSheet::CommandSearch => return None,
