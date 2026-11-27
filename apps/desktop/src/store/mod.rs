@@ -380,19 +380,7 @@ impl SessionStore {
         let _ = tab.apply(Command::SetDefaultSort(pane_sort));
         let _ = tab.apply(Command::SetShowHidden(show_hidden));
 
-        let effects = if snapshot.route == Route::Browse
-            && let Some(path) = snapshot
-                .browse_path
-                .as_deref()
-                .and_then(|raw| olyvo_domain::CloudPath::parse(raw).ok())
-        {
-            tab.apply(Command::Navigate {
-                pane: PaneId::Primary,
-                path,
-            })
-        } else {
-            Vec::new()
-        };
+        let effects = apply_snapshot_location(&mut tab, &snapshot, layout);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.sync_shared_from_index(self.active_tab);
@@ -439,17 +427,7 @@ impl SessionStore {
             let _ = tab.apply(Command::SetPaneLayout(pane_layout));
             let _ = tab.apply(Command::SetDefaultSort(sort));
             let _ = tab.apply(Command::SetShowHidden(show_hidden));
-            if snapshot.route == Route::Browse
-                && let Some(path) = snapshot
-                    .browse_path
-                    .as_deref()
-                    .and_then(|raw| olyvo_domain::CloudPath::parse(raw).ok())
-            {
-                effects.extend(tab.apply(Command::Navigate {
-                    pane: PaneId::Primary,
-                    path,
-                }));
-            }
+            effects.extend(apply_snapshot_location(&mut tab, snapshot, pane_layout));
             rebuilt.push(tab);
         }
         if rebuilt.is_empty() {
@@ -698,6 +676,42 @@ fn should_auto_open_initial_remote(
     has_location: bool,
 ) -> bool {
     view == WorkspaceView::Browse && !already_opened && !has_location
+}
+
+/// Navigates a freshly built tab to the folders its snapshot remembers and
+/// returns the listing effects.
+///
+/// The right pane is only navigated in [`PaneLayout::TwoPane`], because that is
+/// the only layout where a second folder is visible; the path stays in the
+/// snapshot otherwise rather than spawning an unseen listing. Keyboard focus
+/// returns to the primary pane, so a restored two-pane preset behaves exactly
+/// like the single-pane restore it extends.
+fn apply_snapshot_location(
+    tab: &mut TabState,
+    snapshot: &crate::infra::settings::TabSnapshot,
+    pane_layout: PaneLayout,
+) -> Vec<Effect> {
+    if snapshot.route != Route::Browse {
+        return Vec::new();
+    }
+    let parse = |raw: Option<&str>| raw.and_then(|raw| olyvo_domain::CloudPath::parse(raw).ok());
+    let mut effects = Vec::new();
+    if let Some(path) = parse(snapshot.browse_path.as_deref()) {
+        effects.extend(tab.apply(Command::Navigate {
+            pane: PaneId::Primary,
+            path,
+        }));
+    }
+    if pane_layout == PaneLayout::TwoPane
+        && let Some(path) = parse(snapshot.secondary_browse_path.as_deref())
+    {
+        effects.extend(tab.apply(Command::Navigate {
+            pane: PaneId::Secondary,
+            path,
+        }));
+        let _ = tab.apply(Command::SetActivePane(PaneId::Primary));
+    }
+    effects
 }
 
 #[cfg(test)]

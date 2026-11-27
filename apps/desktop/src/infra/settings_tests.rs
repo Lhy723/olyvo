@@ -298,6 +298,37 @@ fn tab_lines_round_trip_routes_paths_and_active_index() {
 }
 
 #[test]
+fn two_pane_tab_lines_round_trip_the_right_pane() {
+    let primary = CloudPath::parse("drive:Docs").unwrap();
+    let secondary = CloudPath::parse("backup:Archived/2026").unwrap();
+    let tabs = vec![
+        TabSnapshot::from_browse_with_secondary(&primary, Some(&secondary)),
+        TabSnapshot::from_browse(&primary),
+    ];
+    let prefs = prefs_with_tabs(&tabs, 0);
+    let raw = format_prefs(&prefs);
+    assert!(raw.contains("tabs.0.path=drive:Docs\n"));
+    assert!(raw.contains("tabs.0.secondary_path=backup:Archived/2026\n"));
+    // Only a tab that actually had a right pane writes the line.
+    assert!(!raw.contains("tabs.1.secondary_path"));
+    assert_eq!(parse_prefs(&raw), prefs);
+
+    // A `window.txt` written before the right pane was persisted simply has no
+    // such line: the left pane still restores and the right one starts empty.
+    let legacy =
+        parse_prefs("route=browse\nactive_tab=0\ntabs.0.route=browse\ntabs.0.path=drive:Docs\n");
+    assert_eq!(legacy.tabs[0].browse_path.as_deref(), Some("drive:Docs"));
+    assert_eq!(legacy.tabs[0].secondary_browse_path, None);
+
+    // An unparsable right pane is dropped, never trusted into a listing.
+    let invalid = parse_prefs(
+        "tabs.0.route=browse\ntabs.0.path=drive:Docs\ntabs.0.secondary_path=/etc/passwd\n",
+    );
+    assert_eq!(invalid.tabs[0].browse_path.as_deref(), Some("drive:Docs"));
+    assert_eq!(invalid.tabs[0].secondary_browse_path, None);
+}
+
+#[test]
 fn a_tab_file_without_a_legacy_route_line_still_loads() {
     // Only tab lines; `route` mirrors the active tab on load.
     let prefs = parse_prefs("width=1200\nactive_tab=1\ntabs.0.route=home\ntabs.1.route=settings\n");

@@ -3,15 +3,21 @@
 use super::*;
 
 impl SessionState {
-    /// Captures the route and Browse directory used by tab duplication and
-    /// closed-tab restoration. This is the same minimal shape as persisted tabs.
+    /// Captures the route and Browse directories used by tab duplication,
+    /// closed-tab restoration and persisted presets. This is the same minimal
+    /// shape as persisted tabs; the right pane is only recorded when the tab
+    /// is actually split, so a single-pane tab never claims a second folder.
     pub(crate) fn tab_snapshot(&self) -> TabSnapshot {
         match self.route {
-            Route::Browse => self
-                .pane(PaneId::Primary)
-                .location()
-                .map(TabSnapshot::from_browse)
-                .unwrap_or_else(|| TabSnapshot::from_route(Route::Browse)),
+            Route::Browse => match self.pane(PaneId::Primary).location() {
+                Some(primary) => {
+                    let secondary = (self.pane_layout == PaneLayout::TwoPane)
+                        .then(|| self.pane(PaneId::Secondary).location())
+                        .flatten();
+                    TabSnapshot::from_browse_with_secondary(primary, secondary)
+                }
+                None => TabSnapshot::from_route(Route::Browse),
+            },
             route => TabSnapshot::from_route(route),
         }
     }

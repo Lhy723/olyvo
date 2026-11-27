@@ -8,10 +8,11 @@
 //! `CloudPath::parse` enforces and never dispatches an illegal path, because
 //! navigating is what spawns `rclone lsjson`. Completions come from configured
 //! remotes and the in-memory `DirListingCache` only, so the sheet issues no
-//! network request. `Esc` closes it through `Command::CloseSheet`, and
-//! `focus_after_sheet_close` returns keyboard focus to the active pane.
-
-#![allow(dead_code)]
+//! network request. Completion is keyboard-first: `↑`/`↓` move the highlight,
+//! `Tab` writes the highlighted row into the input and completes one level
+//! deeper, and `↵` validates before it navigates. `Esc` closes it through
+//! `Command::CloseSheet`, and `focus_after_sheet_close` returns keyboard focus
+//! to the active pane.
 
 use crate::session::{Command, ProbeStatus, SidebarRemote, WorkspaceView};
 use crate::store::SessionStore;
@@ -23,6 +24,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath, DomainError};
 
@@ -137,19 +139,25 @@ pub(crate) fn go_to_path_candidates(
         && let Ok(dir_path) = CloudPath::parse(&format!("{remote}:{dir}"))
         && let Some(entries) = cached(&dir_path)
     {
-        let dirs = entries.iter().filter(|e| e.is_dir && matches(&e.name));
-        let prefix = if absolute {
-            format!("{remote}:")
-        } else {
-            String::new()
-        };
-        for entry in dirs.take(MAX_CANDIDATES) {
-            let child = format!("{dir}/{}", entry.name);
-            let child = child.trim_start_matches('/');
+        for entry in entries.iter().filter(|e| e.is_dir && matches(&e.name)) {
+            // `CloudPath::join` re-checks the segment with the same grammar as
+            // the rest of the app, so a listing entry named `..`, containing a
+            // slash or a control character cannot become a candidate path.
+            let Ok(child) = dir_path.join(&entry.name) else {
+                continue;
+            };
+            let value = if absolute {
+                child.to_string()
+            } else {
+                child.relative_path().to_owned()
+            };
             out.push(PathCandidate {
-                value: format!("{prefix}{child}"),
+                value,
                 is_remote: false,
             });
+            if out.len() == MAX_CANDIDATES {
+                break;
+            }
         }
     }
 
@@ -157,13 +165,45 @@ pub(crate) fn go_to_path_candidates(
     // relative form; an absolute input already names its remote.
     if !absolute && dir.is_empty() {
         let roots = remotes.iter().filter(|r| matches(r));
-        out.extend(roots.take(MAX_CANDIDATES).map(|remote| PathCandidate {
-            value: format!("{remote}:"),
-            is_remote: true,
-        }));
+        out.extend(
+            roots
+                // Never offer a remote name the grammar would refuse.
+                .filter_map(|remote| CloudPath::root(remote).ok())
+                .take(MAX_CANDIDATES)
+                .map(|root| PathCandidate {
+                    value: root.to_string(),
+                    is_remote: true,
+                }),
+        );
     }
     out.truncate(MAX_CANDIDATES);
     out
+}
+
+/// The row `↑`/`↓` moves to: `None` enters the list at the top (forward) or the
+/// bottom (backward), and both ends wrap, so a short list stays fully reachable
+/// with one repeated key. An empty list has nothing to highlight.
+pub(crate) fn candidate_step(selected: Option<usize>, len: usize, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (selected, forward) {
+        (None, true) => 0,
+        (None, false) => len - 1,
+        (Some(index), true) => (index + 1) % len,
+        (Some(index), false) => (index + len - 1) % len,
+    })
+}
+
+/// What `Tab` writes for a candidate: a directory gains the `/` that makes its
+/// own children the next completion set, while a remote root already ends in
+/// `:` and is used as-is.
+pub(crate) fn completion_value(candidate: &PathCandidate) -> String {
+    let mut value = candidate.value.clone();
+    if !candidate.is_remote && !value.ends_with('/') {
+        value.push('/');
+    }
+    value
 }
 
 /// Remotes worth completing: ones with a live `Connected` status. With no probe
@@ -196,6 +236,9 @@ pub(crate) struct GoToPathSheet {
     remotes: Vec<String>,
     resolved: Option<CloudPath>,
     error: Option<GoToPathError>,
+    /// Row the `↑`/`↓` keys highlighted in the current completion list. Reset
+    /// on every text change so a stale index can never point at another path.
+    selected: Option<usize>,
     _sub: Subscription,
 }
 
@@ -232,6 +275,7 @@ impl GoToPathSheet {
             remotes,
             resolved: None,
             error: None,
+            selected: None,
             _sub,
         };
         // The prefill is a real pane location, so the first frame already knows
@@ -242,6 +286,9 @@ impl GoToPathSheet {
 
     fn revalidate(&mut self, cx: &App) {
         let text = self.input.read(cx).value().to_string();
+        // New text is a new completion list: keeping the old index would move
+        // the highlight to whichever unrelated row now sits there.
+        self.selected = None;
         match resolve_go_to_path(&text, self.active.as_ref(), &self.configured) {
             Ok(path) => {
                 self.error = None;
@@ -254,10 +301,54 @@ impl GoToPathSheet {
         }
     }
 
+    /// The completions for the text currently in the input. Rendering, the
+    /// `↑`/`↓` keys and `Tab` all read this one list, so an index always means
+    /// the row the user sees.
+    fn candidates(&self, cx: &App) -> Vec<PathCandidate> {
+        let text = self.input.read(cx).value().to_string();
+        go_to_path_candidates(&text, self.active.as_ref(), &self.remotes, |path| {
+            self.store.read(cx).cached_directory(path)
+        })
+    }
+
+    /// Moves the highlight one row. The step itself is
+    /// [`candidate_step`] so the wrap-around is tested without a window.
+    fn step_selection(&mut self, forward: bool, cx: &App) {
+        self.selected = candidate_step(self.selected, self.candidates(cx).len(), forward);
+    }
+
+    /// `Tab`: writes the highlighted row (the first one when nothing is
+    /// highlighted yet) into the input and leaves the completion for the level
+    /// below it ready. Returns whether anything was filled, so the key is only
+    /// swallowed when the sheet really handled it.
+    fn accept_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let candidates = self.candidates(cx);
+        let index = self.selected.unwrap_or(0);
+        let Some(candidate) = candidates.get(index) else {
+            return false;
+        };
+        let value = completion_value(candidate);
+        self.input
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        // `set_value` emits no `Change`, so validate the new value here.
+        self.revalidate(cx);
+        self.focus_input(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// `↵`: the highlighted completion is validated like typed text, so a row
+    /// chosen with `↓` jumps without a second keystroke. Never dispatches an
+    /// unresolvable path.
     fn submit(&mut self, cx: &mut Context<Self>) {
+        let highlighted = self.selected.and_then(|index| {
+            self.candidates(cx).get(index).and_then(|row| {
+                resolve_go_to_path(&row.value, self.active.as_ref(), &self.configured).ok()
+            })
+        });
         // Unresolved text stops here: nothing is dispatched, so no listing is
         // requested for a path the grammar rejects.
-        let Some(path) = self.resolved.clone() else {
+        let Some(path) = highlighted.or_else(|| self.resolved.clone()) else {
             return;
         };
         self.store.update(cx, |store, cx| {
@@ -274,8 +365,14 @@ impl GoToPathSheet {
     }
 }
 
-/// One clickable completion row; choosing it rewrites the input.
-fn candidate_row(index: usize, row: &PathCandidate, cx: &mut Context<GoToPathSheet>) -> AnyElement {
+/// One clickable completion row; choosing it rewrites the input. The row the
+/// arrow keys highlighted reads as selected, so mouse and keyboard agree.
+fn candidate_row(
+    index: usize,
+    row: &PathCandidate,
+    highlighted: bool,
+    cx: &mut Context<GoToPathSheet>,
+) -> AnyElement {
     let p = Palette::current(cx);
     let value = row.value.clone();
     let (icon, tint) = match row.is_remote {
@@ -290,6 +387,7 @@ fn candidate_row(index: usize, row: &PathCandidate, cx: &mut Context<GoToPathShe
         .py_1p5()
         .rounded(px(6.))
         .cursor_pointer()
+        .when(highlighted, |this| this.bg(p.selected_bg))
         .hover(|style| style.bg(p.hover_bg))
         .child(Icon::new(icon).xsmall().text_color(tint))
         .child(div().text_xs().text_color(p.text).child(value.clone()))
@@ -307,15 +405,12 @@ fn candidate_row(index: usize, row: &PathCandidate, cx: &mut Context<GoToPathShe
 impl Render for GoToPathSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
-        let text = self.input.read(cx).value().to_string();
-        let store = self.store.clone();
-        let lookups = go_to_path_candidates(&text, self.active.as_ref(), &self.remotes, |path| {
-            store.read(cx).cached_directory(path)
-        });
+        let lookups = self.candidates(cx);
+        let selected = self.selected;
         let rows: Vec<AnyElement> = lookups
             .iter()
             .enumerate()
-            .map(|(index, row)| candidate_row(index, row, cx))
+            .map(|(index, row)| candidate_row(index, row, selected == Some(index), cx))
             .collect();
         // Validation line: what `↵` opens, or why it would not.
         let (icon, tint, status) = match (&self.resolved, self.error) {
@@ -335,7 +430,39 @@ impl Render for GoToPathSheet {
             .border_color(p.border_strong)
             .child(div().text_size(px(15.)).font_semibold().child("跳转到路径"))
             .child(div().text_xs().text_color(p.text_muted).child(HINT))
-            .child(Input::new(&self.input).small().cleanable(true))
+            .child(
+                // The input owns the keystrokes; the sheet listens on the
+                // wrapper so `↑`/`↓`/`Tab` complete instead of moving the
+                // caret or stepping focus.
+                div()
+                    .w_full()
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        // Modified arrows keep their system/editing meaning.
+                        if event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        if event.keystroke.key == "tab" {
+                            if this.accept_highlighted(window, cx) {
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "down" => {
+                                this.step_selection(true, cx);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                            "up" => {
+                                this.step_selection(false, cx);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(Input::new(&self.input).small().cleanable(true)),
+            )
             .child(
                 h_flex()
                     .w_full()

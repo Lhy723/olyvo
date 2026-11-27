@@ -335,18 +335,12 @@ impl OlyvoApp {
         store: &SessionStore,
     ) -> UiPrefs {
         let state = store.state();
+        // `tab_snapshot` is the single shape used by the tab bar, closed-tab
+        // restore and workspace presets, so a split tab persists both folders.
         let tab_snaps: Vec<TabSnapshot> = store
             .tabs()
             .iter()
-            .map(|tab| match tab.state().route() {
-                Route::Browse => tab
-                    .state()
-                    .pane(PaneId::Primary)
-                    .location()
-                    .map(TabSnapshot::from_browse)
-                    .unwrap_or_else(|| TabSnapshot::from_route(Route::Browse)),
-                route => TabSnapshot::from_route(route),
-            })
+            .map(|tab| tab.state().tab_snapshot())
             .collect();
         let mut prefs = UiPrefs::with_tabs(width, height, &tab_snaps, store.active_tab_index());
         prefs.sidebar_collapsed = state.sidebar_collapsed();

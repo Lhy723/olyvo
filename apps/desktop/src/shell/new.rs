@@ -35,22 +35,26 @@ impl OlyvoApp {
         let store = cx.new(|_| SessionStore::from_prefs(&prefs));
 
         for (ix, tab_snap) in prefs.tabs.iter().take(crate::session::MAX_TABS).enumerate() {
-            if tab_snap.route == Route::Browse
-                && let Some(path) = tab_snap
-                    .browse_path
-                    .as_deref()
-                    .and_then(|raw| CloudPath::parse(raw).ok())
-            {
-                let tab_id = crate::session::TabId(ix as u64);
+            if tab_snap.route != Route::Browse {
+                continue;
+            }
+            let tab_id = crate::session::TabId(ix as u64);
+            for (pane, raw) in [
+                (PaneId::Primary, tab_snap.browse_path.as_deref()),
+                (PaneId::Secondary, tab_snap.secondary_browse_path.as_deref()),
+            ] {
+                let Some(path) = raw.and_then(|raw| CloudPath::parse(raw).ok()) else {
+                    continue;
+                };
                 store.update(cx, |s, cx| {
-                    s.dispatch_in_tab(
-                        tab_id,
-                        Command::Navigate {
-                            pane: PaneId::Primary,
-                            path,
-                        },
-                        cx,
-                    );
+                    s.dispatch_in_tab(tab_id, Command::Navigate { pane, path }, cx);
+                });
+            }
+            // Navigate focuses the pane it opens, so hand the keyboard back to
+            // the left pane exactly as a single-pane restore would.
+            if tab_snap.secondary_browse_path.is_some() {
+                store.update(cx, |s, cx| {
+                    s.dispatch_in_tab(tab_id, Command::SetActivePane(PaneId::Primary), cx);
                 });
             }
         }

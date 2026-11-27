@@ -474,12 +474,18 @@ impl RowDensity {
 }
 
 /// The persisted shape of one tab: its route and, for a tab left on Browse,
-/// the primary pane's location. Only these two facts survive a restart; the
-/// rest of a page's state (selection, history, layout) starts fresh.
+/// the folders of the primary and (in two-pane layout) secondary panes. Only
+/// these facts survive a restart; the rest of a page's state (selection,
+/// history, scroll position) starts fresh.
+///
+/// `secondary_browse_path` is optional so a `window.txt` / `workspaces.json`
+/// written before two-pane presets existed still loads: the field is simply
+/// absent there and the right pane restores to its empty state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TabSnapshot {
     pub route: Route,
     pub browse_path: Option<String>,
+    pub secondary_browse_path: Option<String>,
 }
 
 impl TabSnapshot {
@@ -487,15 +493,26 @@ impl TabSnapshot {
         Self {
             route,
             browse_path: None,
+            secondary_browse_path: None,
         }
     }
 
     /// A snapshot for a tab left on Browse, remembering its folder. The tab
     /// bar reads it from the active pane on persist.
     pub(crate) fn from_browse(path: &CloudPath) -> Self {
+        Self::from_browse_with_secondary(path, None)
+    }
+
+    /// A snapshot for a Browse tab that may have both panes open; `secondary`
+    /// is the right pane's folder, recorded only for a two-pane layout.
+    pub(crate) fn from_browse_with_secondary(
+        path: &CloudPath,
+        secondary: Option<&CloudPath>,
+    ) -> Self {
         Self {
             route: Route::Browse,
             browse_path: Some(path.to_string()),
+            secondary_browse_path: secondary.map(ToString::to_string),
         }
     }
 }
@@ -899,6 +916,7 @@ pub(crate) fn save_route(route: Route) {
         tab.route = route;
         if route != Route::Browse {
             tab.browse_path = None;
+            tab.secondary_browse_path = None;
         }
     }
     save_ui_prefs(&prefs);
@@ -1008,7 +1026,10 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                 }
             }
             // One persisted tab per line: `tabs.<index>.route=<route>` and,
-            // only for a tab left on Browse, `tabs.<index>.path=<remote:path>`.
+            // only for a tab left on Browse, `tabs.<index>.path=<remote:path>`
+            // plus `tabs.<index>.secondary_path=<remote:path>` when the right
+            // pane had a folder of its own. Older files lack the last line and
+            // still restore.
             key if key.trim().starts_with("tabs.") => {
                 let Some((index, field)) = key.trim()["tabs.".len()..].split_once('.') else {
                     continue;
@@ -1032,6 +1053,15 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                             tabs[index].browse_path = None;
                         } else if let Ok(path) = CloudPath::parse(value.trim()) {
                             tabs[index].browse_path = Some(path.to_string());
+                        }
+                    }
+                    "secondary_path" => {
+                        // Same guard as `path`: only a path the grammar still
+                        // accepts becomes a restorable right pane.
+                        if value.trim().is_empty() {
+                            tabs[index].secondary_browse_path = None;
+                        } else if let Ok(path) = CloudPath::parse(value.trim()) {
+                            tabs[index].secondary_browse_path = Some(path.to_string());
                         }
                     }
                     _ => {}
@@ -1079,6 +1109,9 @@ fn format_prefs(prefs: &UiPrefs) -> String {
         raw.push_str(&format!("tabs.{}.route={}\n", index, tab.route.key()));
         if let Some(path) = &tab.browse_path {
             raw.push_str(&format!("tabs.{index}.path={path}\n"));
+        }
+        if let Some(path) = &tab.secondary_browse_path {
+            raw.push_str(&format!("tabs.{index}.secondary_path={path}\n"));
         }
     }
     raw

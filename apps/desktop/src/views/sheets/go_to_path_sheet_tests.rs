@@ -1,8 +1,8 @@
 // Explicit imports only: the parent module glob-imports `gpui_kit::*`, which
 // brings in GPUI's `test` macro and would shadow the standard `#[test]`.
 use super::{
-    GoToPathError, MAX_CANDIDATES, PathCandidate, connected_remote_names, go_to_path_candidates,
-    resolve_go_to_path,
+    GoToPathError, MAX_CANDIDATES, PathCandidate, candidate_step, completion_value,
+    connected_remote_names, go_to_path_candidates, resolve_go_to_path,
 };
 use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
 use olyvo_domain::{CloudEntry, CloudPath};
@@ -228,5 +228,59 @@ fn only_connected_remotes_are_completed() {
     assert_eq!(
         connected_remote_names(&[remote("fresh", ProbeStatus::Unprobed)]),
         remotes(&["fresh"])
+    );
+}
+
+#[test]
+fn keyboard_candidate_steps_wrap_and_empty_lists_stay_unselected() {
+    assert_eq!(candidate_step(None, 3, true), Some(0));
+    assert_eq!(candidate_step(None, 3, false), Some(2));
+    assert_eq!(candidate_step(Some(0), 3, false), Some(2));
+    assert_eq!(candidate_step(Some(2), 3, true), Some(0));
+    assert_eq!(candidate_step(Some(1), 0, true), None);
+}
+
+#[test]
+fn tab_completion_appends_a_slash_to_directories_but_not_remote_roots() {
+    assert_eq!(
+        completion_value(&PathCandidate {
+            value: "drive:docs".to_owned(),
+            is_remote: false,
+        }),
+        "drive:docs/"
+    );
+    assert_eq!(
+        completion_value(&PathCandidate {
+            value: "drive:".to_owned(),
+            is_remote: true,
+        }),
+        "drive:"
+    );
+}
+
+#[test]
+fn unsafe_cache_entries_never_become_joined_candidates() {
+    let cached = cache(&[(
+        "drive:",
+        vec![
+            dir("safe"),
+            dir(".."),
+            dir("nested/path"),
+            dir("back\\slash"),
+        ],
+    )]);
+    let lookup = |path: &CloudPath| cached.get(path).cloned();
+    let candidates = go_to_path_candidates(
+        "drive:",
+        Some(&CloudPath::parse("drive:a").expect("active")),
+        &remotes(&["drive"]),
+        lookup,
+    );
+    assert_eq!(
+        candidates,
+        vec![PathCandidate {
+            value: "drive:safe".to_owned(),
+            is_remote: false,
+        }]
     );
 }

@@ -4,9 +4,9 @@
 //! replaces `workspaces.json` through a synced `0600` sibling and an atomic
 //! rename; corrupt input degrades to an empty list with a warning flag instead
 //! of blocking startup. A preset can only carry its id, name, pane layout, tab
-//! snapshots (route + cloud directory) and the active index, so no credential,
-//! token or search term has a field to live in — and the diagnostics export
-//! never reads this file.
+//! snapshots (route + each pane's cloud directory) and the active index, so no
+//! credential, token or search term has a field to live in — and the
+//! diagnostics export never reads this file.
 
 use crate::infra::private_fs::write_private_atomic;
 use crate::infra::settings::TabSnapshot;
@@ -165,17 +165,7 @@ impl WorkspaceStore {
         let values: Vec<serde_json::Value> = entries
             .iter()
             .map(|entry| {
-                let tabs: Vec<serde_json::Value> = entry
-                    .tabs
-                    .iter()
-                    .map(|tab| match tab.browse_path.as_deref() {
-                        Some(path) => serde_json::json!({
-                            "route": tab.route.key(),
-                            "browse_path": path,
-                        }),
-                        None => serde_json::json!({ "route": tab.route.key() }),
-                    })
-                    .collect();
+                let tabs: Vec<serde_json::Value> = entry.tabs.iter().map(tab_json).collect();
                 serde_json::json!({
                     "id": entry.id,
                     "name": entry.name,
@@ -192,6 +182,25 @@ impl WorkspaceStore {
     }
 }
 
+/// One tab as stored: the route plus whichever pane folders exist. The
+/// secondary key is omitted (not `null`) when absent, so a two-pane preset is
+/// the only shape that grows a field and older files stay byte-identical.
+fn tab_json(tab: &TabSnapshot) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    fields.insert("route".to_owned(), tab.route.key().into());
+    if let Some(path) = &tab.browse_path {
+        fields.insert("browse_path".to_owned(), path.clone().into());
+    }
+    if let Some(path) = &tab.secondary_browse_path {
+        fields.insert("secondary_browse_path".to_owned(), path.clone().into());
+    }
+    serde_json::Value::Object(fields)
+}
+
+/// Tab keys a preset may carry. `secondary_browse_path` is additive: a file
+/// written before it existed simply has no such key and parses as one pane.
+const TAB_KEYS: [&str; 3] = ["route", "browse_path", "secondary_browse_path"];
+
 fn parse_workspace(value: &serde_json::Value) -> Option<Workspace> {
     let fields = value.as_object()?;
     let known = |key: &str| matches!(key, "id" | "name" | "pane_layout" | "tabs" | "active_index");
@@ -201,16 +210,17 @@ fn parse_workspace(value: &serde_json::Value) -> Option<Workspace> {
     let mut tabs = Vec::new();
     for tab in fields.get("tabs")?.as_array()? {
         let tab = tab.as_object()?;
-        if !tab
-            .keys()
-            .all(|key| matches!(key.as_str(), "route" | "browse_path"))
-        {
+        if !tab.keys().all(|key| TAB_KEYS.contains(&key.as_str())) {
             return None;
         }
         tabs.push(TabSnapshot {
             route: Route::from_key(tab.get("route")?.as_str()?)?,
             browse_path: tab
                 .get("browse_path")
+                .and_then(serde_json::Value::as_str)
+                .and_then(clean_path),
+            secondary_browse_path: tab
+                .get("secondary_browse_path")
                 .and_then(serde_json::Value::as_str)
                 .and_then(clean_path),
         });
@@ -245,11 +255,16 @@ fn pane_layout_from_key(raw: &str) -> Option<PaneLayout> {
     })
 }
 
-/// Keeps only facts a restore can use: at most [`MAX_TABS`] tabs, a cloud path
-/// that really parses (and only on a Browse tab), and at least one tab.
+/// Keeps only facts a restore can use: at most [`MAX_TABS`] tabs, cloud paths
+/// that really parse (both panes, and only on a Browse tab), and at least one
+/// tab.
 fn sanitize_tabs(tabs: &mut Vec<TabSnapshot>) {
     for tab in tabs.iter_mut() {
         tab.browse_path = match (tab.route, tab.browse_path.as_deref()) {
+            (Route::Browse, Some(raw)) => clean_path(raw),
+            _ => None,
+        };
+        tab.secondary_browse_path = match (tab.route, tab.secondary_browse_path.as_deref()) {
             (Route::Browse, Some(raw)) => clean_path(raw),
             _ => None,
         };
