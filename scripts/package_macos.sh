@@ -53,6 +53,49 @@ note() {
   printf 'package_macos: %s\n' "$*"
 }
 
+print_size_summary() {
+  python3 - "$BINARY_SRC" "$APP" "${DMG:-}" "$APP/Contents/Resources/olyvo.icns" <<'PY'
+import os
+import sys
+
+binary, app, dmg, icon = sys.argv[1:]
+
+def file_bytes(path):
+    return os.path.getsize(path) if path and os.path.isfile(path) else None
+
+def app_bytes(path):
+    if not path or not os.path.isdir(path):
+        return None
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            candidate = os.path.join(root, name)
+            if os.path.isfile(candidate) and not os.path.islink(candidate):
+                total += os.path.getsize(candidate)
+    return total
+
+rows = [
+    ("olyvo-desktop", file_bytes(binary)),
+    ("Olyvo.app", app_bytes(app)),
+    ("DMG", file_bytes(dmg)),
+    ("olyvo.icns", file_bytes(icon)),
+]
+print("package_macos: artifact size summary (exact bytes / decimal MB)")
+for label, size in rows:
+    if size is None:
+        print(f"package_macos:   {label}: not built")
+    else:
+        print(f"package_macos:   {label}: {size:,} bytes / {size / 1_000_000:.3f} MB")
+
+binary_size = rows[0][1]
+icon_size = rows[3][1]
+if binary_size is not None and binary_size > 22_000_000:
+    print("package_macos: REGRESSION WARNING: olyvo-desktop exceeds 22 MB")
+if icon_size is not None and icon_size > 400_000:
+    print("package_macos: REGRESSION WARNING: olyvo.icns exceeds 400 KB")
+PY
+}
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   fail "this script assembles a macOS .app bundle and must run on macOS"
 fi
@@ -327,5 +370,7 @@ if [[ "${OLYVO_BUILD_DMG:-0}" == "1" ]]; then
   note "sha256: $(cut -d' ' -f1 "$DMG.sha256")"
   note "dmg mount + drag-to-/Applications is a HUMAN step and is NOT verified by this script"
 fi
+
+print_size_summary
 
 note "GUI launch (double-click / multi-view / IME) is a HUMAN step and is NOT verified by this script"

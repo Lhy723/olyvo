@@ -176,17 +176,28 @@ Credentials are **not files**: `olyvo-credentials` stores the refresh token and 
 | signed build | `OLYVO_CODESIGN_IDENTITY="Developer ID Application: …"` | app and DMG are signed; with `OLYVO_NOTARY_PROFILE` the DMG is notarized and stapled |
 | unsigned build | default | the script prints `signature: NONE` and says Gatekeeper will block a double-click; local testing only |
 
-Measured on this machine (release profile `lto = "thin"`, `codegen-units = 1`,
-`strip = "symbols"`, `opt-level = "s"`; the 1M-row benchmark still reports
-p95 75.6 ms, under the 120 ms budget, with ~8% slower scanning than the
-`opt-level = 3` build):
+Default Cargo feature audit (2026-11-27): `olyvo-desktop` is the only workspace
+crate that declares features, with `default = []`; `keychain-oauth` remains an
+explicit opt-in for the credentials/OAuth boundary. Every other workspace crate
+uses Cargo's implicit empty default feature set. No redundant default feature is
+enabled.
 
-| Artefact | Before V3 | After V3 |
+Release measurements on this macOS/arm64 machine (2026-11-27; `lto = "fat"`,
+`codegen-units = 1`, `strip = "symbols"`, `opt-level = "s"`):
+
+| Artefact | Exact bytes | Decimal MB |
 | --- | --- | --- |
-| `olyvo-desktop` | 35.2 MB | **21.2 MB** |
-| `Olyvo.app` (full) | 120 MB | **106 MB** |
-| `.dmg` (full) | 47 MB | **42 MB** |
-| `.dmg` (lite) | — | **8.8 MB** |
+| `olyvo-desktop` | **18,589,296** | **18.589** |
+| `Olyvo.app` (full, bundled rclone v1.76.0) | **107,938,253** | **107.938** |
+| `Olyvo-0.1.0-arm64.dmg` (full) | **44,332,367** | **44.332** |
+| `Olyvo.app` (lite) | **18,925,364** | **18.925** |
+| `Olyvo-0.1.0-arm64-lite.dmg` | **8,959,914** | **8.960** |
+| `olyvo.icns` | **260,083** | **0.260** |
+
+The release 1M benchmark scanned at **54,108 rows/s**; its slowest Chinese query
+p95 was **69.823 ms** for `会议` (budget **120 ms**). The package script now
+prints exact-byte/MB summaries and non-fatal regression warnings when the binary
+exceeds **22 MB** or the icon exceeds **400 KB**.
 
 `Contents/Resources/licenses/rclone-LICENSE` is now populated from Homebrew's
 `Cellar` copy; the script used to look only next to the linked binary, which is
