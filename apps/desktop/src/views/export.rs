@@ -22,6 +22,16 @@ pub(crate) fn rows_from_entries<'a>(
         .collect()
 }
 
+/// Export rows for the *selected subset* of a listing.
+///
+/// An export launched from a multi-selection must never widen to the folder it
+/// was launched in, so the only rows that reach `domain::export` are the ones
+/// the user selected, in the pane's visible order. Redaction is unchanged:
+/// [`rows_from_entries`] still projects remote-relative paths only.
+pub(crate) fn rows_from_selected(parent: &CloudPath, selected: &[CloudEntry]) -> Vec<ExportRow> {
+    rows_from_entries(parent, selected.iter())
+}
+
 pub(crate) fn row_from_entry(name: &str, relative_path: &str, entry: &CloudEntry) -> ExportRow {
     let (_, kind) = kind_icon_and_label(entry);
     ExportRow {
@@ -96,6 +106,47 @@ mod tests {
         render_receipt_markdown,
     };
     use std::collections::HashMap;
+
+    fn entry(name: &str, bytes: u64) -> CloudEntry {
+        CloudEntry {
+            name: name.to_owned(),
+            is_dir: false,
+            bytes: Some(bytes),
+            mime_type: None,
+            modified_at: Some("2026-11-27T10:00:00Z".to_owned()),
+        }
+    }
+
+    #[test]
+    fn selection_export_contains_only_the_selected_subset() {
+        let parent = CloudPath::parse("drive:docs").unwrap();
+        let listing = [
+            entry("alpha.csv", 1),
+            entry("beta.csv", 2),
+            entry("gamma.csv", 3),
+            entry("delta.csv", 4),
+        ];
+        // Selected rows arrive in visible order, not click order.
+        let selected = [listing[3].clone(), listing[1].clone()];
+        let rows = super::rows_from_selected(&parent, &selected);
+        assert_eq!(rows.len(), 2, "an export must not widen to the folder");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["docs/delta.csv", "docs/beta.csv"]
+        );
+
+        let csv = olyvo_domain::render_csv(&rows);
+        assert!(csv.contains("docs/delta.csv"), "{csv}");
+        assert!(csv.contains("docs/beta.csv"), "{csv}");
+        for unselected in ["alpha.csv", "gamma.csv"] {
+            assert!(!csv.contains(unselected), "{unselected} leaked into {csv}");
+        }
+        // Redaction is unchanged: remote name and local paths never appear.
+        assert!(!csv.contains("drive:"), "{csv}");
+        assert!(!csv.contains("/Users/"), "{csv}");
+    }
 
     #[test]
     fn directory_export_keeps_only_remote_relative_metadata() {

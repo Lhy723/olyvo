@@ -75,6 +75,24 @@ pub(crate) fn hover_dwell_ready(started_at: Option<Instant>, now: Instant) -> bo
     })
 }
 
+/// Clipboard text for a multi-selection: one `remote:path` per line, in the
+/// order the pane reports the selected rows.
+///
+/// `selection_entries_with_path` already returns the selected rows in visible
+/// order, so this never re-sorts or de-duplicates them: whatever the user
+/// pastes sees the same order as the rows on screen. Fewer than two joinable
+/// rows is `None`, because a single path is what `⇧⌘C` already copies and the
+/// menu entry exists only for a real multi-selection. A name that cannot be
+/// joined to its folder is skipped rather than emitted as a partial path.
+pub(crate) fn selected_paths_text(parent: &CloudPath, entries: &[CloudEntry]) -> Option<String> {
+    let lines: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| parent.join(&entry.name).ok())
+        .map(|path| path.to_string())
+        .collect();
+    (lines.len() >= 2).then(|| lines.join("\n"))
+}
+
 pub(crate) type OpenFileHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
 pub(crate) type CopyRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
 pub(crate) type InspectRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;

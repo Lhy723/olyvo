@@ -32,8 +32,8 @@ use std::time::Instant;
 pub(crate) use breadcrumbs::{breadcrumb_label, compact_segments};
 #[allow(unused_imports)]
 pub(crate) use controls::{
-    DocFilter, LARGE_FILE_BYTES, doc_chips_supported, doc_filter, set_doc_filter,
-    toggled_doc_filter,
+    DocFilter, LARGE_FILE_BYTES, SORT_TARGETS, doc_chips_supported, doc_filter, set_doc_filter,
+    sort_shortcut_glyph, sort_target_label, toggled_doc_filter,
 };
 
 pub(crate) type CopyToOtherHandler = Rc<dyn Fn(&mut Window, &mut App)>;

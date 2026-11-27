@@ -6,14 +6,24 @@
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
 use super::{
     HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match,
-    hover_dwell_ready, project_rows, release_rows_on_tab_change,
+    hover_dwell_ready, project_rows, release_rows_on_tab_change, selected_paths_text,
 };
 use crate::infra::settings::RowDensity;
 use crate::session::TabId;
 use crate::views::header::DocFilter;
 use gpui_kit::assets::IconName;
-use olyvo_domain::CloudEntry;
+use olyvo_domain::{CloudEntry, CloudPath};
 use std::rc::Rc;
+
+fn selected(name: &str) -> CloudEntry {
+    CloudEntry {
+        name: name.to_owned(),
+        is_dir: false,
+        bytes: Some(1),
+        mime_type: None,
+        modified_at: None,
+    }
+}
 
 #[test]
 fn row_display_data_precomputes_dir_placeholder_and_file_size() {
@@ -78,6 +88,55 @@ fn full_path_tooltip_waits_for_the_250ms_hover_dwell() {
     assert_eq!(SPINNER_DELAY_MS, 300);
     assert_eq!(RowDensity::Comfortable.row_height_px(), 36.);
     assert_eq!(RowDensity::Compact.row_height_px(), 28.);
+}
+
+#[test]
+fn multi_selection_paths_keep_the_pane_order_one_per_line() {
+    let parent = CloudPath::parse("drive:docs/2026").unwrap();
+    // Deliberately not alphabetical: the pane reports selected rows in visible
+    // order (here size-descending), and the clipboard must keep exactly that.
+    let entries = [
+        selected("报告-最终版.pdf"),
+        selected("b.txt"),
+        selected("A.txt"),
+    ];
+    assert_eq!(
+        selected_paths_text(&parent, &entries).as_deref(),
+        Some("drive:docs/2026/报告-最终版.pdf\ndrive:docs/2026/b.txt\ndrive:docs/2026/A.txt")
+    );
+
+    // Reversing the selection reverses the lines: nothing is re-sorted inside.
+    let reversed: Vec<CloudEntry> = entries.iter().rev().cloned().collect();
+    assert_eq!(
+        selected_paths_text(&parent, &reversed).as_deref(),
+        Some("drive:docs/2026/A.txt\ndrive:docs/2026/b.txt\ndrive:docs/2026/报告-最终版.pdf")
+    );
+
+    // A root-level folder joins without a doubled slash.
+    let root = CloudPath::root("backup").unwrap();
+    assert_eq!(
+        selected_paths_text(&root, &[selected("a.csv"), selected("b.csv")]).as_deref(),
+        Some("backup:a.csv\nbackup:b.csv")
+    );
+
+    // One path is `⇧⌘C`'s job, and an empty selection has nothing to copy.
+    assert!(selected_paths_text(&parent, &entries[..1]).is_none());
+    assert!(selected_paths_text(&parent, &[]).is_none());
+
+    // A name that cannot be joined is skipped instead of emitting a partial
+    // path, and one joinable line alone is not a multi-selection.
+    let unjoinable = selected("nested/path");
+    assert_eq!(
+        selected_paths_text(&parent, &[selected("ok.txt"), unjoinable.clone()]).as_deref(),
+        None
+    );
+    assert!(
+        selected_paths_text(
+            &parent,
+            &[selected("ok.txt"), unjoinable, selected("fine.txt")],
+        )
+        .is_some_and(|text| text == "drive:docs/2026/ok.txt\ndrive:docs/2026/fine.txt")
+    );
 }
 
 #[test]

@@ -33,8 +33,8 @@ use crate::services::transfer_service::{
     TransferService,
 };
 use crate::session::{
-    ActiveSheet, Command, Connection, FocusMovement, PaneId, PaneLayout, Route, TransferSnapshot,
-    WorkspaceView,
+    ActiveSheet, Command, Connection, FocusMovement, PaneId, PaneLayout, Route, SortColumn,
+    TransferSnapshot, WorkspaceView,
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
@@ -990,6 +990,9 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_copy_selection))
             .on_action(cx.listener(Self::on_action_copy_cloud_path))
             .on_action(cx.listener(Self::on_action_paste_items))
+            .on_action(cx.listener(Self::on_action_sort_by_name))
+            .on_action(cx.listener(Self::on_action_sort_by_size))
+            .on_action(cx.listener(Self::on_action_sort_by_modified))
             .on_action(cx.listener(Self::on_action_select_left))
             .on_action(cx.listener(Self::on_action_select_right))
             .on_action(cx.listener(Self::on_action_extend_left))

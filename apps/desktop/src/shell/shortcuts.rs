@@ -490,6 +490,44 @@ impl OlyvoApp {
         );
     }
 
+    /// `⌘⌥1/⌘⌥2/⌘⌥3` sort the active pane. A repeated digit flips the
+    /// direction, because `Command::SortBy` routes through `Sort::toggled` — the
+    /// same rule the column headers and the toolbar chips use.
+    fn sort_active_pane(&mut self, column: SortColumn, cx: &mut Context<Self>) {
+        if self.store.read(cx).state().workspace_view() != WorkspaceView::Browse {
+            return;
+        }
+        let pane = self.active_pane(cx);
+        self.dispatch(Command::SortBy { pane, column }, cx);
+    }
+
+    pub(super) fn on_action_sort_by_name(
+        &mut self,
+        _: &crate::SortByName,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_active_pane(SortColumn::Name, cx);
+    }
+
+    pub(super) fn on_action_sort_by_size(
+        &mut self,
+        _: &crate::SortBySize,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_active_pane(SortColumn::Size, cx);
+    }
+
+    pub(super) fn on_action_sort_by_modified(
+        &mut self,
+        _: &crate::SortByModified,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_active_pane(SortColumn::Modified, cx);
+    }
+
     pub(super) fn on_action_paste_items(
         &mut self,
         _: &crate::PasteItems,

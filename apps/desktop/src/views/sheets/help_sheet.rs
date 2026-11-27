@@ -96,6 +96,12 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
                 keystroke: "Cmd-[ / Cmd-]",
             },
             ShortcutRow {
+                category: "导航与搜索",
+                action: "聚焦主面板/对侧面板",
+                glyph: "⌘⌥← / ⌘⌥→",
+                keystroke: "Cmd-Alt-Left / Cmd-Alt-Right",
+            },
+            ShortcutRow {
                 category: "文件与浏览",
                 action: "进入目录或打开文件",
                 glyph: "Enter",
@@ -124,6 +130,24 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
                 action: "复制云端路径",
                 glyph: "⇧⌘C",
                 keystroke: "Cmd-Shift-C",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "按名称排序（重复按切换升降序）",
+                glyph: "⌘⌥1",
+                keystroke: "Cmd-Alt-1",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "按大小排序（重复按切换升降序）",
+                glyph: "⌘⌥2",
+                keystroke: "Cmd-Alt-2",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "按修改时间排序（重复按切换升降序）",
+                glyph: "⌘⌥3",
+                keystroke: "Cmd-Alt-3",
             },
             ShortcutRow {
                 category: "传输与系统",
@@ -207,6 +231,12 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
                 keystroke: "Ctrl-[ / Ctrl-]",
             },
             ShortcutRow {
+                category: "导航与搜索",
+                action: "聚焦主面板/对侧面板",
+                glyph: "Ctrl+Alt+← / Ctrl+Alt+→",
+                keystroke: "Ctrl-Alt-Left / Ctrl-Alt-Right",
+            },
+            ShortcutRow {
                 category: "文件与浏览",
                 action: "进入目录或打开文件",
                 glyph: "Enter",
@@ -235,6 +265,24 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
                 action: "复制云端路径",
                 glyph: "Ctrl+Shift+C",
                 keystroke: "Ctrl-Shift-C",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "按名称排序（重复按切换升降序）",
+                glyph: "Ctrl+Alt+1",
+                keystroke: "Ctrl-Alt-1",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "按大小排序（重复按切换升降序）",
+                glyph: "Ctrl+Alt+2",
+                keystroke: "Ctrl-Alt-2",
+            },
+            ShortcutRow {
+                category: "文件与浏览",
+                action: "按修改时间排序（重复按切换升降序）",
+                glyph: "Ctrl+Alt+3",
+                keystroke: "Ctrl-Alt-3",
             },
             ShortcutRow {
                 category: "传输与系统",
@@ -527,13 +575,28 @@ pub(crate) fn open_help(window: &mut Window, cx: &mut App) {
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{active_shortcuts, filter_shortcuts, format_help_summary};
+    use crate::views::header::{SORT_TARGETS, sort_shortcut_glyph, sort_target_label};
+
+    #[test]
+    fn sort_digits_match_the_toolbar_sort_targets() {
+        let mac_rows = active_shortcuts(true);
+        for (index, column) in SORT_TARGETS.into_iter().enumerate() {
+            let prefix = format!("按{}排序", sort_target_label(column));
+            let row = mac_rows
+                .iter()
+                .find(|row| row.action.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("{prefix} must be documented"));
+            assert_eq!(row.glyph, sort_shortcut_glyph(column, true));
+            assert_eq!(row.keystroke, format!("Cmd-Alt-{}", index + 1));
+        }
+    }
 
     #[test]
     fn help_sheet_lists_cmd_k_as_active_not_coming_soon() {
         let mac_rows = active_shortcuts(true);
         let other_rows = active_shortcuts(false);
-        assert_eq!(mac_rows.len(), 18);
-        assert_eq!(other_rows.len(), 18);
+        assert_eq!(mac_rows.len(), 22);
+        assert_eq!(other_rows.len(), 22);
 
         let mac_cmd_k = mac_rows
             .iter()
@@ -569,6 +632,10 @@ mod tests {
             assert!(summary.contains("全选"));
             assert!(summary.contains("复制所选项目"));
             assert!(summary.contains("复制云端路径"));
+            assert!(summary.contains("聚焦主面板/对侧面板"));
+            assert!(summary.contains("按名称排序"));
+            assert!(summary.contains("按大小排序"));
+            assert!(summary.contains("按修改时间排序"));
             assert!(summary.contains("取消当前传输"));
             assert!(summary.contains("重试中断/失败传输"));
             assert!(summary.contains("打开设置"));

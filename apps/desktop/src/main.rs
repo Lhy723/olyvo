@@ -64,6 +64,9 @@ actions!(
         CopySelection,
         CopyCloudPath,
         PasteItems,
+        SortByName,
+        SortBySize,
+        SortByModified,
         ExtendSelectionUp,
         ExtendSelectionDown,
         ExtendSelectionLeft,
@@ -107,6 +110,7 @@ fn main() {
         // Cmd/Ctrl-1..8 select tabs by position; 9 selects the last tab.
         let (refresh, inspector, back, forward, settings, dock, filter) = shell_keystrokes(is_mac);
         let (focus_primary, focus_secondary) = pane_focus_keystrokes(is_mac);
+        let [sort_name, sort_size, sort_modified] = sort_keystrokes(is_mac);
         cx.bind_keys([
             KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("space", PreviewSelected, Some(EXPLORER_CONTEXT)),
@@ -165,6 +169,11 @@ fn main() {
                 PasteItems,
                 Some(EXPLORER_CONTEXT),
             ),
+            // V8-5A: ⌘⌥1/2/3 sort by name/size/modified; pressing the same
+            // digit again flips ascending/descending (`Sort::toggled`).
+            KeyBinding::new(sort_name, SortByName, None),
+            KeyBinding::new(sort_size, SortBySize, None),
+            KeyBinding::new(sort_modified, SortByModified, None),
             KeyBinding::new("left", SelectLeft, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("right", SelectRight, Some(EXPLORER_CONTEXT)),
             KeyBinding::new("shift-left", ExtendSelectionLeft, Some(EXPLORER_CONTEXT)),
@@ -276,11 +285,24 @@ fn shell_keystrokes(is_mac: bool) -> ShellKeystrokes {
     }
 }
 
+/// Pane focus moved off `⌘⌥1/⌘⌥2` in V8-5A, where those digits sort the active
+/// pane's listing; the arrow chord keeps the "move sideways" meaning.
 fn pane_focus_keystrokes(is_mac: bool) -> (&'static str, &'static str) {
     if is_mac {
-        ("cmd-alt-1", "cmd-alt-2")
+        ("cmd-alt-left", "cmd-alt-right")
     } else {
-        ("ctrl-alt-1", "ctrl-alt-2")
+        ("ctrl-alt-left", "ctrl-alt-right")
+    }
+}
+
+/// V8-5A: `⌘⌥1/⌘⌥2/⌘⌥3` sort by name, size and modified time. The digit order
+/// mirrors `views::header::controls::SORT_TARGETS`; the toolbar chip and the
+/// `HelpSheet` row print the same digits.
+fn sort_keystrokes(is_mac: bool) -> [&'static str; 3] {
+    if is_mac {
+        ["cmd-alt-1", "cmd-alt-2", "cmd-alt-3"]
+    } else {
+        ["ctrl-alt-1", "ctrl-alt-2", "ctrl-alt-3"]
     }
 }
 
@@ -361,7 +383,8 @@ mod tests {
         cancel_transfer_keystroke, close_tab_keystroke, copy_selection_keystroke,
         go_to_path_keystroke, new_tab_keystroke, pane_focus_keystrokes, paste_items_keystroke,
         reopen_closed_tab_keystroke, retry_transfer_keystroke, search_keystroke,
-        select_all_keystroke, shell_keystrokes, show_help_keystroke, toggle_sidebar_keystroke,
+        select_all_keystroke, shell_keystrokes, show_help_keystroke, sort_keystrokes,
+        toggle_sidebar_keystroke,
     };
     use gpui_kit::Keystroke;
 
@@ -388,6 +411,10 @@ mod tests {
             }
             let (primary, secondary) = pane_focus_keystrokes(is_mac);
             for raw in [primary, secondary] {
+                assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
+            }
+            let sorts = sort_keystrokes(is_mac);
+            for raw in sorts {
                 assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
             }
             let select_all = select_all_keystroke(is_mac);
@@ -419,6 +446,23 @@ mod tests {
                     "ctrl-shift-g"
                 }
             );
+            assert_eq!(
+                sort_keystrokes(is_mac),
+                if is_mac {
+                    ["cmd-alt-1", "cmd-alt-2", "cmd-alt-3"]
+                } else {
+                    ["ctrl-alt-1", "ctrl-alt-2", "ctrl-alt-3"]
+                }
+            );
+            // V8-5A moved pane focus off the digit chord. A shared keystroke
+            // would silently drop one of the two actions, so the collision is
+            // asserted rather than trusted.
+            for sort in sort_keystrokes(is_mac) {
+                assert!(
+                    ![primary, secondary].contains(&sort),
+                    "{sort} is bound twice"
+                );
+            }
         }
         for raw in [
             "enter",

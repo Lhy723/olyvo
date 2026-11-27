@@ -7,8 +7,12 @@ use super::breadcrumbs::{
     MAX_BREADCRUMB_MENU_PATHS, bounded_menu_paths, breadcrumb_label, cached_sibling_paths,
     compact_segments,
 };
-use super::controls::{DocFilter, LARGE_FILE_BYTES, toggled_doc_filter};
-use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
+use super::controls::{
+    DocFilter, LARGE_FILE_BYTES, SORT_TARGETS, sort_direction_glyph, sort_shortcut_glyph,
+    sort_target_aria, sort_target_digit, sort_target_label, sort_target_tooltip,
+    toggled_doc_filter,
+};
+use crate::session::{ProbeStatus, RemoteSource, SidebarRemote, Sort, SortColumn, SortDirection};
 use olyvo_domain::CloudEntry;
 use olyvo_domain::CloudPath;
 
@@ -64,6 +68,80 @@ fn clicking_the_active_chip_clears_it() {
         toggled_doc_filter(DocFilter::Images, DocFilter::Images),
         DocFilter::All
     );
+}
+
+#[test]
+fn sort_shortcuts_cycle_ascending_and_descending_per_column() {
+    // `⌘⌥1/2/3` dispatch `Command::SortBy`, whose reducer calls
+    // `Sort::toggled`; this walks that exact rule for every target.
+    let mut sort = Sort::default();
+    assert_eq!(sort.column, SortColumn::Name);
+    assert_eq!(sort.direction, SortDirection::Ascending);
+
+    for (index, column) in SORT_TARGETS.into_iter().enumerate() {
+        assert_eq!(
+            sort_target_digit(column),
+            index + 1,
+            "the shortcut digit is the target position"
+        );
+
+        // A column that is already active flips; a new column starts ascending.
+        let expected_first = if sort.column == column {
+            SortDirection::Descending
+        } else {
+            SortDirection::Ascending
+        };
+        sort = sort.toggled(column);
+        assert_eq!(sort.column, column);
+        assert_eq!(sort.direction, expected_first, "{column:?} first press");
+
+        // Pressing the same digit again returns to the other direction.
+        sort = sort.toggled(column);
+        assert_eq!(sort.column, column);
+        assert_eq!(
+            sort.direction,
+            match expected_first {
+                SortDirection::Ascending => SortDirection::Descending,
+                SortDirection::Descending => SortDirection::Ascending,
+            },
+            "{column:?} second press must flip"
+        );
+    }
+
+    // Order of the three targets is the documented 1=name, 2=size, 3=modified.
+    assert_eq!(
+        SORT_TARGETS,
+        [SortColumn::Name, SortColumn::Size, SortColumn::Modified]
+    );
+}
+
+#[test]
+fn sort_indicator_names_the_direction_and_the_next_click() {
+    let sort = Sort {
+        column: SortColumn::Size,
+        direction: SortDirection::Descending,
+    };
+    assert_eq!(sort_direction_glyph(SortDirection::Ascending), "↑");
+    assert_eq!(sort_direction_glyph(SortDirection::Descending), "↓");
+    assert_eq!(sort_target_label(SortColumn::Name), "名称");
+    assert_eq!(sort_target_label(SortColumn::Size), "大小");
+    assert_eq!(sort_target_label(SortColumn::Modified), "修改时间");
+    assert_eq!(sort_shortcut_glyph(SortColumn::Name, true), "⌘⌥1");
+    assert_eq!(sort_shortcut_glyph(SortColumn::Size, true), "⌘⌥2");
+    assert_eq!(sort_shortcut_glyph(SortColumn::Modified, true), "⌘⌥3");
+    assert_eq!(sort_shortcut_glyph(SortColumn::Name, false), "Ctrl+Alt+1");
+
+    assert_eq!(
+        sort_target_aria(sort, SortColumn::Size).as_ref(),
+        "排序：大小，降序"
+    );
+    assert_eq!(
+        sort_target_aria(sort, SortColumn::Name).as_ref(),
+        "按名称排序"
+    );
+    assert!(sort_target_tooltip(sort, SortColumn::Size, true).contains("切换为升序"));
+    assert!(sort_target_tooltip(sort, SortColumn::Modified, true).contains("⌘⌥3"));
+    assert!(sort_target_tooltip(sort, SortColumn::Name, false).contains("Ctrl+Alt+1"));
 }
 
 #[test]

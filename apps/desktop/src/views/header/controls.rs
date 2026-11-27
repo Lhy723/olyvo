@@ -1,7 +1,7 @@
 use super::WorkspaceHeaderView;
 use crate::infra::settings::BrowseViewMode;
 use crate::motion::{effective_duration_ms, effective_reduce_motion};
-use crate::session::{Command, PaneId, PaneLayout, WorkspaceView};
+use crate::session::{Command, PaneId, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
 use crate::theme::Palette;
 use crate::views::export::rows_from_entries;
 use crate::views::format::kind_icon_and_label;
@@ -188,6 +188,90 @@ pub(crate) fn doc_chips_supported(view_mode: BrowseViewMode) -> bool {
         view_mode,
         BrowseViewMode::List | BrowseViewMode::CompactGrid | BrowseViewMode::LargeGrid
     )
+}
+
+/// Toolbar sort targets in shortcut order: `⌘⌥1` name, `⌘⌥2` size, `⌘⌥3`
+/// modified time.
+///
+/// The position in this array *is* the shortcut digit, so the toolbar chip, its
+/// tooltip, the `HelpSheet` row and the key binding cannot drift apart.
+pub(crate) const SORT_TARGETS: [SortColumn; 3] =
+    [SortColumn::Name, SortColumn::Size, SortColumn::Modified];
+
+/// One-based shortcut digit of a sort target.
+pub(crate) fn sort_target_digit(column: SortColumn) -> usize {
+    SORT_TARGETS
+        .iter()
+        .position(|target| *target == column)
+        .map_or(1, |index| index + 1)
+}
+
+/// Chip text; the glyph is the direction indicator, not decoration.
+pub(crate) fn sort_target_label(column: SortColumn) -> &'static str {
+    match column {
+        SortColumn::Name => "名称",
+        SortColumn::Size => "大小",
+        SortColumn::Modified => "修改时间",
+    }
+}
+
+/// Direction indicator shown on the active sort target only.
+pub(crate) fn sort_direction_glyph(direction: SortDirection) -> &'static str {
+    match direction {
+        SortDirection::Ascending => "↑",
+        SortDirection::Descending => "↓",
+    }
+}
+
+/// Spoken direction, so the indicator is not an unlabeled arrow to VoiceOver.
+pub(crate) fn sort_direction_label(direction: SortDirection) -> &'static str {
+    match direction {
+        SortDirection::Ascending => "升序",
+        SortDirection::Descending => "降序",
+    }
+}
+
+/// Shortcut glyph for the tooltip and the `HelpSheet` (`⌘⌥1` / `Ctrl+Alt+1`).
+pub(crate) fn sort_shortcut_glyph(column: SortColumn, is_mac: bool) -> String {
+    let digit = sort_target_digit(column);
+    if is_mac {
+        format!("⌘⌥{digit}")
+    } else {
+        format!("Ctrl+Alt+{digit}")
+    }
+}
+
+/// Hover text: what the click will do next, including the direction it flips to.
+pub(crate) fn sort_target_tooltip(sort: Sort, column: SortColumn, is_mac: bool) -> String {
+    let shortcut = sort_shortcut_glyph(column, is_mac);
+    if sort.column == column {
+        let (current, next) = match sort.direction {
+            SortDirection::Ascending => ("升序", "降序"),
+            SortDirection::Descending => ("降序", "升序"),
+        };
+        format!(
+            "当前按{}（{current}，{shortcut}）；再次按下切换为{next}",
+            sort_target_label(column)
+        )
+    } else {
+        format!(
+            "按{}排序（{shortcut}），首次为升序",
+            sort_target_label(column)
+        )
+    }
+}
+
+/// Accessible name: the arrow alone is not an accessible state.
+pub(crate) fn sort_target_aria(sort: Sort, column: SortColumn) -> SharedString {
+    if sort.column == column {
+        SharedString::from(format!(
+            "排序：{}，{}",
+            sort_target_label(column),
+            sort_direction_label(sort.direction)
+        ))
+    } else {
+        SharedString::from(format!("按{}排序", sort_target_label(column)))
+    }
 }
 
 impl WorkspaceHeaderView {
@@ -383,6 +467,90 @@ impl WorkspaceHeaderView {
                         cx.refresh_windows();
                     }))
                     .child(chip.label()),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// Sort targets for `pane`, with the direction indicator on the active one.
+    ///
+    /// A click follows exactly the column-header rule (`Sort::toggled`): a new
+    /// column starts ascending, the active column flips. `⌘⌥1/2/3` dispatch the
+    /// same `Command::SortBy`, so the chips and the keymap share one behaviour.
+    fn render_sort_targets(
+        &self,
+        id_prefix: &str,
+        pane: PaneId,
+        sort: Sort,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_mac = cx.platform_info().is_mac();
+        let mut row = h_flex()
+            .id(SharedString::from(format!("{id_prefix}-sort-targets")))
+            .items_center()
+            .gap_0p5()
+            .p_0p5()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.hover_bg)
+            .flex_shrink_0();
+        for column in SORT_TARGETS {
+            let is_active = sort.column == column;
+            let label = if is_active {
+                SharedString::from(format!(
+                    "{}{}",
+                    sort_target_label(column),
+                    sort_direction_glyph(sort.direction)
+                ))
+            } else {
+                SharedString::from(sort_target_label(column))
+            };
+            let tooltip = sort_target_tooltip(sort, column, is_mac);
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-sort-{}-{}",
+                        pane.key(),
+                        sort_target_digit(column)
+                    )))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.))
+                    .bg(if is_active {
+                        palette.accent_soft
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .text_size(px(11.))
+                    .font_medium()
+                    .text_color(if is_active {
+                        palette.accent_text
+                    } else {
+                        palette.text_muted
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| {
+                        if is_active {
+                            style
+                        } else {
+                            style.bg(palette.hover_bg).text_color(palette.text)
+                        }
+                    })
+                    .role(Role::Button)
+                    .aria_label(sort_target_aria(sort, column))
+                    .aria_selected(is_active)
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.dispatch(Command::SortBy { pane, column }, cx);
+                        });
+                    }))
+                    .child(label),
             );
         }
         row.into_any_element()
@@ -675,6 +843,7 @@ impl WorkspaceHeaderView {
             && state.pane(PaneId::Primary).location().is_some()
             && state.pane(PaneId::Secondary).location().is_some();
         let view_mode = state.browse_view_mode();
+        let sort = pane_state.sort();
         let inspector_open = state.inspector_open();
         let filter_open = state.folder_filter_open() || !pane_state.filter().is_empty();
         let export_rows = pane_state.location().map_or_else(Vec::new, |parent| {
@@ -744,6 +913,7 @@ impl WorkspaceHeaderView {
                 });
             },
         ));
+        bar = bar.child(self.render_sort_targets("hdr", active_pane, sort, palette, cx));
         bar.child(
             h_flex()
                 .id("hdr-view-mode-switcher")

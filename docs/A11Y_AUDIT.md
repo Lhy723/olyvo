@@ -23,8 +23,8 @@ Keyboard map, from `apps/desktop/src/main.rs` (35 bindings, context-scoped where
 | --- | --- |
 | Navigation | `⌘[` / `⌘]` back/forward, `⌥←` / `⌥→` (explorer context), `⌫` up one level, `⌘R` refresh |
 | Tabs | `⌘T` new, `⌘W` close, `⌘⇧\` toggle sidebar |
-| Search & commands | `⌘K` palette, `⌘F` filter, `⌘,` settings, `⌘/` help, `⌘⌥1/2` focus pane |
-| File actions | `Enter` open, `Space` preview, `F2` rename, `⌘I` inspector, `⇧↑/↓/Home/End` extend selection |
+| Search & commands | `⌘K` palette, `⌘F` filter, `⌘,` settings, `⌘/` help, `⌘⌥←/→` focus pane |
+| File actions | `Enter` open, `Space` preview, `F2` rename, `⌘I` inspector, `⇧↑/↓/Home/End` extend selection, `⌘⌥1/2/3` sort by name/size/modified (repeat flips direction) |
 | Transfers | `⌘⇧D` dock, `⌘⇧R` retry |
 | App | `⌘Q` quit |
 

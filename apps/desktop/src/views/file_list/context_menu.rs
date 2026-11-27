@@ -1,4 +1,6 @@
 use super::*;
+use crate::views::export::rows_from_selected;
+use olyvo_domain::ExportFormat;
 
 impl FileListView {
     pub(super) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -15,6 +17,20 @@ impl FileListView {
         if !has_location {
             return None;
         }
+        // Multi-selection actions only exist for a real selection of two or
+        // more rows: the clipboard text and the export rows are both built from
+        // the selected subset, never from the whole listing.
+        let (selection_text, selection_rows) = {
+            let store = self.store.read(cx);
+            let pane = store.state().pane(pane_id);
+            match pane.selection_entries_with_path() {
+                Some((parent, entries)) => (
+                    selected_paths_text(parent, &entries),
+                    (entries.len() >= 2).then(|| rows_from_selected(parent, &entries)),
+                ),
+                None => (None, None),
+            }
+        };
         let menu_item = |id: &'static str, icon: IconName, label: &'static str| {
             h_flex()
                 .id(SharedString::from(format!("{id}-{}", pane_id.key())))
@@ -37,7 +53,8 @@ impl FileListView {
                 "file-ctx-menu-{}",
                 pane_id.key()
             )))
-            .w(px(208.))
+            // Wide enough for the multi-selection labels without truncation.
+            .w(px(248.))
             .p_1()
             .gap_0p5()
             .rounded(px(10.))
@@ -132,6 +149,56 @@ impl FileListView {
                     },
                 )),
             );
+        }
+
+        if let Some(text) = selection_text {
+            list = list
+                .child(div().w_full().h(px(1.)).my_0p5().bg(p.border))
+                .child(
+                    menu_item(
+                        "ctx-copy-selected-paths",
+                        IconName::Copy,
+                        "复制所选全部云端路径（每行一条）",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        cx.notify();
+                    })),
+                );
+        }
+        if let Some(rows) = selection_rows {
+            for (id, label, format) in [
+                (
+                    "ctx-export-selection-csv",
+                    "导出所选清单（CSV）",
+                    ExportFormat::Csv,
+                ),
+                (
+                    "ctx-export-selection-md",
+                    "导出所选清单（Markdown）",
+                    ExportFormat::Markdown,
+                ),
+            ] {
+                let rows = rows.clone();
+                list = list.child(
+                    menu_item(id, IconName::Download, label).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.context_menu = None;
+                            // The save panel + `0600` new-file write live in the
+                            // shared export path; only the row subset is new.
+                            this.dispatch(
+                                Command::ExportListing {
+                                    rows: rows.clone(),
+                                    format,
+                                    save: true,
+                                },
+                                cx,
+                            );
+                        },
+                    )),
+                );
+            }
         }
 
         if has_clipboard {
