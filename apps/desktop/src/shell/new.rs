@@ -14,7 +14,9 @@ impl OlyvoApp {
     /// `main.rs`, which sits at the crate root — above this module — so a
     /// `pub(super)` (visible in `shell`) constructor is unreachable (E0624).
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, prefs: UiPrefs) -> Self {
-        let theme_pref = settings::load_theme_pref();
+        let app_settings = settings::load_app_settings();
+        let theme_pref = app_settings.theme;
+        let list_column_widths = cx.new(|_| app_settings.list_column_widths);
         sync_theme_for_window(theme_pref, window, cx);
 
         let initial_route = prefs.initial_route();
@@ -174,6 +176,7 @@ impl OlyvoApp {
                     store.clone(),
                     thumbnails.clone(),
                     row_density,
+                    list_column_widths.clone(),
                     make_open_file(),
                     make_rename_file(),
                     make_copy_selected(),
@@ -188,6 +191,7 @@ impl OlyvoApp {
                     store.clone(),
                     thumbnails.clone(),
                     row_density,
+                    list_column_widths.clone(),
                     make_open_file(),
                     make_rename_file(),
                     make_copy_selected(),
@@ -553,7 +557,7 @@ impl OlyvoApp {
                 )
             })
         };
-        let help_sheet = cx.new(|_| HelpSheet::new(store.clone()));
+        let help_sheet = cx.new(|cx| HelpSheet::new(store.clone(), window, cx));
 
         let store_sub = cx.subscribe_in(
             &store,

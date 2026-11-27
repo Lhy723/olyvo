@@ -19,6 +19,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 960.;
@@ -272,6 +273,112 @@ impl ThemePreference {
             Self::Dark => ThemeMode::Dark,
         }
     }
+}
+
+/// Default List trailing-column widths, in physical pixels.
+pub(crate) const DEFAULT_LIST_SIZE_COLUMN_WIDTH: f32 = 104.;
+pub(crate) const DEFAULT_LIST_MODIFIED_COLUMN_WIDTH: f32 = 148.;
+/// Fixed safety bounds keep pointer deltas and corrupted settings from
+/// producing extreme layout widths. Values outside these bounds are clamped
+/// on load and while dragging; non-finite values fall back to the defaults.
+pub(crate) const MIN_LIST_SIZE_COLUMN_WIDTH: f32 = 64.;
+pub(crate) const MAX_LIST_SIZE_COLUMN_WIDTH: f32 = 320.;
+pub(crate) const MIN_LIST_MODIFIED_COLUMN_WIDTH: f32 = 96.;
+pub(crate) const MAX_LIST_MODIFIED_COLUMN_WIDTH: f32 = 480.;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListColumn {
+    Size,
+    Modified,
+}
+
+/// One shared width pair for the List header, real rows and loading skeleton.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ListColumnWidths {
+    pub(crate) size: f32,
+    pub(crate) modified: f32,
+}
+
+impl Default for ListColumnWidths {
+    fn default() -> Self {
+        Self {
+            size: DEFAULT_LIST_SIZE_COLUMN_WIDTH,
+            modified: DEFAULT_LIST_MODIFIED_COLUMN_WIDTH,
+        }
+    }
+}
+
+impl ListColumnWidths {
+    /// Clamps persisted or caller-supplied pixel values. NaN and infinities
+    /// use the corresponding default rather than leaking into GPUI layout.
+    pub(crate) fn new(size: f32, modified: f32) -> Self {
+        Self {
+            size: clamp_list_width(
+                size,
+                DEFAULT_LIST_SIZE_COLUMN_WIDTH,
+                MIN_LIST_SIZE_COLUMN_WIDTH,
+                MAX_LIST_SIZE_COLUMN_WIDTH,
+            ),
+            modified: clamp_list_width(
+                modified,
+                DEFAULT_LIST_MODIFIED_COLUMN_WIDTH,
+                MIN_LIST_MODIFIED_COLUMN_WIDTH,
+                MAX_LIST_MODIFIED_COLUMN_WIDTH,
+            ),
+        }
+    }
+
+    /// Applies a pointer delta to one divider. Invalid pointer input is
+    /// ignored, while the resulting width always passes through the same
+    /// min/max guard as startup restoration.
+    pub(crate) fn resized(self, column: ListColumn, delta: f32) -> Self {
+        let current = Self::new(self.size, self.modified);
+        if !delta.is_finite() {
+            return current;
+        }
+        match column {
+            ListColumn::Size => Self::new(
+                shift_list_width(
+                    current.size,
+                    delta,
+                    MIN_LIST_SIZE_COLUMN_WIDTH,
+                    MAX_LIST_SIZE_COLUMN_WIDTH,
+                ),
+                current.modified,
+            ),
+            ListColumn::Modified => Self::new(
+                current.size,
+                shift_list_width(
+                    current.modified,
+                    delta,
+                    MIN_LIST_MODIFIED_COLUMN_WIDTH,
+                    MAX_LIST_MODIFIED_COLUMN_WIDTH,
+                ),
+            ),
+        }
+    }
+}
+
+fn shift_list_width(value: f32, delta: f32, min: f32, max: f32) -> f32 {
+    // Widen before adding so even an extreme finite delta clamps to the
+    // boundary instead of overflowing to infinity and taking the fallback.
+    (f64::from(value) + f64::from(delta)).clamp(f64::from(min), f64::from(max)) as f32
+}
+
+fn clamp_list_width(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+/// All preferences stored in `settings.txt`. The parser remains compatible
+/// with the legacy single-token theme file and ignores unknown keys.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct AppSettings {
+    pub(crate) theme: ThemePreference,
+    pub(crate) list_column_widths: ListColumnWidths,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -608,6 +715,17 @@ fn prefs_path() -> Option<PathBuf> {
     settings_dir().map(|dir| dir.join("window.txt"))
 }
 
+// Theme and List-width changes use read-modify-write on the same file. Keep
+// their background saves serialized so one preference cannot clobber the other
+// or expose a partially written settings file to a concurrent load.
+static SETTINGS_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn settings_file_lock() -> MutexGuard<'static, ()> {
+    SETTINGS_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn write_private_text_file(path: &Path, contents: &str) -> io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -626,21 +744,31 @@ fn write_private_text_file(path: &Path, contents: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn load_theme_pref() -> ThemePreference {
+pub(crate) fn load_app_settings() -> AppSettings {
+    let _guard = settings_file_lock();
+    load_app_settings_unlocked()
+}
+
+fn load_app_settings_unlocked() -> AppSettings {
     let Some(path) = settings_path() else {
-        return ThemePreference::System;
+        return AppSettings::default();
     };
     let Ok(raw) = fs::read_to_string(&path) else {
-        return ThemePreference::System;
+        return AppSettings::default();
     };
     let _ = olyvo_journal::ensure_private_file_mode(&path);
-    ThemePreference::from_key(&raw).unwrap_or(ThemePreference::System)
+    parse_settings(&raw)
+}
+
+pub(crate) fn load_theme_pref() -> ThemePreference {
+    load_app_settings().theme
 }
 
 pub(crate) fn save_theme_pref(pref: ThemePreference) {
-    if let Some(path) = settings_path() {
-        let _ = write_private_text_file(&path, pref.key());
-    }
+    let _guard = settings_file_lock();
+    let mut settings = load_app_settings_unlocked();
+    settings.theme = pref;
+    save_app_settings(&settings);
 }
 
 #[allow(dead_code)]
@@ -648,6 +776,76 @@ pub(crate) fn save_theme_pref_async(pref: ThemePreference, executor: &Background
     executor
         .spawn(async move { save_theme_pref(pref) })
         .detach();
+}
+
+pub(crate) fn save_list_column_widths(widths: ListColumnWidths) {
+    let _guard = settings_file_lock();
+    let mut settings = load_app_settings_unlocked();
+    settings.list_column_widths = ListColumnWidths::new(widths.size, widths.modified);
+    save_app_settings(&settings);
+}
+
+pub(crate) fn save_list_column_widths_async(
+    widths: ListColumnWidths,
+    executor: &BackgroundExecutor,
+) {
+    executor
+        .spawn(async move { save_list_column_widths(widths) })
+        .detach();
+}
+
+fn save_app_settings(settings: &AppSettings) {
+    if let Some(path) = settings_path() {
+        let _ = write_private_text_file(&path, &format_settings(settings));
+    }
+}
+
+fn parse_settings(raw: &str) -> AppSettings {
+    let mut settings = AppSettings::default();
+    let mut widths = ListColumnWidths::default();
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            // Before settings became key-value based, the whole file was one
+            // of `system`, `light` or `dark`.
+            if let Some(theme) = ThemePreference::from_key(line) {
+                settings.theme = theme;
+            }
+            continue;
+        };
+        match key.trim() {
+            "theme" => {
+                if let Some(theme) = ThemePreference::from_key(value) {
+                    settings.theme = theme;
+                }
+            }
+            "list_size_width" => {
+                if let Ok(width) = value.trim().parse::<f32>() {
+                    widths.size = width;
+                }
+            }
+            "list_modified_width" => {
+                if let Ok(width) = value.trim().parse::<f32>() {
+                    widths.modified = width;
+                }
+            }
+            _ => {}
+        }
+    }
+    settings.list_column_widths = ListColumnWidths::new(widths.size, widths.modified);
+    settings
+}
+
+fn format_settings(settings: &AppSettings) -> String {
+    let widths = ListColumnWidths::new(
+        settings.list_column_widths.size,
+        settings.list_column_widths.modified,
+    );
+    format!(
+        "theme={}\nlist_size_width={}\nlist_modified_width={}\n",
+        settings.theme.key(),
+        widths.size,
+        widths.modified,
+    )
 }
 
 pub(crate) fn load_theme_mode() -> ThemeMode {

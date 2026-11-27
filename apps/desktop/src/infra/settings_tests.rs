@@ -1,10 +1,13 @@
 // Explicit imports only: the parent's `gpui_kit::*` glob would otherwise
 // shadow the standard `#[test]` attribute with GPUI's test macro.
 use super::{
-    AutoIndexRefreshInterval, DEFAULT_CAPABILITY_TIMEOUT_MS, DEFAULT_WINDOW_HEIGHT,
-    DEFAULT_WINDOW_WIDTH, MAX_TABS, MotionPreference, RowDensity, StartupPage, TabSnapshot,
-    ThemePreference, TransferBandwidthLimit, UiPrefs, format_prefs, parse_prefs,
-    write_private_text_file,
+    AppSettings, AutoIndexRefreshInterval, DEFAULT_CAPABILITY_TIMEOUT_MS,
+    DEFAULT_LIST_MODIFIED_COLUMN_WIDTH, DEFAULT_LIST_SIZE_COLUMN_WIDTH, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, ListColumn, ListColumnWidths, MAX_LIST_MODIFIED_COLUMN_WIDTH,
+    MAX_LIST_SIZE_COLUMN_WIDTH, MAX_TABS, MIN_LIST_MODIFIED_COLUMN_WIDTH,
+    MIN_LIST_SIZE_COLUMN_WIDTH, MotionPreference, RowDensity, StartupPage, TabSnapshot,
+    ThemePreference, TransferBandwidthLimit, UiPrefs, format_prefs, format_settings, parse_prefs,
+    parse_settings, write_private_text_file,
 };
 use crate::session::{PaneLayout, Route, SortColumn, SortDirection};
 use olyvo_domain::CloudPath;
@@ -33,6 +36,91 @@ fn prefs_round_trip_keeps_geometry_and_route() {
     assert_eq!(prefs.active_tab, 0);
     let raw = format_prefs(&prefs);
     assert_eq!(parse_prefs(&raw), prefs);
+}
+
+#[test]
+fn list_column_widths_default_drag_clamp_and_reject_non_finite_input() {
+    let defaults = ListColumnWidths::default();
+    assert_eq!(defaults.size, DEFAULT_LIST_SIZE_COLUMN_WIDTH);
+    assert_eq!(defaults.size, 104.);
+    assert_eq!(defaults.modified, DEFAULT_LIST_MODIFIED_COLUMN_WIDTH);
+    assert_eq!(defaults.modified, 148.);
+
+    let narrowed = defaults.resized(ListColumn::Size, -10_000.);
+    assert_eq!(narrowed.size, MIN_LIST_SIZE_COLUMN_WIDTH);
+    assert_eq!(narrowed.modified, defaults.modified);
+
+    let widened = defaults.resized(ListColumn::Modified, 10_000.);
+    assert_eq!(widened.size, defaults.size);
+    assert_eq!(widened.modified, MAX_LIST_MODIFIED_COLUMN_WIDTH);
+    assert_eq!(
+        defaults.resized(ListColumn::Size, 10_000.).size,
+        MAX_LIST_SIZE_COLUMN_WIDTH
+    );
+    assert_eq!(
+        defaults.resized(ListColumn::Modified, -10_000.).modified,
+        MIN_LIST_MODIFIED_COLUMN_WIDTH
+    );
+    assert_eq!(
+        defaults.resized(ListColumn::Size, f32::MAX).size,
+        MAX_LIST_SIZE_COLUMN_WIDTH
+    );
+    assert_eq!(
+        defaults.resized(ListColumn::Modified, f32::MIN).modified,
+        MIN_LIST_MODIFIED_COLUMN_WIDTH
+    );
+
+    assert_eq!(defaults.resized(ListColumn::Size, f32::NAN), defaults);
+    assert_eq!(
+        defaults.resized(ListColumn::Modified, f32::INFINITY),
+        defaults
+    );
+    assert_eq!(ListColumnWidths::new(f32::NAN, f32::NEG_INFINITY), defaults);
+    assert_eq!(
+        ListColumnWidths::new(-1., 10_000.),
+        ListColumnWidths {
+            size: MIN_LIST_SIZE_COLUMN_WIDTH,
+            modified: MAX_LIST_MODIFIED_COLUMN_WIDTH,
+        }
+    );
+}
+
+#[test]
+fn settings_round_trip_preserves_theme_and_list_widths_with_legacy_fallback() {
+    let settings = AppSettings {
+        theme: ThemePreference::Dark,
+        list_column_widths: ListColumnWidths::new(136., 212.),
+    };
+    let raw = format_settings(&settings);
+    assert!(raw.contains("theme=dark\n"));
+    assert!(raw.contains("list_size_width=136\n"));
+    assert!(raw.contains("list_modified_width=212\n"));
+    assert_eq!(parse_settings(&raw), settings);
+
+    assert_eq!(
+        parse_settings("dark"),
+        AppSettings {
+            theme: ThemePreference::Dark,
+            ..AppSettings::default()
+        }
+    );
+    assert_eq!(
+        parse_settings("theme=light\nunknown=value\n"),
+        AppSettings {
+            theme: ThemePreference::Light,
+            ..AppSettings::default()
+        }
+    );
+
+    let malformed = parse_settings("theme=light\nlist_size_width=NaN\nlist_modified_width=99999\n");
+    assert_eq!(malformed.theme, ThemePreference::Light);
+    assert_eq!(
+        malformed.list_column_widths,
+        ListColumnWidths {
+            size: DEFAULT_LIST_SIZE_COLUMN_WIDTH,
+            modified: MAX_LIST_MODIFIED_COLUMN_WIDTH,
+        }
+    );
 }
 
 #[test]
@@ -137,7 +225,11 @@ fn saved_settings_and_window_files_enforce_0600_mode() {
     let settings_file = dir.join("settings.txt");
     let window_file = dir.join("window.txt");
 
-    write_private_text_file(&settings_file, ThemePreference::Dark.key()).unwrap();
+    let app_settings = AppSettings {
+        theme: ThemePreference::Dark,
+        list_column_widths: ListColumnWidths::new(128., 196.),
+    };
+    write_private_text_file(&settings_file, &format_settings(&app_settings)).unwrap();
     let prefs = UiPrefs {
         transfer_bandwidth_limit: TransferBandwidthLimit::LimitKiBps(5120),
         auto_index_refresh: AutoIndexRefreshInterval::Every12Hours,
@@ -150,9 +242,10 @@ fn saved_settings_and_window_files_enforce_0600_mode() {
     );
 
     assert_eq!(
-        ThemePreference::from_key(&fs::read_to_string(&settings_file).unwrap()),
-        Some(ThemePreference::Dark)
+        parse_settings(&fs::read_to_string(&settings_file).unwrap()),
+        app_settings
     );
+    assert_eq!(app_settings.theme, ThemePreference::Dark);
     assert_eq!(
         ThemePreference::from_key("theme=system"),
         Some(ThemePreference::System)

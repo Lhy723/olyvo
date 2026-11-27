@@ -3,7 +3,7 @@
 //! Pre-computes [`RowDisplayData`] whenever the pane's listing snapshot, sort,
 //! or filter changes so paint frames perform zero string or timestamp formatting.
 
-use crate::infra::settings::{BrowseViewMode, RowDensity};
+use crate::infra::settings::{BrowseViewMode, ListColumn, ListColumnWidths, RowDensity};
 use crate::services::thumbnail_service::{
     ThumbnailEvent, ThumbnailState, ThumbnailStore, is_eligible_for_thumbnail,
 };
@@ -111,6 +111,13 @@ struct MillerDragState {
     start_ratios: MillerColumnRatios,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ListDividerDragState {
+    column: ListColumn,
+    start_x: f32,
+    start_widths: ListColumnWidths,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SnapshotSignature {
     location: Option<CloudPath>,
@@ -142,6 +149,9 @@ pub(crate) struct FileListView {
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     row_density: RowDensity,
+    /// Shared by both panes and by every List surface (header, rows, skeleton).
+    list_column_widths: Entity<ListColumnWidths>,
+    list_divider_drag: Option<ListDividerDragState>,
     /// Every row the session keeps after the keyword filter, in session order.
     /// Gallery and Miller columns paint straight from this slice, which is why
     /// it is never renumbered.
@@ -178,6 +188,7 @@ impl FileListView {
         store: Entity<SessionStore>,
         thumbnails: Entity<ThumbnailStore>,
         row_density: RowDensity,
+        list_column_widths: Entity<ListColumnWidths>,
         on_open_file: OpenFileHandler,
         on_rename_file: OpenFileHandler,
         on_copy_selected: CopyRequestHandler,
@@ -195,6 +206,7 @@ impl FileListView {
                 cx.notify();
             }
         });
+        let list_width_sub = cx.observe(&list_column_widths, |_, _, cx| cx.notify());
         let mut view = Self {
             pane,
             store,
@@ -202,6 +214,8 @@ impl FileListView {
             scroll_handle: UniformListScrollHandle::default(),
             focus_handle,
             row_density,
+            list_column_widths,
+            list_divider_drag: None,
             rows: Rc::new(Vec::new()),
             display: None,
             active_tab: None,
@@ -221,7 +235,7 @@ impl FileListView {
             on_copy_selected,
             on_inspect_selected,
             on_paste_here,
-            _subscriptions: vec![subscription, thumb_sub],
+            _subscriptions: vec![subscription, thumb_sub, list_width_sub],
         };
         view.recompute_rows_if_needed(cx);
         view
@@ -307,6 +321,7 @@ impl FileListView {
             self.dwell_ready_target = None;
             self.hover_started_at = None;
             self.miller_drag = None;
+            self.list_divider_drag = None;
         }
         let state = self.store.read(cx).state();
         let pane = state.pane(self.pane);

@@ -9,11 +9,13 @@ use crate::session::Command;
 use crate::store::SessionStore;
 use crate::theme::palette::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// One active keyboard shortcut entry displayed in `HelpSheet`.
@@ -259,18 +261,66 @@ pub(crate) fn format_help_summary(is_mac: bool) -> Vec<String> {
 }
 
 /// Modal keyboard-shortcut reference sheet styled with `Palette::current(cx)`.
+pub(crate) fn filter_shortcuts(rows: &[ShortcutRow], query: &str) -> Vec<ShortcutRow> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return rows.to_vec();
+    }
+    rows.iter()
+        .filter(|row| {
+            [row.category, row.action, row.glyph, row.keystroke]
+                .into_iter()
+                .any(|value| value.to_lowercase().contains(&query))
+        })
+        .copied()
+        .collect()
+}
+
 #[derive(Default)]
 pub(crate) struct HelpSheet {
     store: Option<Entity<SessionStore>>,
+    filter_input: Option<Entity<InputState>>,
+    filter: String,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl HelpSheet {
-    pub(crate) fn new(store: Entity<SessionStore>) -> Self {
-        Self { store: Some(store) }
+    pub(crate) fn new(
+        store: Entity<SessionStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_store(Some(store), window, cx)
     }
 
-    pub(crate) fn without_store() -> Self {
-        Self { store: None }
+    pub(crate) fn without_store(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_store(None, window, cx)
+    }
+
+    fn with_store(
+        store: Option<Entity<SessionStore>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索功能或按键，如：搜索、标签、⌘K")
+        });
+        let subscription = cx.subscribe_in(
+            &filter_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+        Self {
+            store,
+            filter_input: Some(filter_input),
+            filter: String::new(),
+            _subscriptions: vec![subscription],
+        }
     }
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -287,7 +337,7 @@ impl Render for HelpSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let is_mac = cx.platform_info().is_mac();
-        let shortcuts = active_shortcuts(is_mac);
+        let shortcuts = filter_shortcuts(&active_shortcuts(is_mac), &self.filter);
 
         let header = h_flex()
             .w_full()
@@ -312,7 +362,18 @@ impl Render for HelpSheet {
                             .text_xs()
                             .text_color(palette.text_muted)
                             .child("所有快捷键均在当前工作区即时可用"),
-                    ),
+                    )
+                    .when_some(self.filter_input.clone(), |title, input| {
+                        title.child(
+                            div().w(px(360.)).pt_1().child(
+                                Input::new(&input).small().cleanable(true).prefix(
+                                    Icon::new(IconName::Search)
+                                        .xsmall()
+                                        .text_color(palette.text_muted),
+                                ),
+                            ),
+                        )
+                    }),
             )
             .child(
                 Button::new("help-sheet-close-top")
@@ -347,6 +408,18 @@ impl Render for HelpSheet {
                 );
             }
             list = list.child(render_shortcut_row(row, &palette, cx));
+        }
+
+        if shortcuts.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py_8()
+                    .text_center()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("没有匹配的快捷键"),
+            );
         }
 
         let footer = h_flex()
@@ -427,7 +500,7 @@ fn render_shortcut_row(row: &ShortcutRow, palette: &Palette, cx: &App) -> Div {
 /// Opens the keyboard shortcuts reference as a GPUI Kit dialog when invoked
 /// outside an inline sheet host.
 pub(crate) fn open_help_sheet(window: &mut Window, cx: &mut App) {
-    let sheet = cx.new(|_| HelpSheet::without_store());
+    let sheet = cx.new(|cx| HelpSheet::without_store(window, cx));
     window.open_dialog(cx, move |dialog, _window, _cx| {
         dialog.w(px(560.)).child(sheet.clone())
     });
@@ -441,7 +514,7 @@ pub(crate) fn open_help(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
-    use super::{active_shortcuts, format_help_summary};
+    use super::{active_shortcuts, filter_shortcuts, format_help_summary};
 
     #[test]
     fn help_sheet_lists_cmd_k_as_active_not_coming_soon() {
@@ -488,5 +561,19 @@ mod tests {
             assert!(summary.contains("打开设置"));
             assert!(summary.contains("关闭浮层或清空选择"));
         }
+    }
+
+    #[test]
+    fn shortcut_filter_matches_chinese_actions_and_case_insensitive_keys() {
+        let rows = active_shortcuts(true);
+        let tags = filter_shortcuts(&rows, "标签");
+        assert!(!tags.is_empty());
+        assert!(tags.iter().all(|row| row.action.contains("标签")));
+        let cmd_k = filter_shortcuts(&rows, "⌘K");
+        assert!(cmd_k.iter().any(|row| row.action == "全局跨云搜索"));
+        let lower = filter_shortcuts(&rows, "cmd-k");
+        assert_eq!(lower.len(), cmd_k.len());
+        assert!(filter_shortcuts(&rows, "不存在的快捷键").is_empty());
+        assert_eq!(filter_shortcuts(&rows, "  ").len(), rows.len());
     }
 }

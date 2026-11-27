@@ -8,13 +8,15 @@ use super::*;
 const SKELETON_NAME_WIDTHS: [f32; 5] = [132., 214., 96., 168., 118.];
 const SKELETON_SIZE_WIDTHS: [f32; 3] = [36., 48., 28.];
 const SKELETON_TIME_WIDTHS: [f32; 3] = [72., 96., 60.];
+/// The visible mark is thin, but the pointer target stays easy to grab.
+const LIST_DIVIDER_HIT_WIDTH: f32 = 9.;
 
 impl FileListView {
     /// Placeholder rows for a cold listing.
     ///
     /// Every measurement comes from [`Self::render_rows`]: the same
-    /// `row_density` height, the same `px_3` padding, the same `104`/`148` px
-    /// trailing columns. Swapping to real rows is therefore a repaint, not a
+    /// `row_density` height, the same `px_3` padding and the same shared trailing
+    /// column widths. Swapping to real rows is therefore a repaint, not a
     /// reflow.
     pub(super) fn render_skeleton_rows(&self, cx: &mut Context<Self>) -> AnyElement {
         let list_id = SharedString::from(format!("uniform-file-skeleton-{}", self.pane.key()));
@@ -35,6 +37,7 @@ impl FileListView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let p = Palette::current(cx);
+        let widths = *self.list_column_widths.read(cx);
         let row_h = px(self.row_density.row_height_px());
         let pane_id = self.pane;
         let bar = move |w: f32, h: f32| {
@@ -65,7 +68,7 @@ impl FileListView {
                     )))
                     .child(
                         div()
-                            .w(px(104.))
+                            .w(px(widths.size))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()
@@ -76,7 +79,7 @@ impl FileListView {
                     )
                     .child(
                         div()
-                            .w(px(148.))
+                            .w(px(widths.modified))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()
@@ -92,6 +95,8 @@ impl FileListView {
 
     pub(super) fn render_column_header(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let sort = self.store.read(cx).state().pane(self.pane).sort();
+        let widths = *self.list_column_widths.read(cx);
+        let dragging_column = self.list_divider_drag.map(|drag| drag.column);
         let pane = self.pane;
 
         let header_cell = |id: &'static str,
@@ -131,15 +136,74 @@ impl FileListView {
                 .child(text)
         };
 
+        let divider = |column: ListColumn,
+                       id: &'static str,
+                       label: &'static str,
+                       cx: &mut Context<Self>| {
+            let dragging = dragging_column == Some(column);
+            div()
+                .id(SharedString::from(format!(
+                    "list-divider-{}-{id}",
+                    pane.key()
+                )))
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(LIST_DIVIDER_HIT_WIDTH))
+                .ml(px(-LIST_DIVIDER_HIT_WIDTH / 2.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .role(Role::Splitter)
+                .aria_label(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        if event.click_count >= 2 {
+                            this.reset_list_column_widths(cx);
+                        } else {
+                            this.begin_list_divider_drag(column, f32::from(event.position.x), cx);
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(2.))
+                        .h(px(16.))
+                        .rounded(px(1.))
+                        .bg(if dragging { p.accent } else { p.border_strong })
+                        .opacity(if dragging { 1.0 } else { 0.65 })
+                        .hover(|s| s.opacity(1.0)),
+                )
+        };
+
         h_flex()
             .w_full()
             .h(px(28.))
             .px_3()
             .flex_shrink_0()
+            .relative()
             .items_center()
             .bg(p.elevated_bg)
             .border_b_1()
             .border_color(p.border)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.update_list_divider_drag(f32::from(event.position.x), cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _, cx| {
+                    this.end_list_divider_drag(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _, cx| {
+                    this.end_list_divider_drag(cx);
+                }),
+            )
             .child(div().flex_1().min_w_0().child(header_cell(
                 "name",
                 "名称",
@@ -147,21 +211,106 @@ impl FileListView {
                 false,
                 cx,
             )))
-            .child(div().w(px(104.)).flex_shrink_0().child(header_cell(
-                "size",
-                "大小",
-                SortColumn::Size,
-                true,
-                cx,
-            )))
-            .child(div().w(px(148.)).flex_shrink_0().child(header_cell(
-                "modified",
-                "修改时间",
-                SortColumn::Modified,
-                true,
-                cx,
-            )))
+            .child(
+                div()
+                    .relative()
+                    .w(px(widths.size))
+                    .flex_shrink_0()
+                    .child(header_cell("size", "大小", SortColumn::Size, true, cx))
+                    .child(divider(
+                        ListColumn::Size,
+                        "size",
+                        "调整大小列宽，双击复位",
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(widths.modified))
+                    .flex_shrink_0()
+                    .child(header_cell(
+                        "modified",
+                        "修改时间",
+                        SortColumn::Modified,
+                        true,
+                        cx,
+                    ))
+                    .child(divider(
+                        ListColumn::Modified,
+                        "modified",
+                        "调整修改时间列宽，双击复位",
+                        cx,
+                    )),
+            )
             .into_any_element()
+    }
+
+    fn begin_list_divider_drag(
+        &mut self,
+        column: ListColumn,
+        start_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !start_x.is_finite() {
+            return;
+        }
+        self.list_divider_drag = Some(ListDividerDragState {
+            column,
+            start_x,
+            start_widths: *self.list_column_widths.read(cx),
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn update_list_divider_drag(&mut self, cursor_x: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.list_divider_drag else {
+            return;
+        };
+        if !cursor_x.is_finite() {
+            return;
+        }
+        let next = drag
+            .start_widths
+            .resized(drag.column, cursor_x - drag.start_x);
+        if *self.list_column_widths.read(cx) == next {
+            return;
+        }
+        // The shared entity is updated only from input callbacks, never from
+        // render. Both panes observe it and repaint from the same width pair.
+        self.list_column_widths.update(cx, |widths, cx| {
+            *widths = next;
+            cx.notify();
+        });
+    }
+
+    fn end_list_divider_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.list_divider_drag.take() else {
+            return;
+        };
+        let widths = *self.list_column_widths.read(cx);
+        if widths != drag.start_widths {
+            crate::infra::settings::save_list_column_widths_async(widths, cx.background_executor());
+        }
+        cx.notify();
+    }
+
+    fn reset_list_column_widths(&mut self, cx: &mut Context<Self>) {
+        self.list_divider_drag = None;
+        let defaults = ListColumnWidths::default();
+        if *self.list_column_widths.read(cx) != defaults {
+            self.list_column_widths.update(cx, |widths, cx| {
+                *widths = defaults;
+                cx.notify();
+            });
+            crate::infra::settings::save_list_column_widths_async(
+                defaults,
+                cx.background_executor(),
+            );
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub(super) fn render_rows(
@@ -171,6 +320,7 @@ impl FileListView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let p = Palette::current(cx);
+        let widths = *self.list_column_widths.read(cx);
         let row_h = px(self.row_density.row_height_px());
         let pane_id = self.pane;
         let (selection, location) = {
@@ -426,7 +576,7 @@ impl FileListView {
                 )
                 .child(
                     div()
-                        .w(px(104.))
+                        .w(px(widths.size))
                         .flex_shrink_0()
                         .text_right()
                         .text_xs()
@@ -437,7 +587,7 @@ impl FileListView {
                 .child(
                     div()
                         .relative()
-                        .w(px(148.))
+                        .w(px(widths.modified))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
