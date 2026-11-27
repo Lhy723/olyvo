@@ -6,8 +6,8 @@
 //! `RecentView`, `TransfersView`, `AddCloudView`, `SettingsView`), the optional
 //! `InspectorView`, `TransferPillView`, `CommandSearchOverlay`, modal sheets
 //! (`HelpSheet`, `CopySheet`, `ReceiptSheet`, `DownloadSheet`), signal-driven
-//! background service wakeups, conditional 1s elapsed ticker, window appearance
-//! observation, and clean preference persistence.
+//! background service wakeups, conditional 1s elapsed ticker, native window
+//! activation/appearance observation, and clean preference persistence.
 
 use crate::infra::async_signal::AsyncSignal;
 use crate::infra::rclone_backend::RcloneBackend;
@@ -77,23 +77,20 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
 mod export;
+mod focus_reclaim;
 mod new;
 mod sheets;
 mod shortcuts;
 mod tab_bar;
-
 const PANE_GAP_PX: f32 = 10.0;
 const CANVAS_PADDING_PX: f32 = 8.0;
 const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
-
 /// True only while at least one transfer or download task is actively running.
 /// When false, no periodic elapsed timer is kept alive on the window.
 pub(crate) fn needs_elapsed_ticker(transfers_active: bool, downloads_active: bool) -> bool {
     transfers_active || downloads_active
 }
-
 /// Computes the clamped split ratio in `[min_ratio, 1.0 - min_ratio]` so
 /// neither split card shrinks below `min_pane_width`.
 pub(crate) fn compute_split_ratio(
@@ -114,7 +111,6 @@ pub(crate) fn compute_split_ratio(
     }
     raw.clamp(min_ratio, max_ratio)
 }
-
 pub(crate) fn resolve_dark_mode(pref: ThemePreference, window: &Window) -> bool {
     match pref {
         ThemePreference::Dark => true,
@@ -125,7 +121,6 @@ pub(crate) fn resolve_dark_mode(pref: ThemePreference, window: &Window) -> bool 
         ),
     }
 }
-
 fn sync_theme_for_window(pref: ThemePreference, window: &Window, cx: &mut App) {
     let target_dark = resolve_dark_mode(pref, window);
     if Theme::global(cx).mode.is_dark() != target_dark {
@@ -190,6 +185,9 @@ pub(crate) struct OlyvoApp {
     transfer_bandwidth_limit: TransferBandwidthLimit,
     drag: WindowDragHandle,
     elapsed_ticker_running: bool,
+    focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate,
+    focus_reclaim_task: Option<Task<()>>,
+    focus_reclaim_generation: u64,
     pill_expanded: bool,
     split_dragging: bool,
     last_bounds: Bounds<Pixels>,
@@ -474,6 +472,7 @@ impl OlyvoApp {
             );
         }
         self.sync_active_counts_and_ticker(cx);
+        self.reclaim_unfocused_if_idle(cx);
         if actions.notify {
             cx.notify();
         }
@@ -508,6 +507,7 @@ impl OlyvoApp {
             }
         }
         self.sync_active_counts_and_ticker(cx);
+        self.reclaim_unfocused_if_idle(cx);
         if report.changed {
             cx.notify();
         }
@@ -515,6 +515,7 @@ impl OlyvoApp {
 
     fn poll_catalog(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.poll_catalog(cx));
+        self.reclaim_unfocused_if_idle(cx);
     }
 
     fn refresh_history(&mut self, cx: &mut Context<Self>) {

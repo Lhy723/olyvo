@@ -201,6 +201,18 @@ impl SessionStore {
         state.pane(state.active_pane()).location().cloned()
     }
 
+    /// Mild reclaim for a continuously unfocused window: release expired
+    /// listings except the visible directory, then ask the catalog worker to
+    /// shrink its existing read-only connection. No session state is changed.
+    pub(crate) fn reclaim_unfocused_memory(
+        &mut self,
+        now: std::time::Instant,
+        preserve: Option<&olyvo_domain::CloudPath>,
+    ) {
+        self.listing_cache.prune_expired_except(now, preserve);
+        self.catalog.shrink_memory();
+    }
+
     fn finish_listing_prefill(
         &mut self,
         owner: crate::session::TabId,

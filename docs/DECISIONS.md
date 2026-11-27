@@ -232,6 +232,24 @@ These details were settled while implementing the catalog; they refine the decis
 - **C5 recent query (merged `3d24134`, source `65a270f`).** `Catalog::recent_files` is a read-only query on the existing index (`query_only` connection), ordered by `COALESCE(modified_at, indexed_at) DESC` with account/path tie-breaks and capped at `MAX_RECENT_FILES = 200`; it returns real rows plus `truncated`/`partial`/`stale` flags and redacts account/path in `Debug`. It never creates rows, scans, refreshes or contacts a provider, and it deliberately adds no index on the sort key (a future migration may if Home startup at 1M rows needs it). At the time of this note the desktop did not consume it; M32 later wired it into Home/Recent as noted below.
 - **Unchanged privacy commitments:** opt-in globally and per account (default off), filename metadata only (path, kind, size, modified, indexed_at, generation), no contents/hashes/thumbnails/OCR, local SQLite, `0700`/`0600`, clear deletes the database, WAL, SHM and migration backups, and logs carry counts and enum tokens only.
 
+### Addendum 2026-11-27: continuous-unfocus idle reclaim
+
+The desktop may run one lightweight memory-hygiene pass after the main window
+has remained continuously unfocused for **5 minutes** and no transfer, queued
+transfer, download or catalog scan is active. GPUI's window-activation observer
+starts/resets the period; a single timer avoids idle polling. If work is still
+active at the threshold, the opportunity is deferred until a service-completion
+check in the same unfocused period, never repeated after success, and cleared on
+refocus.
+
+The pass only prunes expired directory listings (preserving the visible
+directory even if its entry is past TTL), removes thumbnail failure records, and
+asks the catalog worker to execute `PRAGMA shrink_memory` on its already-open
+read-only connection. It does not open/migrate a database, delete thumbnail
+files, mutate session/view state, release preview or text buffers, cancel work,
+or add telemetry/dependencies. This refines ADR-0010's existing read-only
+connection hygiene; it does not change catalog schema, retention or privacy.
+
 ## ADR-0011: macOS first, cross-platform retained
 
 Date: 2026-11-15. Status: accepted.

@@ -86,6 +86,15 @@ impl ScanControl {
             token.cancel();
         }
     }
+
+    /// Authoritative worker-side scan state. Unlike the rendered index
+    /// snapshot, this has no event-delivery lag at the end of a scan.
+    pub(super) fn is_scanning(&self) -> bool {
+        self.cancel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_some()
+    }
 }
 
 impl CatalogService {
@@ -608,5 +617,29 @@ impl ListingSource for ProgressSource<'_> {
             }
             flow
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScanControl;
+    use olyvo_catalog::CancelToken;
+
+    #[test]
+    fn scan_control_stays_busy_until_the_worker_finishes_reaping() {
+        let control = ScanControl::default();
+        assert!(!control.is_scanning());
+        let token = CancelToken::new();
+        control.begin(token.clone());
+        assert!(control.is_scanning());
+
+        control.cancel();
+        assert!(token.is_cancelled());
+        assert!(
+            control.is_scanning(),
+            "a cancel request is not an idle scan until the worker finishes"
+        );
+        control.finish();
+        assert!(!control.is_scanning());
     }
 }

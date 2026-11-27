@@ -127,9 +127,19 @@ impl DirListingCache {
     /// of directories nobody navigates back into. The idle pass that runs when
     /// the app goes Dock-only calls it, so nothing is logged here.
     pub(crate) fn prune_expired(&mut self, now: Instant) {
+        self.prune_expired_except(now, None);
+    }
+
+    /// Drops expired listings while retaining one live view's directory.
+    ///
+    /// The unfocused idle pass must not evict the directory the user is looking
+    /// at, even when its cache entry has aged past the normal lookup TTL. Other
+    /// fresh entries stay warm; only expired rows are released.
+    pub(crate) fn prune_expired_except(&mut self, now: Instant, preserve: Option<&CloudPath>) {
         let ttl = self.ttl;
-        self.entries
-            .retain(|_, item| now.saturating_duration_since(item.cached_at) <= ttl);
+        self.entries.retain(|path, item| {
+            preserve == Some(path) || now.saturating_duration_since(item.cached_at) <= ttl
+        });
         self.total_entries = self.entries.values().map(|item| item.entries.len()).sum();
     }
 
@@ -321,6 +331,33 @@ mod tests {
         assert!(cache.contains(&dir_path("fresh")));
         assert!(!cache.contains(&dir_path("stale")));
         assert_eq!(cache.total_entries(), 5);
+    }
+
+    #[test]
+    fn unfocused_prune_preserves_the_current_directory_even_when_expired() {
+        let mut cache = DirListingCache::new(MAX_CACHE_ENTRIES, Duration::from_secs(10));
+        let start = Instant::now();
+        let current = dir_path("current");
+        let stale = dir_path("stale");
+        let fresh = dir_path("fresh");
+        cache.insert(current.clone(), many_entries(3), start);
+        cache.insert(stale.clone(), many_entries(7), start);
+        cache.insert(
+            fresh.clone(),
+            many_entries(5),
+            start + Duration::from_secs(6),
+        );
+
+        cache.prune_expired_except(start + Duration::from_secs(12), Some(&current));
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains(&current), "the visible directory must stay");
+        assert!(
+            !cache.contains(&stale),
+            "other expired rows must be released"
+        );
+        assert!(cache.contains(&fresh), "fresh directories stay warm");
+        assert_eq!(cache.total_entries(), 8);
     }
 
     #[test]

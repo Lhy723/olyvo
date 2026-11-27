@@ -208,6 +208,10 @@ impl SessionStore {
         self.health_check_running
     }
 
+    pub(crate) fn is_index_scanning(&self) -> bool {
+        self.catalog.is_scanning()
+    }
+
     pub(crate) fn clipboard(&self) -> Option<&CopyClipboard> {
         self.clipboard.as_ref()
     }

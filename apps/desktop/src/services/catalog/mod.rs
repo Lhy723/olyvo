@@ -277,8 +277,8 @@ impl CatalogService {
     ///
     /// Nothing is opened, created or migrated: a worker that never opened a
     /// catalog (indexing off, or no index yet) simply has nothing to shrink and
-    /// treats the request as a no-op. The request is fire-and-forget so the
-    /// closing window never waits on the worker.
+    /// treats the request as a no-op. The request is fire-and-forget so the UI
+    /// never waits on the worker.
     pub(crate) fn shrink_memory(&self) {
         let _ = self.commands.send(CatalogCommand::ShrinkMemory);
     }
@@ -305,6 +305,13 @@ impl CatalogService {
     /// Stops the running scan (if any) without waiting for the worker loop.
     pub(crate) fn cancel_scan(&self) {
         self.scan.cancel();
+    }
+
+    /// Whether the catalog worker is currently scanning. The unfocused idle
+    /// reclaim gate uses this instead of the presentation snapshot so it can
+    /// never shrink the catalog underneath active scan work.
+    pub(crate) fn is_scanning(&self) -> bool {
+        self.scan.is_scanning()
     }
 
     /// Drains worker events. Called from the UI timer; never blocks.

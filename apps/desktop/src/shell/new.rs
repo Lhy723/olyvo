@@ -610,6 +610,10 @@ impl OlyvoApp {
             }
         });
 
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.update_window_focus(window.is_window_active(), cx);
+        });
+
         let weak_close = weak_app;
         let close_store = store.clone();
         let close_density = row_density;
@@ -705,6 +709,9 @@ impl OlyvoApp {
             transfer_bandwidth_limit: prefs.transfer_bandwidth_limit,
             drag: WindowDragHandle::new(),
             elapsed_ticker_running: false,
+            focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate::default(),
+            focus_reclaim_task: None,
+            focus_reclaim_generation: 0,
             pill_expanded: false,
             split_dragging: false,
             last_bounds: window.bounds(),
@@ -713,9 +720,16 @@ impl OlyvoApp {
             last_workspace_view: initial_view,
             thumb_scope: None,
             last_sheet: ActiveSheet::None,
-            _subscriptions: vec![store_sub, appearance_sub, bounds_sub, quit_sub],
+            _subscriptions: vec![
+                store_sub,
+                appearance_sub,
+                activation_sub,
+                bounds_sub,
+                quit_sub,
+            ],
             _async_tasks: vec![transfer_task, download_task, catalog_task],
         };
+        app.update_window_focus(window.is_window_active(), cx);
         app.refresh_history(cx);
         // A fresh window has no focused element; without this, global
         // shortcuts (⌘K first of all) are dropped until the user clicks.

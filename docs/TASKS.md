@@ -23,6 +23,13 @@ Five atomic commits: `ae5e6c1` (V5-3A), `d7e8e05` (V5-3B), `880bc60` (V5-4A), `9
 
 **Wave 6A human macOS / real-cloud acceptance still open:** breadcrumb quick-switch and Esc/outside-click; five-stage RSS sampling; Preview 2.0 plus V5-4B find/wrap/copy; FIFO plus bandwidth limiting; Toast/focus-ring/shortcut/multi-select behavior; Folder Diff 2.0 safe copy and recursive cancel; Miller drag/hover; Home type drill-down; sidebar context menu; memory search history with Chinese IME; CSV/Markdown file picker, 0600 output and Finder reveal; VoiceOver pass. No screen observation is claimed for these items.
 
+### Continuous-unfocus idle reclaim (2026-11-27)
+
+- **DONE in code and pure unit tests.** GPUI/macOS window-activation events track one continuous unfocused period. A single 5-minute timer fires once only when transfers (including queued work), downloads and catalog scans are idle; busy threshold checks defer to service completion, and refocus resets the timer/latch.
+- **Mild scope only:** prune expired `DirListingCache` entries except the current directory, clear `ThumbnailStore` failure records, and run `PRAGMA shrink_memory` on the catalog worker's existing read-only connection. No session/view reset, thumbnail-file deletion, row-cache release, preview/text-buffer release, task cancellation, database creation/migration or new dependency.
+- **Tests:** injected `Instant` values pin the exact 300-second threshold, duplicate blur handling, one-shot behavior, refocus reset and busy deferral without sleeps or host CPU timing; cache tests prove current-directory preservation and expired-row accounting; thumbnail tests prove ready/loading/files survive while failures are removed.
+- **Still unverified:** live macOS focus/refocus delivery after five minutes and before/after RSS. No GUI or memory-size observation is claimed.
+
 ## V5 Wave 1–2 acceptance scorecard (2026-11-26)
 
 Six atomic commits: `2dab151` (V5-1A Part 1), `0bb68a1` (V5-1A Part 2), `519db04` (V5-1B), `b36f89a` (V5-2A), `e4b1b8d` (V5-2B), `HEAD` (V5-2C). Every commit passed `scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo test -p olyvo-desktop --features keychain-oauth`.

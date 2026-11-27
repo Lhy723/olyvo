@@ -206,6 +206,7 @@ pub(crate) struct PreviewSheet {
     pub(super) find: TextFindState,
     pub(super) find_input: Entity<InputState>,
     pub(super) text_scroll: ScrollHandle,
+    pub(super) text_layout: Option<Rc<text_view::TextLayout>>,
     pub(super) image_focus: FocusHandle,
     on_download: PreviewDownloadHandler,
     on_written: Option<PreviewWrittenHandler>,
@@ -257,6 +258,7 @@ impl PreviewSheet {
         self.image_notice = None;
         self.find_open = false;
         self.find.clear();
+        self.text_layout = None;
         cx.notify();
     }
 
@@ -308,6 +310,7 @@ impl PreviewSheet {
             find: TextFindState::default(),
             find_input,
             text_scroll: ScrollHandle::default(),
+            text_layout: None,
             image_focus,
             on_download: callbacks.on_download,
             on_written: callbacks.on_written,
@@ -460,6 +463,7 @@ impl PreviewSheet {
         self.copied_text = false;
         self.find_open = false;
         self.find.clear();
+        self.text_layout = None;
         cx.notify();
         self.spawn_load(
             file_path,
@@ -573,6 +577,7 @@ impl PreviewSheet {
     pub(super) fn close_find(&mut self, cx: &mut Context<Self>) {
         self.find_open = false;
         self.find.clear();
+        self.text_layout = None;
         cx.notify();
     }
 
@@ -590,19 +595,18 @@ impl PreviewSheet {
             cx.notify();
             return;
         };
-        if let PreviewContent::Text { text, .. } = &self.content {
-            let line = text[..found.start.min(text.len())]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count();
-            self.text_scroll
-                .set_offset(point(px(0.), px(-(line as f32 * 18.0))));
-        }
+        let line = self
+            .text_layout
+            .as_ref()
+            .map_or(0, |layout| layout.line_for_offset(found.start));
+        self.text_scroll
+            .set_offset(point(px(0.), px(-(line as f32 * 18.0))));
         cx.notify();
     }
 
     pub(super) fn toggle_word_wrap(&mut self, cx: &mut Context<Self>) {
         self.word_wrap = !self.word_wrap;
+        self.text_layout = None;
         cx.notify();
     }
 
@@ -680,6 +684,7 @@ impl PreviewSheet {
                     line_count: text.lines().count(),
                     saved_banner: Some(msg),
                 };
+                self.text_layout = None;
                 cx.notify();
                 return;
             }
@@ -785,6 +790,7 @@ impl PreviewSheet {
                                 updated_entry.name
                             )),
                         };
+                        sheet.text_layout = None;
                         if let Some(cb) = sheet.on_written.clone() {
                             cb(saved_parent, updated_entry, cx);
                         }
