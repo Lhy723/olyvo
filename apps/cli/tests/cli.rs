@@ -664,6 +664,80 @@ fn plan_copy_previews_files_folders_and_conflicts() {
     assert_read_only_argv(&log);
 }
 
+const FOLDER_DIFF_SHIM: &str = r#"if [ "$1" = "lsjson" ]; then
+  case "$4" in
+    "drive:left")
+      printf '%s' '[{"Name":"only-left.txt","IsDir":false,"Size":10,"ModTime":"2026-01-01T00:00:00Z"},{"Name":"same.txt","IsDir":false,"Size":20,"ModTime":"2026-01-01T00:00:00Z"},{"Name":"mismatch.txt","IsDir":false,"Size":30,"ModTime":"2026-01-01T00:00:00Z"},{"Name":"=CMD()","IsDir":false,"Size":1},{"Name":"a|b.md","IsDir":false,"Size":2}]'
+      ;;
+    "s3:right")
+      printf '%s' '[{"Name":"same.txt","IsDir":false,"Size":20,"ModTime":"2026-01-01T00:00:00Z"},{"Name":"mismatch.txt","IsDir":false,"Size":99,"ModTime":"2026-01-02T00:00:00Z"},{"Name":"only-right.txt","IsDir":false,"Size":40}]'
+      ;;
+    *) exit 6 ;;
+  esac
+  exit 0
+fi
+exit 0"#;
+
+#[test]
+fn folder_diff_renders_text_csv_and_markdown_without_writes_or_leaks() {
+    for format in ["text", "csv", "markdown"] {
+        let sandbox = Sandbox::new(&format!("folder-diff-{format}"));
+        sandbox.install_shim(FOLDER_DIFF_SHIM);
+        let output =
+            sandbox.run(["folder-diff", "drive:left", "s3:right", "--format", format].as_slice());
+        assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+        let text = stdout(&output);
+        match format {
+            "text" => assert_contains(
+                &text,
+                &[
+                    "只读目录对比",
+                    "仅左侧: 3",
+                    "仅右侧: 1",
+                    "元数据不同: 1",
+                    "一致: 1",
+                    "未复制、覆盖、删除或移动",
+                ],
+            ),
+            "csv" => {
+                assert_contains(
+                    &text,
+                    &[
+                        "文件名,相对路径,类型,大小,修改时间",
+                        "only-left.txt",
+                        "'=CMD()",
+                    ],
+                );
+            }
+            "markdown" => {
+                assert_contains(
+                    &text,
+                    &["| 文件名 | 相对路径 |", "a\\|b.md", "only-right.txt"],
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_no_secret_leak(&output);
+        let log = sandbox.args().expect("shim should record arguments");
+        assert_contains(&log, &["lsjson", "drive:left", "s3:right"]);
+        assert_eq!(log.matches("lsjson").count(), 2, "unexpected argv:\n{log}");
+        assert_read_only_argv(&log);
+    }
+}
+
+#[test]
+fn folder_diff_rejects_invalid_paths_before_listing() {
+    let sandbox = Sandbox::new("folder-diff-invalid");
+    let output = sandbox.run(&["folder-diff", "not-a-path", "drive:right"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stderr(&output), &["不是有效的云端路径", "next:"]);
+    assert_no_secret_leak(&output);
+    assert!(
+        sandbox.args().is_none(),
+        "invalid input must not reach rclone"
+    );
+}
+
 #[test]
 fn plan_copy_rejects_identical_paths_before_listing() {
     let sandbox = Sandbox::new("plan-identical");

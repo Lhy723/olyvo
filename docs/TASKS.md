@@ -23,6 +23,34 @@ Five atomic commits: `ae5e6c1` (V5-3A), `d7e8e05` (V5-3B), `880bc60` (V5-4A), `9
 
 **Wave 6A human macOS / real-cloud acceptance still open:** breadcrumb quick-switch and Esc/outside-click; five-stage RSS sampling; Preview 2.0 plus V5-4B find/wrap/copy; FIFO plus bandwidth limiting; Toast/focus-ring/shortcut/multi-select behavior; Folder Diff 2.0 safe copy and recursive cancel; Miller drag/hover; Home type drill-down; sidebar context menu; memory search history with Chinese IME; CSV/Markdown file picker, 0600 output and Finder reveal; VoiceOver pass. No screen observation is claimed for these items.
 
+## V6 Wave 1–2 acceptance scorecard (2026-11-27)
+
+Four atomic commits: `04832d9` (V6-1A), `b5fb019` (V6-1B), `e765632` (V6-2A), `HEAD` (V6-2B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
+
+| Metric | Final result | Evidence / boundary |
+| --- | --- | --- |
+| Workspace tests | **1,036 passed / 3 ignored** | Default desktop **422 passed / 2 ignored**; `keychain-oauth` desktop **439 passed / 2 ignored**. |
+| Largest non-test desktop implementation | **1,188 (`shell/mod.rs`)** | **0** files over 1,200 lines. |
+| `olyvo-desktop` | **18,622,432 bytes / 18.622 MB** | Below the 22 MB regression warning threshold. |
+| Full `.app` / Full DMG | **107,971,389 / 44,315,080 bytes** | Unsigned arm64, bundled rclone v1.76.0. |
+| Lite `.app` / Lite DMG | **18,958,500 / 8,976,217 bytes** | Unsigned arm64, requires rclone on PATH. |
+| Icon | **260,083 bytes** | Below the 400 KB regression warning threshold. |
+| Release 1M benchmark | **54,308 rows/s; 71.331 ms** worst Chinese p95 | ≤120 ms target; run on 2026-11-27. |
+| Default Cargo features | No redundant defaults | Desktop `default = []`; `keychain-oauth` explicit opt-in; other crates implicitly empty. |
+| Idle reclaim / Preview virtualization | Done in code and pure tests | Five-minute focus gate, busy deferral, TTL/current-directory preservation, failure-only thumbnail cleanup, SQLite shrink; 2,000-line layout/find mapping and UTF-8 wrap tests. |
+| Optional auto-index | Done; default **Off** | `0600` round-trip, one next-due timer, transfer/scan deferral, opted-in overdue account targeting, immediate disable cancellation. |
+| FIFO priority | Done in code and service test | Position 2+ only; running task untouched; **1 → 3 → 2** regression. |
+| CLI `folder-diff` | Done in code and integration tests | Read-only `lsjson`, text/CSV/Markdown, invalid paths rejected before rclone, no config/token/stderr leaks or mutating argv. |
+
+**Wave 6A human macOS / real-cloud acceptance still open:** Full/Lite DMG install and Finder launch; five-stage RSS sampling; continuous five-minute focus/refocus reclaim and before/after RSS; virtualized long Preview + Word Wrap + ⌘F on screen; auto-index settings/timer with real opted-in accounts; queue-priority button interaction; CLI against real remotes; VoiceOver pass. No screen, real-cloud or live RSS observation is claimed.
+
+### Queued transfer prioritization (2026-11-27)
+
+- **DONE in code and unit tests; GUI unobserved.** Follow-up to V4-4B: `TransfersView` offers an icon-only “优先执行” action only when a task is `Queued` at waiting-queue position 2 or later. The Chinese accessibility name is `优先执行排队任务 {id}`.
+- `TransferService::prioritize(id)` validates that the task is still queued and not already first, moves only its in-memory `QueuedTransfer` to the front, and refreshes every waiting position. It does not touch the running task, cancellation tokens, journal or worker spawning; unknown/running/terminal/cancelled/already-first ids return `false`.
+- The shell routes the callback through `cx.defer` before service mutation and same-entity snapshot refresh, matching the existing cancel re-entrancy fix.
+- Regression: with task 1 running and tasks 2/3 queued, prioritizing 3 produces **1 → 3 → 2**; the test also proves no extra child starts and no running child is reaped during reorder. Queue prioritization remains desktop-only; the companion CLI `folder-diff` is a separate read-only comparison/export command.
+
 ### Continuous-unfocus idle reclaim (2026-11-27)
 
 - **DONE in code and pure unit tests.** GPUI/macOS window-activation events track one continuous unfocused period. A single 5-minute timer fires once only when transfers (including queued work), downloads and catalog scans are idle; busy threshold checks defer to service completion, and refocus resets the timer/latch.

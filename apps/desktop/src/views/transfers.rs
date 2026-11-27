@@ -33,6 +33,7 @@ pub(crate) use crate::services::transfer_service::TransferHistory;
 const MAX_VISIBLE_RECORDS: usize = 60;
 
 pub(crate) type TransferCancelHandler = Rc<dyn Fn(TaskId, &mut App)>;
+pub(crate) type TransferPrioritizeHandler = Rc<dyn Fn(TaskId, &mut App)>;
 pub(crate) type TransferRetryTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut App)>;
 pub(crate) type TransferRetryFailedTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut App)>;
 pub(crate) type TransferOpenReceiptHandler = Rc<dyn Fn(TaskSnapshot, &mut Window, &mut App)>;
@@ -207,6 +208,7 @@ pub(crate) struct TransfersView {
     history: TransferHistory,
     filter: TransferFilter,
     on_cancel: TransferCancelHandler,
+    on_prioritize: TransferPrioritizeHandler,
     on_retry_task: TransferRetryTaskHandler,
     on_retry_failed_task: TransferRetryFailedTaskHandler,
     on_open_receipt: TransferOpenReceiptHandler,
@@ -216,6 +218,7 @@ pub(crate) struct TransfersView {
 impl TransfersView {
     pub(crate) fn new(
         on_cancel: TransferCancelHandler,
+        on_prioritize: TransferPrioritizeHandler,
         on_retry_task: TransferRetryTaskHandler,
         on_retry_failed_task: TransferRetryFailedTaskHandler,
         on_open_receipt: TransferOpenReceiptHandler,
@@ -226,6 +229,7 @@ impl TransfersView {
             history: TransferHistory::default(),
             filter: TransferFilter::All,
             on_cancel,
+            on_prioritize,
             on_retry_task,
             on_retry_failed_task,
             on_open_receipt,
@@ -318,6 +322,19 @@ impl TransfersView {
                 cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _, cx| {
                     (this.on_cancel)(id, cx);
                 }));
+            }
+            if task.can_prioritize() {
+                header = header.child(
+                    Button::new(SharedString::from(format!("transfers-prioritize-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ArrowUpToLine)
+                        .tooltip("移到等待队列队首，不中断当前任务")
+                        .accessibility_label(format!("优先执行排队任务 {id}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            (this.on_prioritize)(id, cx);
+                        })),
+                );
             }
             header = header.child(cancel_btn);
         } else {

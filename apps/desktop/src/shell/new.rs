@@ -292,6 +292,23 @@ impl OlyvoApp {
                 });
             })
         };
+        let make_prioritize = || {
+            let this = weak_app.clone();
+            Rc::new(move |id: TaskId, cx: &mut App| {
+                // Like cancel, this callback originates in a borrowed child
+                // view. Defer the service reorder and same-entity snapshot
+                // refresh until that listener has returned.
+                let this = this.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.service.prioritize(id) {
+                            app.sync_transfer_views(cx);
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+        };
         let make_retry_task = || {
             let this = weak_app.clone();
             Rc::new(move |id: TaskId, window: &mut Window, cx: &mut App| {
@@ -326,6 +343,7 @@ impl OlyvoApp {
         let transfers_view = cx.new(|_| {
             TransfersView::new(
                 make_cancel(),
+                make_prioritize(),
                 make_retry_task(),
                 make_retry_failed_task(),
                 make_open_receipt(),

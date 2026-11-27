@@ -187,15 +187,15 @@ Release measurements on this macOS/arm64 machine (2026-11-27; `lto = "fat"`,
 
 | Artefact | Exact bytes | Decimal MB |
 | --- | --- | --- |
-| `olyvo-desktop` | **18,589,296** | **18.589** |
-| `Olyvo.app` (full, bundled rclone v1.76.0) | **107,938,253** | **107.938** |
-| `Olyvo-0.1.0-arm64.dmg` (full) | **44,332,367** | **44.332** |
-| `Olyvo.app` (lite) | **18,925,364** | **18.925** |
-| `Olyvo-0.1.0-arm64-lite.dmg` | **8,959,914** | **8.960** |
+| `olyvo-desktop` | **18,622,432** | **18.622** |
+| `Olyvo.app` (full, bundled rclone v1.76.0) | **107,971,389** | **107.971** |
+| `Olyvo-0.1.0-arm64.dmg` (full) | **44,315,080** | **44.315** |
+| `Olyvo.app` (lite) | **18,958,500** | **18.959** |
+| `Olyvo-0.1.0-arm64-lite.dmg` | **8,976,217** | **8.976** |
 | `olyvo.icns` | **260,083** | **0.260** |
 
-The release 1M benchmark scanned at **54,108 rows/s**; its slowest Chinese query
-p95 was **69.823 ms** for `会议` (budget **120 ms**). The package script now
+The release 1M benchmark scanned at **54,308 rows/s**; its slowest Chinese query
+p95 was **71.331 ms** for `会议` (budget **120 ms**). The package script now
 prints exact-byte/MB summaries and non-fatal regression warnings when the binary
 exceeds **22 MB** or the icon exceeds **400 KB**.
 

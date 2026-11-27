@@ -407,6 +407,10 @@ fn approved_tasks_run_fifo_and_queued_cancel_costs_no_child() {
 
     assert!(service.cancel(second));
     assert_eq!(service.task(second).unwrap().state, TaskState::Cancelled);
+    assert!(
+        !service.prioritize(second),
+        "a cancelled task is no longer in the waiting queue"
+    );
     assert_eq!(service.active_count(), 1);
     assert_eq!(
         backend.started(),
@@ -447,6 +451,92 @@ fn next_approved_task_starts_only_after_the_running_task_finishes() {
     assert_eq!(
         backend.copy_calls(),
         vec!["backup:a.txt".to_owned(), "backup:b.txt".to_owned()]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prioritizing_the_third_task_runs_one_three_two_without_interrupting_one() {
+    let dir = temp_dir("prioritize-order");
+    let mut service = service_with_journal(&dir);
+    let backend = FakeBackend::default();
+    backend.file("drive:a.txt", 5);
+    backend.file("drive:b.txt", 7);
+    backend.file("drive:c.txt", 9);
+    backend.set_delay(Duration::from_millis(250));
+    let approve = |name: &str, bytes: u64| {
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root(name, Some(bytes))],
+        };
+        plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve()
+    };
+    let first = service.start(approve("a.txt", 5), backend.clone()).unwrap();
+    let second = service.start(approve("b.txt", 7), backend.clone()).unwrap();
+    let third = service.start(approve("c.txt", 9), backend.clone()).unwrap();
+
+    assert_eq!(service.task(first).unwrap().state, TaskState::Running);
+    assert_eq!(service.task(second).unwrap().state, TaskState::Queued);
+    assert_eq!(service.task(third).unwrap().state, TaskState::Queued);
+    assert_eq!(service.task(second).unwrap().queue_position, Some(1));
+    assert_eq!(service.task(third).unwrap().queue_position, Some(2));
+    assert!(!service.task(first).unwrap().can_prioritize());
+    assert!(!service.task(second).unwrap().can_prioritize());
+    assert!(service.task(third).unwrap().can_prioritize());
+
+    assert!(
+        !service.prioritize(first),
+        "running tasks cannot be reordered"
+    );
+    assert!(
+        !service.prioritize(second),
+        "the waiting-queue head is a no-op"
+    );
+    assert!(!service.prioritize(999), "unknown tasks are rejected");
+    let started_before = backend.started();
+    assert!(service.prioritize(third));
+    assert!(!service.prioritize(third), "prioritizing twice is a no-op");
+    assert_eq!(service.task(third).unwrap().queue_position, Some(1));
+    assert_eq!(service.task(second).unwrap().queue_position, Some(2));
+    assert!(!service.task(third).unwrap().can_prioritize());
+    assert!(service.task(second).unwrap().can_prioritize());
+    assert_eq!(service.task(first).unwrap().state, TaskState::Running);
+    assert!(!service.task(first).unwrap().cancelling);
+    assert_eq!(
+        backend.started(),
+        started_before,
+        "reorder must not spawn work"
+    );
+    assert_eq!(
+        backend.reaped(),
+        0,
+        "reorder must not interrupt the running task"
+    );
+
+    let first_done = run_until_terminal(&mut service, Duration::from_secs(5));
+    assert_eq!(first_done.id, first);
+    assert_eq!(first_done.state, TaskState::Completed);
+    assert!(
+        !service.prioritize(first),
+        "terminal tasks cannot be reordered"
+    );
+    let prioritized_done = run_until_terminal(&mut service, Duration::from_secs(5));
+    assert_eq!(prioritized_done.id, third);
+    assert_eq!(prioritized_done.state, TaskState::Completed);
+    let last_done = run_until_terminal(&mut service, Duration::from_secs(5));
+    assert_eq!(last_done.id, second);
+    assert_eq!(last_done.state, TaskState::Completed);
+    assert_eq!(
+        backend.copy_calls(),
+        vec![
+            "backup:a.txt".to_owned(),
+            "backup:c.txt".to_owned(),
+            "backup:b.txt".to_owned()
+        ],
+        "execution order must be 1 -> 3 -> 2"
     );
     let _ = fs::remove_dir_all(&dir);
 }

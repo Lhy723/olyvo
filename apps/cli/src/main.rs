@@ -8,6 +8,8 @@ use olyvo_domain::{
 };
 use olyvo_journal::{TransferJournal, elapsed_label};
 use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
+mod folder_diff;
+
 use std::process::ExitCode;
 
 /// Minimum rclone version for managed use (`docs/SECURITY.md`).
@@ -29,6 +31,7 @@ fn run(args: &[String]) -> ExitCode {
         Some("remotes") => run_remotes(&client, &args[1..]),
         Some("ls") => run_ls(&client, &args[1..]),
         Some("plan-copy") => run_plan_copy(&client, &args[1..]),
+        Some("folder-diff") => folder_diff::run(&client, &args[1..]),
         Some("catalog") => run_catalog(&args[1..]),
         Some("transfers") => run_transfers(&args[1..]),
         Some("help" | "--help" | "-h") | None => {
@@ -1054,6 +1057,9 @@ fn print_help() {
     println!("  olyvo-cli remotes                      列出已配置的云盘(只读)");
     println!("  olyvo-cli ls <远程名:路径>              列出目录内容(只读)");
     println!("  olyvo-cli plan-copy <源目录> <目标目录>  只读预览目录复制(同名跳过)");
+    println!(
+        "  olyvo-cli folder-diff <左侧目录> <右侧目录> [--format text|csv|markdown]  只读对比目录"
+    );
     println!("  olyvo-cli catalog status               查看本地索引状态汇总(只读;不访问云盘)");
     println!(
         "  olyvo-cli catalog search <关键词>       搜索本地索引(只读;--account <云盘> --ext pdf,png --min-size 10mb --days 30 --limit <N>)"

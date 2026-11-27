@@ -518,6 +518,12 @@ impl TaskSnapshot {
         self.state == TaskState::Queued
     }
 
+    /// Whether this task can be moved ahead of other waiting tasks. The
+    /// running task is not part of the waiting queue, so position 1 is next.
+    pub(crate) fn can_prioritize(&self) -> bool {
+        self.is_queued() && self.queue_position.is_some_and(|position| position > 1)
+    }
+
     pub(crate) fn is_terminal(&self) -> bool {
         self.state.is_terminal()
     }
@@ -846,6 +852,31 @@ impl TransferService {
             return Err(StartFailure::WorkerUnavailable);
         }
         Ok(id)
+    }
+
+    /// Moves a still-queued task to the front of the waiting queue.
+    ///
+    /// This is a pure in-memory reorder: it never cancels a running task,
+    /// touches a cancel token, writes the journal or starts a worker. Returns
+    /// `false` for unknown, running, terminal, cancelled or already-first tasks.
+    pub(crate) fn prioritize(&mut self, id: TaskId) -> bool {
+        let Some(index) = self.queue.iter().position(|task| task.id == id) else {
+            return false;
+        };
+        if index == 0
+            || !self
+                .tasks
+                .iter()
+                .any(|record| record.snapshot.id == id && record.snapshot.is_queued())
+        {
+            return false;
+        }
+        let Some(task) = self.queue.remove(index) else {
+            return false;
+        };
+        self.queue.push_front(task);
+        self.refresh_queue_positions();
+        true
     }
 
     /// Requests cancellation. The task reports `Cancelled` only after the

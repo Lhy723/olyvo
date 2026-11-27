@@ -89,7 +89,7 @@ Name, human-readable type (“PDF document”, “Folder”, “Image”), size,
 ### Transfer dock and receipt
 
 - Each run row: source → destination, state chip, progress bar, bytes copied/total when known, speed/ETA when available, and item count. If byte-level progress is unavailable, show an indeterminate bar plus per-item counts — never a fake percentage.
-- Running rows offer Cancel; interrupted/failed rows offer Retry and Details; completed rows offer Show in destination and Receipt.
+- Running rows offer Cancel; queued rows beyond the first waiting position also offer an icon-only “优先执行” action that moves the task to the waiting-queue front without interrupting the running task. Interrupted/failed rows offer Retry and Details; completed rows offer Show in destination and Receipt.
 - Cancel shows “Cancelling…” until the child process is reaped, then “Cancelled”. It never claims cancellation earlier.
 - Receipt: per-item status (`copied — unverified`, `verified — size`, `verified — SHA-256`, `skipped — same name`, `failed — reason`), verification method per provider capability, and partial-artifact notes. “Copied” and “verified” are distinct words and distinct colors.
 - The dock is not a modal. Browsing, search and settings remain usable during a copy.
