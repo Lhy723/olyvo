@@ -295,6 +295,101 @@ fn enabling_and_scanning_reports_progress_and_writes_rows() {
 }
 
 #[test]
+fn explicit_compaction_prunes_removed_accounts_without_listing_or_losing_active_rows() {
+    let source = FakeSource::new(vec![file("docs/keep.txt")]);
+    let calls = source.calls.clone();
+    let (_dir, mut service) = enabled_service("compact", source);
+    service.refresh_status(vec!["drive".to_owned(), "removed".to_owned()]);
+    wait_for(
+        &mut service,
+        Duration::from_secs(5),
+        |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.len() == 2),
+    );
+    for remote in ["drive", "removed"] {
+        service.set_account_enabled(remote.to_owned(), true);
+    }
+    wait_for(
+        &mut service,
+        Duration::from_secs(5),
+        |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.enabled_count() == 2),
+    );
+    service.start_scan();
+    wait_until(&mut service, Duration::from_secs(10), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, CatalogEvent::ScanFinished { .. }))
+            && events.iter().any(
+                |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.entries == 2),
+            )
+    });
+    let calls_after_scan = calls.load(Ordering::SeqCst);
+
+    // The configured set drops `removed`; both commands stay on the one worker.
+    service.refresh_status(vec!["drive".to_owned()]);
+    service.compact_index(vec!["drive".to_owned()]);
+    let events = wait_until(&mut service, Duration::from_secs(10), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, CatalogEvent::IndexCompacted(_)))
+            && events.iter().any(|event| {
+                matches!(
+                    event,
+                    CatalogEvent::Snapshot(snapshot)
+                        if snapshot.accounts.len() == 1 && snapshot.entries == 1
+                )
+            })
+    });
+    let report = events
+        .iter()
+        .find_map(|event| match event {
+            CatalogEvent::IndexCompacted(report) => Some(*report),
+            _ => None,
+        })
+        .expect("maintenance report");
+    assert_eq!(report.pruned_accounts, 1);
+    assert!(report.after_bytes <= report.before_bytes);
+    let snapshot = last_snapshot(&events);
+    let active = snapshot.account("drive").expect("active account survives");
+    assert_eq!(active.status, AccountStatus::Complete);
+    assert_eq!(active.entry_count, 1);
+    assert!(snapshot.account("removed").is_none());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_after_scan,
+        "maintenance must never contact a remote"
+    );
+    service.shutdown();
+}
+
+#[test]
+fn explicit_compaction_never_creates_a_missing_index() {
+    let dir = TempDir::new("compact-missing");
+    let source = FakeSource::new(vec![file("never-indexed.txt")]);
+    let calls = source.calls.clone();
+    let mut service = CatalogService::with_source(Some(dir.path()), Box::new(source));
+    service.compact_index(Vec::new());
+    let events = wait_for(&mut service, Duration::from_secs(5), |event| {
+        matches!(
+            event,
+            CatalogEvent::Failed {
+                action: IndexAction::Compact,
+                failure: IndexFailure::NotOptedIn,
+            }
+        )
+    });
+    assert!(events.iter().any(|event| matches!(
+        event,
+        CatalogEvent::Failed {
+            action: IndexAction::Compact,
+            failure: IndexFailure::NotOptedIn,
+        }
+    )));
+    assert!(!dir.path().join(olyvo_catalog::DATABASE_FILE_NAME).exists());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    service.shutdown();
+}
+
+#[test]
 fn targeted_scan_visits_only_requested_enabled_accounts() {
     let source = FakeSource::new(vec![file("docs/report.pdf")]);
     let calls = source.calls.clone();

@@ -69,6 +69,7 @@ impl SettingsView {
         let index_status_item = SettingItem::render(move |_options, _window, cx| {
             let palette = Palette::current(cx);
             let confirming = b_status.read(cx).confirming_clear_index;
+            let compacting = b_status.read(cx).compacting_index;
             let (snapshot, phase, scanning, last_scan, index_failure) = {
                 let s = b_status.read(cx).store.clone();
                 let st = s.read(cx).state();
@@ -117,8 +118,16 @@ impl SettingsView {
                 auto_refresh.label()
             );
 
-            let can_scan = snapshot.enabled && snapshot.enabled_count() > 0 && scanning.is_none();
+            let can_scan = snapshot.enabled
+                && snapshot.enabled_count() > 0
+                && scanning.is_none()
+                && !compacting;
+            let can_compact = snapshot.available
+                && scanning.is_none()
+                && !compacting
+                && !confirming;
             let b_scan = b_status.clone();
+            let b_compact = b_status.clone();
             let b_ask_clear = b_status.clone();
 
             panel = panel.child(
@@ -152,11 +161,27 @@ impl SettingsView {
                                     }),
                             )
                             .child(
+                                Button::new("settings-index-compact")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::HardDrive)
+                                    .label(if compacting {
+                                        "正在整理索引库…"
+                                    } else {
+                                        "整理并压缩索引库"
+                                    })
+                                    .disabled(!can_compact)
+                                    .on_click(move |_, _, cx| {
+                                        SettingsBridge::start_index_compaction(b_compact.clone(), cx);
+                                    }),
+                            )
+                            .child(
                                 Button::new("settings-index-ask-clear")
                                     .ghost()
                                     .small()
                                     .icon(IconName::Trash)
                                     .label("清除本地索引库…")
+                                    .disabled(compacting)
                                     .on_click(move |_, _, cx| {
                                         b_ask_clear.update(cx, |b, cx| {
                                             b.confirming_clear_index = true;
@@ -288,7 +313,18 @@ impl SettingsView {
 
             panel
         })
-        .keywords(["扫描", "清除索引", "删除", "状态", "scan", "clear"]);
+        .keywords([
+            "扫描",
+            "整理",
+            "压缩",
+            "VACUUM",
+            "清除索引",
+            "删除",
+            "状态",
+            "scan",
+            "compact",
+            "clear",
+        ]);
 
         let b_accounts = bridge;
         let per_account_item = SettingItem::render(move |_options, _window, cx| {
@@ -409,7 +445,7 @@ impl SettingsView {
 
         SettingPage::new("本地索引与隐私")
             .icon(IconName::Database)
-            .description("管理 Cmd+K 本机文件名索引开关、分账号索引范围及彻底清除机制")
+            .description("管理 Cmd+K 本机文件名索引开关、分账号索引范围、孤儿账号清理、VACUUM 压缩及彻底清除机制")
             .default_open(true)
             .group(
                 SettingGroup::new()

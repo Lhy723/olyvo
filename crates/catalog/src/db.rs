@@ -7,8 +7,9 @@
 //! a non-empty older schema takes a `VACUUM INTO` backup first.
 
 use crate::{CatalogError, CatalogErrorKind, DATABASE_FILE_NAME, DATABASE_SIDECAR_SUFFIXES};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fs::{self, OpenOptions},
     io,
@@ -205,6 +206,126 @@ impl Catalog {
     pub fn shrink_memory(&self) -> Result<(), CatalogError> {
         self.reader.shrink_memory()
     }
+
+    /// Physically removes accounts that are no longer present in configuration.
+    ///
+    /// This is an explicit maintenance operation, never part of [`Catalog::open`]
+    /// or a scan. The immediate transaction re-checks the persisted scan state
+    /// while holding SQLite's write lock, then removes each stale account's FTS
+    /// rows before the account row; foreign-key cascades remove its entries and
+    /// directories. Active accounts and their rows are untouched.
+    ///
+    /// Returns the number of removed account rows. Call [`Catalog::compact_database`]
+    /// afterwards if the freed pages should also be returned to the filesystem.
+    pub fn prune_removed_accounts(
+        &mut self,
+        active_accounts: &[String],
+    ) -> Result<usize, CatalogError> {
+        self.harden_maintenance_files()?;
+        let active: HashSet<&str> = active_accounts.iter().map(String::as_str).collect();
+        let transaction = self
+            .write_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_no_active_scan(&transaction)?;
+
+        let removed_ids = {
+            let mut statement =
+                transaction.prepare("SELECT id, rclone_name FROM accounts ORDER BY id")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut removed = Vec::new();
+            for row in rows {
+                let (id, remote) = row?;
+                if !active.contains(remote.as_str()) {
+                    removed.push(id);
+                }
+            }
+            removed
+        };
+
+        let mut removed_accounts = 0_usize;
+        for account_id in removed_ids {
+            // entries_fts is contentless and has no trigger: delete its rowids
+            // before the cascading account/entries delete, in the same transaction.
+            transaction.execute(
+                "DELETE FROM entries_fts
+                 WHERE rowid IN (SELECT id FROM entries WHERE account_id = ?1)",
+                params![account_id],
+            )?;
+            let deleted =
+                transaction.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+            if deleted != 1 {
+                return Err(CatalogError::new(CatalogErrorKind::Database));
+            }
+            removed_accounts = removed_accounts.saturating_add(1);
+        }
+        transaction.commit()?;
+        self.harden_maintenance_files()?;
+        Ok(removed_accounts)
+    }
+
+    /// Reclaims free SQLite pages with `VACUUM` and returns `(before, after)` bytes.
+    ///
+    /// Maintenance is explicit and refuses to run while any persisted account is
+    /// `running`. Checkpointing before the measurement folds committed deletions
+    /// into the main database without deleting their free pages; `VACUUM` then
+    /// rebuilds it, and the final checkpoint leaves no recoverable deleted rows in
+    /// the WAL. The database, sidecars and data directory remain private.
+    pub fn compact_database(&mut self) -> Result<(u64, u64), CatalogError> {
+        self.harden_maintenance_files()?;
+        ensure_no_active_scan(self.write())?;
+        checkpoint_truncate(self.write())?;
+        let before = database_bytes(&self.database)?;
+
+        // Re-check immediately before the filesystem-level rewrite. The writable
+        // handle is worker-owned, so no scan on this handle can overlap `VACUUM`.
+        ensure_no_active_scan(self.write())?;
+        self.write().execute_batch("VACUUM;")?;
+        checkpoint_truncate(self.write())?;
+        let after = database_bytes(&self.database)?;
+        self.harden_maintenance_files()?;
+        Ok((before, after))
+    }
+
+    /// Restores the privacy boundary before and after controlled maintenance.
+    fn harden_maintenance_files(&self) -> Result<(), CatalogError> {
+        ensure_private_dir(&self.data_dir)?;
+        harden_private_file(&self.database)?;
+        for suffix in DATABASE_SIDECAR_SUFFIXES {
+            let path = with_suffix(&self.database, suffix);
+            if path.exists() {
+                harden_private_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ensure_no_active_scan(connection: &Connection) -> Result<(), CatalogError> {
+    let running: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE scan_status = 'running')",
+        [],
+        |row| row.get(0),
+    )?;
+    if running {
+        Err(CatalogError::new(CatalogErrorKind::ScanRunning))
+    } else {
+        Ok(())
+    }
+}
+
+fn checkpoint_truncate(connection: &Connection) -> Result<(), CatalogError> {
+    let busy: i64 =
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err(CatalogError::new(CatalogErrorKind::Database));
+    }
+    Ok(())
+}
+
+fn database_bytes(database: &Path) -> Result<u64, CatalogError> {
+    Ok(fs::metadata(database)?.len())
 }
 
 fn open_connection(database: &Path) -> Result<Connection, CatalogError> {

@@ -3,7 +3,8 @@ use super::{CatalogEvent, CatalogService};
 use crate::{
     infra::async_signal::{NotifierSlot, NotifySender},
     models::index_model::{
-        IndexAccount, IndexAction, IndexFailure, IndexSnapshot, ScanOutcome, scan_error_from_token,
+        IndexAccount, IndexAction, IndexFailure, IndexMaintenanceReport, IndexSnapshot,
+        ScanOutcome, scan_error_from_token,
     },
 };
 use olyvo_catalog::{
@@ -42,6 +43,9 @@ pub(super) enum CatalogCommand {
     StartScan,
     StartScanFor(Vec<String>),
     ClearIndex,
+    CompactIndex {
+        active_accounts: Vec<String>,
+    },
     /// Apply one successful live browse listing to an existing index (G5 #2).
     /// Fire-and-forget: the worker answers with nothing, not even a failure.
     UpsertDirectory {
@@ -198,6 +202,9 @@ impl Worker {
             CatalogCommand::StartScan => self.start_scan(),
             CatalogCommand::StartScanFor(remotes) => self.start_scan_for(Some(remotes)),
             CatalogCommand::ClearIndex => self.clear_index(),
+            CatalogCommand::CompactIndex { active_accounts } => {
+                self.compact_index(&active_accounts)
+            }
             CatalogCommand::UpsertDirectory {
                 remote,
                 directory,
@@ -539,6 +546,56 @@ impl Worker {
         }
         self.scan.finish();
         self.catalog = Some(catalog);
+        self.emit_snapshot();
+    }
+
+    fn compact_index(&mut self, active_accounts: &[String]) {
+        if self.scan.is_scanning() {
+            self.fail(IndexAction::Compact, IndexFailure::ScanRunning);
+            return;
+        }
+        // Wait for any in-flight query snapshot, then keep the lifecycle lock
+        // until VACUUM and its final checkpoint have finished.
+        let lifecycle = self.lifecycle.clone();
+        let _guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        match self.index_state_readonly() {
+            Err(failure) => {
+                self.fail(IndexAction::Compact, failure);
+                self.emit_snapshot();
+                return;
+            }
+            Ok(None) => {
+                self.fail(IndexAction::Compact, IndexFailure::NotOptedIn);
+                self.emit_snapshot();
+                return;
+            }
+            Ok(Some(_)) => {}
+        }
+        if let Err(failure) = self.ensure_open() {
+            self.fail(IndexAction::Compact, failure);
+            self.emit_snapshot();
+            return;
+        }
+        let result = {
+            let catalog = self.catalog.as_mut().expect("opened above");
+            catalog
+                .prune_removed_accounts(active_accounts)
+                .and_then(|pruned_accounts| {
+                    catalog
+                        .compact_database()
+                        .map(|(before_bytes, after_bytes)| IndexMaintenanceReport {
+                            pruned_accounts,
+                            before_bytes,
+                            after_bytes,
+                        })
+                })
+        };
+        match result {
+            Ok(report) => {
+                let _ = self.events.send(CatalogEvent::IndexCompacted(report));
+            }
+            Err(error) => self.fail(IndexAction::Compact, IndexFailure::from_kind(error.kind())),
+        }
         self.emit_snapshot();
     }
 

@@ -1,7 +1,9 @@
 use super::SessionStore;
+use crate::models::index_model::{IndexAction, IndexFailure};
 use crate::models::search_model::{SearchRequestId, group_search_hits};
 use crate::services::catalog::CatalogEvent;
 use crate::session::{Command, Event, ListError, RecentRequestId};
+use crate::store::StoreEvent;
 use gpui_kit::{AppContext as _, Context};
 use olyvo_domain::{CloudEntry, now_unix_secs_signed};
 use olyvo_rclone::{RcloneClient, RcloneError};
@@ -20,6 +22,10 @@ impl SessionStore {
         }
         let mut failures = Vec::new();
         for catalog_event in events {
+            if let CatalogEvent::IndexCompacted(report) = catalog_event {
+                cx.emit(StoreEvent::CatalogMaintenanceFinished(report));
+                continue;
+            }
             let Some(event) = session_event(catalog_event) else {
                 continue;
             };
@@ -80,6 +86,24 @@ impl SessionStore {
     pub(crate) fn clear_index(&mut self, cx: &mut Context<Self>) {
         self.begin_index_action();
         self.catalog.clear_index();
+        self.changed(cx);
+    }
+
+    /// Runs one user-requested orphan cleanup + VACUUM pass in the background.
+    /// The configured account snapshot is captured now so a removed account can
+    /// never be mistaken for an active one while the command waits in the queue.
+    pub(crate) fn compact_index(&mut self, cx: &mut Context<Self>) {
+        self.begin_index_action();
+        if self.state().scanning().is_some() {
+            let _ = self.apply_event_global(Event::IndexFailure {
+                action: IndexAction::Compact,
+                failure: IndexFailure::ScanRunning,
+            });
+            self.changed(cx);
+            return;
+        }
+        let active_accounts = self.state().configured_remote_names();
+        self.catalog.compact_index(active_accounts);
         self.changed(cx);
     }
 
@@ -317,6 +341,8 @@ fn session_event(event: CatalogEvent) -> Option<Event> {
             result,
         },
         CatalogEvent::IndexCleared => Event::IndexCleared,
+        // Consumed by `poll_catalog` as a StoreEvent so Settings can show its Toast.
+        CatalogEvent::IndexCompacted(_) => return None,
         CatalogEvent::Failed { action, failure } => Event::IndexFailure { action, failure },
     })
 }

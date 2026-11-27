@@ -16,13 +16,14 @@ use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::ConfigCommand;
 use crate::services::thumbnail_service::ThumbnailStore;
 use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
-use crate::store::{SessionStore, connection_label, connection_status_token};
+use crate::store::{SessionStore, StoreEvent, connection_label, connection_status_token};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::theme::tokens::{SPACE_MD, SPACE_SM, SPACE_XS};
 use crate::views::components::{
     NoticeTone, empty_or_error_panel, inline_empty_state, notice_card, record_card, record_row_card,
 };
 use crate::views::format::human_bytes;
+use crate::views::toast::{ToastHost, ToastKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::setting::{
@@ -430,6 +431,7 @@ struct SettingsBridge {
     data_dir_usage: Option<DataDirUsage>,
     data_dir_scanning: bool,
     confirming_clear_index: bool,
+    compacting_index: bool,
     diagnostics_export: Option<DiagnosticsExportState>,
 }
 
@@ -447,6 +449,27 @@ pub(crate) struct DiagnosticsExportState {
 }
 
 impl SettingsBridge {
+    fn start_index_compaction(bridge: Entity<Self>, cx: &mut App) {
+        let (busy, available, scanning) = {
+            let b = bridge.read(cx);
+            let state = b.store.read(cx).state();
+            (
+                b.compacting_index,
+                state.index_snapshot().available,
+                state.scanning().is_some(),
+            )
+        };
+        if busy || !available || scanning {
+            return;
+        }
+        bridge.update(cx, |b, cx| {
+            b.compacting_index = true;
+            cx.notify();
+        });
+        let store = bridge.read(cx).store.clone();
+        store.update(cx, |store, cx| store.compact_index(cx));
+    }
+
     fn start_temp_scan(bridge: Entity<Self>, cx: &mut App) {
         let active = bridge.read(cx).callbacks.active_download_dirs.clone();
         let active_dirs = active(cx);
@@ -623,6 +646,7 @@ impl SettingsBridge {
 pub(crate) struct SettingsView {
     store: Entity<SessionStore>,
     bridge: Entity<SettingsBridge>,
+    index_toast_host: Entity<ToastHost>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -656,20 +680,59 @@ impl SettingsView {
             data_dir_usage: None,
             data_dir_scanning: false,
             confirming_clear_index: false,
+            compacting_index: false,
             diagnostics_export: None,
         });
 
+        let index_toast_host = cx.new(|_| ToastHost::with_scope("settings-index-toast"));
+        index_toast_host.update(cx, |host, cx| {
+            host.set_motion_pref(initial.motion_pref, cx);
+        });
         let bridge_sub = cx.observe(&bridge, |_, _, cx| cx.notify());
-        let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
+        let toast_for_store = index_toast_host.clone();
+        let bridge_for_store = bridge.clone();
+        let store_sub = cx.subscribe(&store, move |_this, store, event, cx| match event {
+            StoreEvent::CatalogMaintenanceFinished(report) => {
+                let text = report.toast_text();
+                bridge_for_store.update(cx, |b, cx| {
+                    b.compacting_index = false;
+                    cx.notify();
+                });
+                toast_for_store.update(cx, |host, cx| {
+                    host.push(ToastKind::Success, text, cx);
+                });
+            }
+            StoreEvent::Changed => {
+                let compact_failed =
+                    store
+                        .read(cx)
+                        .state()
+                        .index_failure()
+                        .is_some_and(|(action, _)| {
+                            action == crate::models::index_model::IndexAction::Compact
+                        });
+                if compact_failed {
+                    bridge_for_store.update(cx, |b, cx| {
+                        b.compacting_index = false;
+                        cx.notify();
+                    });
+                }
+            }
+            StoreEvent::HealthCheckFinished(_) => {}
+        });
 
         Self {
             store,
             bridge,
+            index_toast_host,
             _subscriptions: vec![bridge_sub, store_sub],
         }
     }
 
     pub(crate) fn sync_prefs(&mut self, prefs: SettingsInitialPrefs, cx: &mut Context<Self>) {
+        self.index_toast_host.update(cx, |host, cx| {
+            host.set_motion_pref(prefs.motion_pref, cx);
+        });
         self.bridge.update(cx, |b, cx| {
             let next_timeout = normalize_capability_timeout_ms(prefs.capability_timeout_ms);
             let changed = b.theme_pref != prefs.theme_pref
@@ -724,10 +787,12 @@ impl Render for SettingsView {
 
         div()
             .id("olyvo-settings-page-root")
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
             .child(settings)
+            .child(self.index_toast_host.clone())
     }
 }
 

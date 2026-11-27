@@ -548,6 +548,7 @@ fn kind_token(kind: olyvo_catalog::CatalogErrorKind) -> &'static str {
         K::Limit => "limit",
         K::SourcePartial => "partial_source",
         K::ClearFailed => "clear_failed",
+        K::ScanRunning => "scan_running",
     }
 }
 

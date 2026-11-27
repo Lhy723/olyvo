@@ -14,6 +14,7 @@
 # to one machine.
 #
 #   OLYVO_OUT            output directory              (default: target/package)
+#   OLYVO_ARCH           arm64 | x86_64                (default: uname -m)
 #   OLYVO_VERSION        CFBundleShortVersionString     (default: workspace version)
 #   OLYVO_BUNDLE_ID      CFBundleIdentifier             (default: app.olyvo.desktop)
 #   OLYVO_RCLONE_BIN     rclone to embed                (default: rclone on PATH)
@@ -24,7 +25,7 @@
 #   OLYVO_ICON           .icns or 1024px .png           (default: none)
 #   OLYVO_CODESIGN_IDENTITY  Developer ID Application: … (default: unsigned)
 #   OLYVO_NOTARY_PROFILE     notarytool keychain profile (default: skip)
-#   OLYVO_SKIP_BUILD     1 to reuse an existing release binary
+#   OLYVO_SKIP_BUILD     1 to reuse the selected architecture's release binary
 #   OLYVO_BUILD_DMG      1 to also build Olyvo-<version>-<arch>.dmg (+ .sha256)
 #                        with an /Applications shortcut inside
 #
@@ -41,7 +42,6 @@ cd "$ROOT"
 OUT_DIR="${OLYVO_OUT:-$ROOT/target/package}"
 APP_NAME="Olyvo"
 APP="$OUT_DIR/$APP_NAME.app"
-BINARY_SRC="$ROOT/target/release/olyvo-desktop"
 MIN_RCLONE="1.76.0"
 
 fail() {
@@ -52,6 +52,31 @@ fail() {
 note() {
   printf 'package_macos: %s\n' "$*"
 }
+
+HOST_ARCH="$(uname -m)"
+ARCH="${OLYVO_ARCH:-$HOST_ARCH}"
+case "$ARCH" in
+  arm64) RUST_TARGET="aarch64-apple-darwin" ;;
+  x86_64) RUST_TARGET="x86_64-apple-darwin" ;;
+  *) fail "OLYVO_ARCH must be arm64 or x86_64 (got '$ARCH')" ;;
+esac
+HOST_RUST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+if [[ "$RUST_TARGET" == "$HOST_RUST_TARGET" ]]; then
+  BINARY_SRC="$ROOT/target/release/olyvo-desktop"
+else
+  BINARY_SRC="$ROOT/target/$RUST_TARGET/release/olyvo-desktop"
+fi
+note "architecture: $ARCH (rust target: $RUST_TARGET)"
+
+VARIANT="${OLYVO_VARIANT:-full}"
+case "$VARIANT" in
+  full | lite) ;;
+  *) fail "OLYVO_VARIANT must be full or lite (got '$VARIANT')" ;;
+esac
+if [[ "$VARIANT" == "lite" ]]; then
+  OLYVO_BUNDLE_RCLONE=0
+  note "lite variant: rclone will NOT be bundled; the app needs one on PATH"
+fi
 
 print_size_summary() {
   python3 - "$BINARY_SRC" "$APP" "${DMG:-}" "$APP/Contents/Resources/olyvo.icns" <<'PY'
@@ -126,6 +151,8 @@ if found < want:
     raise SystemExit(1)
 print(f"package_macos: rclone {'.'.join(map(str, found))} satisfies >= {minimum}")
 PY
+  lipo -verify_arch "$ARCH" "$RCLONE_BIN" >/dev/null 2>&1 \
+    || fail "rclone at $RCLONE_BIN does not contain the requested $ARCH architecture; set OLYVO_RCLONE_BIN or OLYVO_BUNDLE_RCLONE=0"
   note "rclone: $RCLONE_VERSION_LINE"
 else
   note "rclone will NOT be bundled (OLYVO_BUNDLE_RCLONE=0); the app needs one on PATH"
@@ -133,10 +160,16 @@ fi
 
 # --- build ----------------------------------------------------------------
 if [[ "${OLYVO_SKIP_BUILD:-0}" != "1" ]]; then
-  note "building olyvo-desktop (release)…"
-  cargo build --release -p olyvo-desktop
+  note "building olyvo-desktop (release, $ARCH)…"
+  if [[ "$RUST_TARGET" == "$HOST_RUST_TARGET" ]]; then
+    cargo build --release -p olyvo-desktop
+  else
+    cargo build --release -p olyvo-desktop --target "$RUST_TARGET"
+  fi
 fi
-[[ -x "$BINARY_SRC" ]] || fail "missing release binary at $BINARY_SRC (run without OLYVO_SKIP_BUILD)"
+[[ -x "$BINARY_SRC" ]] || fail "missing $ARCH release binary at $BINARY_SRC (run without OLYVO_SKIP_BUILD)"
+lipo -verify_arch "$ARCH" "$BINARY_SRC" >/dev/null 2>&1 \
+  || fail "binary at $BINARY_SRC does not contain the requested $ARCH architecture"
 
 VERSION="${OLYVO_VERSION:-$(python3 - "$ROOT/Cargo.toml" <<'PY'
 import re
@@ -148,15 +181,6 @@ print(match.group(1) if match else "0.0.0")
 PY
 )}"
 BUNDLE_ID="${OLYVO_BUNDLE_ID:-app.olyvo.desktop}"
-VARIANT="${OLYVO_VARIANT:-full}"
-case "$VARIANT" in
-  full | lite) ;;
-  *) fail "OLYVO_VARIANT must be full or lite (got '$VARIANT')" ;;
-esac
-if [[ "$VARIANT" == "lite" ]]; then
-  OLYVO_BUNDLE_RCLONE=0
-  note "lite variant: rclone will NOT be bundled; the app needs one on PATH"
-fi
 
 # --- bundle skeleton ------------------------------------------------------
 rm -rf "$APP"
@@ -209,10 +233,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>${APP_NAME}</string>
   <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
+  <key>CFBundleGetInfoString</key><string>Olyvo ${VERSION}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Olyvo Contributors</string>
   <key>NSHighResolutionCapable</key><true/>
 ${ICON_KEY}
 </dict>
@@ -339,7 +366,6 @@ else
 fi
 # --- optional disk image (R3 distribution) -------------------------------
 if [[ "${OLYVO_BUILD_DMG:-0}" == "1" ]]; then
-  ARCH="$(uname -m)"
   if [[ "$VARIANT" == "lite" ]]; then
     DMG="$OUT_DIR/$APP_NAME-$VERSION-$ARCH-lite.dmg"
   else

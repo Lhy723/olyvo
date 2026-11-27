@@ -13,9 +13,10 @@
 //!   never creates, migrates or writes the database, so searches keep
 //!   answering while a recursive scan is still running.
 //!
-//! Both channels share one `lifecycle` mutex that only `clear` takes: the
-//! query worker holds it for the duration of a snapshot, so unlink()ing the
-//! database can never race a live read handle. A remote scan never touches it.
+//! Both channels share one `lifecycle` mutex that only `clear` and explicit
+//! compaction take: the query worker holds it for the duration of a snapshot,
+//! so unlinking the database or rewriting it with `VACUUM` can never race a live
+//! read handle. A remote scan never touches it.
 //!
 //! Safety rules enforced here:
 //!
@@ -54,7 +55,9 @@ mod tests;
 
 use crate::{
     infra::async_signal::{AsyncSignal, NotifierSlot, SignalSender},
-    models::index_model::{IndexAction, IndexFailure, IndexSnapshot, ScanOutcome},
+    models::index_model::{
+        IndexAction, IndexFailure, IndexMaintenanceReport, IndexSnapshot, ScanOutcome,
+    },
 };
 #[cfg(test)]
 use olyvo_catalog::ListingSource;
@@ -96,6 +99,7 @@ pub(crate) enum CatalogEvent {
         result: Result<olyvo_catalog::RecentFilesResponse, IndexFailure>,
     },
     IndexCleared,
+    IndexCompacted(IndexMaintenanceReport),
     Failed {
         action: IndexAction,
         failure: IndexFailure,
@@ -150,6 +154,12 @@ impl fmt::Debug for CatalogEvent {
                 .field("failed", &result.is_err())
                 .finish(),
             Self::IndexCleared => formatter.write_str("IndexCleared"),
+            Self::IndexCompacted(report) => formatter
+                .debug_struct("IndexCompacted")
+                .field("pruned_accounts", &report.pruned_accounts)
+                .field("before_bytes", &report.before_bytes)
+                .field("after_bytes", &report.after_bytes)
+                .finish(),
             Self::Failed { action, failure } => formatter
                 .debug_struct("Failed")
                 .field("action", action)
@@ -252,6 +262,15 @@ impl CatalogService {
 
     pub(crate) fn clear_index(&self) {
         let _ = self.commands.send(CatalogCommand::ClearIndex);
+    }
+
+    /// Explicitly prunes removed accounts and compacts the existing local index.
+    /// The worker re-checks the persisted scan state and never creates a missing
+    /// database; no timer, scan or idle reclaim calls this method.
+    pub(crate) fn compact_index(&self, active_accounts: Vec<String>) {
+        let _ = self
+            .commands
+            .send(CatalogCommand::CompactIndex { active_accounts });
     }
 
     /// Hands one successful live listing to the index worker (G5 #2).

@@ -9,6 +9,7 @@
 //! cancels the in-flight [`CancelToken`] before it starts another one.
 
 use crate::infra::settings::AutoIndexRefreshInterval;
+use crate::models::index_model::IndexMaintenanceReport;
 use crate::models::search_model::SearchRequestId;
 use crate::services::catalog::CatalogService;
 use crate::session::{
@@ -34,6 +35,7 @@ pub(crate) use probes::{connection_label, connection_status_token};
 pub(crate) enum StoreEvent {
     Changed,
     HealthCheckFinished(probes::HealthCheckSummary),
+    CatalogMaintenanceFinished(IndexMaintenanceReport),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

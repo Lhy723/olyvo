@@ -20,6 +20,9 @@
 //!   logged without leaking queries, filenames or paths;
 //! - [`Catalog::clear`] deletes the database, `-wal` and `-shm` and recreates
 //!   an empty `0600` database;
+//! - [`Catalog::prune_removed_accounts`] and [`Catalog::compact_database`] are
+//!   explicit maintenance only: both refuse to run during an active scan,
+//!   preserve `0700`/`0600`, and are never triggered by open, scan or idle reclaim;
 //! - [`Catalog::read_status`] opens an existing database read-only, never
 //!   creates, migrates or repairs it, and returns aggregate counts only;
 //! - [`Catalog::upsert_directory`] applies one browse listing to the index

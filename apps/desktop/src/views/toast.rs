@@ -263,6 +263,8 @@ struct ExitingToast {
 /// Renders the queue as a bottom-centre stack.
 pub(crate) struct ToastHost {
     queue: ToastQueue,
+    /// Namespaces element ids so a page-local host can coexist with the shell host.
+    scope: &'static str,
     motion_pref: MotionPreference,
     /// Per-toast entrance fade, keyed by id and dropped with the toast. Entry
     /// `0` is sampled at `0.0` first so a new toast fades in over
@@ -277,8 +279,14 @@ pub(crate) struct ToastHost {
 
 impl ToastHost {
     pub(crate) fn new() -> Self {
+        Self::with_scope("toast")
+    }
+
+    /// Creates an independently addressable host for a page-owned Toast surface.
+    pub(crate) fn with_scope(scope: &'static str) -> Self {
         Self {
             queue: ToastQueue::new(),
+            scope,
             motion_pref: MotionPreference::System,
             fades: Vec::new(),
             exits: Vec::new(),
@@ -406,7 +414,9 @@ impl Render for ToastHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.queue.toasts().is_empty() && self.exits.is_empty() {
             self.fades.clear();
-            return div().id("toast-host-idle").into_any_element();
+            return div()
+                .id(SharedString::from(format!("{}-host-idle", self.scope)))
+                .into_any_element();
         }
 
         let palette = Palette::current(cx);
@@ -435,6 +445,7 @@ impl Render for ToastHost {
         let mut stack = v_flex().w_full().items_center().gap_1p5();
         for (toast, exiting) in rows {
             let id = toast.id();
+            let scope = self.scope;
             let kind = toast.kind();
             let text = toast.text().clone();
             let opacity = if exiting {
@@ -452,7 +463,7 @@ impl Render for ToastHost {
             let action = toast.action().cloned();
             stack = stack.child(
                 h_flex()
-                    .id(SharedString::from(format!("toast-{id}")))
+                    .id(SharedString::from(format!("{scope}-{id}")))
                     .max_w(px(460.))
                     .items_center()
                     .gap_2()
@@ -482,7 +493,7 @@ impl Render for ToastHost {
                     )
                     .when_some(action, |row, action| {
                         row.child(
-                            Button::new(SharedString::from(format!("toast-action-{id}")))
+                            Button::new(SharedString::from(format!("{scope}-action-{id}")))
                                 .ghost()
                                 .xsmall()
                                 .label(action.label.clone())
@@ -493,7 +504,7 @@ impl Render for ToastHost {
                         )
                     })
                     .child(
-                        Button::new(SharedString::from(format!("toast-dismiss-{id}")))
+                        Button::new(SharedString::from(format!("{scope}-dismiss-{id}")))
                             .ghost()
                             .xsmall()
                             .icon(IconName::X)
@@ -505,7 +516,7 @@ impl Render for ToastHost {
         }
 
         div()
-            .id("toast-host")
+            .id(SharedString::from(format!("{}-host", self.scope)))
             .absolute()
             .left_0()
             .right_0()

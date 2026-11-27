@@ -9,6 +9,7 @@
 //! from the worker is applied without reinterpreting it in the view.
 
 use olyvo_catalog::{AccountStatus, CatalogErrorKind, ScanStatus};
+use olyvo_domain::format_bytes_human;
 use std::fmt;
 
 /// Why a local index operation failed. Messages are actionable and contain no
@@ -18,6 +19,7 @@ pub enum IndexFailure {
     NoDataDir,
     NotOptedIn,
     Cancelled,
+    ScanRunning,
     Missing,
     Permission,
     Database,
@@ -50,6 +52,7 @@ impl IndexFailure {
             CatalogErrorKind::InvalidAccount => Self::InvalidAccount,
             CatalogErrorKind::NotOptedIn => Self::NotOptedIn,
             CatalogErrorKind::Cancelled => Self::Cancelled,
+            CatalogErrorKind::ScanRunning => Self::ScanRunning,
             CatalogErrorKind::Auth => Self::Auth,
             CatalogErrorKind::Quota => Self::Quota,
             CatalogErrorKind::Network => Self::Network,
@@ -68,6 +71,7 @@ impl IndexFailure {
             Self::NoDataDir => "无法确定 Olyvo 数据目录（请检查 HOME 环境变量），本地索引不可用。",
             Self::NotOptedIn => "本地索引未启用，或这个账号尚未同意建立索引。",
             Self::Cancelled => "操作已取消；已写入的索引内容保持不变。",
+            Self::ScanRunning => "索引扫描正在进行；请等待扫描完成后再整理索引库。",
             Self::Missing => "本地索引尚未建立。",
             Self::Permission => "无法访问本地索引目录，请检查数据目录权限后重试。",
             Self::Database => "本地索引数据库出错；可以清除索引后重新建立。",
@@ -118,6 +122,7 @@ pub enum IndexAction {
     ToggleAccount,
     Scan,
     Clear,
+    Compact,
 }
 
 impl IndexAction {
@@ -127,6 +132,7 @@ impl IndexAction {
             Self::ToggleAccount => "无法更改账号的索引设置",
             Self::Scan => "无法继续建立索引",
             Self::Clear => "无法清除本地索引",
+            Self::Compact => "无法整理并压缩本地索引",
         };
         format!("{prefix}：{}", failure.message())
     }
@@ -351,12 +357,37 @@ impl ScanOutcome {
     }
 }
 
+/// Counts and byte sizes from one user-requested catalog maintenance pass.
+/// Contains no account name, filename, path or query and is safe to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexMaintenanceReport {
+    pub pruned_accounts: usize,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+}
+
+impl IndexMaintenanceReport {
+    pub fn toast_text(self) -> String {
+        let freed = self.before_bytes.saturating_sub(self.after_bytes);
+        let mut text = format!(
+            "索引库已压缩：{} → {}（释放 {}）",
+            format_bytes_human(self.before_bytes),
+            format_bytes_human(self.after_bytes),
+            format_bytes_human(freed)
+        );
+        if self.pruned_accounts > 0 {
+            text.push_str(&format!(" · 已清理 {} 个已移除账号", self.pruned_accounts));
+        }
+        text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Explicit imports only: sibling GPUI modules must not shadow `#[test]`.
     use super::{
-        IndexAccount, IndexFailure, IndexPhase, IndexSnapshot, ScanOutcome, index_phase,
-        scan_error_from_token,
+        IndexAccount, IndexFailure, IndexMaintenanceReport, IndexPhase, IndexSnapshot, ScanOutcome,
+        index_phase, scan_error_from_token,
     };
     use olyvo_catalog::{AccountStatus, ScanStatus};
 
@@ -539,6 +570,29 @@ mod tests {
             };
             assert_eq!(outcome.failure_message(), Some(failure.message()));
         }
+    }
+
+    #[test]
+    fn maintenance_toast_reports_real_sizes_and_optional_cleanup_count() {
+        let report = IndexMaintenanceReport {
+            pruned_accounts: 2,
+            before_bytes: 154 * 1024 * 1024,
+            after_bytes: 118 * 1024 * 1024,
+        };
+        assert_eq!(
+            report.toast_text(),
+            "索引库已压缩：154.0 MB → 118.0 MB（释放 36.0 MB） · 已清理 2 个已移除账号"
+        );
+
+        let no_cleanup = IndexMaintenanceReport {
+            pruned_accounts: 0,
+            before_bytes: 1024,
+            after_bytes: 1024,
+        };
+        assert_eq!(
+            no_cleanup.toast_text(),
+            "索引库已压缩：1.0 KB → 1.0 KB（释放 0 B）"
+        );
     }
 
     #[test]

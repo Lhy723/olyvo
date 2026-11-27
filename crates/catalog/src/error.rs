@@ -29,6 +29,8 @@ pub enum CatalogErrorKind {
     NotOptedIn,
     /// The operation was cancelled; committed data is retained and nothing is deleted.
     Cancelled,
+    /// A scan still owns index rows, so maintenance must wait until it finishes.
+    ScanRunning,
     /// The provider rejected the credentials.
     Auth,
     /// The provider quota or rate limit was hit.
@@ -75,6 +77,7 @@ impl CatalogErrorKind {
             | Self::InvalidAccount
             | Self::NotOptedIn
             | Self::Limit
+            | Self::ScanRunning
             | Self::ClearFailed => "unknown",
         }
     }
@@ -104,6 +107,9 @@ impl CatalogErrorKind {
                 "indexing is off; enable it globally and for this account, then confirm the privacy note"
             }
             Self::Cancelled => "the operation was cancelled; no indexed rows were deleted",
+            Self::ScanRunning => {
+                "an index scan is active; wait for it to finish before maintaining the catalog"
+            }
             Self::Auth => "the provider rejected the credentials; re-authorize the account",
             Self::Quota => "the provider quota or rate limit was reached; retry later",
             Self::Network => "the provider could not be reached; check the network and retry",
