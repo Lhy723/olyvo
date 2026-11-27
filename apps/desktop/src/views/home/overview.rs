@@ -5,6 +5,7 @@ use super::charts::{
 };
 use super::insights::{DuplicateGroupRow, HomeInsightsState, InsightFileRow, InsightsFailure};
 use crate::models::index_model::index_phase;
+use crate::motion::micro_transition;
 use crate::services::transfer_service::TransferHistory;
 use crate::session::{
     Command, Connection, ProbeStatus, RemoteQuotaState, RemoteSource, SessionState, SidebarRemote,
@@ -14,6 +15,7 @@ use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::format::human_bytes;
 use crate::views::sidebar::remote_icon;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::{
     Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -657,6 +659,7 @@ impl HomeView {
         &self,
         model: &StorageCardModel,
         palette: &Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let remote = &model.remote;
@@ -675,6 +678,19 @@ impl HomeView {
             Some(ratio) => QuotaWarningLevel::from_ratio(ratio).color(palette),
             None => palette.text_subtle,
         };
+        // Reported usage changes when a quota probe answers; the fill grows to
+        // the new fraction over `micro_transition` instead of jumping, and
+        // Reduce Motion adopts it in a single frame.
+        let bar_fraction = transition(
+            (
+                SharedString::from(format!("home-quota-bar-{}", remote.raw_name)),
+                "width",
+            ),
+            model.usage_ratio.unwrap_or_default(),
+            micro_transition(cx.reduce_motion()),
+            window,
+            cx,
+        );
 
         v_flex()
             .flex_1()
@@ -776,11 +792,11 @@ impl HomeView {
                             .rounded_full()
                             .bg(palette.card_bg)
                             .overflow_hidden()
-                            .when_some(model.usage_ratio, |bar, ratio| {
+                            .when_some(model.usage_ratio, |bar, _| {
                                 bar.child(
                                     div()
                                         .h_full()
-                                        .w(relative(ratio))
+                                        .w(relative(bar_fraction))
                                         .rounded_full()
                                         .bg(bar_color),
                                 )

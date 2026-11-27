@@ -14,17 +14,18 @@
 //! `Command::CloseSheet`, and `focus_after_sheet_close` returns keyboard focus
 //! to the active pane.
 
+use crate::motion::micro_transition;
 use crate::session::{Command, ProbeStatus, SidebarRemote, WorkspaceView};
 use crate::store::SessionStore;
 use crate::theme::palette::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath, DomainError};
 
@@ -365,12 +366,27 @@ impl GoToPathSheet {
     }
 }
 
+/// Background wash of one candidate row. Both ends share the highlight's hue
+/// and only its alpha moves, so the 135ms transition fades the wash in and out
+/// instead of travelling through black on the way to it.
+fn highlight_wash(highlighted: bool, p: &Palette) -> Hsla {
+    if highlighted {
+        p.selected_bg
+    } else {
+        Hsla {
+            a: 0.0,
+            ..p.selected_bg
+        }
+    }
+}
+
 /// One clickable completion row; choosing it rewrites the input. The row the
 /// arrow keys highlighted reads as selected, so mouse and keyboard agree.
 fn candidate_row(
     index: usize,
     row: &PathCandidate,
     highlighted: bool,
+    window: &mut Window,
     cx: &mut Context<GoToPathSheet>,
 ) -> AnyElement {
     let p = Palette::current(cx);
@@ -379,6 +395,15 @@ fn candidate_row(
         true => (IconName::Cloud, p.accent_text),
         false => (IconName::Folder, p.text_muted),
     };
+    // `↑`/`↓` and the pointer move the highlight between rows; `micro_transition`
+    // slides the wash across in 135ms, or in one frame under Reduce Motion.
+    let wash = transition(
+        (("go-to-path-candidate", index), "background"),
+        highlight_wash(highlighted, &p),
+        micro_transition(cx.reduce_motion()),
+        window,
+        cx,
+    );
     h_flex()
         .id(("go-to-path-candidate", index))
         .w_full()
@@ -387,7 +412,7 @@ fn candidate_row(
         .py_1p5()
         .rounded(px(6.))
         .cursor_pointer()
-        .when(highlighted, |this| this.bg(p.selected_bg))
+        .bg(wash)
         .hover(|style| style.bg(p.hover_bg))
         .child(Icon::new(icon).xsmall().text_color(tint))
         .child(div().text_xs().text_color(p.text).child(value.clone()))
@@ -403,14 +428,14 @@ fn candidate_row(
 }
 
 impl Render for GoToPathSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
         let lookups = self.candidates(cx);
         let selected = self.selected;
         let rows: Vec<AnyElement> = lookups
             .iter()
             .enumerate()
-            .map(|(index, row)| candidate_row(index, row, selected == Some(index), cx))
+            .map(|(index, row)| candidate_row(index, row, selected == Some(index), window, cx))
             .collect();
         // Validation line: what `↵` opens, or why it would not.
         let (icon, tint, status) = match (&self.resolved, self.error) {

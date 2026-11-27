@@ -9,6 +9,7 @@ use crate::theme::{Palette, tabular_figures};
 use crate::views::components::{empty_or_error_panel, inline_status_panel, section_card};
 use crate::views::format::{human_bytes, kind_icon_and_label};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::motion::Presence;
 use gpui_kit::base::transition;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -96,6 +97,83 @@ fn hash_probe_message(state: &HashProbeState) -> Option<String> {
         HashProbeState::Failed(reason) => Some(format!("无法通过哈希比对（{reason}）")),
         HashProbeState::Cancelled => Some("已取消哈希核对；没有修改任何云端文件。".to_owned()),
     }
+}
+
+/// The badge state one mismatch row shows for its on-demand hash check. Every
+/// state a row can move to has its own variant, so a switch — 检测中 →
+/// 内容一致/已变化 in particular — gets a tag of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HashBadgeKind {
+    Loading,
+    Cancelling,
+    Matches,
+    Differs,
+    Unavailable,
+    Failed,
+    Cancelled,
+}
+
+impl HashBadgeKind {
+    fn of(state: &HashProbeState) -> Self {
+        match state {
+            HashProbeState::Loading { cancel } => {
+                if cancel.load(Ordering::Relaxed) {
+                    Self::Cancelling
+                } else {
+                    Self::Loading
+                }
+            }
+            HashProbeState::Ready(HashComparison::ContentMatches(_)) => Self::Matches,
+            HashProbeState::Ready(HashComparison::ContentDiffers(_)) => Self::Differs,
+            HashProbeState::Ready(HashComparison::NoCommonAlgorithm) => Self::Unavailable,
+            HashProbeState::Failed(_) => Self::Failed,
+            HashProbeState::Cancelled => Self::Cancelled,
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Cancelling => "cancelling",
+            Self::Matches => "matches",
+            Self::Differs => "differs",
+            Self::Unavailable => "unavailable",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Palette role of a hash badge: a green tint needs a real matching algorithm,
+/// and nothing but a red tint means "the contents differ or could not be read".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HashBadgeTone {
+    Neutral,
+    Match,
+    Differ,
+}
+
+fn hash_badge_tone(state: &HashProbeState) -> HashBadgeTone {
+    match HashBadgeKind::of(state) {
+        HashBadgeKind::Matches => HashBadgeTone::Match,
+        HashBadgeKind::Differs | HashBadgeKind::Failed => HashBadgeTone::Differ,
+        HashBadgeKind::Loading
+        | HashBadgeKind::Cancelling
+        | HashBadgeKind::Unavailable
+        | HashBadgeKind::Cancelled => HashBadgeTone::Neutral,
+    }
+}
+
+/// Element id of one row's badge. It changes only when the badge really changes
+/// state — a new verdict, or a new probe attempt (`epoch`) of the same file —
+/// so the entrance transition replays on every real switch and stays at rest
+/// while the user types in the keyword filter. `Presence` starts a fresh id at
+/// zero, which `micro_transition` collapses to the target under Reduce Motion.
+fn hash_badge_id(name: &str, epoch: u32, state: &HashProbeState) -> String {
+    format!(
+        "folder-diff-hash-badge-{name}-{epoch}-{}",
+        HashBadgeKind::of(state).tag()
+    )
 }
 
 struct DiffResults {
@@ -276,6 +354,9 @@ pub(crate) struct FolderDiffView {
     recursive_cancel: Option<Arc<AtomicBool>>,
     load_generation: u64,
     hash_probes: HashMap<String, HashProbeState>,
+    /// How many times each row's hash check was started, so re-checking one
+    /// file replays the badge transition even when the verdict is unchanged.
+    hash_epochs: HashMap<String, u32>,
     filter: DiffFilter,
     show_identical: bool,
     keyword: String,
@@ -327,6 +408,7 @@ impl FolderDiffView {
             recursive_cancel: None,
             load_generation: 0,
             hash_probes: HashMap::new(),
+            hash_epochs: HashMap::new(),
             filter: DiffFilter::All,
             show_identical: false,
             keyword: String::new(),
@@ -349,6 +431,7 @@ impl FolderDiffView {
             }
         }
         self.hash_probes.clear();
+        self.hash_epochs.clear();
         self.recursive = recursive;
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
@@ -460,6 +543,8 @@ impl FolderDiffView {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let epoch = self.hash_epochs.entry(name.clone()).or_default();
+        *epoch = epoch.wrapping_add(1);
         self.hash_probes.insert(
             name.clone(),
             HashProbeState::Loading {
@@ -604,6 +689,7 @@ impl FolderDiffView {
         title: &str,
         rows: &[&DiffRow],
         palette: &Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut group = section_card(palette).child(
@@ -639,17 +725,34 @@ impl FolderDiffView {
                                 row.modified_differs,
                             ),
                         ));
-                    if let Some(message) = state.and_then(hash_probe_message) {
-                        let color = match state {
-                            Some(HashProbeState::Ready(HashComparison::ContentMatches(_))) => {
-                                palette.success
-                            }
-                            Some(HashProbeState::Ready(HashComparison::ContentDiffers(_)))
-                            | Some(HashProbeState::Failed(_)) => palette.danger,
-                            _ => palette.text_muted,
+                    if let Some(state) = state
+                        && let Some(message) = hash_probe_message(state)
+                    {
+                        let color = match hash_badge_tone(state) {
+                            HashBadgeTone::Match => palette.success,
+                            HashBadgeTone::Differ => palette.danger,
+                            HashBadgeTone::Neutral => palette.text_muted,
                         };
-                        mismatch =
-                            mismatch.child(div().px_2().text_xs().text_color(color).child(message));
+                        // 检测中 → 内容一致/已变化 fades the new badge in over
+                        // `micro_transition`; a fresh id per real switch makes
+                        // `Presence` start it at zero, and Reduce Motion adopts
+                        // the target in one frame.
+                        let epoch = self.hash_epochs.get(&row.name).copied().unwrap_or_default();
+                        let reveal = Presence::new(
+                            SharedString::from(hash_badge_id(&row.name, epoch, state)),
+                            true,
+                        )
+                        .transition(micro_transition(cx.reduce_motion()))
+                        .sample(window, cx)
+                        .progress;
+                        mismatch = mismatch.child(
+                            div()
+                                .px_2()
+                                .text_xs()
+                                .text_color(color)
+                                .opacity(reveal)
+                                .child(message),
+                        );
                     }
                     let cancelling = matches!(
                         state,
@@ -724,7 +827,7 @@ impl FolderDiffView {
             window,
             cx,
         );
-        self.group(&title, rows, palette, cx)
+        self.group(&title, rows, palette, window, cx)
             .opacity(phase)
             .mt(px((1.0 - phase) * 4.0))
     }
@@ -940,7 +1043,7 @@ impl Render for FolderDiffView {
                     && (self.show_identical || identical_phase > 0.01)
                 {
                     content = content.child(
-                        self.group("完全一致", &identical_all, &palette, cx)
+                        self.group("完全一致", &identical_all, &palette, window, cx)
                             .opacity(identical_phase)
                             .mt(px((1.0 - identical_phase) * 4.0)),
                     );
@@ -967,124 +1070,5 @@ pub(crate) fn open_folder_diff_sheet(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{DiffResults, HashProbeState, RowKind, hash_probe_message};
-    use olyvo_domain::{
-        CloudEntry, CloudPath, HashComparison, compare_directories, compare_relative_files,
-    };
-
-    #[test]
-    fn mismatch_rows_carry_exact_paths_for_on_demand_hash_probes() {
-        let left = CloudPath::parse("drive:dir").unwrap();
-        let right = CloudPath::parse("backup:copy").unwrap();
-        let file = |name: &str, bytes| CloudEntry {
-            name: name.into(),
-            is_dir: false,
-            bytes,
-            mime_type: None,
-            modified_at: None,
-        };
-        let direct = DiffResults::direct(
-            compare_directories(
-                &[file("same.txt", Some(1)), file("left.txt", Some(1))],
-                &[file("same.txt", Some(2)), file("right.txt", Some(2))],
-            ),
-            &left,
-            &right,
-        );
-        let mismatch = direct
-            .rows
-            .iter()
-            .find(|row| row.kind == RowKind::Mismatch)
-            .unwrap();
-        assert_eq!(
-            mismatch.left_path.as_ref().map(CloudPath::to_string),
-            Some("drive:dir/same.txt".to_owned())
-        );
-        assert_eq!(
-            mismatch.right_path.as_ref().map(CloudPath::to_string),
-            Some("backup:copy/same.txt".to_owned())
-        );
-        assert!(
-            direct
-                .rows
-                .iter()
-                .filter(|row| row.kind != RowKind::Mismatch)
-                .all(|row| row.left_path.is_none() && row.right_path.is_none())
-        );
-
-        let relative = |bytes| olyvo_domain::RelativeDiffFile {
-            relative_path: "sub/same.txt".to_owned(),
-            bytes,
-            modified_at: None,
-        };
-        let recursive = DiffResults::recursive(
-            compare_relative_files(&[relative(Some(1))], &[relative(Some(2))], false),
-            &left,
-            &right,
-        );
-        let mismatch = recursive
-            .rows
-            .iter()
-            .find(|row| row.kind == RowKind::Mismatch)
-            .unwrap();
-        assert_eq!(
-            mismatch.left_path.as_ref().map(CloudPath::to_string),
-            Some("drive:dir/sub/same.txt".to_owned())
-        );
-        assert_eq!(
-            mismatch.right_path.as_ref().map(CloudPath::to_string),
-            Some("backup:copy/sub/same.txt".to_owned())
-        );
-    }
-
-    #[test]
-    fn hash_probe_messages_report_only_observed_evidence() {
-        assert_eq!(
-            hash_probe_message(&HashProbeState::Ready(HashComparison::ContentMatches(
-                "SHA-256".to_owned()
-            )))
-            .as_deref(),
-            Some("内容一致（仅元数据不同 · SHA-256）")
-        );
-        assert_eq!(
-            hash_probe_message(&HashProbeState::Ready(HashComparison::ContentDiffers(
-                "MD5".to_owned()
-            )))
-            .as_deref(),
-            Some("内容已变化（MD5 不一致）")
-        );
-        assert_eq!(
-            hash_probe_message(&HashProbeState::Ready(HashComparison::NoCommonAlgorithm))
-                .as_deref(),
-            Some("无法通过哈希比对")
-        );
-        assert_eq!(
-            hash_probe_message(&HashProbeState::Failed("核对超时；请稍后重试")).as_deref(),
-            Some("无法通过哈希比对（核对超时；请稍后重试）")
-        );
-    }
-
-    #[test]
-    fn desktop_copy_plan_excludes_mismatches_and_directories() {
-        let left = CloudPath::parse("drive:a").unwrap();
-        let right = CloudPath::parse("backup:b").unwrap();
-        let file = |name: &str, bytes| CloudEntry {
-            name: name.into(),
-            is_dir: false,
-            bytes,
-            mime_type: None,
-            modified_at: None,
-        };
-        let mut folder = file("folder", None);
-        folder.is_dir = true;
-        let summary = compare_directories(
-            &[file("left.txt", Some(1)), file("same.txt", Some(1)), folder],
-            &[file("right.txt", Some(2)), file("same.txt", Some(9))],
-        );
-        let plan = summary.copy_request(&left, &right, true).unwrap();
-        assert_eq!(plan.items.len(), 1);
-        assert_eq!(plan.items[0].name, "left.txt");
-        assert_eq!(plan.destination, right);
-    }
-}
+#[path = "folder_diff_tests.rs"]
+mod tests;

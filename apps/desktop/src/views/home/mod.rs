@@ -473,7 +473,7 @@ impl Render for HomeView {
 
             let mut grid = h_flex().w_full().flex_wrap().gap_3();
             for model in &vm.cards {
-                grid = grid.child(self.render_storage_card(model, &palette, cx));
+                grid = grid.child(self.render_storage_card(model, &palette, window, cx));
             }
             content = content.child(
                 v_flex()

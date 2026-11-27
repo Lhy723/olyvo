@@ -2,9 +2,10 @@
 // brings in GPUI's `test` macro and would shadow the standard `#[test]`.
 use super::{
     GoToPathError, MAX_CANDIDATES, PathCandidate, candidate_step, completion_value,
-    connected_remote_names, go_to_path_candidates, resolve_go_to_path,
+    connected_remote_names, go_to_path_candidates, highlight_wash, resolve_go_to_path,
 };
 use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
+use crate::theme::palette::Palette;
 use olyvo_domain::{CloudEntry, CloudPath};
 use std::collections::HashMap;
 
@@ -256,6 +257,24 @@ fn tab_completion_appends_a_slash_to_directories_but_not_remote_roots() {
         }),
         "drive:"
     );
+}
+
+#[test]
+fn highlight_wash_fades_the_selected_tint_without_travelling_through_black() {
+    for is_dark in [true, false] {
+        let palette = Palette::for_mode(is_dark);
+        let washed = highlight_wash(true, &palette);
+        let clear = highlight_wash(false, &palette);
+
+        // The highlighted end is exactly the existing selection tint, so adding
+        // the transition cannot change how the arrow-key row reads today.
+        assert_eq!(washed, palette.selected_bg);
+        // Both ends keep that tint's hue: interpolating toward
+        // `transparent_black` would darken the row halfway through the fade.
+        assert_eq!((clear.h, clear.s, clear.l), (washed.h, washed.s, washed.l));
+        assert_eq!(clear.a, 0.0);
+        assert!(washed.a > 0.0);
+    }
 }
 
 #[test]
