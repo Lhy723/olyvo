@@ -7,10 +7,13 @@ use olyvo_domain::{
     format_bytes_human_up_to_gb, format_unix_utc_minute, now_unix_secs,
 };
 use olyvo_journal::{TransferJournal, elapsed_label};
-use olyvo_rclone::{RcloneClient, RcloneError, RcloneProbe, RcloneStatus};
+use olyvo_rclone::{
+    AboutProbeError, RcloneClient, RcloneError, RcloneFailure, RcloneProbe, RcloneStatus,
+    StorageAboutOutcome,
+};
 mod folder_diff;
 
-use std::process::ExitCode;
+use std::{process::ExitCode, sync::atomic::AtomicBool, time::Duration};
 
 /// Minimum rclone version for managed use (`docs/SECURITY.md`).
 const MIN_RCLONE: (u64, u64, u64) = (1, 76, 0);
@@ -32,6 +35,8 @@ fn run(args: &[String]) -> ExitCode {
         Some("ls") => run_ls(&client, &args[1..]),
         Some("plan-copy") => run_plan_copy(&client, &args[1..]),
         Some("folder-diff") => folder_diff::run(&client, &args[1..]),
+        Some("hash") => run_hash(&client, &args[1..]),
+        Some("about") => run_about(&client, &args[1..]),
         Some("catalog") => run_catalog(&args[1..]),
         Some("transfers") => run_transfers(&args[1..]),
         Some("help" | "--help" | "-h") | None => {
@@ -1049,6 +1054,119 @@ fn display_text(raw: &str) -> String {
         out.push(if ch.is_control() { '?' } else { ch });
     }
     out
+}
+
+fn run_hash(client: &RcloneClient, args: &[String]) -> ExitCode {
+    let [raw] = args else {
+        return usage_error("hash", "<远程名:文件路径>", "hash drive:docs/report.pdf");
+    };
+    let path = match parse_path("文件路径", raw) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    match client.probe_file_hashes(&path, Duration::from_secs(15)) {
+        Ok(fingerprint) if fingerprint.hashes.is_empty() => {
+            println!(
+                "status: `{}` 的云盘未提供可用校验和；无法判断内容是否一致。",
+                display_text(&path.to_string())
+            );
+            ExitCode::FAILURE
+        }
+        Ok(fingerprint) => {
+            println!("只读云端哈希: {}", display_text(&path.to_string()));
+            for (algorithm, digest) in fingerprint.hashes {
+                println!("{algorithm}: {digest}");
+            }
+            println!("说明: 校验和由云盘提供商返回；未修改任何文件。");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!(
+                "status: 无法读取 `{}` 的云端哈希（{}）。",
+                display_text(&path.to_string()),
+                rclone_failure_label(&error)
+            );
+            println!("next: 确认路径存在、授权有效且该云盘支持校验和；未读取或修改文件内容。");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_about(client: &RcloneClient, args: &[String]) -> ExitCode {
+    let [raw] = args else {
+        return usage_error("about", "<远程名>", "about drive");
+    };
+    let remote = raw.trim_end_matches(':');
+    let root = match CloudPath::root(remote) {
+        Ok(root) => root,
+        Err(_) => {
+            eprintln!("Olyvo: 无法使用远端名 `{}`。", display_text(remote));
+            eprintln!("next: 输入不含 : / \\ 的已配置远端名，例如 `about drive`。");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.probe_storage_about(
+        root.remote(),
+        Duration::from_secs(15),
+        &AtomicBool::new(false),
+    ) {
+        Ok(StorageAboutOutcome::Unsupported) => {
+            println!(
+                "status: 云盘 `{}` 未提供容量接口（rclone Features.About=false）。",
+                display_text(root.remote())
+            );
+            println!("next: 尝试其他支持 about 的云盘；本命令不会猜测容量。");
+            ExitCode::FAILURE
+        }
+        Ok(StorageAboutOutcome::Available(quota)) => {
+            println!("只读容量信息: {}", display_text(root.remote()));
+            let byte = |value: Option<u64>| {
+                value
+                    .map(format_bytes_human_up_to_gb)
+                    .unwrap_or_else(|| "未知".to_owned())
+            };
+            println!("已用: {}", byte(quota.used_bytes));
+            println!("总容量: {}", byte(quota.total_bytes));
+            println!("剩余: {}", byte(quota.free_bytes));
+            if let (Some(used), Some(total)) = (quota.used_bytes, quota.total_bytes)
+                && total > 0
+            {
+                println!(
+                    "使用率: {:.1}%",
+                    (used.min(total) as f64 / total as f64) * 100.0
+                );
+            } else {
+                println!("使用率: 未知（提供商未返回完整 used/total）");
+            }
+            println!("说明: 仅展示 rclone about 返回的真实数字；未修改任何文件。");
+            ExitCode::SUCCESS
+        }
+        Err(AboutProbeError::InvalidRemoteName) => {
+            println!("status: 远端名不合法；未启动 rclone。");
+            ExitCode::FAILURE
+        }
+        Err(AboutProbeError::Rclone(error)) => {
+            println!(
+                "status: 无法读取 `{}` 的容量（{}）。",
+                display_text(root.remote()),
+                rclone_failure_label(&error)
+            );
+            println!("next: 确认授权和网络后重试；本命令不会猜测容量。");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn rclone_failure_label(error: &RcloneFailure) -> &'static str {
+    match error {
+        RcloneFailure::NotFound => "未找到 rclone 可执行文件",
+        RcloneFailure::CommandFailed(_) | RcloneFailure::Io(_) => "rclone 命令失败",
+        RcloneFailure::InvalidResponse
+        | RcloneFailure::OutputTooLarge { .. }
+        | RcloneFailure::UnsupportedVersion { .. } => "rclone 返回了无法使用的数据",
+        RcloneFailure::TimedOut { .. } => "读取超时",
+        RcloneFailure::Cancelled => "已取消",
+    }
 }
 
 fn print_help() {

@@ -679,6 +679,95 @@ fi
 exit 0"#;
 
 #[test]
+fn hash_prints_provider_algorithms_read_only_and_reports_unsupported() {
+    let sandbox = Sandbox::new("hash");
+    sandbox.install_shim(
+        r#"if [ "$1" = "lsjson" ]; then
+  printf '%s' '[{"Name":"a.txt","Hashes":{"SHA-256":"abc123","MD5":"def456"}}]'
+  exit 0
+fi
+exit 1"#,
+    );
+    let output = sandbox.run(&["hash", "drive:docs/a.txt"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &["只读云端哈希", "SHA-256: abc123", "MD5: def456"],
+    );
+    assert_no_secret_leak(&output);
+    let log = sandbox.args().expect("shim should record arguments");
+    assert_contains(&log, &["lsjson", "--hash", "--stat", "drive:docs/a.txt"]);
+    assert_read_only_argv(&log);
+
+    let unsupported = Sandbox::new("hash-unsupported");
+    unsupported.install_shim(
+        r#"if [ "$1" = "lsjson" ]; then printf '%s' '[{"Name":"a.txt"}]'; exit 0; fi
+exit 1"#,
+    );
+    let output = unsupported.run(&["hash", "drive:a.txt"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(
+        &stdout(&output),
+        &["未提供可用校验和", "无法判断内容是否一致"],
+    );
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn about_prints_real_capacity_and_reports_unsupported() {
+    let sandbox = Sandbox::new("about");
+    sandbox.install_shim(
+        r#"if [ "$1" = "backend" ]; then
+  printf '%s' '{"Features":{"About":true}}'
+  exit 0
+fi
+if [ "$1" = "about" ]; then
+  printf '%s' '{"total":2000,"used":500,"free":1500}'
+  exit 0
+fi
+exit 1"#,
+    );
+    let output = sandbox.run(&["about", "drive"]);
+    assert_eq!(exit_code(&output), 0, "{}", combined(&output));
+    assert_contains(
+        &stdout(&output),
+        &["已用", "总容量", "剩余", "使用率: 25.0%"],
+    );
+    assert_no_secret_leak(&output);
+    let log = sandbox.args().expect("shim should record arguments");
+    assert_contains(&log, &["backend", "about"]);
+    assert_read_only_argv(&log);
+
+    let unsupported = Sandbox::new("about-unsupported");
+    unsupported.install_shim(
+        r#"if [ "$1" = "backend" ]; then printf '%s' '{"Features":{"About":false}}'; exit 0; fi
+exit 1"#,
+    );
+    let output = unsupported.run(&["about", "drive"]);
+    assert_eq!(exit_code(&output), 1);
+    assert_contains(&stdout(&output), &["未提供容量接口", "不会猜测容量"]);
+    assert_no_secret_leak(&output);
+}
+
+#[test]
+fn hash_and_about_reject_invalid_paths_before_spawning() {
+    let sandbox = Sandbox::new("hash-about-invalid");
+    for args in [
+        vec!["hash", "not-a-path"],
+        vec!["about", "bad:remote"],
+        vec!["about", "bad/name"],
+    ] {
+        let output = sandbox.run(&args);
+        assert_eq!(exit_code(&output), 1, "args={args:?}");
+        assert_no_secret_leak(&output);
+    }
+    assert!(
+        sandbox.args().is_none(),
+        "invalid input must not reach rclone"
+    );
+}
+
+#[test]
 fn folder_diff_renders_text_csv_and_markdown_without_writes_or_leaks() {
     for format in ["text", "csv", "markdown"] {
         let sandbox = Sandbox::new(&format!("folder-diff-{format}"));

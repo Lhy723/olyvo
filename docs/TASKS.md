@@ -4,6 +4,22 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V8 Wave 1–3 acceptance scorecard (2026-11-27)
+
+Five atomic commits: `96cc9ca` (V8-1A), `17cfb62` (V8-1B), `cf26bed` (V8-2A), `a260734` (V8-3A), `HEAD` (V8-3B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
+
+| Metric | Final result | Evidence / boundary |
+| --- | --- | --- |
+| Workspace tests | **1,129 passed / 3 ignored** | Default desktop **497 passed / 2 ignored**; `keychain-oauth` desktop **514 passed / 2 ignored**. |
+| Largest non-test desktop implementation | **1,190 (`views/sheets/preview_sheet/mod.rs`)** | **0** files over 1,200; Transfers tests moved out to preserve the cap. |
+| F1–F5 audit defects | **5/5 cleared** | Dual-pane right path, GoToPath keyboard completion/no allow, dead CopyablePath removal, unique private_fs writer, pinyin + lifecycle lock evidence. |
+| Thumbnail cache control | Done in code and tests | 32/64/128 MiB persisted budget, immediate LRU shrink, live stats, clear keeps 0700. |
+| Release / benchmark | **19.003 MB / 9.120 MB / 69.489 ms** | Binary ≤20 MB, Lite DMG ≤9.5 MB, worst Chinese 1M p95 ≤120 ms; exact bytes recorded in CHANGELOG. |
+| Transfer search / receipts | Done in code and tests | Zero-I/O keyword/status/cause filtering; formula-safe relative-path-only CSV/Markdown receipts via private new-file and Finder Toast. |
+| CLI read-only matrix | Done in code and integration tests | `hash` and `about` normal/unsupported/invalid-path/leak coverage. |
+
+**Human GUI/real-cloud acceptance still open:** thumbnail budget dropdown/live stats/clear Toast, transfer keyword UI, receipt save/Finder reveal, real-cloud `hash/about`, and the existing V3–V8 visual/VoiceOver/RSS acceptance script. No screen, real-account or live RSS observation is claimed.
+
 ## V7 Wave 3–5 acceptance scorecard (2026-11-27)
 
 Five atomic commits: `e9491fd` (V7-3A), `02c1b45` (V7-3B), `d1b1690` (V7-4A), `7c6cf41` (V7-4B), `HEAD` (V7-5A). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
