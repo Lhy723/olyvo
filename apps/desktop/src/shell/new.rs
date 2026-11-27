@@ -19,6 +19,7 @@ impl OlyvoApp {
         let app_settings = settings::load_app_settings();
         diagnostics::add_settings_load_ms(settings_started.elapsed());
         let saved_searches_data_dir = olyvo_journal::default_data_dir();
+        let workspaces_data_dir = olyvo_journal::default_data_dir();
         let theme_pref = app_settings.theme;
         let list_column_widths = cx.new(|_| app_settings.list_column_widths);
         sync_theme_for_window(theme_pref, window, cx);
@@ -797,6 +798,12 @@ impl OlyvoApp {
             saved_searches_busy: false,
             saved_searches_load_failed: false,
             saved_search_notice: None,
+            workspaces: Vec::new(),
+            workspaces_data_dir,
+            workspaces_ready: false,
+            workspaces_busy: false,
+            workspaces_load_failed: false,
+            workspace_notice: None,
             drag: WindowDragHandle::new(),
             elapsed_ticker_running: false,
             focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate::default(),
@@ -820,6 +827,7 @@ impl OlyvoApp {
             _async_tasks: vec![transfer_task, download_task, catalog_task],
         };
         app.load_saved_searches(cx);
+        app.load_workspaces(cx);
         app.store.update(cx, |store, cx| {
             store.configure_auto_index(prefs.auto_index_refresh, cx);
         });

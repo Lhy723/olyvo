@@ -16,6 +16,7 @@ use crate::infra::settings::{
     self, AutoIndexRefreshInterval, BrowseViewMode, MotionPreference, RowDensity, StartupPage,
     TabSnapshot, ThemePreference, TransferBandwidthLimit, UiPrefs, normalize_capability_timeout_ms,
 };
+use crate::infra::workspaces::Workspace;
 use crate::models::backend_config_model::ConfigCommand;
 use crate::models::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
 use crate::motion::{
@@ -90,6 +91,7 @@ mod sheets;
 mod shortcuts;
 mod tab_bar;
 mod welcome;
+mod workspaces;
 const PANE_GAP_PX: f32 = 10.0;
 const CANVAS_PADDING_PX: f32 = 8.0;
 const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -214,6 +216,13 @@ pub(crate) struct OlyvoApp {
     saved_searches_busy: bool,
     saved_searches_load_failed: bool,
     saved_search_notice: Option<&'static str>,
+    /// Explicitly saved tab-set presets. The shell owns the only writer.
+    workspaces: Vec<Workspace>,
+    workspaces_data_dir: Option<PathBuf>,
+    workspaces_ready: bool,
+    workspaces_busy: bool,
+    workspaces_load_failed: bool,
+    workspace_notice: Option<&'static str>,
     drag: WindowDragHandle,
     elapsed_ticker_running: bool,
     focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate,

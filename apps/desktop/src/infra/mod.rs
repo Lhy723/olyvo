@@ -20,3 +20,4 @@ pub(crate) mod saved_searches;
 pub(crate) mod settings;
 #[cfg(test)]
 pub(crate) mod ui_path_bench;
+pub(crate) mod workspaces;

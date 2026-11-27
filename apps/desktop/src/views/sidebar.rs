@@ -5,6 +5,7 @@
 //! cleanly to `0px` (`⌘\`) without losing keyboard clarity.
 
 use crate::infra::saved_searches::SavedSearch;
+use crate::infra::workspaces::Workspace;
 use crate::models::accounts_model::AccountsCommand;
 use crate::motion::{effective_spring, micro_transition};
 use crate::session::{
@@ -52,6 +53,14 @@ fn saved_search_delete_label(title: &str) -> String {
     format!("删除智能视图 {title}")
 }
 
+fn workspace_open_label(name: &str) -> String {
+    format!("打开工作区预设 {name}")
+}
+
+fn workspace_delete_label(name: &str) -> String {
+    format!("删除工作区预设 {name}")
+}
+
 fn remote_root(raw_name: &str) -> Option<CloudPath> {
     let short = raw_name.strip_prefix("app/").unwrap_or(raw_name);
     let root = CloudPath::root(short).ok()?;
@@ -75,15 +84,30 @@ pub(crate) struct SidebarView {
     saved_searches_load_failed: bool,
     saved_search_notice: Option<&'static str>,
     on_saved_search_intent: SavedSearchIntentHandler,
+    workspaces: Vec<Workspace>,
+    workspaces_busy: bool,
+    workspaces_load_failed: bool,
+    workspace_notice: Option<&'static str>,
+    on_workspace_intent: WorkspaceIntentHandler,
     _subscriptions: Vec<Subscription>,
 }
 
 pub(crate) type PinIntentHandler = Rc<dyn Fn(PinIntent, &mut Window, &mut App)>;
 pub(crate) type SavedSearchIntentHandler = Rc<dyn Fn(SavedSearchIntent, &mut Window, &mut App)>;
+pub(crate) type WorkspaceIntentHandler = Rc<dyn Fn(WorkspaceIntent, &mut Window, &mut App)>;
 
 /// Sidebar intents are deferred by the shell before it updates this view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SavedSearchIntent {
+    Open(String),
+    Delete(String),
+}
+
+/// What a click inside the "工作区预设" group asks the shell to do. `Save` is
+/// the only path that ever writes `workspaces.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkspaceIntent {
+    Save,
     Open(String),
     Delete(String),
 }
@@ -136,6 +160,125 @@ impl SidebarView {
     ) {
         self.saved_search_notice = notice;
         cx.notify();
+    }
+
+    pub(crate) fn set_workspaces(
+        &mut self,
+        entries: Vec<Workspace>,
+        busy: bool,
+        load_failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspaces = entries;
+        self.workspaces_busy = busy;
+        self.workspaces_load_failed = load_failed;
+        cx.notify();
+    }
+
+    /// Installed once by the shell, which owns the persisted store and the
+    /// current tab set a save captures.
+    pub(crate) fn set_workspace_handler(&mut self, handler: WorkspaceIntentHandler) {
+        self.on_workspace_intent = handler;
+    }
+
+    pub(crate) fn set_workspace_notice(
+        &mut self,
+        notice: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_notice = notice;
+        cx.notify();
+    }
+
+    /// Collapsible "工作区预设" section: one `+` saves the live tab set (the
+    /// only writer), each row restores a preset, and each row's trailing
+    /// button deletes it. Same caret semantics as the saved-search section.
+    fn workspaces_group(&self) -> SidebarMenuItem {
+        let mut children: Vec<SidebarMenuItem> = Vec::new();
+        for entry in &self.workspaces {
+            let label = SharedString::from(entry.name.clone());
+            let open_id = entry.id.clone();
+            let delete_id = entry.id.clone();
+            let delete_label = workspace_delete_label(&entry.name);
+            let handler = self.on_workspace_intent.clone();
+            let delete_handler = handler.clone();
+            let busy = self.workspaces_busy;
+            children.push(
+                SidebarMenuItem::new(label.clone())
+                    .accessibility_label(workspace_open_label(&entry.name))
+                    .icon(IconName::LayoutGrid)
+                    .suffix(move |_window, _cx| {
+                        let id = delete_id.clone();
+                        let handler = delete_handler.clone();
+                        div()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "sidebar-delete-workspace-{id}"
+                                )))
+                                .icon(IconName::Close)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("删除工作区预设")
+                                .accessibility_label(delete_label.clone())
+                                .disabled(busy)
+                                .on_click(
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        handler(WorkspaceIntent::Delete(id.clone()), window, cx);
+                                    },
+                                ),
+                            )
+                            .into_any_element()
+                    })
+                    .on_click(move |_, window, cx| {
+                        handler(WorkspaceIntent::Open(open_id.clone()), window, cx);
+                    }),
+            );
+        }
+        if let Some(notice) = self.workspace_notice {
+            children.push(
+                SidebarMenuItem::new(notice)
+                    .icon(IconName::Info)
+                    .disable(true),
+            );
+        } else if self.workspaces.is_empty() {
+            let label = if self.workspaces_load_failed {
+                "工作区预设读取失败，当前显示为空；保存新预设可修复"
+            } else {
+                "暂无工作区预设，点击 + 保存当前标签与布局"
+            };
+            children.push(
+                SidebarMenuItem::new(label)
+                    .icon(IconName::Info)
+                    .disable(true),
+            );
+        }
+        let save_handler = self.on_workspace_intent.clone();
+        let busy = self.workspaces_busy;
+        SidebarMenuItem::new("工作区预设")
+            .accessibility_label("工作区预设，点击折叠或展开")
+            .icon(IconName::LayoutGrid)
+            .click_to_toggle(true)
+            .default_open(true)
+            .suffix(move |_window, _cx| {
+                let handler = save_handler.clone();
+                div()
+                    .child(
+                        Button::new("sidebar-save-workspace")
+                            .icon(IconName::Plus)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("保存当前工作区")
+                            .accessibility_label("保存当前工作区")
+                            .disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                handler(WorkspaceIntent::Save, window, cx);
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .children(children)
     }
 
     /// A submenu gives the section a real caret and click-to-toggle behavior
@@ -341,6 +484,11 @@ impl SidebarView {
             saved_searches_load_failed: false,
             saved_search_notice: None,
             on_saved_search_intent: Rc::new(|_, _, _| {}),
+            workspaces: Vec::new(),
+            workspaces_busy: false,
+            workspaces_load_failed: false,
+            workspace_notice: None,
+            on_workspace_intent: Rc::new(|_, _, _| {}),
             _subscriptions: vec![sub],
         }
     }
@@ -669,8 +817,11 @@ impl Render for SidebarView {
                         });
                     }),
             );
-        let views_group =
-            SidebarGroup::new("视图").child(views_menu.child(self.saved_searches_group()));
+        let views_group = SidebarGroup::new("视图").child(
+            views_menu
+                .child(self.saved_searches_group())
+                .child(self.workspaces_group()),
+        );
         let pinned_group = self.pinned_group();
 
         let footer = h_flex()
@@ -797,7 +948,10 @@ impl Render for SidebarView {
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_indicator, remote_icon, remote_root, saved_search_delete_label};
+    use super::{
+        probe_indicator, remote_icon, remote_root, saved_search_delete_label,
+        workspace_delete_label, workspace_open_label,
+    };
     use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
     use crate::theme::Palette;
     use gpui_kit::assets::IconName;
@@ -855,6 +1009,22 @@ mod tests {
         let source = include_str!("sidebar.rs");
         let implementation = source.split("#[cfg(test)]").next().unwrap();
         assert!(implementation.contains(".click_to_toggle(true)"));
+        assert!(implementation.contains(".accessibility_label(delete_label.clone())"));
+    }
+
+    #[test]
+    fn workspace_rows_and_their_delete_buttons_are_labelled_in_chinese() {
+        assert_eq!(workspace_open_label("多云双栏"), "打开工作区预设 多云双栏");
+        assert_eq!(
+            workspace_delete_label("多云双栏"),
+            "删除工作区预设 多云双栏"
+        );
+        let source = include_str!("sidebar.rs");
+        let implementation = source.split("#[cfg(test)]").next().unwrap();
+        // The section is collapsible and its `+` is the only save entry point.
+        assert!(implementation.contains("SidebarMenuItem::new(\"工作区预设\")"));
+        assert!(implementation.contains(".accessibility_label(\"保存当前工作区\")"));
+        assert!(implementation.contains("WorkspaceIntent::Save"));
         assert!(implementation.contains(".accessibility_label(delete_label.clone())"));
     }
 }

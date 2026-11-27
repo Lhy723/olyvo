@@ -22,7 +22,8 @@
 //!
 //! What is deliberately absent: file/folder names, cloud or local paths,
 //! remote names, account e-mails, search queries, saved-search titles/queries,
-//! tokens, `client_secret`, rclone stderr and the local data-directory path
+//! workspace-preset names and their multi-tab directory paths, tokens,
+//! `client_secret`, rclone stderr and the local data-directory path
 //! (the UI shows a fixed `~/Library/Application Support/Olyvo` display string instead).
 //!
 //! Exports are written `0600` inside the existing private `0700` data directory
@@ -185,10 +186,11 @@ pub(crate) const INCLUDED_ITEMS: [&str; 7] = [
 ];
 
 /// Shown to the user before export — the hard exclusion list.
-pub(crate) const EXCLUDED_ITEMS: [&str; 5] = [
+pub(crate) const EXCLUDED_ITEMS: [&str; 6] = [
     "任何文件名、文件夹名、云端路径或本地绝对路径",
     "remote 名称、账号邮箱或授权信息",
     "搜索历史、已保存智能视图标题或查询词",
+    "工作区预设名称与其多标签目录路径",
     "token、client_secret、密码或 rclone 配置内容",
     "rclone stderr、原始命令行或进程环境",
 ];
@@ -490,7 +492,7 @@ fn render(facts: &Facts) -> String {
     }
 
     out.push_str("------------------------------------------------------------\n");
-    out.push_str("不包含: 文件名、文件夹名、云端/本地路径、remote 名称、账号邮箱、搜索词、token、client_secret、rclone stderr 或配置内容。\n");
+    out.push_str("不包含: 文件名、文件夹名、云端/本地路径、remote 名称、账号邮箱、搜索词、工作区预设名称与其目录路径、token、client_secret、rclone stderr 或配置内容。\n");
     out.push_str(&format!(
         "本机数据目录（仅显示固定占位路径）: {DATA_DIR_DISPLAY}\n"
     ));
@@ -700,6 +702,8 @@ mod tests {
     const QUERY_SENTINEL: &str = "LEAK-QUERY-SENTINEL";
     const SAVED_TITLE_SENTINEL: &str = "LEAK-SAVED-TITLE-SENTINEL";
     const SAVED_QUERY_SENTINEL: &str = "LEAK-SAVED-QUERY-SENTINEL";
+    const WORKSPACE_NAME_SENTINEL: &str = "LEAK-WORKSPACE-NAME-SENTINEL";
+    const WORKSPACE_PATH_SENTINEL: &str = "LEAK-WORKSPACE-PATH-SENTINEL";
     const TOKEN_SENTINEL: &str = "LEAK-TOKEN-SENTINEL";
     const SECRET_SENTINEL: &str = "LEAK-CLIENT-SECRET-SENTINEL";
     const STDERR_SENTINEL: &str = "LEAK-STDERR-SENTINEL";
@@ -753,6 +757,8 @@ mod tests {
             QUERY_SENTINEL,
             SAVED_TITLE_SENTINEL,
             SAVED_QUERY_SENTINEL,
+            WORKSPACE_NAME_SENTINEL,
+            WORKSPACE_PATH_SENTINEL,
             TOKEN_SENTINEL,
             SECRET_SENTINEL,
             STDERR_SENTINEL,
@@ -781,6 +787,36 @@ mod tests {
             .add(SAVED_TITLE_SENTINEL, SAVED_QUERY_SENTINEL)
             .expect("save sentinel search");
         assert!(dir.path().join("saved_searches.json").exists());
+
+        // 1c. An explicitly saved workspace preset whose name and multi-tab
+        //     directories are sentinels. Written through the production path.
+        let mut workspaces = crate::infra::workspaces::WorkspaceStore::load(dir.path());
+        workspaces
+            .add(
+                WORKSPACE_NAME_SENTINEL,
+                crate::session::PaneLayout::TwoPane,
+                &[
+                    crate::infra::settings::TabSnapshot::from_browse(
+                        &CloudPath::parse(&format!("{REMOTE_SENTINEL}:{WORKSPACE_PATH_SENTINEL}"))
+                            .expect("workspace path"),
+                    ),
+                    crate::infra::settings::TabSnapshot::from_browse(
+                        &CloudPath::parse(&format!("{REMOTE_SENTINEL}:{FILE_SENTINEL}"))
+                            .expect("workspace path"),
+                    ),
+                ],
+                1,
+            )
+            .expect("save sentinel workspace");
+        let stored = fs::read_to_string(
+            dir.path()
+                .join(crate::infra::workspaces::WORKSPACES_FILE_NAME),
+        )
+        .expect("workspaces file");
+        // The fixture is real: the sentinels are on disk, so the assertions
+        // below can only pass because the export never reads that file.
+        assert!(stored.contains(WORKSPACE_NAME_SENTINEL), "{stored}");
+        assert!(stored.contains(WORKSPACE_PATH_SENTINEL), "{stored}");
 
         // 2. A real catalog containing a sentinel account and a sentinel path.
         {
@@ -840,6 +876,8 @@ mod tests {
             QUERY_SENTINEL,
             SAVED_TITLE_SENTINEL,
             SAVED_QUERY_SENTINEL,
+            WORKSPACE_NAME_SENTINEL,
+            WORKSPACE_PATH_SENTINEL,
             TOKEN_SENTINEL,
             SECRET_SENTINEL,
             STDERR_SENTINEL,

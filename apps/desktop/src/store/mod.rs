@@ -13,7 +13,8 @@ use crate::models::index_model::IndexMaintenanceReport;
 use crate::models::search_model::SearchRequestId;
 use crate::services::catalog::CatalogService;
 use crate::session::{
-    ActiveSheet, Command, Effect, Event, PaneId, Route, SessionState, TabState, WorkspaceView,
+    ActiveSheet, Command, Effect, Event, PaneId, PaneLayout, Route, SessionState, TabState,
+    WorkspaceView,
 };
 use gpui_kit::{Context, EventEmitter, Task};
 use olyvo_catalog::CancelToken;
@@ -398,6 +399,72 @@ impl SessionStore {
         effects
     }
 
+    /// Replaces the open tab set with a saved workspace preset. Only an
+    /// explicit user click reaches this path; `MAX_TABS` and the active index
+    /// are enforced again here so a hand-edited preset cannot widen them.
+    pub(crate) fn restore_workspace(
+        &mut self,
+        pane_layout: PaneLayout,
+        snapshots: &[crate::infra::settings::TabSnapshot],
+        active_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(effects) = self.apply_workspace_restore(pane_layout, snapshots, active_index)
+        else {
+            return;
+        };
+        self.run_effects(effects, cx);
+        self.changed(cx);
+    }
+
+    /// Pure half of [`Self::restore_workspace`]: rebuilds the tabs and returns
+    /// the listing effects, so the restored shape is unit-tested without a
+    /// window. `None` means the preset had nothing restorable.
+    pub(crate) fn apply_workspace_restore(
+        &mut self,
+        pane_layout: PaneLayout,
+        snapshots: &[crate::infra::settings::TabSnapshot],
+        active_index: usize,
+    ) -> Option<Vec<Effect>> {
+        let shared = self.state().clone();
+        let sort = shared.active().sort();
+        let show_hidden = shared.active().show_hidden();
+        let mut rebuilt = Vec::with_capacity(snapshots.len().min(crate::session::MAX_TABS));
+        let mut effects = Vec::new();
+        for snapshot in snapshots.iter().take(crate::session::MAX_TABS) {
+            let id = crate::session::TabId(self.next_tab_id);
+            self.next_tab_id = self.next_tab_id.saturating_add(1);
+            let mut tab = TabState::with_id(id, snapshot.route);
+            tab.state.sync_shared_from(&shared);
+            let _ = tab.apply(Command::SetPaneLayout(pane_layout));
+            let _ = tab.apply(Command::SetDefaultSort(sort));
+            let _ = tab.apply(Command::SetShowHidden(show_hidden));
+            if snapshot.route == Route::Browse
+                && let Some(path) = snapshot
+                    .browse_path
+                    .as_deref()
+                    .and_then(|raw| olyvo_domain::CloudPath::parse(raw).ok())
+            {
+                effects.extend(tab.apply(Command::Navigate {
+                    pane: PaneId::Primary,
+                    path,
+                }));
+            }
+            rebuilt.push(tab);
+        }
+        if rebuilt.is_empty() {
+            return None;
+        }
+        self.tabs = rebuilt;
+        self.active_tab = active_index.min(self.tabs.len() - 1);
+        self.last_remote = self
+            .state()
+            .pane(PaneId::Primary)
+            .location()
+            .map(|path| path.remote().to_owned());
+        Some(effects)
+    }
+
     fn remember_closed_tabs(&mut self, snapshots: &[crate::infra::settings::TabSnapshot]) {
         for tab in &mut self.tabs {
             tab.state.push_closed_tabs(snapshots);
@@ -747,6 +814,92 @@ mod tests {
                 .pane(crate::session::PaneId::Primary)
                 .visible_names()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn workspace_restore_rebuilds_dual_pane_and_multi_tab_within_the_cap() {
+        use crate::infra::settings::TabSnapshot;
+        use crate::session::{PaneId, PaneLayout, Route};
+
+        let prefs = crate::infra::settings::UiPrefs {
+            tabs: vec![TabSnapshot::from_route(Route::Home)],
+            ..Default::default()
+        };
+        let mut store = super::SessionStore::from_prefs(&prefs);
+        assert_eq!(store.tabs().len(), 1);
+        assert_eq!(store.state().pane_layout(), PaneLayout::Single);
+
+        // Two Browse tabs plus a Transfers tab, dual pane, second tab active.
+        let design = olyvo_domain::CloudPath::parse("app/onedrive:工作/设计").expect("path");
+        let logs = olyvo_domain::CloudPath::parse("app/s3:logs").expect("path");
+        let snapshots = vec![
+            TabSnapshot::from_browse(&design),
+            TabSnapshot::from_browse(&logs),
+            TabSnapshot::from_route(Route::Transfers),
+        ];
+        let effects = store
+            .apply_workspace_restore(PaneLayout::TwoPane, &snapshots, 1)
+            .expect("restorable preset");
+
+        // One live listing per Browse tab, each owned by its own tab.
+        assert_eq!(effects.len(), 2);
+        for (effect, expected) in effects.iter().zip([&design, &logs]) {
+            let crate::session::Effect::List {
+                owner,
+                request,
+                path,
+                ..
+            } = effect.clone()
+            else {
+                panic!("a restored Browse tab must request its listing");
+            };
+            assert_eq!(&path, expected);
+            let owner_idx = store.tab_index_by_id(owner).expect("owner tab");
+            assert_eq!(
+                store.tabs()[owner_idx]
+                    .state()
+                    .pane(PaneId::Primary)
+                    .location(),
+                Some(expected)
+            );
+            assert!(request.sequence > 0);
+        }
+
+        assert_eq!(store.tabs().len(), 3);
+        assert_eq!(store.active_tab_index(), 1);
+        assert_eq!(store.state().pane_layout(), PaneLayout::TwoPane);
+        assert_eq!(store.state().route(), Route::Browse);
+        assert_eq!(
+            store
+                .state()
+                .pane(PaneId::Primary)
+                .location()
+                .map(ToString::to_string),
+            Some(logs.to_string())
+        );
+        assert_eq!(store.tabs()[2].state().route(), Route::Transfers);
+
+        // A preset with more tabs than the shell allows is truncated, and a
+        // single-tab preset leaves exactly one tab behind.
+        let many = vec![TabSnapshot::from_browse(&design); crate::session::MAX_TABS + 3];
+        let effects = store
+            .apply_workspace_restore(PaneLayout::Single, &many, 99)
+            .expect("restorable preset");
+        assert_eq!(store.tabs().len(), crate::session::MAX_TABS);
+        assert_eq!(store.active_tab_index(), crate::session::MAX_TABS - 1);
+        assert_eq!(effects.len(), crate::session::MAX_TABS);
+        assert_eq!(store.state().pane_layout(), PaneLayout::Single);
+
+        assert!(
+            store
+                .apply_workspace_restore(PaneLayout::Single, &[], 0)
+                .is_none()
+        );
+        assert_eq!(
+            store.tabs().len(),
+            crate::session::MAX_TABS,
+            "an empty preset changes nothing"
         );
     }
 

@@ -4,6 +4,22 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V7 Wave 3–5 acceptance scorecard (2026-11-27)
+
+Five atomic commits: `e9491fd` (V7-3A), `02c1b45` (V7-3B), `d1b1690` (V7-4A), `7c6cf41` (V7-4B), `HEAD` (V7-5A). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
+
+| Metric | Final result | Evidence / boundary |
+| --- | --- | --- |
+| Workspace tests | **1,102 passed / 3 ignored** | Default desktop **476 passed / 2 ignored**; `keychain-oauth` desktop **493 passed / 2 ignored**. |
+| Largest non-test desktop implementation | **1,190 (`views/sheets/preview_sheet/mod.rs`)** | **0** files over 1,200. |
+| File semantics / timeline | Done in code and tests | Six high-contrast dark/light file colors, Folder Diff stripes, local-day transfer groups and normalized ratio bars. |
+| Copy feedback / motion | Done in code and tests | 800ms Copy→Check with stale-generation guards; StatusBar and Preview zoom use Reduce Motion-aware micro transitions. Sidebar submenu keeps Kit-native expansion because the component exposes no public animated submenu state. |
+| Command palette | Done in code and tests | Static ten implemented actions, `>` mode, Chinese/English/pinyin filtering, arrow selection, Enter execution and focus return. |
+| Go to Path | Done in code and tests | Shift-Cmd-G, absolute/relative CloudPath, live validation before dispatch, cache-only completions, Esc focus return. |
+| Workspace presets | Done in code and tests | Explicit-save atomic 0600, eight-item cap, corrupt fallback, five-field layout-only schema, dual-pane/multi-tab restore, accessible delete, diagnostics sentinel. |
+
+**Wave 6A human macOS/cloud items still unobserved:** real command-palette execution/focus, Chinese IME path jump, workspace save/switch/delete and VoiceOver; semantic-color readability, timeline grouping, copy check feedback, sidebar native collapse and image zoom animation; plus the existing V3–V6 RSS, Folder Diff hash, export/Finder, queue and maintenance checks. No GUI, real-account or live RSS observation is claimed.
+
 ## V7 Wave 1–2 acceptance scorecard (2026-11-27)
 
 Four atomic commits: `8ab189e` (V7-1A), `c14b962` (V7-1B), `60fab93` (V7-2A), `HEAD` (V7-2B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
