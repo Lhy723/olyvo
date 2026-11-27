@@ -14,22 +14,33 @@
 use crate::models::feedback::{FailurePanel, cause_explanation, receipt_failure};
 use crate::services::transfer_service::{TaskSnapshot, TaskState};
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::views::export::receipt_rows;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_domain::{FailureCause, HashCapability, ReceiptItem, ReceiptStatus, TransferReceipt};
+use olyvo_domain::{
+    ExportFormat, FailureCause, HashCapability, ReceiptExportRow, ReceiptItem, ReceiptStatus,
+    TransferReceipt,
+};
 use std::rc::Rc;
 
 const MAX_ITEM_ROWS: usize = 400;
 const MAX_NOT_STARTED_ROWS: usize = 20;
 
 pub(crate) type RetryHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Saves one redacted receipt export. The handler owns the native save panel,
+/// the private write and the confirmation toast; the sheet only passes the
+/// already-redacted rows and the chosen format.
+pub(crate) type ReceiptExportHandler = Rc<dyn Fn(Vec<ReceiptExportRow>, ExportFormat, &mut App)>;
 
 /// True when the snapshot represents a terminal, incomplete run whose error
 /// template recommends retrying unfinished items (always via re-confirmation
@@ -578,22 +589,33 @@ fn render_item(
 }
 
 /// Opens the per-file transfer receipt sheet for one terminal in-session task.
+///
+/// The export footer action is only offered when the run produced a receipt:
+/// without per-item evidence there is nothing honest to export.
 pub(crate) fn open_receipt_sheet(
     snapshot: TaskSnapshot,
     on_retry: Option<RetryHandler>,
     on_retry_failed: Option<RetryHandler>,
+    on_export: Option<ReceiptExportHandler>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let allow_retry = on_retry.is_some() && can_retry(&snapshot);
     let failed_count = snapshot.failed_retry_items().len();
     let allow_retry_failed = on_retry_failed.is_some() && failed_count > 0;
+    // Projected once, from in-memory evidence only: no I/O happens until the
+    // user actually picks a destination for the export.
+    let export_rows = snapshot.receipt().map(receipt_rows).unwrap_or_default();
+    let allow_export = on_export.is_some() && !export_rows.is_empty();
     let footer_retry = on_retry;
     let footer_retry_failed = on_retry_failed;
+    let footer_export = on_export;
     let sheet = cx.new(|_| ReceiptSheet::new(snapshot));
     window.open_dialog(cx, move |dialog, _window, _cx| {
         let retry_handler = footer_retry.clone();
         let retry_failed_handler = footer_retry_failed.clone();
+        let export_handler = footer_export.clone();
+        let export_rows = export_rows.clone();
         dialog
             .title("复制回执")
             .w(px(720.))
@@ -603,6 +625,37 @@ pub(crate) fn open_receipt_sheet(
                     .w_full()
                     .justify_end()
                     .gap_2()
+                    .when(allow_export, |this| {
+                        this.child(
+                            Button::new("receipt-sheet-export")
+                                .ghost()
+                                .icon(IconName::Download)
+                                .label("导出收据")
+                                .tooltip(
+                                    "导出每条项目的相对路径、状态与原因；不含凭据与本机路径，绝不覆盖已有文件",
+                                )
+                                .accessibility_label("导出收据（CSV/Markdown）")
+                                .dropdown_menu(move |menu, _, _| {
+                                    let mut menu = menu;
+                                    for format in [ExportFormat::Csv, ExportFormat::Markdown] {
+                                        let rows = export_rows.clone();
+                                        let handler = export_handler.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "导出收据（{}）",
+                                                format.label()
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(handler) = &handler {
+                                                    handler(rows.clone(), format, cx);
+                                                }
+                                            }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                        )
+                    })
                     .when(allow_retry_failed, |this| {
                         this.child(
                             Button::new("receipt-sheet-footer-retry-failed")

@@ -18,7 +18,10 @@ pub use diff::{
     RecursiveFolderDiffSummary, RelativeDiffFile, compare_directories, compare_hash_maps,
     compare_relative_files,
 };
-pub use export::{ExportFormat, ExportRow, render_csv, render_markdown};
+pub use export::{
+    ExportFormat, ExportRow, ReceiptExportRow, render_csv, render_markdown, render_receipt_csv,
+    render_receipt_markdown,
+};
 pub use fmt_util::{
     civil_from_days, format_bytes_human, format_bytes_human_up_to_gb, format_bytes_iec,
     format_duration_compact, format_unix_utc, format_unix_utc_minute, format_unix_utc_signed,

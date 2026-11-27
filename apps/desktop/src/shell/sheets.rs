@@ -502,7 +502,19 @@ impl OlyvoApp {
                 });
             }) as RetryHandler
         });
-        receipt_sheet::open_receipt_sheet(task, retry, retry_failed, window, cx);
+        // The receipt export goes through the shell's save-panel + private-write
+        // path, so the sheet never touches the filesystem itself.
+        let export = {
+            let this = cx.entity().downgrade();
+            Rc::new(
+                move |rows: Vec<olyvo_domain::ReceiptExportRow>,
+                      format: olyvo_domain::ExportFormat,
+                      cx: &mut App| {
+                    let _ = this.update(cx, |app, cx| app.export_receipt(rows, format, cx));
+                },
+            ) as ReceiptExportHandler
+        };
+        receipt_sheet::open_receipt_sheet(task, retry, retry_failed, Some(export), window, cx);
     }
 
     pub(super) fn render_sheet_overlay(

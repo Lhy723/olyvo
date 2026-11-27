@@ -1,8 +1,12 @@
-//! User-triggered list export actions. Formatting stays in `olyvo-domain`;
-//! this module only handles the explicit clipboard/save choice and private I/O.
+//! User-triggered list and receipt export actions. Formatting stays in
+//! `olyvo-domain`; this module only handles the explicit clipboard/save choice
+//! and the private `0600` write.
 
 use super::*;
-use olyvo_domain::{ExportFormat, ExportRow, render_csv, render_markdown};
+use olyvo_domain::{
+    ExportFormat, ExportRow, ReceiptExportRow, render_csv, render_markdown, render_receipt_csv,
+    render_receipt_markdown,
+};
 use std::path::PathBuf;
 
 impl OlyvoApp {
@@ -58,6 +62,64 @@ impl OlyvoApp {
                 }
                 Err(_) => app.push_toast(
                     "清单保存失败：目标文件已存在或目录不可写；没有覆盖任何文件。",
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// Saves one receipt export through the native save panel.
+    ///
+    /// The rows are already redacted (`views::export::receipt_rows`): only
+    /// destination-relative paths, status buckets and typed causes. Formatting
+    /// and formula-injection escaping come from `olyvo_domain::export`; the file
+    /// is a brand-new `0600` write through the single private helper, so an
+    /// existing path is never overwritten. Nothing is written until the user
+    /// picks a target.
+    pub(super) fn export_receipt(
+        &mut self,
+        rows: Vec<ReceiptExportRow>,
+        format: ExportFormat,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match format {
+            ExportFormat::Csv => render_receipt_csv(&rows),
+            ExportFormat::Markdown => render_receipt_markdown(&rows),
+        };
+        let directory = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let suggested = crate::infra::list_export::suggested_receipt_name(format);
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let row_count = rows.len();
+        let owner = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            let selected = match receiver.await {
+                Ok(Ok(Some(path))) => Some(path),
+                _ => None,
+            };
+            let Some(path) = selected else {
+                return;
+            };
+            let work = cx.background_spawn(async move {
+                crate::infra::list_export::write_private(&path, &text).map(|()| path)
+            });
+            let result = work.await;
+            let _ = owner.update(cx, |app, cx| match result {
+                Ok(path) => {
+                    let reveal_path = path.clone();
+                    let handler: ToastActionHandler =
+                        Rc::new(move |_, cx| cx.reveal_path(&reveal_path));
+                    app.push_toast_with_action(
+                        &format!("已导出收据（{} {} 项）", row_count, format.label()),
+                        "在 Finder 中显示",
+                        handler,
+                        cx,
+                    );
+                }
+                Err(_) => app.push_toast(
+                    "收据导出失败：目标文件已存在或目录不可写；没有覆盖任何文件。",
                     cx,
                 ),
             });

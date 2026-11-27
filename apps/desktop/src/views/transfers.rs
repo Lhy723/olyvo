@@ -11,7 +11,7 @@
 
 #![allow(dead_code)]
 
-use crate::models::feedback::{receipt_failure, summary_label};
+use crate::models::feedback::{cause_explanation, cause_label, receipt_failure, summary_label};
 use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use crate::theme::palette::{Palette, empty_state, tabular_figures};
 use crate::views::components::{BadgeTone, outlined_section_card, record_card, status_badge};
@@ -20,7 +20,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -103,17 +105,31 @@ pub(crate) fn retry_preview_items(record: &CopyRecord) -> Vec<CopyPreviewItem> {
         .collect()
 }
 
+/// Chinese status label for a durable journal record.
+///
+/// Palette-free so the keyword filter can search the exact word the row shows
+/// without a theme lookup.
+pub(crate) fn record_state_label(state: CopyRecordState) -> &'static str {
+    match state {
+        CopyRecordState::Completed => "已完成",
+        CopyRecordState::Failed => "未完成",
+        CopyRecordState::Cancelled => "已取消",
+        CopyRecordState::Interrupted => "已中断",
+    }
+}
+
 /// Icon, WCAG-compliant palette color, and Chinese label for a `CopyRecordState`.
 pub(crate) fn record_state_presentation(
     state: CopyRecordState,
     palette: &Palette,
 ) -> (IconName, Hsla, &'static str) {
-    match state {
-        CopyRecordState::Completed => (IconName::CircleCheck, palette.success, "已完成"),
-        CopyRecordState::Failed => (IconName::CircleX, palette.danger, "未完成"),
-        CopyRecordState::Cancelled => (IconName::CircleMinus, palette.amber, "已取消"),
-        CopyRecordState::Interrupted => (IconName::CircleDashed, palette.amber, "已中断"),
-    }
+    let (icon, color) = match state {
+        CopyRecordState::Completed => (IconName::CircleCheck, palette.success),
+        CopyRecordState::Failed => (IconName::CircleX, palette.danger),
+        CopyRecordState::Cancelled => (IconName::CircleMinus, palette.amber),
+        CopyRecordState::Interrupted => (IconName::CircleDashed, palette.amber),
+    };
+    (icon, color, record_state_label(state))
 }
 
 /// Icon, WCAG-compliant palette color, and Chinese label for a session `TaskSnapshot`.
@@ -191,6 +207,60 @@ fn progress_segments(copied: usize, skipped: usize, failed: usize) -> [f32; 3] {
     ]
 }
 
+/// Lowercased search text for one timeline row.
+///
+/// Built only from data already in memory: the source and destination paths,
+/// the status word the row displays, and — for a run with a typed failure — the
+/// failure cause. Volatile fields (elapsed seconds, live progress, current item)
+/// are excluded so the filter result cannot flicker between frames, and nothing
+/// here reads the journal file, the catalog or the network.
+pub(crate) fn transfer_search_text(item: &UnifiedTransferItem<'_>) -> String {
+    let mut haystack = String::new();
+    match item {
+        UnifiedTransferItem::Session(task) => {
+            haystack.push_str(&task.source.to_string());
+            haystack.push(' ');
+            haystack.push_str(&task.destination.to_string());
+            haystack.push(' ');
+            haystack.push_str(task.state.label());
+            if let Some(cause) = task
+                .receipt()
+                .and_then(|receipt| receipt.error_template())
+                .map(|template| template.cause)
+            {
+                haystack.push(' ');
+                haystack.push_str(cause_label(cause));
+                haystack.push(' ');
+                haystack.push_str(cause.token());
+                haystack.push(' ');
+                haystack.push_str(cause_explanation(cause));
+            }
+        }
+        UnifiedTransferItem::Journal(record) => {
+            haystack.push_str(&record.source.to_string());
+            haystack.push(' ');
+            haystack.push_str(&record.destination.to_string());
+            haystack.push(' ');
+            haystack.push_str(record_state_label(record.state));
+            // The journal never stores a typed cause; the paths whose
+            // verification failed are the only failure evidence it has.
+            for issue in &record.verification_issues {
+                haystack.push(' ');
+                haystack.push_str(issue);
+            }
+        }
+    }
+    haystack.to_lowercase()
+}
+
+/// True when `keyword` matches one timeline row's source, destination, status
+/// or failure reason. An empty or whitespace-only keyword matches everything;
+/// matching is case-insensitive and performs no I/O.
+pub(crate) fn transfer_item_matches(item: &UnifiedTransferItem<'_>, keyword: &str) -> bool {
+    let needle = keyword.trim().to_lowercase();
+    needle.is_empty() || transfer_search_text(item).contains(&needle)
+}
+
 impl UnifiedTransferItem<'_> {
     fn started_at(&self, now: u64) -> u64 {
         match self {
@@ -244,11 +314,23 @@ fn transfer_ratio_bar(item: &UnifiedTransferItem<'_>, palette: &Palette) -> Div 
         .child(div().w(relative(segments[2])).h_full().bg(palette.danger))
 }
 
+/// Merges live session runs and durable journal records into one newest-first
+/// timeline, keeping only rows that satisfy `filter` and `keyword`.
+///
+/// The keyword is narrowed over in-memory fields only, so typing re-renders from
+/// data the view already holds. Journal rows are still capped at
+/// [`MAX_VISIBLE_RECORDS`] *after* they match, so a keyword never silently
+/// truncates the matches it found.
 pub(crate) fn merge_transfer_timeline<'a>(
     tasks: &'a [TaskSnapshot],
     records: &'a [CopyRecord],
     filter: TransferFilter,
+    keyword: &str,
 ) -> Vec<UnifiedTransferItem<'a>> {
+    let needle = keyword.trim().to_lowercase();
+    let matches_keyword = |item: &UnifiedTransferItem<'a>| {
+        needle.is_empty() || transfer_search_text(item).contains(&needle)
+    };
     let mut seen_run_ids = std::collections::HashSet::with_capacity(tasks.len());
     let mut out = Vec::new();
     for task in tasks.iter().rev() {
@@ -260,8 +342,9 @@ pub(crate) fn merge_transfer_timeline<'a>(
                 matches!(task.state, TaskState::Failed | TaskState::Cancelled)
             }
         };
-        if include {
-            out.push(UnifiedTransferItem::Session(task));
+        let item = UnifiedTransferItem::Session(task);
+        if include && matches_keyword(&item) {
+            out.push(item);
         }
     }
     let mut journal_added = 0;
@@ -277,8 +360,9 @@ pub(crate) fn merge_transfer_timeline<'a>(
                 CopyRecordState::Failed | CopyRecordState::Interrupted | CopyRecordState::Cancelled
             ),
         };
-        if include {
-            out.push(UnifiedTransferItem::Journal(record));
+        let item = UnifiedTransferItem::Journal(record);
+        if include && matches_keyword(&item) {
+            out.push(item);
             journal_added += 1;
             if journal_added >= MAX_VISIBLE_RECORDS {
                 break;
@@ -290,39 +374,55 @@ pub(crate) fn merge_transfer_timeline<'a>(
     out
 }
 
+/// Shell callbacks the transfers view routes back into the app.
+pub(crate) struct TransferHandlers {
+    pub(crate) cancel: TransferCancelHandler,
+    pub(crate) prioritize: TransferPrioritizeHandler,
+    pub(crate) retry_task: TransferRetryTaskHandler,
+    pub(crate) retry_failed_task: TransferRetryFailedTaskHandler,
+    pub(crate) open_receipt: TransferOpenReceiptHandler,
+    pub(crate) retry_record: TransferRetryRecordHandler,
+}
+
 /// Cached workspace view combining live session transfer runs and durable
 /// `transfers.jsonl` history into one chronological timeline.
 pub(crate) struct TransfersView {
     tasks: Vec<TaskSnapshot>,
     history: TransferHistory,
     filter: TransferFilter,
-    on_cancel: TransferCancelHandler,
-    on_prioritize: TransferPrioritizeHandler,
-    on_retry_task: TransferRetryTaskHandler,
-    on_retry_failed_task: TransferRetryFailedTaskHandler,
-    on_open_receipt: TransferOpenReceiptHandler,
-    on_retry_record: TransferRetryRecordHandler,
+    /// Current keyword filter text, mirroring the input's value.
+    keyword: String,
+    keyword_input: Entity<InputState>,
+    handlers: TransferHandlers,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl TransfersView {
     pub(crate) fn new(
-        on_cancel: TransferCancelHandler,
-        on_prioritize: TransferPrioritizeHandler,
-        on_retry_task: TransferRetryTaskHandler,
-        on_retry_failed_task: TransferRetryFailedTaskHandler,
-        on_open_receipt: TransferOpenReceiptHandler,
-        on_retry_record: TransferRetryRecordHandler,
+        handlers: TransferHandlers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let keyword_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("过滤来源、目标、状态或失败原因"));
+        let subscription = cx.subscribe_in(
+            &keyword_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.keyword = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
         Self {
             tasks: Vec::new(),
             history: TransferHistory::default(),
             filter: TransferFilter::All,
-            on_cancel,
-            on_prioritize,
-            on_retry_task,
-            on_retry_failed_task,
-            on_open_receipt,
-            on_retry_record,
+            keyword: String::new(),
+            keyword_input,
+            handlers,
+            _subscriptions: vec![subscription],
         }
     }
 
@@ -409,7 +509,7 @@ impl TransfersView {
                 });
             if !task.cancelling {
                 cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _, cx| {
-                    (this.on_cancel)(id, cx);
+                    (this.handlers.cancel)(id, cx);
                 }));
             }
             if task.can_prioritize() {
@@ -421,7 +521,7 @@ impl TransfersView {
                         .tooltip("移到等待队列队首，不中断当前任务")
                         .accessibility_label(format!("优先执行排队任务 {id}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            (this.on_prioritize)(id, cx);
+                            (this.handlers.prioritize)(id, cx);
                         })),
                 );
             }
@@ -436,7 +536,7 @@ impl TransfersView {
                         .label(format!("仅重试失败 {failed_retry_count} 项"))
                         .tooltip("只把失败项重新加入审批；已复制与跳过项不会重试")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            (this.on_retry_failed_task)(id, window, cx);
+                            (this.handlers.retry_failed_task)(id, window, cx);
                         })),
                 );
             }
@@ -448,7 +548,7 @@ impl TransfersView {
                         .label("重试")
                         .tooltip("重新打开复制审批并核对目标位置（绝不自动覆盖）")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            (this.on_retry_task)(id, window, cx);
+                            (this.handlers.retry_task)(id, window, cx);
                         })),
                 );
             }
@@ -461,7 +561,7 @@ impl TransfersView {
                     .label("查看回执")
                     .tooltip("打开逐文件校验回执与部分产物说明")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        (this.on_open_receipt)(receipt_snapshot.clone(), window, cx);
+                        (this.handlers.open_receipt)(receipt_snapshot.clone(), window, cx);
                     })),
             );
         }
@@ -659,7 +759,11 @@ impl TransfersView {
                                     .label("重试")
                                     .tooltip("重新打开复制确认弹窗，只复制未完成项目")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        (this.on_retry_record)(retry_record.clone(), window, cx);
+                                        (this.handlers.retry_record)(
+                                            retry_record.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                                 )
                             },
@@ -706,7 +810,9 @@ impl Render for TransfersView {
         let active_count = self.tasks.iter().filter(|t| t.is_running()).count();
         let interrupted_count = self.history.interrupted_count();
         let resumable_count = self.history.resumable_count();
-        let timeline = merge_transfer_timeline(&self.tasks, &self.history.records, self.filter);
+        let keyword = self.keyword.clone();
+        let timeline =
+            merge_transfer_timeline(&self.tasks, &self.history.records, self.filter, &keyword);
 
         let filter_pills =
             h_flex()
@@ -724,6 +830,19 @@ impl Render for TransfersView {
                             cx.notify();
                         }))
                 }));
+
+        // In-memory keyword filter: the input only writes `self.keyword`, and the
+        // timeline is narrowed from snapshots the view already owns.
+        let keyword_input = div().w(px(240.)).child(
+            Input::new(&self.keyword_input)
+                .xsmall()
+                .cleanable(true)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .xsmall()
+                        .text_color(palette.text_muted),
+                ),
+        );
 
         let mut unified_card = outlined_section_card(&palette).child(
             h_flex()
@@ -764,17 +883,27 @@ impl Render for TransfersView {
                         }),
                 )
                 .child(
-                    h_flex().items_center().gap_3().child(filter_pills).child(
-                        div()
-                            .text_xs()
-                            .font_features(tabular_figures())
-                            .text_color(palette.text_muted)
-                            .child(SharedString::from(if resumable_count > 0 {
-                                format!("共 {} 条 · {} 条可重试", timeline.len(), resumable_count)
-                            } else {
-                                format!("共 {} 条", timeline.len())
-                            })),
-                    ),
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(filter_pills)
+                        .child(keyword_input)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_features(tabular_figures())
+                                .text_color(palette.text_muted)
+                                .child(SharedString::from(if resumable_count > 0 {
+                                    format!(
+                                        "共 {} 条 · {} 条可重试",
+                                        timeline.len(),
+                                        resumable_count
+                                    )
+                                } else {
+                                    format!("共 {} 条", timeline.len())
+                                })),
+                        ),
                 ),
         );
 
@@ -805,24 +934,38 @@ impl Render for TransfersView {
         }
 
         if timeline.is_empty() {
-            let (empty_title, empty_body) = match self.filter {
-                TransferFilter::All => (
-                    "暂无传输任务或历史记录",
-                    "批准复制后，后台任务实时进度与持久化日志（transfers.jsonl）都会汇总在这里。",
-                ),
-                TransferFilter::Active => (
-                    "当前没有进行中的传输",
-                    "所有已完成或历史传输可通过切换到「全部」查看。",
-                ),
-                TransferFilter::FailedOrInterrupted => (
-                    "没有失败或中断的任务",
-                    "当前会话与本地日志中没有任何未完成的异常记录。",
-                ),
+            let (empty_title, empty_body) = if keyword.trim().is_empty() {
+                match self.filter {
+                    TransferFilter::All => (
+                        "暂无传输任务或历史记录",
+                        SharedString::from(
+                            "批准复制后，后台任务实时进度与持久化日志（transfers.jsonl）都会汇总在这里。",
+                        ),
+                    ),
+                    TransferFilter::Active => (
+                        "当前没有进行中的传输",
+                        SharedString::from("所有已完成或历史传输可通过切换到「全部」查看。"),
+                    ),
+                    TransferFilter::FailedOrInterrupted => (
+                        "没有失败或中断的任务",
+                        SharedString::from("当前会话与本地日志中没有任何未完成的异常记录。"),
+                    ),
+                }
+            } else {
+                // Naming the keyword, not silently showing an empty list, so the
+                // user knows the timeline is filtered rather than empty.
+                (
+                    "没有匹配的传输记录",
+                    SharedString::from(format!(
+                        "来源、目标、状态或失败原因都不含「{}」；清空关键词即可恢复完整时间线。",
+                        keyword.trim()
+                    )),
+                )
             };
             unified_card = unified_card.child(empty_state(
                 IconName::ListChecks,
                 empty_title,
-                Some(SharedString::from(empty_body)),
+                Some(empty_body),
                 cx,
             ));
         } else {
@@ -848,7 +991,10 @@ impl Render for TransfersView {
                 );
             }
             unified_card = unified_card.child(rows);
+            // The cap note only describes the unfiltered timeline: a keyword
+            // match list is already what the user asked for.
             if self.filter == TransferFilter::All
+                && keyword.trim().is_empty()
                 && self.history.records.len() > MAX_VISIBLE_RECORDS
             {
                 unified_card = unified_card.child(
@@ -917,229 +1063,5 @@ impl Render for TransfersView {
 }
 
 #[cfg(test)]
-mod tests {
-    // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
-    use super::{
-        TransferDay, TransferFilter, TransferHistory, UnifiedTransferItem, counts_label,
-        merge_transfer_timeline, paths_label, progress_segments, record_age_label,
-        retry_preview_items, transfer_day,
-    };
-    use crate::services::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
-    use gpui_kit::SharedString;
-    use olyvo_domain::{
-        CloudPath, CopyItemStatus, CopyRecord, JournalEvent, TransferState, fold_journal,
-    };
-
-    fn record_with(
-        state: TransferState,
-        statuses: &[CopyItemStatus],
-        verification_issues: Vec<String>,
-    ) -> CopyRecord {
-        let source = CloudPath::parse("drive:Projects").unwrap();
-        let destination = CloudPath::parse("backup:Projects").unwrap();
-        let items: Vec<(String, bool)> = statuses
-            .iter()
-            .enumerate()
-            .map(|(index, _)| (format!("item-{index}.txt"), false))
-            .collect();
-        let finished_items: Vec<olyvo_domain::CopyJobItem> = items
-            .iter()
-            .zip(statuses.iter())
-            .map(|((name, is_dir), status)| olyvo_domain::CopyJobItem {
-                name: name.clone(),
-                is_dir: *is_dir,
-                status: *status,
-            })
-            .collect();
-        fold_journal([
-            JournalEvent::started("run-1", 1_700_000_000, &source, &destination, &items),
-            JournalEvent::finished(
-                "run-1",
-                1_700_000_100,
-                state,
-                &finished_items,
-                verification_issues,
-            ),
-        ])
-        .remove(0)
-    }
-
-    #[test]
-    fn a_folder_root_never_reads_as_one_pending_file() {
-        let source = CloudPath::parse("drive:").unwrap();
-        let destination = CloudPath::parse("backup:").unwrap();
-        // The journal records the picked root only; two files were confirmed
-        // before the process died.
-        let roots = vec![("olyvo-bench".to_owned(), true)];
-        let checkpoints: Vec<JournalEvent> = ["olyvo-bench/a.txt", "olyvo-bench/b.txt"]
-            .iter()
-            .enumerate()
-            .map(|(index, path)| JournalEvent::ItemFinished {
-                id: "run-1".to_owned(),
-                at: 1_700_000_010 + index as u64,
-                path: (*path).to_owned(),
-                status: CopyItemStatus::Copied,
-                verification: olyvo_domain::VerificationLevel::Size,
-            })
-            .collect();
-        let mut events = vec![JournalEvent::started(
-            "run-1",
-            1_700_000_000,
-            &source,
-            &destination,
-            &roots,
-        )];
-        events.extend(checkpoints);
-        let mut records = fold_journal(events);
-        let record = records.remove(0);
-
-        let label = counts_label(&record);
-        assert!(
-            label.contains("已确认文件 2 个"),
-            "copied files must be counted from checkpoints: {label}"
-        );
-        assert!(
-            label.contains("文件夹根 1 个"),
-            "the folder root must be named as such: {label}"
-        );
-        assert!(
-            !label.contains("待处理 1"),
-            "a folder root must never read as one pending file: {label}"
-        );
-    }
-
-    #[test]
-    fn retry_items_are_previewed_without_invented_sizes() {
-        let record = record_with(
-            TransferState::Failed,
-            &[
-                CopyItemStatus::Copied,
-                CopyItemStatus::Failed,
-                CopyItemStatus::Pending,
-            ],
-            Vec::new(),
-        );
-        let items = retry_preview_items(&record);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].name, "item-1.txt");
-        assert_eq!(items[1].name, "item-2.txt");
-        assert!(items.iter().all(|item| item.bytes.is_none()));
-        assert!(items.iter().all(|item| !item.is_dir));
-    }
-
-    #[test]
-    fn history_counts_interrupted_and_resumable_runs() {
-        let completed = record_with(
-            TransferState::Completed,
-            &[CopyItemStatus::Copied],
-            Vec::new(),
-        );
-        let failed = record_with(TransferState::Failed, &[CopyItemStatus::Failed], Vec::new());
-        let interrupted = fold_journal([JournalEvent::started(
-            "run-2",
-            1_700_000_200,
-            &CloudPath::parse("drive:docs").unwrap(),
-            &CloudPath::parse("backup:docs").unwrap(),
-            &[("a.txt".to_owned(), false)],
-        )])
-        .remove(0);
-
-        let history = TransferHistory {
-            records: vec![completed, failed, interrupted],
-            load_error: None,
-            skipped_lines: 0,
-            ignored_events: 0,
-            journal_path: None,
-        };
-        assert_eq!(history.interrupted_count(), 1);
-        assert_eq!(history.resumable_count(), 2);
-    }
-
-    #[test]
-    fn paths_and_age_labels_are_stable() {
-        let record = record_with(
-            TransferState::Completed,
-            &[CopyItemStatus::Copied],
-            Vec::new(),
-        );
-        assert_eq!(
-            paths_label(&record),
-            SharedString::from("drive:Projects → backup:Projects")
-        );
-        assert!(!record_age_label(&record).is_empty());
-    }
-
-    #[test]
-    fn transfer_day_groups_across_midnight_and_year_boundaries() {
-        let now = 1_767_240_000; // 2026-01-01 12:00 Asia/Shanghai
-        assert_eq!(transfer_day(1_767_196_800, now), TransferDay::Today);
-        assert_eq!(transfer_day(1_767_196_799, now), TransferDay::Yesterday);
-        assert_eq!(transfer_day(1_767_110_340, now), TransferDay::Earlier);
-    }
-
-    #[test]
-    fn transfer_ratio_segments_are_normalized_and_empty_without_evidence() {
-        let segments = progress_segments(2, 1, 1);
-        assert!((segments.iter().sum::<f32>() - 1.0).abs() < f32::EPSILON);
-        assert_eq!(segments, [0.5, 0.25, 0.25]);
-        assert_eq!(progress_segments(0, 0, 0), [0.0; 3]);
-    }
-
-    #[test]
-    fn merge_transfer_timeline_deduplicates_session_runs_from_journal_history() {
-        let mut r1 = record_with(
-            TransferState::Completed,
-            &[CopyItemStatus::Copied],
-            Vec::new(),
-        );
-        r1.id = "run-live".to_owned();
-        let mut r2 = record_with(TransferState::Failed, &[CopyItemStatus::Failed], Vec::new());
-        r2.id = "run-old-failed".to_owned();
-
-        let live_task = TaskSnapshot {
-            id: 1,
-            run_id: "run-live".to_owned(),
-            source: CloudPath::parse("drive:Projects").unwrap(),
-            destination: CloudPath::parse("backup:Projects").unwrap(),
-            state: TaskState::Completed,
-            queue_position: None,
-            phase: None,
-            files_total: 1,
-            dirs_total: 0,
-            copied: 1,
-            skipped: 0,
-            failed: 0,
-            pending: 0,
-            bytes_total: Some(128),
-            bytes_copied: Some(128),
-            progress: None,
-            current_item: None,
-            cancelling: false,
-            elapsed_secs: 1,
-            issues: Vec::new(),
-            journal_error: None,
-            checkpoint_failures: 0,
-            verification: olyvo_domain::VerificationLevel::None,
-            capabilities: TransferCapabilities::default(),
-            bandwidth_limit: crate::infra::settings::TransferBandwidthLimit::Unlimited,
-            roots: Vec::new(),
-            receipt: None,
-            cancel_reap_ms: None,
-        };
-
-        let tasks = [live_task];
-        let records = [r1, r2];
-        let all = merge_transfer_timeline(&tasks, &records, TransferFilter::All);
-        assert_eq!(all.len(), 2);
-        assert!(matches!(all[0], UnifiedTransferItem::Session(_)));
-        assert!(matches!(all[1], UnifiedTransferItem::Journal(rec) if rec.id == "run-old-failed"));
-
-        let failed_only =
-            merge_transfer_timeline(&tasks, &records, TransferFilter::FailedOrInterrupted);
-        assert_eq!(failed_only.len(), 1);
-        assert!(matches!(
-            failed_only[0],
-            UnifiedTransferItem::Journal(rec) if rec.id == "run-old-failed"
-        ));
-    }
-}
+#[path = "transfers_tests.rs"]
+mod tests;

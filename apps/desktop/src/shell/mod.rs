@@ -58,14 +58,15 @@ use crate::views::sheets::download_sheet::{self, DownloadSheetHandle};
 use crate::views::sheets::go_to_path_sheet::GoToPathSheet;
 use crate::views::sheets::help_sheet::HelpSheet;
 use crate::views::sheets::preview_sheet;
-use crate::views::sheets::receipt_sheet::{self, RetryHandler};
+use crate::views::sheets::receipt_sheet::{self, ReceiptExportHandler, RetryHandler};
 use crate::views::sheets::rename_sheet;
 use crate::views::sidebar::SidebarView;
 use crate::views::status_bar::{STATUS_BAR_HEIGHT, StatusBarView};
 use crate::views::toast::{ToastActionHandler, ToastHost, ToastKind};
 use crate::views::transfer_pill::TransferPillView;
 use crate::views::transfers::{
-    TransferHistory, TransferRetryRecordHandler, TransfersView, retry_preview_items,
+    TransferHandlers, TransferHistory, TransferRetryRecordHandler, TransfersView,
+    retry_preview_items,
 };
 use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;

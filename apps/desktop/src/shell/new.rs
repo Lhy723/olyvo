@@ -374,14 +374,18 @@ impl OlyvoApp {
             )
         };
 
-        let transfers_view = cx.new(|_| {
+        let transfers_view = cx.new(|cx| {
             TransfersView::new(
-                make_cancel(),
-                make_prioritize(),
-                make_retry_task(),
-                make_retry_failed_task(),
-                make_open_receipt(),
-                retry_record_for_transfers,
+                TransferHandlers {
+                    cancel: make_cancel(),
+                    prioritize: make_prioritize(),
+                    retry_task: make_retry_task(),
+                    retry_failed_task: make_retry_failed_task(),
+                    open_receipt: make_open_receipt(),
+                    retry_record: retry_record_for_transfers,
+                },
+                window,
+                cx,
             )
         });
 
