@@ -53,6 +53,7 @@ actions!(
         GoSearch,
         FocusSearch,
         ShowHelp,
+        GoToPath,
         OpenSettings,
         FocusFilter,
         FocusPrimaryPane,
@@ -131,6 +132,7 @@ fn main() {
             KeyBinding::new(filter, FocusFilter, Some(EXPLORER_CONTEXT)),
             KeyBinding::new(settings, OpenSettings, None),
             KeyBinding::new(show_help_keystroke(is_mac), ShowHelp, None),
+            KeyBinding::new(go_to_path_keystroke(is_mac), GoToPath, None),
             KeyBinding::new(if is_mac { "cmd-1" } else { "ctrl-1" }, SelectTab1, None),
             KeyBinding::new(if is_mac { "cmd-2" } else { "ctrl-2" }, SelectTab2, None),
             KeyBinding::new(if is_mac { "cmd-3" } else { "ctrl-3" }, SelectTab3, None),
@@ -326,6 +328,15 @@ fn show_help_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-/" } else { "ctrl-/" }
 }
 
+/// V7-4B: `⌘⇧G` jumps to a typed `remote:path` from any route.
+fn go_to_path_keystroke(is_mac: bool) -> &'static str {
+    if is_mac {
+        "cmd-shift-g"
+    } else {
+        "ctrl-shift-g"
+    }
+}
+
 /// DESIGN.md: Cmd-. cancels the active transfer; cancellation confirms only
 /// after the child process was killed and reaped.
 fn cancel_transfer_keystroke(is_mac: bool) -> &'static str {
@@ -348,7 +359,7 @@ mod tests {
     // shadow the standard `#[test]` attribute with GPUI's test macro.
     use super::{
         cancel_transfer_keystroke, close_tab_keystroke, copy_selection_keystroke,
-        new_tab_keystroke, pane_focus_keystrokes, paste_items_keystroke,
+        go_to_path_keystroke, new_tab_keystroke, pane_focus_keystrokes, paste_items_keystroke,
         reopen_closed_tab_keystroke, retry_transfer_keystroke, search_keystroke,
         select_all_keystroke, shell_keystrokes, show_help_keystroke, toggle_sidebar_keystroke,
     };
@@ -396,9 +407,18 @@ mod tests {
                 copy_selection_keystroke(is_mac),
                 paste_items_keystroke(is_mac),
                 show_help_keystroke(is_mac),
+                go_to_path_keystroke(is_mac),
             ] {
                 assert!(Keystroke::parse(raw).is_ok(), "{raw} must parse");
             }
+            assert_eq!(
+                go_to_path_keystroke(is_mac),
+                if is_mac {
+                    "cmd-shift-g"
+                } else {
+                    "ctrl-shift-g"
+                }
+            );
         }
         for raw in [
             "enter",

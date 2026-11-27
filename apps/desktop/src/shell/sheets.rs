@@ -79,6 +79,24 @@ impl OlyvoApp {
         rename_sheet::open_rename_sheet(parent, entry, on_renamed, window, cx);
     }
 
+    /// `⌘⇧G`: jump straight to a typed `remote:path`, prefilled with the active
+    /// pane's location. Building the sheet per invocation is what makes the
+    /// prefill current; the input takes focus before the first frame renders.
+    pub(super) fn open_go_to_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefill = {
+            let state = self.store.read(cx).state();
+            state.pane(state.active_pane()).location().cloned()
+        };
+        let Some(prefill) = prefill else {
+            return;
+        };
+        let store = self.store.clone();
+        let sheet = cx.new(|cx| GoToPathSheet::new(store, prefill, window, cx));
+        sheet.update(cx, |sheet, cx| sheet.focus_input(window, cx));
+        self.go_to_path_sheet = Some(sheet);
+        self.dispatch(Command::OpenSheet(ActiveSheet::GoToPath), cx);
+    }
+
     pub(super) fn open_folder_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (left, right) = {
             let state = self.store.read(cx).state();
@@ -513,6 +531,10 @@ impl OlyvoApp {
         );
         let content: AnyElement = match active_sheet {
             ActiveSheet::Help => self.help_sheet.clone().into_any_element(),
+            ActiveSheet::GoToPath => {
+                let sheet = self.go_to_path_sheet.as_ref()?;
+                sheet.clone().into_any_element()
+            }
             ActiveSheet::None | ActiveSheet::CommandSearch => return None,
         };
         let store_backdrop = self.store.clone();

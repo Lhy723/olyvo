@@ -53,6 +53,7 @@ use crate::views::recent::{RecentRetryRecordHandler, RecentView};
 use crate::views::settings_page::{SettingsCallbacks, SettingsInitialPrefs, SettingsView};
 use crate::views::sheets::copy_sheet::{self, ApproveTransferHandler};
 use crate::views::sheets::download_sheet::{self, DownloadSheetHandle};
+use crate::views::sheets::go_to_path_sheet::GoToPathSheet;
 use crate::views::sheets::help_sheet::HelpSheet;
 use crate::views::sheets::preview_sheet;
 use crate::views::sheets::receipt_sheet::{self, RetryHandler};
@@ -134,8 +135,10 @@ pub(super) fn focus_after_sheet_close(
     current: ActiveSheet,
     active_pane: PaneId,
 ) -> Option<PaneId> {
-    (matches!(previous, ActiveSheet::CommandSearch | ActiveSheet::Help)
-        && current == ActiveSheet::None)
+    (matches!(
+        previous,
+        ActiveSheet::CommandSearch | ActiveSheet::Help | ActiveSheet::GoToPath
+    ) && current == ActiveSheet::None)
         .then_some(active_pane)
 }
 
@@ -188,6 +191,8 @@ pub(crate) struct OlyvoApp {
     toast_host: Entity<ToastHost>,
     command_search: Entity<CommandSearchOverlay>,
     help_sheet: Entity<HelpSheet>,
+    /// Built on every `⌘⇧G` so it always prefills the active pane's path.
+    go_to_path_sheet: Option<Entity<GoToPathSheet>>,
     service: TransferService,
     downloads: DownloadService,
     active_download_dirs: Arc<Mutex<BTreeSet<PathBuf>>>,
@@ -969,6 +974,7 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_go_search))
             .on_action(cx.listener(Self::on_action_focus_search))
             .on_action(cx.listener(Self::on_action_show_help))
+            .on_action(cx.listener(Self::on_action_go_to_path))
             .on_action(cx.listener(Self::on_action_open_settings))
             .on_action(cx.listener(Self::on_action_focus_filter))
             .on_action(cx.listener(Self::on_action_focus_primary))

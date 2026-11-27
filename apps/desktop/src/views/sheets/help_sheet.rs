@@ -61,6 +61,12 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
             },
             ShortcutRow {
                 category: "导航与搜索",
+                action: "跳转到路径",
+                glyph: "⇧⌘G",
+                keystroke: "Cmd-Shift-G",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
                 action: "折叠/展开侧栏",
                 glyph: "⌘\\",
                 keystroke: "Cmd-\\",
@@ -163,6 +169,12 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
                 action: "恢复刚关闭的标签页",
                 glyph: "Ctrl+Shift+T",
                 keystroke: "Ctrl-Shift-T",
+            },
+            ShortcutRow {
+                category: "导航与搜索",
+                action: "跳转到路径",
+                glyph: "Ctrl+Shift+G",
+                keystroke: "Ctrl-Shift-G",
             },
             ShortcutRow {
                 category: "导航与搜索",
@@ -520,8 +532,8 @@ mod tests {
     fn help_sheet_lists_cmd_k_as_active_not_coming_soon() {
         let mac_rows = active_shortcuts(true);
         let other_rows = active_shortcuts(false);
-        assert_eq!(mac_rows.len(), 17);
-        assert_eq!(other_rows.len(), 17);
+        assert_eq!(mac_rows.len(), 18);
+        assert_eq!(other_rows.len(), 18);
 
         let mac_cmd_k = mac_rows
             .iter()
@@ -545,6 +557,7 @@ mod tests {
             );
             assert!(summary.contains("全局跨云搜索"));
             assert!(summary.contains("切换标签"));
+            assert!(summary.contains("跳转到路径"));
             assert!(summary.contains("恢复刚关闭的标签页"));
             assert!(summary.contains("折叠/展开侧栏"));
             assert!(summary.contains("文件详情抽屉"));

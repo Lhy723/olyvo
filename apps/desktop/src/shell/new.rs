@@ -775,6 +775,7 @@ impl OlyvoApp {
             toast_host,
             command_search,
             help_sheet,
+            go_to_path_sheet: None,
             service,
             downloads,
             active_download_dirs,

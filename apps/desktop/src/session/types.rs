@@ -186,6 +186,8 @@ pub enum ActiveSheet {
     None,
     CommandSearch,
     Help,
+    /// `⌘⇧G` path jump; closes back to the active pane like the other modals.
+    GoToPath,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

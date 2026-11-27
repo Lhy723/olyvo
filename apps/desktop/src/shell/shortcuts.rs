@@ -335,6 +335,15 @@ impl OlyvoApp {
         self.dispatch(Command::OpenSheet(ActiveSheet::Help), cx);
     }
 
+    pub(super) fn on_action_go_to_path(
+        &mut self,
+        _: &crate::GoToPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_go_to_path(window, cx);
+    }
+
     pub(super) fn on_action_open_settings(
         &mut self,
         _: &crate::OpenSettings,
