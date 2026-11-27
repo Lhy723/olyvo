@@ -3,6 +3,36 @@
 use super::*;
 
 impl SessionState {
+    /// Captures the route and Browse directory used by tab duplication and
+    /// closed-tab restoration. This is the same minimal shape as persisted tabs.
+    pub(crate) fn tab_snapshot(&self) -> TabSnapshot {
+        match self.route {
+            Route::Browse => self
+                .pane(PaneId::Primary)
+                .location()
+                .map(TabSnapshot::from_browse)
+                .unwrap_or_else(|| TabSnapshot::from_route(Route::Browse)),
+            route => TabSnapshot::from_route(route),
+        }
+    }
+
+    /// Closed tabs are session-global even though each open tab owns a
+    /// `SessionState`; `SessionStore` mirrors this stack across open tabs.
+    pub(crate) fn closed_tabs(&self) -> &VecDeque<TabSnapshot> {
+        &self.closed_tabs
+    }
+
+    pub(crate) fn push_closed_tabs(&mut self, snapshots: &[TabSnapshot]) {
+        for snapshot in snapshots {
+            self.closed_tabs.push_front(snapshot.clone());
+        }
+        self.closed_tabs.truncate(MAX_CLOSED_TABS);
+    }
+
+    pub(crate) fn pop_closed_tab(&mut self) -> Option<TabSnapshot> {
+        self.closed_tabs.pop_front()
+    }
+
     /// Synchronizes app-global connection, remote, quota, index, and sidebar
     /// state from another tab's [`SessionState`]. Used when creating a new tab
     /// or broadcasting global updates across open tabs.
@@ -30,5 +60,6 @@ impl SessionState {
         self.quotas = other.quotas.clone();
         self.quota_generation = other.quota_generation;
         self.browse_view_mode = other.browse_view_mode;
+        self.closed_tabs = other.closed_tabs.clone();
     }
 }

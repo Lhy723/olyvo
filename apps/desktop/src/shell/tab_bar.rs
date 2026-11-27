@@ -10,6 +10,16 @@ use crate::motion::{
     MICRO_MS, arc_ease_out, effective_duration_ms, effective_reduce_motion, micro_transition,
 };
 use gpui_kit::base::{Interpolate, transition};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+
+/// Popup callbacks run outside the tab pill's listener. Defer the store write
+/// so its synchronous `Changed` subscription cannot refresh the same entity
+/// while the menu click is still being dispatched.
+fn dispatch_tab_menu_command(store: Entity<SessionStore>, command: Command, cx: &mut App) {
+    cx.defer(move |cx| {
+        store.update(cx, |store, cx| store.dispatch(command, cx));
+    });
+}
 
 impl OlyvoApp {
     pub(super) fn render_tab_bar(
@@ -48,8 +58,9 @@ impl OlyvoApp {
                 .collect();
             (list, active_id)
         };
-        let can_close = tabs.len() > 1;
-        let can_add = tabs.len() < crate::session::MAX_TABS;
+        let tab_count = tabs.len();
+        let can_close = tab_count > 1;
+        let can_add = tab_count < crate::session::MAX_TABS;
         // A count/selection-keyed phase gives both new and removed tabs one
         // shared 135ms Arc ease-out pulse instead of a hard list snap.
         let tab_bar_phase = transition(
@@ -93,94 +104,150 @@ impl OlyvoApp {
                         }),
                 )
             })
-            .children(tabs.into_iter().map(|(tab_id, title, icon)| {
-                let selected = tab_id == active_id;
-                let store_select = self.store.clone();
-                let store_close = self.store.clone();
-                let store_mid = self.store.clone();
-                // One `135ms` phase drives the whole active highlight, so moving
-                // the selection crossfades the pill instead of snapping it.
-                let highlight = transition(
-                    (("workspace-tab-highlight", tab_id.0), "fill"),
-                    if selected { 1.0_f32 } else { 0.0_f32 },
-                    micro_transition(reduce_motion),
-                    window,
-                    cx,
-                );
-                let border_color = palette
-                    .border
-                    .interpolate(&palette.border_strong, highlight);
-                let background = palette.hover_bg.interpolate(&palette.card_bg, highlight);
-                let icon_color = palette
-                    .text_muted
-                    .interpolate(&palette.accent_text, highlight);
-                let title_color = palette.text_muted.interpolate(&palette.text, highlight);
-                let pill = h_flex()
-                    .id(("workspace-tab", tab_id.0))
-                    .h(px(28.))
-                    .max_w(px(184.))
-                    .min_w(px(84.))
-                    .pl_2p5()
-                    .pr_1p5()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(border_color)
-                    .bg(background)
-                    .when(!selected, |pill| pill.hover(|s| s.bg(palette.selected_bg)))
-                    .on_click(move |_, _, cx| {
-                        store_select.update(cx, |s, cx| {
-                            s.dispatch(Command::SelectTab { id: tab_id }, cx);
-                        });
-                    })
-                    .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
-                        if can_close {
-                            store_mid.update(cx, |s, cx| {
-                                s.dispatch(Command::CloseTab { id: tab_id }, cx);
-                            });
-                        }
-                    })
-                    .child(Icon::new(icon).xsmall().text_color(icon_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .font_medium()
-                            .truncate()
-                            .text_color(title_color)
-                            .child(title),
-                    )
-                    .when(can_close, |pill| {
-                        pill.child(
-                            Button::new(("workspace-tab-close", tab_id.0))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::X)
-                                .accessibility_label(format!("关闭标签页 {}", tab_id.0))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    store_close.update(cx, |s, cx| {
+            .children(
+                tabs.into_iter()
+                    .enumerate()
+                    .map(|(tab_index, (tab_id, title, icon))| {
+                        let selected = tab_id == active_id;
+                        let store_select = self.store.clone();
+                        let store_close = self.store.clone();
+                        let store_mid = self.store.clone();
+                        // One `135ms` phase drives the whole active highlight, so moving
+                        // the selection crossfades the pill instead of snapping it.
+                        let highlight = transition(
+                            (("workspace-tab-highlight", tab_id.0), "fill"),
+                            if selected { 1.0_f32 } else { 0.0_f32 },
+                            micro_transition(reduce_motion),
+                            window,
+                            cx,
+                        );
+                        let border_color = palette
+                            .border
+                            .interpolate(&palette.border_strong, highlight);
+                        let background = palette.hover_bg.interpolate(&palette.card_bg, highlight);
+                        let icon_color = palette
+                            .text_muted
+                            .interpolate(&palette.accent_text, highlight);
+                        let title_color = palette.text_muted.interpolate(&palette.text, highlight);
+                        let pill = h_flex()
+                            .id(("workspace-tab", tab_id.0))
+                            .h(px(28.))
+                            .max_w(px(184.))
+                            .min_w(px(84.))
+                            .pl_2p5()
+                            .pr_1p5()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(border_color)
+                            .bg(background)
+                            .when(!selected, |pill| pill.hover(|s| s.bg(palette.selected_bg)))
+                            .on_click(move |_, _, cx| {
+                                store_select.update(cx, |s, cx| {
+                                    s.dispatch(Command::SelectTab { id: tab_id }, cx);
+                                });
+                            })
+                            .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                                if can_close {
+                                    store_mid.update(cx, |s, cx| {
                                         s.dispatch(Command::CloseTab { id: tab_id }, cx);
                                     });
-                                }),
-                        )
-                    });
-                if tab_anim_dur > Duration::ZERO {
-                    let easing = arc_ease_out();
-                    pill.with_animation(
-                        SharedString::from(format!("tab-enter-{}", tab_id.0)),
-                        gpui_kit::Animation::new(tab_anim_dur)
-                            .with_easing(move |progress| easing.sample(progress)),
-                        |el, d| el.opacity(d.clamp(0.0, 1.0)),
-                    )
-                    .into_any_element()
-                } else {
-                    pill.into_any_element()
-                }
-            }))
+                                }
+                            })
+                            .child(Icon::new(icon).xsmall().text_color(icon_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_medium()
+                                    .truncate()
+                                    .text_color(title_color)
+                                    .child(title),
+                            )
+                            .when(can_close, |pill| {
+                                pill.child(
+                                    Button::new(("workspace-tab-close", tab_id.0))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .accessibility_label(format!("关闭标签页 {}", tab_id.0))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            store_close.update(cx, |s, cx| {
+                                                s.dispatch(Command::CloseTab { id: tab_id }, cx);
+                                            });
+                                        }),
+                                )
+                            });
+                        let store_menu = self.store.clone();
+                        let has_right = tab_index + 1 < tab_count;
+                        let pill = pill.context_menu(move |menu, _, _| {
+                            let store_duplicate = store_menu.clone();
+                            let store_close = store_menu.clone();
+                            let store_close_others = store_menu.clone();
+                            let store_close_right = store_menu.clone();
+                            menu.item(
+                                PopupMenuItem::new("复制此标签页")
+                                    .disabled(!can_add)
+                                    .on_click(move |_, _, cx| {
+                                        dispatch_tab_menu_command(
+                                            store_duplicate.clone(),
+                                            Command::DuplicateTab { id: tab_id },
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("关闭此标签页")
+                                    .disabled(!can_close)
+                                    .on_click(move |_, _, cx| {
+                                        dispatch_tab_menu_command(
+                                            store_close.clone(),
+                                            Command::CloseTab { id: tab_id },
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("关闭其他标签页")
+                                    .disabled(!can_close)
+                                    .on_click(move |_, _, cx| {
+                                        dispatch_tab_menu_command(
+                                            store_close_others.clone(),
+                                            Command::CloseOtherTabs { id: tab_id },
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("关闭右侧标签页")
+                                    .disabled(!has_right)
+                                    .on_click(move |_, _, cx| {
+                                        dispatch_tab_menu_command(
+                                            store_close_right.clone(),
+                                            Command::CloseTabsToRight { id: tab_id },
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        });
+                        if tab_anim_dur > Duration::ZERO {
+                            let easing = arc_ease_out();
+                            pill.with_animation(
+                                SharedString::from(format!("tab-enter-{}", tab_id.0)),
+                                gpui_kit::Animation::new(tab_anim_dur)
+                                    .with_easing(move |progress| easing.sample(progress)),
+                                |el, d| el.opacity(d.clamp(0.0, 1.0)),
+                            )
+                            .into_any_element()
+                        } else {
+                            pill.into_any_element()
+                        }
+                    }),
+            )
             .child(
                 Button::new("workspace-new-tab-btn")
                     .ghost()

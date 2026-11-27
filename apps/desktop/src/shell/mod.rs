@@ -928,6 +928,7 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_toggle_sidebar))
             .on_action(cx.listener(Self::on_action_new_tab))
             .on_action(cx.listener(Self::on_action_close_tab))
+            .on_action(cx.listener(Self::on_action_reopen_closed_tab))
             .on_action(cx.listener(Self::on_action_select_tab_1))
             .on_action(cx.listener(Self::on_action_select_tab_2))
             .on_action(cx.listener(Self::on_action_select_tab_3))

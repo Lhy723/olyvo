@@ -30,6 +30,16 @@ pub enum Command {
     CloseTab {
         id: TabId,
     },
+    DuplicateTab {
+        id: TabId,
+    },
+    CloseOtherTabs {
+        id: TabId,
+    },
+    CloseTabsToRight {
+        id: TabId,
+    },
+    ReopenClosedTab,
     SelectTab {
         id: TabId,
     },

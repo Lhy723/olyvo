@@ -11,14 +11,14 @@
 //! reachable because every submodule is a descendant of this one.
 
 use crate::infra::app_owned_meta::RemoteMeta;
-use crate::infra::settings::BrowseViewMode;
+use crate::infra::settings::{BrowseViewMode, TabSnapshot};
 use crate::models::accounts_model::AccountsState;
 use crate::models::backend_config_model::ConfigPageState;
 use crate::models::index_model::{
     IndexAction, IndexFailure, IndexScan, IndexSnapshot, ScanOutcome,
 };
 use crate::models::setup_model::SetupState;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod commands;
 mod pane;
@@ -79,10 +79,16 @@ pub struct SessionState {
     quotas: BTreeMap<String, RemoteQuotaState>,
     quota_generation: u64,
     browse_view_mode: BrowseViewMode,
+    /// Session-only closed-tab history. The front is the most recently closed
+    /// snapshot; this is deliberately never serialized into `UiPrefs`.
+    closed_tabs: VecDeque<TabSnapshot>,
 }
 
-/// Legacy tab-cap constant retained for `window.txt` backward compatibility.
+/// Maximum number of open workbench tabs.
 pub const MAX_TABS: usize = 8;
+
+/// `⇧⌘T` remembers only this many closed tabs, independently of `MAX_TABS`.
+pub const MAX_CLOSED_TABS: usize = 8;
 
 /// Single-window page identity compatibility wrapper (always `TabId(0)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

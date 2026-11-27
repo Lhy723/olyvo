@@ -3,6 +3,7 @@
 use super::*;
 
 use crate::infra::app_owned_meta::RemoteMeta;
+use crate::infra::settings::UiPrefs;
 use crate::models::accounts_model::{AccountsCommand, AccountsEffect};
 use crate::models::index_model::{
     IndexAction, IndexFailure, IndexPhase, IndexSnapshot, ScanOutcome,
@@ -14,6 +15,7 @@ use olyvo_domain::{CloudEntry, CloudPath};
 use std::collections::BTreeMap;
 
 use crate::models::index_model::IndexAccount;
+use crate::store::SessionStore;
 use olyvo_catalog::{AccountStatus, RankTier, RecentFilesResponse, ScanStatus};
 
 fn entry(name: &str, is_dir: bool, bytes: Option<u64>) -> CloudEntry {
@@ -62,6 +64,19 @@ fn loaded_session(entries: Vec<CloudEntry>) -> (SessionState, RequestId) {
 
 fn names(session: &SessionState, pane: PaneId) -> Vec<String> {
     session.pane(pane).visible_names()
+}
+
+fn store_with_routes(routes: &[Route]) -> SessionStore {
+    assert!(!routes.is_empty(), "a store always keeps at least one tab");
+    SessionStore::from_prefs(&UiPrefs {
+        tabs: routes
+            .iter()
+            .copied()
+            .map(crate::infra::settings::TabSnapshot::from_route)
+            .collect(),
+        active_tab: routes.len() - 1,
+        ..UiPrefs::default()
+    })
 }
 
 #[test]
@@ -2051,4 +2066,265 @@ fn a_grid_steps_a_whole_row_while_a_list_steps_one_tile() {
         extend: false,
     });
     assert_eq!(session.pane(PaneId::Primary).focus_position(), Some(2));
+}
+
+#[test]
+fn closed_tab_history_is_capped_at_eight_and_pops_lifo() {
+    let mut session = SessionState::new(Route::Home);
+    for index in 0..12 {
+        let path = CloudPath::parse(&format!("drive:tab{index}")).expect("path");
+        session.push_closed_tabs(&[crate::infra::settings::TabSnapshot::from_browse(&path)]);
+    }
+
+    assert_eq!(session.closed_tabs().len(), MAX_CLOSED_TABS);
+    let mut restored = Vec::new();
+    while let Some(snapshot) = session.pop_closed_tab() {
+        restored.push(snapshot);
+    }
+    assert_eq!(restored.len(), MAX_CLOSED_TABS);
+    for (offset, snapshot) in restored.iter().enumerate() {
+        assert_eq!(snapshot.route, Route::Browse);
+        assert_eq!(
+            snapshot.browse_path.as_deref(),
+            Some(format!("drive:tab{}", 11 - offset).as_str())
+        );
+    }
+    assert!(session.closed_tabs().is_empty());
+}
+
+#[test]
+fn reopen_closed_tab_restores_lifo_route_and_browse_directory() {
+    let mut store =
+        store_with_routes(&[Route::Home, Route::Browse, Route::Transfers, Route::Recent]);
+    let browse_id = store.tabs()[1].id();
+    let _ = store.apply_store_command(Command::SelectTab { id: browse_id });
+    let _ = store.apply_store_command(Command::Navigate {
+        pane: PaneId::Primary,
+        path: CloudPath::parse("drive:Docs/Reports").expect("path"),
+    });
+    let recent_id = store.tabs()[3].id();
+
+    let _ = store.apply_store_command(Command::CloseTab { id: browse_id });
+    let _ = store.apply_store_command(Command::CloseTab { id: recent_id });
+    assert_eq!(store.state().route(), Route::Transfers);
+    assert_eq!(store.state().closed_tabs().len(), 2);
+    assert_eq!(
+        store.state().closed_tabs().front().unwrap().route,
+        Route::Recent
+    );
+
+    let effects = store.apply_store_command(Command::ReopenClosedTab);
+    assert!(effects.is_empty());
+    assert_eq!(store.state().route(), Route::Recent);
+    assert_eq!(store.state().closed_tabs().len(), 1);
+    assert_eq!(
+        store.state().closed_tabs().front().unwrap().route,
+        Route::Browse
+    );
+
+    let effects = store.apply_store_command(Command::ReopenClosedTab);
+    assert_eq!(store.state().route(), Route::Browse);
+    assert_eq!(
+        store
+            .state()
+            .pane(PaneId::Primary)
+            .location()
+            .unwrap()
+            .to_string(),
+        "drive:Docs/Reports"
+    );
+    let Effect::List { owner, path, .. } = effects[0].clone() else {
+        panic!("restoring a Browse directory must request its listing");
+    };
+    assert_eq!(owner, store.active_tab_id());
+    assert_ne!(owner, browse_id);
+    assert_eq!(path.to_string(), "drive:Docs/Reports");
+    assert!(store.state().closed_tabs().is_empty());
+
+    let active = store.active_tab_id();
+    assert!(
+        store
+            .apply_store_command(Command::ReopenClosedTab)
+            .is_empty()
+    );
+    assert_eq!(store.active_tab_id(), active);
+}
+
+#[test]
+fn reopen_closed_tab_respects_max_tabs_without_losing_the_snapshot() {
+    let mut store = store_with_routes(&[Route::Home]);
+    while store.tabs().len() < MAX_TABS {
+        let _ = store.apply_store_command(Command::NewTab);
+    }
+    let closed_id = store.tabs()[MAX_TABS - 1].id();
+    let _ = store.apply_store_command(Command::CloseTab { id: closed_id });
+    assert_eq!(store.tabs().len(), MAX_TABS - 1);
+    assert_eq!(store.state().closed_tabs().len(), 1);
+
+    let _ = store.apply_store_command(Command::NewTab);
+    assert_eq!(store.tabs().len(), MAX_TABS);
+    let active_before = store.active_tab_id();
+    assert!(
+        store
+            .apply_store_command(Command::ReopenClosedTab)
+            .is_empty()
+    );
+    assert_eq!(store.tabs().len(), MAX_TABS);
+    assert_eq!(store.active_tab_id(), active_before);
+    assert_eq!(store.state().closed_tabs().len(), 1);
+
+    let another_id = store.tabs()[0].id();
+    let _ = store.apply_store_command(Command::CloseTab { id: another_id });
+    assert_eq!(store.state().closed_tabs().len(), 2);
+    let _ = store.apply_store_command(Command::ReopenClosedTab);
+    assert_eq!(store.tabs().len(), MAX_TABS);
+    assert_eq!(store.state().route(), Route::Home);
+    assert_eq!(store.state().closed_tabs().len(), 1);
+}
+
+#[test]
+fn duplicate_tab_copies_route_and_directory_and_obeys_max_tabs() {
+    let mut store = store_with_routes(&[Route::Browse, Route::Home]);
+    let browse_id = store.tabs()[0].id();
+    let _ = store.apply_store_command(Command::SelectTab { id: browse_id });
+    let _ = store.apply_store_command(Command::Navigate {
+        pane: PaneId::Primary,
+        path: CloudPath::parse("drive:Docs/Reports").expect("path"),
+    });
+
+    let effects = store.apply_store_command(Command::DuplicateTab { id: browse_id });
+    assert_eq!(store.tabs().len(), 3);
+    assert_eq!(store.state().route(), Route::Browse);
+    assert_eq!(
+        store
+            .state()
+            .pane(PaneId::Primary)
+            .location()
+            .unwrap()
+            .to_string(),
+        "drive:Docs/Reports"
+    );
+    let Effect::List { owner, path, .. } = effects[0].clone() else {
+        panic!("duplicating Browse must request the copied directory");
+    };
+    assert_eq!(owner, store.active_tab_id());
+    assert_ne!(owner, browse_id);
+    assert_eq!(path.to_string(), "drive:Docs/Reports");
+
+    let home_id = store.tabs()[1].id();
+    assert!(
+        store
+            .apply_store_command(Command::DuplicateTab { id: home_id })
+            .is_empty()
+    );
+    assert_eq!(store.state().route(), Route::Home);
+
+    while store.tabs().len() < MAX_TABS {
+        let _ = store.apply_store_command(Command::NewTab);
+    }
+    let count = store.tabs().len();
+    let active = store.active_tab_id();
+    assert!(
+        store
+            .apply_store_command(Command::DuplicateTab { id: active })
+            .is_empty()
+    );
+    assert_eq!(store.tabs().len(), count);
+    assert_eq!(store.active_tab_id(), active);
+}
+
+#[test]
+fn close_other_tabs_keeps_the_anchor_and_records_every_closed_snapshot() {
+    let mut store =
+        store_with_routes(&[Route::Home, Route::Browse, Route::Transfers, Route::Recent]);
+    let anchor = store.tabs()[1].id();
+    let _ = store.apply_store_command(Command::CloseOtherTabs { id: anchor });
+    assert_eq!(store.tabs().len(), 1);
+    assert_eq!(store.tabs()[0].id(), anchor);
+    assert_eq!(store.active_tab_id(), anchor);
+    assert_eq!(store.state().route(), Route::Browse);
+    assert_eq!(store.state().closed_tabs().len(), 3);
+    assert_eq!(
+        store.state().closed_tabs().front().unwrap().route,
+        Route::Recent
+    );
+    assert_eq!(
+        store.state().closed_tabs().back().unwrap().route,
+        Route::Home
+    );
+
+    let _ = store.apply_store_command(Command::CloseOtherTabs { id: anchor });
+    let _ = store.apply_store_command(Command::CloseTabsToRight { id: anchor });
+    let _ = store.apply_store_command(Command::CloseTab { id: anchor });
+    assert_eq!(store.tabs().len(), 1);
+    assert_eq!(store.active_tab_id(), anchor);
+    assert_eq!(store.state().closed_tabs().len(), 3);
+
+    let _ = store.apply_store_command(Command::ReopenClosedTab);
+    assert_eq!(store.tabs().len(), 2);
+    assert_eq!(store.state().route(), Route::Recent);
+    assert_eq!(store.state().closed_tabs().len(), 2);
+}
+
+#[test]
+fn close_tabs_to_right_truncates_at_the_anchor_and_never_removes_it() {
+    let mut store =
+        store_with_routes(&[Route::Home, Route::Browse, Route::Transfers, Route::Recent]);
+    let home_id = store.tabs()[0].id();
+    let anchor = store.tabs()[1].id();
+    let _ = store.apply_store_command(Command::CloseTabsToRight { id: anchor });
+    assert_eq!(store.tabs().len(), 2);
+    assert_eq!(store.tabs()[0].id(), home_id);
+    assert_eq!(store.tabs()[1].id(), anchor);
+    assert_eq!(store.active_tab_id(), anchor);
+    assert_eq!(store.state().closed_tabs().len(), 2);
+    assert_eq!(
+        store.state().closed_tabs().front().unwrap().route,
+        Route::Recent
+    );
+    assert_eq!(
+        store.state().closed_tabs().back().unwrap().route,
+        Route::Transfers
+    );
+
+    let _ = store.apply_store_command(Command::CloseTabsToRight { id: anchor });
+    assert_eq!(store.tabs().len(), 2);
+    assert_eq!(store.state().closed_tabs().len(), 2);
+
+    let _ = store.apply_store_command(Command::CloseTabsToRight { id: home_id });
+    assert_eq!(store.tabs().len(), 1);
+    assert_eq!(store.active_tab_id(), home_id);
+    assert_eq!(store.state().closed_tabs().len(), 3);
+    assert_eq!(
+        store.state().closed_tabs().front().unwrap().route,
+        Route::Browse
+    );
+
+    let _ = store.apply_store_command(Command::CloseTabsToRight { id: home_id });
+    let _ = store.apply_store_command(Command::ReopenClosedTab);
+    assert_eq!(store.tabs().len(), 2);
+    assert_eq!(store.state().route(), Route::Browse);
+    assert_eq!(store.state().closed_tabs().len(), 2);
+}
+
+#[test]
+fn a_single_tab_survives_every_close_command_and_unknown_tab_ids() {
+    let mut store = store_with_routes(&[Route::Home]);
+    let only = store.tabs()[0].id();
+    let unknown = TabId(999);
+    for command in [
+        Command::CloseTab { id: only },
+        Command::CloseOtherTabs { id: only },
+        Command::CloseTabsToRight { id: only },
+        Command::CloseTab { id: unknown },
+        Command::CloseOtherTabs { id: unknown },
+        Command::CloseTabsToRight { id: unknown },
+        Command::DuplicateTab { id: unknown },
+        Command::ReopenClosedTab,
+    ] {
+        let _ = store.apply_store_command(command);
+        assert_eq!(store.tabs().len(), 1);
+        assert_eq!(store.active_tab_id(), only);
+        assert!(store.state().closed_tabs().is_empty());
+    }
 }

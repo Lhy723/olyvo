@@ -361,6 +361,47 @@ impl SessionStore {
         }
     }
 
+    fn open_tab_from_snapshot(
+        &mut self,
+        snapshot: crate::infra::settings::TabSnapshot,
+    ) -> Vec<Effect> {
+        let id = crate::session::TabId(self.next_tab_id);
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let source_state = self.state().clone();
+        let mut tab = TabState::with_id(id, snapshot.route);
+        tab.state.sync_shared_from(&source_state);
+        let pane_sort = source_state.active().sort();
+        let show_hidden = source_state.active().show_hidden();
+        let layout = source_state.pane_layout();
+        let _ = tab.apply(Command::SetPaneLayout(layout));
+        let _ = tab.apply(Command::SetDefaultSort(pane_sort));
+        let _ = tab.apply(Command::SetShowHidden(show_hidden));
+
+        let effects = if snapshot.route == Route::Browse
+            && let Some(path) = snapshot
+                .browse_path
+                .as_deref()
+                .and_then(|raw| olyvo_domain::CloudPath::parse(raw).ok())
+        {
+            tab.apply(Command::Navigate {
+                pane: PaneId::Primary,
+                path,
+            })
+        } else {
+            Vec::new()
+        };
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.sync_shared_from_index(self.active_tab);
+        effects
+    }
+
+    fn remember_closed_tabs(&mut self, snapshots: &[crate::infra::settings::TabSnapshot]) {
+        for tab in &mut self.tabs {
+            tab.state.push_closed_tabs(snapshots);
+        }
+    }
+
     pub(crate) fn apply_store_command(&mut self, command: Command) -> Vec<Effect> {
         match command {
             Command::ExportListing { rows, format, save } => {
@@ -385,7 +426,8 @@ impl SessionStore {
                 if self.tabs.len() > 1
                     && let Some(idx) = self.tab_index_by_id(id)
                 {
-                    self.tabs.remove(idx);
+                    let snapshot = self.tabs.remove(idx).state.tab_snapshot();
+                    self.remember_closed_tabs(std::slice::from_ref(&snapshot));
                     if idx < self.active_tab {
                         self.active_tab -= 1;
                     } else if self.active_tab >= self.tabs.len() {
@@ -393,6 +435,66 @@ impl SessionStore {
                     }
                 }
                 Vec::new()
+            }
+            Command::DuplicateTab { id } => {
+                if self.tabs.len() >= crate::session::MAX_TABS {
+                    return Vec::new();
+                }
+                let snapshot = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id() == id)
+                    .map(|tab| tab.state.tab_snapshot());
+                let Some(snapshot) = snapshot else {
+                    return Vec::new();
+                };
+                self.open_tab_from_snapshot(snapshot)
+            }
+            Command::CloseOtherTabs { id } => {
+                let Some(idx) = self.tab_index_by_id(id) else {
+                    return Vec::new();
+                };
+                if self.tabs.len() == 1 {
+                    return Vec::new();
+                }
+                let snapshots: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(tab_idx, _)| *tab_idx != idx)
+                    .map(|(_, tab)| tab.state.tab_snapshot())
+                    .collect();
+                self.tabs.retain(|tab| tab.id() == id);
+                self.active_tab = 0;
+                self.remember_closed_tabs(&snapshots);
+                Vec::new()
+            }
+            Command::CloseTabsToRight { id } => {
+                let Some(idx) = self.tab_index_by_id(id) else {
+                    return Vec::new();
+                };
+                if idx + 1 == self.tabs.len() {
+                    return Vec::new();
+                }
+                let snapshots: Vec<_> = self.tabs[idx + 1..]
+                    .iter()
+                    .map(|tab| tab.state.tab_snapshot())
+                    .collect();
+                self.tabs.truncate(idx + 1);
+                self.active_tab = idx;
+                self.remember_closed_tabs(&snapshots);
+                Vec::new()
+            }
+            Command::ReopenClosedTab => {
+                if self.tabs.len() >= crate::session::MAX_TABS
+                    || self.state().closed_tabs().is_empty()
+                {
+                    return Vec::new();
+                }
+                let Some(snapshot) = self.tabs[self.active_tab].state.pop_closed_tab() else {
+                    return Vec::new();
+                };
+                self.open_tab_from_snapshot(snapshot)
             }
             Command::SelectTab { id } => {
                 if let Some(idx) = self.tab_index_by_id(id) {

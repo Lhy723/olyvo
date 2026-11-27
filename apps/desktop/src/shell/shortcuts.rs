@@ -141,6 +141,15 @@ impl OlyvoApp {
         self.dispatch(Command::CloseTab { id: active_id }, cx);
     }
 
+    pub(super) fn on_action_reopen_closed_tab(
+        &mut self,
+        _: &crate::ReopenClosedTab,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(Command::ReopenClosedTab, cx);
+    }
+
     fn select_tab_digit(&mut self, digit: u8, cx: &mut Context<Self>) {
         let selected = {
             let store = self.store.read(cx);

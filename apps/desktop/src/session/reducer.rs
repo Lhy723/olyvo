@@ -14,7 +14,7 @@ use crate::models::search_model::{SearchNotice, SearchRequestId, SearchStatus, h
 use crate::models::setup_model::{RcloneState, SetupCommand, SetupState};
 use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudPath, CopyPreviewItem};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod browse;
 mod config_search;
@@ -66,6 +66,7 @@ impl SessionState {
             quotas: BTreeMap::new(),
             quota_generation: 0,
             browse_view_mode: BrowseViewMode::List,
+            closed_tabs: VecDeque::new(),
         }
     }
 
@@ -541,6 +542,10 @@ impl SessionState {
             Command::NewTab
             | Command::NewTabAt(_)
             | Command::CloseTab { .. }
+            | Command::DuplicateTab { .. }
+            | Command::CloseOtherTabs { .. }
+            | Command::CloseTabsToRight { .. }
+            | Command::ReopenClosedTab
             | Command::SelectTab { .. } => Vec::new(),
             Command::SetupResult { command, .. } => self.apply_setup_command(command),
             Command::ConfigResult { command, .. } => self

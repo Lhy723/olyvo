@@ -58,6 +58,15 @@ Four atomic commits: `04832d9` (V6-1A), `b5fb019` (V6-1B), `e765632` (V6-2A), `H
 - **Tests:** injected `Instant` values pin the exact 300-second threshold, duplicate blur handling, one-shot behavior, refocus reset and busy deferral without sleeps or host CPU timing; cache tests prove current-directory preservation and expired-row accounting; thumbnail tests prove ready/loading/files survive while failures are removed.
 - **Still unverified:** live macOS focus/refocus delivery after five minutes and before/after RSS. No GUI or memory-size observation is claimed.
 
+## V6-4A — tab close/reopen loop (2026-11-27)
+
+- **DONE in code and unit tests; GUI unobserved.** `SessionState` keeps an eight-entry, memory-only `VecDeque<TabSnapshot>` mirrored by `SessionStore`; it is not part of `UiPrefs` or any persisted settings shape.
+- `⇧⌘T` / `Ctrl+Shift+T` restores the most recently closed route and Browse directory LIFO. Restore and duplicate both respect `MAX_TABS = 8`; a restore attempted while full leaves the snapshot queued.
+- Tab right-click actions are exactly “复制此标签页”“关闭此标签页”“关闭其他标签页”“关闭右侧标签页”. Close-other keeps and activates its anchor, close-right truncates after its anchor, and no close path can remove the last tab. Popup dispatch uses `cx.defer` before the synchronous store-change refresh.
+- `HelpSheet` and the global shortcut table include the restore action. No HelpSheet search or List column-width work is part of V6-4A.
+- `session/tests.rs` covers the eight-snapshot cap, LIFO restoration with a fresh owned listing, duplicate route/directory copying, max-tab protection, close-other/close-right boundaries, unknown IDs and the one-tab invariant. All non-test desktop implementation files remain ≤1,200 lines.
+- **Still unverified:** real macOS right-click menu, keyboard delivery and on-screen restore behavior.
+
 ## V5 Wave 1–2 acceptance scorecard (2026-11-26)
 
 Six atomic commits: `2dab151` (V5-1A Part 1), `0bb68a1` (V5-1A Part 2), `519db04` (V5-1B), `b36f89a` (V5-2A), `e4b1b8d` (V5-2B), `HEAD` (V5-2C). Every commit passed `scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo test -p olyvo-desktop --features keychain-oauth`.

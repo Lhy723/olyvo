@@ -35,6 +35,7 @@ actions!(
         ToggleSidebar,
         NewTab,
         CloseTab,
+        ReopenClosedTab,
         SelectTab1,
         SelectTab2,
         SelectTab3,
@@ -117,6 +118,7 @@ fn main() {
             KeyBinding::new(toggle_sidebar_keystroke(is_mac), ToggleSidebar, None),
             KeyBinding::new(new_tab_keystroke(is_mac), NewTab, None),
             KeyBinding::new(close_tab_keystroke(is_mac), CloseTab, None),
+            KeyBinding::new(reopen_closed_tab_keystroke(is_mac), ReopenClosedTab, None),
             KeyBinding::new(dock, ToggleDock, None),
             KeyBinding::new(
                 cancel_transfer_keystroke(is_mac),
@@ -306,6 +308,14 @@ fn close_tab_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-w" } else { "ctrl-w" }
 }
 
+fn reopen_closed_tab_keystroke(is_mac: bool) -> &'static str {
+    if is_mac {
+        "cmd-shift-t"
+    } else {
+        "ctrl-shift-t"
+    }
+}
+
 fn show_help_keystroke(is_mac: bool) -> &'static str {
     if is_mac { "cmd-/" } else { "ctrl-/" }
 }
@@ -332,9 +342,9 @@ mod tests {
     // shadow the standard `#[test]` attribute with GPUI's test macro.
     use super::{
         cancel_transfer_keystroke, close_tab_keystroke, copy_selection_keystroke,
-        new_tab_keystroke, pane_focus_keystrokes, paste_items_keystroke, retry_transfer_keystroke,
-        search_keystroke, select_all_keystroke, shell_keystrokes, show_help_keystroke,
-        toggle_sidebar_keystroke,
+        new_tab_keystroke, pane_focus_keystrokes, paste_items_keystroke,
+        reopen_closed_tab_keystroke, retry_transfer_keystroke, search_keystroke,
+        select_all_keystroke, shell_keystrokes, show_help_keystroke, toggle_sidebar_keystroke,
     };
     use gpui_kit::Keystroke;
 
@@ -376,6 +386,7 @@ mod tests {
                 toggle_sidebar_keystroke(is_mac),
                 new_tab_keystroke(is_mac),
                 close_tab_keystroke(is_mac),
+                reopen_closed_tab_keystroke(is_mac),
                 copy_selection_keystroke(is_mac),
                 paste_items_keystroke(is_mac),
                 show_help_keystroke(is_mac),
