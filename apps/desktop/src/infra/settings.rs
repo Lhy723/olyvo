@@ -164,6 +164,53 @@ impl AutoIndexRefreshInterval {
     }
 }
 
+/// On-disk ceiling for the Grid / Gallery thumbnail cache, stored in
+/// `settings.txt`.
+///
+/// Three fixed tiers keep the value a bounded enum: a hand-edited or corrupted
+/// file can only fall back to the default, never to an arbitrary byte count
+/// that would let the cache grow without a visible limit in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ThumbnailCacheBudget {
+    Small32MiB,
+    #[default]
+    Default64MiB,
+    Large128MiB,
+}
+
+impl ThumbnailCacheBudget {
+    pub(crate) const ALL: [Self; 3] = [Self::Small32MiB, Self::Default64MiB, Self::Large128MiB];
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Small32MiB => "32",
+            Self::Default64MiB => "64",
+            Self::Large128MiB => "128",
+        }
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Option<Self> {
+        let token = raw.trim();
+        Self::ALL.into_iter().find(|tier| tier.key() == token)
+    }
+
+    pub(crate) const fn bytes(self) -> u64 {
+        match self {
+            Self::Small32MiB => 32 * 1024 * 1024,
+            Self::Default64MiB => 64 * 1024 * 1024,
+            Self::Large128MiB => 128 * 1024 * 1024,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Small32MiB => "32 MiB（节省磁盘）",
+            Self::Default64MiB => "64 MiB（推荐）",
+            Self::Large128MiB => "128 MiB（缓存更多缩略图）",
+        }
+    }
+}
+
 pub(crate) fn normalize_capability_timeout_ms(ms: u64) -> u64 {
     match ms {
         2000 | 3000 | 5000 => ms,
@@ -275,103 +322,14 @@ impl ThemePreference {
     }
 }
 
-/// Default List trailing-column widths, in physical pixels.
-pub(crate) const DEFAULT_LIST_SIZE_COLUMN_WIDTH: f32 = 104.;
-pub(crate) const DEFAULT_LIST_MODIFIED_COLUMN_WIDTH: f32 = 148.;
-/// Fixed safety bounds keep pointer deltas and corrupted settings from
-/// producing extreme layout widths. Values outside these bounds are clamped
-/// on load and while dragging; non-finite values fall back to the defaults.
-pub(crate) const MIN_LIST_SIZE_COLUMN_WIDTH: f32 = 64.;
-pub(crate) const MAX_LIST_SIZE_COLUMN_WIDTH: f32 = 320.;
-pub(crate) const MIN_LIST_MODIFIED_COLUMN_WIDTH: f32 = 96.;
-pub(crate) const MAX_LIST_MODIFIED_COLUMN_WIDTH: f32 = 480.;
+/// List trailing-column geometry lives in its own file so this module — which
+/// owns every on-disk preference file — stays inside the `1,200`-line
+/// implementation cap. It is re-exported here, the one import path the views
+/// use (`crate::infra::settings::ListColumnWidths`).
+#[path = "settings/list_column_widths.rs"]
+mod list_column_widths;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ListColumn {
-    Size,
-    Modified,
-}
-
-/// One shared width pair for the List header, real rows and loading skeleton.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ListColumnWidths {
-    pub(crate) size: f32,
-    pub(crate) modified: f32,
-}
-
-impl Default for ListColumnWidths {
-    fn default() -> Self {
-        Self {
-            size: DEFAULT_LIST_SIZE_COLUMN_WIDTH,
-            modified: DEFAULT_LIST_MODIFIED_COLUMN_WIDTH,
-        }
-    }
-}
-
-impl ListColumnWidths {
-    /// Clamps persisted or caller-supplied pixel values. NaN and infinities
-    /// use the corresponding default rather than leaking into GPUI layout.
-    pub(crate) fn new(size: f32, modified: f32) -> Self {
-        Self {
-            size: clamp_list_width(
-                size,
-                DEFAULT_LIST_SIZE_COLUMN_WIDTH,
-                MIN_LIST_SIZE_COLUMN_WIDTH,
-                MAX_LIST_SIZE_COLUMN_WIDTH,
-            ),
-            modified: clamp_list_width(
-                modified,
-                DEFAULT_LIST_MODIFIED_COLUMN_WIDTH,
-                MIN_LIST_MODIFIED_COLUMN_WIDTH,
-                MAX_LIST_MODIFIED_COLUMN_WIDTH,
-            ),
-        }
-    }
-
-    /// Applies a pointer delta to one divider. Invalid pointer input is
-    /// ignored, while the resulting width always passes through the same
-    /// min/max guard as startup restoration.
-    pub(crate) fn resized(self, column: ListColumn, delta: f32) -> Self {
-        let current = Self::new(self.size, self.modified);
-        if !delta.is_finite() {
-            return current;
-        }
-        match column {
-            ListColumn::Size => Self::new(
-                shift_list_width(
-                    current.size,
-                    delta,
-                    MIN_LIST_SIZE_COLUMN_WIDTH,
-                    MAX_LIST_SIZE_COLUMN_WIDTH,
-                ),
-                current.modified,
-            ),
-            ListColumn::Modified => Self::new(
-                current.size,
-                shift_list_width(
-                    current.modified,
-                    delta,
-                    MIN_LIST_MODIFIED_COLUMN_WIDTH,
-                    MAX_LIST_MODIFIED_COLUMN_WIDTH,
-                ),
-            ),
-        }
-    }
-}
-
-fn shift_list_width(value: f32, delta: f32, min: f32, max: f32) -> f32 {
-    // Widen before adding so even an extreme finite delta clamps to the
-    // boundary instead of overflowing to infinity and taking the fallback.
-    (f64::from(value) + f64::from(delta)).clamp(f64::from(min), f64::from(max)) as f32
-}
-
-fn clamp_list_width(value: f32, default: f32, min: f32, max: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(min, max)
-    } else {
-        default
-    }
-}
+pub(crate) use list_column_widths::{ListColumn, ListColumnWidths};
 
 /// All preferences stored in `settings.txt`. The parser remains compatible
 /// with the legacy single-token theme file and ignores unknown keys.
@@ -379,6 +337,7 @@ fn clamp_list_width(value: f32, default: f32, min: f32, max: f32) -> f32 {
 pub(crate) struct AppSettings {
     pub(crate) theme: ThemePreference,
     pub(crate) list_column_widths: ListColumnWidths,
+    pub(crate) thumbnail_cache_budget: ThumbnailCacheBudget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -811,6 +770,27 @@ pub(crate) fn save_list_column_widths_async(
         .detach();
 }
 
+/// Persists the thumbnail cache budget on a background thread.
+///
+/// The tier itself is applied to the in-memory store immediately by the
+/// caller, so the LRU eviction a smaller budget implies never waits for disk.
+pub(crate) fn save_thumbnail_cache_budget_async(
+    budget: ThumbnailCacheBudget,
+    executor: &BackgroundExecutor,
+) {
+    executor
+        .spawn(async move {
+            let _guard = settings_file_lock();
+            let mut settings = load_app_settings_unlocked();
+            if settings.thumbnail_cache_budget == budget {
+                return;
+            }
+            settings.thumbnail_cache_budget = budget;
+            save_app_settings(&settings);
+        })
+        .detach();
+}
+
 fn save_app_settings(settings: &AppSettings) {
     if let Some(path) = settings_path() {
         let _ = write_private_text_file(&path, &format_settings(settings));
@@ -845,6 +825,11 @@ fn parse_settings(raw: &str) -> AppSettings {
                     widths.modified = width;
                 }
             }
+            "thumbnail_cache_budget" => {
+                if let Some(budget) = ThumbnailCacheBudget::from_key(value) {
+                    settings.thumbnail_cache_budget = budget;
+                }
+            }
             _ => {}
         }
     }
@@ -858,10 +843,11 @@ fn format_settings(settings: &AppSettings) -> String {
         settings.list_column_widths.modified,
     );
     format!(
-        "theme={}\nlist_size_width={}\nlist_modified_width={}\n",
+        "theme={}\nlist_size_width={}\nlist_modified_width={}\nthumbnail_cache_budget={}\n",
         settings.theme.key(),
         widths.size,
         widths.modified,
+        settings.thumbnail_cache_budget.key(),
     )
 }
 

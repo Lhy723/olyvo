@@ -14,7 +14,8 @@ use crate::infra::rclone_backend::RcloneBackend;
 use crate::infra::saved_searches::SavedSearch;
 use crate::infra::settings::{
     self, AutoIndexRefreshInterval, BrowseViewMode, MotionPreference, RowDensity, StartupPage,
-    TabSnapshot, ThemePreference, TransferBandwidthLimit, UiPrefs, normalize_capability_timeout_ms,
+    TabSnapshot, ThemePreference, ThumbnailCacheBudget, TransferBandwidthLimit, UiPrefs,
+    normalize_capability_timeout_ms,
 };
 use crate::infra::workspaces::Workspace;
 use crate::models::backend_config_model::ConfigCommand;

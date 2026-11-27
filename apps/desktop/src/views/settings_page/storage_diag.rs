@@ -165,6 +165,150 @@ impl SettingsView {
         })
         .keywords(["缓存", "临时", "下载", "清理", "temp", "download", "cache"]);
 
+        let budget_options = ThumbnailCacheBudget::ALL
+            .iter()
+            .map(|tier| {
+                (
+                    SharedString::from(tier.key()),
+                    SharedString::from(tier.label()),
+                )
+            })
+            .collect();
+        let b_budget_get = bridge.clone();
+        let b_budget_set = bridge.clone();
+        let budget_item = SettingItem::new(
+            "缩略图缓存磁盘预算",
+            SettingField::dropdown(
+                budget_options,
+                move |cx| SharedString::from(b_budget_get.read(cx).thumbnails.read(cx).budget().key()),
+                move |key, cx| {
+                    let Some(budget) = ThumbnailCacheBudget::from_key(key.as_ref()) else {
+                        return;
+                    };
+                    // The shell owns both halves: it applies the tier to the
+                    // store — which evicts the oldest thumbnails in the same
+                    // call, so the numbers below are never stale — and persists
+                    // it `0600` in the background.
+                    let cb = b_budget_set
+                        .read(cx)
+                        .callbacks
+                        .on_change_thumbnail_budget
+                        .clone();
+                    cb(budget, cx);
+                },
+            )
+            .default_value("64"),
+        )
+        .description("Grid 与画廊视图按需生成的缩略图存放在系统临时目录的私有缓存中；调小预算会立即淘汰最久未使用的缩略图，绝不重新下载或修改云端文件")
+        .keywords([
+            "缩略图",
+            "缓存",
+            "预算",
+            "磁盘",
+            "thumbnail",
+            "cache",
+            "budget",
+        ]);
+
+        let b_thumb = bridge.clone();
+        let thumb_toast = self.index_toast_host.clone();
+        let thumb_stats_item = SettingItem::render(move |_options, _window, cx| {
+            let palette = Palette::current(cx);
+            let mono = cx.theme().mono_font_family.clone();
+            let (count, bytes, budget_bytes) = {
+                let thumbs = b_thumb.read(cx).thumbnails.clone();
+                let thumbs = thumbs.read(cx);
+                let (count, bytes) = thumbs.stats();
+                (count, bytes, thumbs.max_cache_bytes())
+            };
+
+            let b_clear = b_thumb.clone();
+            let toast = thumb_toast.clone();
+
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(kv_row(
+                    "已缓存缩略图",
+                    format!("{count} 张"),
+                    false,
+                    &mono,
+                    &palette,
+                ))
+                .child(kv_row(
+                    "实际占用 / 预算上限",
+                    format!(
+                        "{} / {}",
+                        human_bytes(bytes),
+                        human_bytes(budget_bytes)
+                    ),
+                    false,
+                    &mono,
+                    &palette,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("缓存目录为私有 0700 目录、文件 0600，仅保存显示尺寸的缩略图。清空只删除本机临时文件，不会删除、移动或重新上传任何云端内容。"),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            Button::new("settings-thumbnail-clear")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Trash)
+                                .label("清空缩略图缓存")
+                                .accessibility_label("清空缩略图缓存")
+                                .disabled(count == 0)
+                                .on_click(move |_, _, cx| {
+                                    let (removed, freed) = b_clear.update(cx, |b, cx| {
+                                        let outcome = b.thumbnails.update(cx, |store, cx| {
+                                            let outcome = store.clear_all();
+                                            cx.notify();
+                                            outcome
+                                        });
+                                        cx.notify();
+                                        outcome
+                                    });
+                                    let text = if removed == 0 {
+                                        "缩略图缓存已是空的".to_owned()
+                                    } else {
+                                        format!(
+                                            "已清空 {removed} 张缩略图缓存，释放 {}",
+                                            human_bytes(freed)
+                                        )
+                                    };
+                                    toast.update(cx, |host, cx| {
+                                        host.push(ToastKind::Success, text, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_subtle)
+                                .child(format!("上限 {} · 最多 96 张", human_bytes(budget_bytes))),
+                        ),
+                )
+        })
+        .keywords([
+            "缩略图",
+            "缓存",
+            "张数",
+            "占用",
+            "清空",
+            "thumbnail",
+            "clear",
+        ]);
+
         let b_usage = bridge.clone();
         let data_dir_item = SettingItem::render(move |_options, _window, cx| {
             let palette = Palette::current(cx);
@@ -453,12 +597,18 @@ impl SettingsView {
 
         SettingPage::new("存储配置与诊断")
             .icon(IconName::HardDrive)
-            .description("管理下载查看缓存、本机数据目录统计及 rclone 运行诊断")
+            .description("管理下载查看缓存、缩略图磁盘预算、本机数据目录统计及 rclone 运行诊断")
             .default_open(true)
             .group(
                 SettingGroup::new()
                     .title("临时下载与查看缓存")
                     .item(cache_item),
+            )
+            .group(
+                SettingGroup::new()
+                    .title("缩略图缓存（Grid / 画廊）")
+                    .item(budget_item)
+                    .item(thumb_stats_item),
             )
             .group(
                 SettingGroup::new()

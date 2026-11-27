@@ -10,7 +10,7 @@
 use crate::infra::diagnostics::{self, EXCLUDED_ITEMS, INCLUDED_ITEMS};
 use crate::infra::settings::{
     AutoIndexRefreshInterval, MotionPreference, RowDensity, StartupPage, ThemePreference,
-    TransferBandwidthLimit, normalize_capability_timeout_ms,
+    ThumbnailCacheBudget, TransferBandwidthLimit, normalize_capability_timeout_ms,
 };
 use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::ConfigCommand;
@@ -78,6 +78,7 @@ pub(crate) type BrowseDefaultsHandler = Rc<dyn Fn(&mut App)>;
 pub(crate) type CapabilityProbeHandler = Rc<dyn Fn(bool, u64, &mut App)>;
 pub(crate) type BandwidthPrefHandler = Rc<dyn Fn(TransferBandwidthLimit, &mut App)>;
 pub(crate) type AutoIndexPrefHandler = Rc<dyn Fn(AutoIndexRefreshInterval, &mut App)>;
+pub(crate) type ThumbnailBudgetHandler = Rc<dyn Fn(ThumbnailCacheBudget, &mut App)>;
 pub(crate) type ActiveDownloadDirsFn = Rc<dyn Fn(&App) -> BTreeSet<PathBuf>>;
 
 /// App-level callbacks invoked by `SettingsView` controls with only `&mut App` / `&App`.
@@ -92,6 +93,7 @@ pub(crate) struct SettingsCallbacks {
     pub on_change_capability_probe: CapabilityProbeHandler,
     pub on_change_bandwidth: BandwidthPrefHandler,
     pub on_change_auto_index: AutoIndexPrefHandler,
+    pub on_change_thumbnail_budget: ThumbnailBudgetHandler,
     pub active_download_dirs: ActiveDownloadDirsFn,
 }
 
@@ -659,9 +661,10 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let store_for_bridge = store.clone();
+        let thumbnails_for_bridge = thumbnails.clone();
         let bridge = cx.new(move |_| SettingsBridge {
             store: store_for_bridge,
-            thumbnails,
+            thumbnails: thumbnails_for_bridge,
             theme_pref: initial.theme_pref,
             row_density: initial.row_density,
             motion_pref: initial.motion_pref,
@@ -689,6 +692,9 @@ impl SettingsView {
             host.set_motion_pref(initial.motion_pref, cx);
         });
         let bridge_sub = cx.observe(&bridge, |_, _, cx| cx.notify());
+        // The storage page prints live thumbnail numbers, so a fetch completing
+        // or a budget change must redraw them without leaving Settings.
+        let thumbnails_sub = cx.observe(&thumbnails, |_, _, cx| cx.notify());
         let toast_for_store = index_toast_host.clone();
         let bridge_for_store = bridge.clone();
         let store_sub = cx.subscribe(&store, move |_this, store, event, cx| match event {
@@ -725,7 +731,7 @@ impl SettingsView {
             store,
             bridge,
             index_toast_host,
-            _subscriptions: vec![bridge_sub, store_sub],
+            _subscriptions: vec![bridge_sub, thumbnails_sub, store_sub],
         }
     }
 

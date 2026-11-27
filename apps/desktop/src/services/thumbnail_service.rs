@@ -5,10 +5,12 @@
 //! - Enforces a `20 MiB` max source file size limit and max `2` concurrent transfers.
 //! - Downsamples every original through the system `sips` on a background thread
 //!   (`-Z 512` JPEG `82`) so the cache holds display-sized files, not originals.
-//! - Enforces a dual LRU cap: `MAX_CACHED_THUMBNAILS` entries and
-//!   `MAX_CACHE_BYTES` real bytes on disk.
+//! - Enforces a dual LRU cap: `MAX_CACHED_THUMBNAILS` entries and the
+//!   user-selected [`ThumbnailCacheBudget`] of real bytes on disk; shrinking the
+//!   budget evicts the oldest entries immediately.
 //! - Uses a private `0700` temp directory + `0600` image cache files, cleaned on drop.
 
+use crate::infra::settings::ThumbnailCacheBudget;
 use gpui_kit::{AppContext as _, Context, EventEmitter};
 use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_rclone::{AppOwnedConfigPath, RcloneClient, RcloneFailure};
@@ -22,8 +24,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_CACHED_THUMBNAILS: usize = 96;
-/// Hard ceiling for the on-disk cache, measured as real file bytes.
-const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_FETCHES: usize = 2;
 const THUMB_FETCH_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_THUMB_ATTEMPTS: u8 = 3;
@@ -64,6 +64,8 @@ pub(crate) struct ThumbnailStore {
     in_flight: usize,
     next_seq: u64,
     tick: u64,
+    /// User-selected byte ceiling, persisted in `settings.txt`.
+    budget: ThumbnailCacheBudget,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -75,12 +77,17 @@ impl Drop for ThumbnailStore {
 }
 
 impl ThumbnailStore {
-    pub(crate) fn new() -> Self {
+    /// Production store, honouring the persisted budget from a previous launch.
+    pub(crate) fn new(budget: ThumbnailCacheBudget) -> Self {
         let dir = std::env::temp_dir().join(format!("olyvo-thumbs-{}", std::process::id()));
-        Self::with_dir(dir)
+        Self::with_dir_and_budget(dir, budget)
     }
 
     pub(crate) fn with_dir(cache_dir: PathBuf) -> Self {
+        Self::with_dir_and_budget(cache_dir, ThumbnailCacheBudget::default())
+    }
+
+    pub(crate) fn with_dir_and_budget(cache_dir: PathBuf, budget: ThumbnailCacheBudget) -> Self {
         let _ = olyvo_journal::ensure_data_dir(&cache_dir);
         Self {
             cache_dir,
@@ -89,8 +96,53 @@ impl ThumbnailStore {
             in_flight: 0,
             next_seq: 0,
             tick: 0,
+            budget,
             shutdown: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The tier currently in force, as shown in Settings.
+    pub(crate) fn budget(&self) -> ThumbnailCacheBudget {
+        self.budget
+    }
+
+    /// Real byte ceiling implied by [`Self::budget`].
+    pub(crate) fn max_cache_bytes(&self) -> u64 {
+        self.budget.bytes()
+    }
+
+    /// Applies a new budget and enforces it at once, so lowering `64 MiB` to
+    /// `32 MiB` evicts the least-recently-used entries in the same call instead
+    /// of waiting for the next admission. Loading entries stay: their file does
+    /// not exist yet, and their result is re-checked against the new ceiling
+    /// when it is admitted.
+    pub(crate) fn set_budget(&mut self, budget: ThumbnailCacheBudget) {
+        if self.budget == budget {
+            return;
+        }
+        self.budget = budget;
+        self.enforce_caps();
+    }
+
+    /// Empties the cache: every remembered thumbnail, every queued fetch and
+    /// every file behind them.
+    ///
+    /// The private directory itself is kept and re-narrowed to `0700`, so the
+    /// next fetch has a place to land and the permission contract of the cache
+    /// directory is unchanged by clearing it. Returns `(removed files, bytes)`
+    /// — the same pair [`Self::stats`] reports — so the caller's confirmation
+    /// matches what actually occupied the disk. In-flight fetches are left to
+    /// finish; their result is deleted because its entry is gone.
+    pub(crate) fn clear_all(&mut self) -> (usize, u64) {
+        let (removed, freed) = self.stats();
+        self.queue.clear();
+        for (_, cached) in self.entries.drain() {
+            if let ThumbnailState::Ready(local_path) = cached.state {
+                let _ = fs::remove_file(local_path);
+            }
+        }
+        let _ = olyvo_journal::ensure_data_dir(&self.cache_dir);
+        (removed, freed)
     }
 
     pub(crate) fn state_for(&self, path: &CloudPath) -> Option<&ThumbnailState> {
@@ -223,8 +275,18 @@ impl ThumbnailStore {
         );
     }
 
+    /// `(thumbnails really on disk, their real bytes)`.
+    ///
+    /// Loading placeholders and failures own no file, so they are left out: the
+    /// number Settings prints and the diagnostic export ships is what actually
+    /// occupies the cache, and it always matches the byte count beside it.
     pub(crate) fn stats(&self) -> (usize, u64) {
-        (self.entries.len(), self.total_bytes())
+        let ready = self
+            .entries
+            .values()
+            .filter(|entry| matches!(entry.state, ThumbnailState::Ready(_)))
+            .count();
+        (ready, self.total_bytes())
     }
 
     #[cfg(test)]
@@ -344,7 +406,7 @@ impl ThumbnailStore {
     /// wipe every other thumbnail and still leave no room for a second one.
     fn admit_ready(&mut self, path: &CloudPath, local_path: PathBuf, bytes: u64) {
         self.tick = self.tick.saturating_add(1);
-        if bytes > MAX_CACHE_BYTES {
+        if bytes > self.max_cache_bytes() {
             let _ = fs::remove_file(&local_path);
             self.entries.insert(
                 path.clone(),
@@ -391,7 +453,7 @@ impl ThumbnailStore {
     fn enforce_caps(&mut self) {
         loop {
             let over_count = self.entries.len() > MAX_CACHED_THUMBNAILS;
-            let over_bytes = self.total_bytes() > MAX_CACHE_BYTES;
+            let over_bytes = self.total_bytes() > self.max_cache_bytes();
             if !over_count && !over_bytes {
                 return;
             }
@@ -559,10 +621,10 @@ fn _assert_rclone_failure_type(_: RcloneFailure) {}
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedThumb, MAX_CACHE_BYTES, MAX_CACHED_THUMBNAILS, MAX_THUMBNAIL_SOURCE_BYTES,
-        SIPS_BINARY, ThumbnailState, ThumbnailStore, downsample_or_keep_original,
-        is_eligible_for_thumbnail,
+        CachedThumb, MAX_CACHED_THUMBNAILS, MAX_THUMBNAIL_SOURCE_BYTES, SIPS_BINARY,
+        ThumbnailState, ThumbnailStore, downsample_or_keep_original, is_eligible_for_thumbnail,
     };
+    use crate::infra::settings::ThumbnailCacheBudget;
     use olyvo_domain::{CloudEntry, CloudPath};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -751,6 +813,7 @@ mod tests {
     fn byte_budget_eviction_evicts_oldest_first_and_respects_both_caps() {
         let dir = scratch_dir("budget");
         let mut store = ThumbnailStore::with_dir(dir.clone());
+        let max_cache_bytes = store.max_cache_bytes();
 
         // Three 24 MiB entries: 72 MiB overflows the 64 MiB budget by 8 MiB.
         let (a, a_file) = admit(&mut store, "drive:a.jpg", 24 * 1024 * 1024);
@@ -762,7 +825,7 @@ mod tests {
         assert!(store.state_for(&c).is_some());
         assert!(b_file.exists());
         assert!(c_file.exists());
-        assert!(store.total_bytes() <= MAX_CACHE_BYTES);
+        assert!(store.total_bytes() <= max_cache_bytes);
 
         // A fourth one repeats the same rule against the new LRU order.
         let (d, d_file) = admit(&mut store, "drive:d.jpg", 24 * 1024 * 1024);
@@ -770,14 +833,14 @@ mod tests {
         assert!(!b_file.exists());
         assert!(store.state_for(&c).is_some());
         assert!(store.state_for(&d).is_some());
-        assert!(store.total_bytes() <= MAX_CACHE_BYTES);
+        assert!(store.total_bytes() <= max_cache_bytes);
 
         // The entry cap still holds on its own with tiny files.
         for ix in 0..(MAX_CACHED_THUMBNAILS + 4) {
             let _ = admit(&mut store, &format!("drive:small{ix}.jpg"), 1);
         }
         assert!(store.entries.len() <= MAX_CACHED_THUMBNAILS);
-        assert!(store.total_bytes() <= MAX_CACHE_BYTES);
+        assert!(store.total_bytes() <= max_cache_bytes);
         assert!(store.state_for(&d).is_none(), "38 inserts later d is stale");
         assert!(!d_file.exists());
         // Nothing evicted is left behind on disk either.
@@ -794,7 +857,8 @@ mod tests {
         let (b, b_file) = admit(&mut store, "drive:keep_b.jpg", 8192);
         assert_eq!(store.total_bytes(), 12_288);
 
-        let (huge, huge_file) = admit(&mut store, "drive:huge.jpg", MAX_CACHE_BYTES + 1);
+        let oversize = store.max_cache_bytes() + 1;
+        let (huge, huge_file) = admit(&mut store, "drive:huge.jpg", oversize);
 
         assert_eq!(store.state_for(&huge), Some(&ThumbnailState::Failed));
         assert!(
@@ -806,6 +870,97 @@ mod tests {
         assert!(a_file.exists());
         assert!(b_file.exists());
         assert_eq!(store.total_bytes(), 12_288);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lowering_the_budget_to_32_mib_evicts_the_oldest_entry_immediately() {
+        let dir = scratch_dir("budget-shrink");
+        let mut store = ThumbnailStore::with_dir(dir.clone());
+        assert_eq!(store.budget(), ThumbnailCacheBudget::Default64MiB);
+        assert_eq!(store.max_cache_bytes(), 64 * 1024 * 1024);
+
+        // Three 16 MiB entries: 48 MiB fits the 64 MiB tier but not 32 MiB.
+        let (a, a_file) = admit(&mut store, "drive:oldest.jpg", 16 * 1024 * 1024);
+        let (b, b_file) = admit(&mut store, "drive:middle.jpg", 16 * 1024 * 1024);
+        let (c, c_file) = admit(&mut store, "drive:newest.jpg", 16 * 1024 * 1024);
+        assert_eq!(store.entries.len(), 3);
+        assert_eq!(store.total_bytes(), 48 * 1024 * 1024);
+        assert_eq!(store.stats(), (3, 48 * 1024 * 1024));
+
+        store.set_budget(ThumbnailCacheBudget::Small32MiB);
+
+        // The eviction happens inside `set_budget`, not on a later admission.
+        assert_eq!(store.max_cache_bytes(), 32 * 1024 * 1024);
+        assert!(
+            store.state_for(&a).is_none(),
+            "the least recently used entry goes first"
+        );
+        assert!(
+            !a_file.exists(),
+            "the evicted file leaves the cache directory"
+        );
+        assert!(store.state_for(&b).is_some());
+        assert!(store.state_for(&c).is_some());
+        assert!(b_file.exists());
+        assert!(c_file.exists());
+        assert_eq!(store.total_bytes(), 32 * 1024 * 1024);
+        assert_eq!(store.stats(), (2, 32 * 1024 * 1024));
+        assert!(store.total_bytes() <= store.max_cache_bytes());
+        assert_eq!(
+            fs::read_dir(&store.cache_dir).unwrap().count(),
+            store.entries.len(),
+            "nothing evicted is left behind on disk"
+        );
+
+        // Raising the tier again evicts nothing.
+        store.set_budget(ThumbnailCacheBudget::Large128MiB);
+        assert_eq!(store.max_cache_bytes(), 128 * 1024 * 1024);
+        assert_eq!(store.entries.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_all_empties_the_directory_and_keeps_it_private() {
+        let dir = scratch_dir("clear-all");
+        let mut store = ThumbnailStore::with_dir(dir.clone());
+        let (a, a_file) = admit(&mut store, "drive:a.jpg", 4096);
+        let (b, b_file) = admit(&mut store, "drive:b.jpg", 8192);
+        let failed = path("drive:broken.jpg");
+        store.seed_for_tests(failed.clone(), ThumbnailState::Failed);
+        let queued = queue_entry(&mut store, "drive:c/queued.jpg");
+
+        let (removed, freed) = store.clear_all();
+
+        assert_eq!(removed, 2, "only thumbnails with a file count");
+        assert_eq!(freed, 12_288);
+        assert_eq!(store.cached_len(), 0);
+        assert_eq!(store.total_bytes(), 0);
+        assert_eq!(store.stats(), (0, 0), "no file is left to count");
+        assert!(store.state_for(&a).is_none());
+        assert!(store.state_for(&b).is_none());
+        assert!(store.state_for(&failed).is_none());
+        assert!(store.state_for(&queued).is_none());
+        assert!(
+            store.queue.is_empty(),
+            "a queued fetch must not refill a cleared cache"
+        );
+        assert!(!a_file.exists());
+        assert!(!b_file.exists());
+        assert!(store.cache_dir.exists(), "the private directory is kept");
+        assert_eq!(fs::read_dir(&store.cache_dir).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&store.cache_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "clearing must not widen the cache directory");
+        }
+
+        // Still usable afterwards: the next admission lands in the same dir.
+        let (next, next_file) = admit(&mut store, "drive:next.jpg", 1024);
+        assert!(store.state_for(&next).is_some());
+        assert!(next_file.exists());
+        assert_eq!(store.total_bytes(), 1024);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

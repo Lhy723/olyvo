@@ -179,7 +179,8 @@ impl OlyvoApp {
             })
         };
 
-        let thumbnails = cx.new(|_| ThumbnailStore::new());
+        let thumbnail_budget = app_settings.thumbnail_cache_budget;
+        let thumbnails = cx.new(|_| ThumbnailStore::new(thumbnail_budget));
 
         let file_lists = [
             cx.new(|cx| {
@@ -547,6 +548,24 @@ impl OlyvoApp {
                             });
                         },
                     )
+                },
+                on_change_thumbnail_budget: {
+                    let this = weak_app.clone();
+                    Rc::new(move |budget: ThumbnailCacheBudget, cx: &mut App| {
+                        // The store applies (and enforces) the tier immediately;
+                        // the file write is background-only.
+                        let _ = this.update(cx, |app, cx| {
+                            app.thumbnails.update(cx, |store, cx| {
+                                store.set_budget(budget);
+                                cx.notify();
+                            });
+                            settings::save_thumbnail_cache_budget_async(
+                                budget,
+                                cx.background_executor(),
+                            );
+                            cx.notify();
+                        });
+                    })
                 },
                 active_download_dirs: {
                     let dirs = Arc::clone(&active_download_dirs);

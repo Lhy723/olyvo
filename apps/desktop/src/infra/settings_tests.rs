@@ -1,13 +1,15 @@
 // Explicit imports only: the parent's `gpui_kit::*` glob would otherwise
 // shadow the standard `#[test]` attribute with GPUI's test macro.
+use super::list_column_widths::{
+    DEFAULT_LIST_MODIFIED_COLUMN_WIDTH, DEFAULT_LIST_SIZE_COLUMN_WIDTH, ListColumn,
+    ListColumnWidths, MAX_LIST_MODIFIED_COLUMN_WIDTH, MAX_LIST_SIZE_COLUMN_WIDTH,
+    MIN_LIST_MODIFIED_COLUMN_WIDTH, MIN_LIST_SIZE_COLUMN_WIDTH,
+};
 use super::{
-    AppSettings, AutoIndexRefreshInterval, DEFAULT_CAPABILITY_TIMEOUT_MS,
-    DEFAULT_LIST_MODIFIED_COLUMN_WIDTH, DEFAULT_LIST_SIZE_COLUMN_WIDTH, DEFAULT_WINDOW_HEIGHT,
-    DEFAULT_WINDOW_WIDTH, ListColumn, ListColumnWidths, MAX_LIST_MODIFIED_COLUMN_WIDTH,
-    MAX_LIST_SIZE_COLUMN_WIDTH, MAX_TABS, MIN_LIST_MODIFIED_COLUMN_WIDTH,
-    MIN_LIST_SIZE_COLUMN_WIDTH, MotionPreference, RowDensity, StartupPage, TabSnapshot,
-    ThemePreference, TransferBandwidthLimit, UiPrefs, format_prefs, format_settings, parse_prefs,
-    parse_settings, write_private_text_file,
+    AppSettings, AutoIndexRefreshInterval, DEFAULT_CAPABILITY_TIMEOUT_MS, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, MAX_TABS, MotionPreference, RowDensity, StartupPage, TabSnapshot,
+    ThemePreference, ThumbnailCacheBudget, TransferBandwidthLimit, UiPrefs, format_prefs,
+    format_settings, parse_prefs, parse_settings, write_private_text_file,
 };
 use crate::session::{PaneLayout, Route, SortColumn, SortDirection};
 use olyvo_domain::CloudPath;
@@ -90,11 +92,13 @@ fn settings_round_trip_preserves_theme_and_list_widths_with_legacy_fallback() {
     let settings = AppSettings {
         theme: ThemePreference::Dark,
         list_column_widths: ListColumnWidths::new(136., 212.),
+        thumbnail_cache_budget: ThumbnailCacheBudget::Large128MiB,
     };
     let raw = format_settings(&settings);
     assert!(raw.contains("theme=dark\n"));
     assert!(raw.contains("list_size_width=136\n"));
     assert!(raw.contains("list_modified_width=212\n"));
+    assert!(raw.contains("thumbnail_cache_budget=128\n"));
     assert_eq!(parse_settings(&raw), settings);
 
     assert_eq!(
@@ -120,6 +124,45 @@ fn settings_round_trip_preserves_theme_and_list_widths_with_legacy_fallback() {
             size: DEFAULT_LIST_SIZE_COLUMN_WIDTH,
             modified: MAX_LIST_MODIFIED_COLUMN_WIDTH,
         }
+    );
+}
+
+#[test]
+fn thumbnail_cache_budget_has_three_tiers_and_falls_back_to_64_mib() {
+    assert_eq!(
+        AppSettings::default().thumbnail_cache_budget,
+        ThumbnailCacheBudget::Default64MiB
+    );
+    assert_eq!(ThumbnailCacheBudget::default().bytes(), 64 * 1024 * 1024);
+    assert_eq!(ThumbnailCacheBudget::Small32MiB.bytes(), 32 * 1024 * 1024);
+    assert_eq!(ThumbnailCacheBudget::Large128MiB.bytes(), 128 * 1024 * 1024);
+    assert_eq!(
+        ThumbnailCacheBudget::ALL.map(ThumbnailCacheBudget::key),
+        ["32", "64", "128"]
+    );
+
+    for tier in ThumbnailCacheBudget::ALL {
+        let formatted = format_settings(&AppSettings {
+            thumbnail_cache_budget: tier,
+            ..AppSettings::default()
+        });
+        assert!(formatted.contains(&format!("thumbnail_cache_budget={}\n", tier.key())));
+        assert_eq!(parse_settings(&formatted).thumbnail_cache_budget, tier);
+        assert_eq!(ThumbnailCacheBudget::from_key(tier.key()), Some(tier));
+    }
+
+    // A hand-edited or corrupted value can only fall back to the default.
+    for invalid in ["", "48", "64MiB", "1024", "large", "-1", "0"] {
+        assert_eq!(ThumbnailCacheBudget::from_key(invalid), None);
+        assert_eq!(
+            parse_settings(&format!("thumbnail_cache_budget={invalid}")).thumbnail_cache_budget,
+            ThumbnailCacheBudget::Default64MiB
+        );
+    }
+    // A settings file written before this budget existed keeps the default.
+    assert_eq!(
+        parse_settings("theme=dark\n").thumbnail_cache_budget,
+        ThumbnailCacheBudget::Default64MiB
     );
 }
 
@@ -228,6 +271,7 @@ fn saved_settings_and_window_files_enforce_0600_mode() {
     let app_settings = AppSettings {
         theme: ThemePreference::Dark,
         list_column_widths: ListColumnWidths::new(128., 196.),
+        thumbnail_cache_budget: ThumbnailCacheBudget::Small32MiB,
     };
     write_private_text_file(&settings_file, &format_settings(&app_settings)).unwrap();
     let prefs = UiPrefs {
