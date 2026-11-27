@@ -341,7 +341,11 @@ impl FileListView {
             let is_focused = selection.focus() == Some(row.name.as_ref());
             let group_name = SharedString::from(format!("row-grp-{}-{ix}", pane_id.key()));
             let row_id = SharedString::from(format!("file-row-{}-{}", pane_id.key(), row.name));
-            let icon_color = if row.is_dir { p.accent } else { p.text_muted };
+            let icon_color = if row.is_dir {
+                p.accent
+            } else {
+                crate::views::format::file_kind_color(row.kind_label, &p)
+            };
             let full_tooltip = dwell_ready.then(|| {
                 location
                     .as_ref()

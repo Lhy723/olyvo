@@ -1,6 +1,7 @@
 //! Formatting helpers for file sizes, timestamps, and entry kinds.
 
 use crate::services::transfer_service::TaskProgress;
+use crate::theme::Palette;
 use gpui_kit::SharedString;
 use gpui_kit::assets::IconName;
 use olyvo_domain::{CloudEntry, format_bytes_human, format_unix_utc_minute};
@@ -143,6 +144,18 @@ pub(crate) fn kind_icon_and_label(entry: &CloudEntry) -> (IconName, &'static str
         "rs" | "py" | "js" | "ts" | "tsx" | "go" | "c" | "cpp" | "h" | "json" | "toml" | "yaml"
         | "yml" | "sh" => (IconName::File, "代码文件"),
         _ => (IconName::File, "文件"),
+    }
+}
+
+pub(crate) fn file_kind_color(kind: &str, palette: &Palette) -> gpui_kit::Hsla {
+    match kind {
+        "图片" => palette.file_image,
+        "视频" => palette.file_video,
+        "音频" => palette.file_audio,
+        "PDF 文档" | "文本文档" | "表格文档" | "演示文稿" => palette.file_document,
+        "代码文件" => palette.file_code,
+        "压缩包" => palette.file_archive,
+        _ => palette.text_muted,
     }
 }
 

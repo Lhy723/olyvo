@@ -62,6 +62,12 @@ pub(crate) struct Palette {
     pub amber_soft: Hsla,
     pub danger: Hsla,
     pub danger_soft: Hsla,
+    pub file_image: Hsla,
+    pub file_video: Hsla,
+    pub file_audio: Hsla,
+    pub file_document: Hsla,
+    pub file_code: Hsla,
+    pub file_archive: Hsla,
     pub scrim: Hsla,
     pub is_dark: bool,
 }
@@ -103,6 +109,12 @@ impl Palette {
                 amber_soft: amber.opacity(0.16),
                 danger,
                 danger_soft: danger.opacity(0.16),
+                file_image: rgb(0x38bdf8).into(),
+                file_video: rgb(0xa78bfa).into(),
+                file_audio: rgb(0xf472b6).into(),
+                file_document: rgb(0xfbbf24).into(),
+                file_code: rgb(0x34d399).into(),
+                file_archive: rgb(0xfb923c).into(),
                 scrim: Hsla::from(rgb(0x000000)).opacity(0.52),
                 is_dark: true,
             }
@@ -135,6 +147,12 @@ impl Palette {
                 amber_soft: amber.opacity(0.12),
                 danger,
                 danger_soft: danger.opacity(0.12),
+                file_image: rgb(0x0369a1).into(),
+                file_video: rgb(0x6d28d9).into(),
+                file_audio: rgb(0xbe185d).into(),
+                file_document: rgb(0xa16207).into(),
+                file_code: rgb(0x047857).into(),
+                file_archive: rgb(0xc2410c).into(),
                 scrim: Hsla::from(rgb(0x0f172a)).opacity(0.32),
                 is_dark: false,
             }
@@ -391,6 +409,21 @@ mod tests {
         assert_eq!(light.accent, Hsla::from(rgb(0x0e7490)));
         assert_eq!(light.accent_fg, Hsla::from(rgb(0xffffff)));
         assert!(Palette::contrast_ratio(light.accent_fg, light.accent) > 5.3);
+        for palette in [dark, light] {
+            for color in [
+                palette.file_image,
+                palette.file_video,
+                palette.file_audio,
+                palette.file_document,
+                palette.file_code,
+                palette.file_archive,
+            ] {
+                assert!(
+                    Palette::contrast_ratio(color, palette.card_bg) >= 4.5,
+                    "file semantic color contrast must remain readable"
+                );
+            }
+        }
     }
 
     #[test]

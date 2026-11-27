@@ -157,6 +157,93 @@ pub(crate) enum UnifiedTransferItem<'a> {
     Journal(&'a CopyRecord),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferDay {
+    Today,
+    Yesterday,
+    Earlier,
+}
+
+const SHANGHAI_UTC_OFFSET_SECS: i64 = 8 * 60 * 60;
+
+fn local_day_index(timestamp: u64) -> i64 {
+    (timestamp as i64 + SHANGHAI_UTC_OFFSET_SECS).div_euclid(24 * 60 * 60)
+}
+
+fn transfer_day(started_at: u64, now: u64) -> TransferDay {
+    let today = local_day_index(now);
+    match local_day_index(started_at) {
+        day if day >= today => TransferDay::Today,
+        day if day == today - 1 => TransferDay::Yesterday,
+        _ => TransferDay::Earlier,
+    }
+}
+
+fn progress_segments(copied: usize, skipped: usize, failed: usize) -> [f32; 3] {
+    let total = copied.saturating_add(skipped).saturating_add(failed);
+    if total == 0 {
+        return [0.0; 3];
+    }
+    [
+        copied as f32 / total as f32,
+        skipped as f32 / total as f32,
+        failed as f32 / total as f32,
+    ]
+}
+
+impl UnifiedTransferItem<'_> {
+    fn started_at(&self, now: u64) -> u64 {
+        match self {
+            Self::Session(task) => now.saturating_sub(task.elapsed_secs),
+            Self::Journal(record) => record.started_at,
+        }
+    }
+
+    fn progress_counts(&self) -> (usize, usize, usize) {
+        match self {
+            Self::Session(task) => (task.copied, task.skipped, task.failed),
+            Self::Journal(record) => {
+                let (_, skipped, failed, _) = record.counts();
+                let copied = record
+                    .item_checkpoints
+                    .iter()
+                    .filter(|item| item.status == CopyItemStatus::Copied)
+                    .count();
+                (copied, skipped, failed)
+            }
+        }
+    }
+}
+
+fn transfer_day_header(day: TransferDay, palette: &Palette) -> Div {
+    div()
+        .w_full()
+        .pt_2()
+        .pb_1()
+        .text_xs()
+        .font_semibold()
+        .text_color(palette.text_muted)
+        .child(match day {
+            TransferDay::Today => "今天",
+            TransferDay::Yesterday => "昨天",
+            TransferDay::Earlier => "更早",
+        })
+}
+
+fn transfer_ratio_bar(item: &UnifiedTransferItem<'_>, palette: &Palette) -> Div {
+    let (copied, skipped, failed) = item.progress_counts();
+    let segments = progress_segments(copied, skipped, failed);
+    h_flex()
+        .w_full()
+        .h(px(4.))
+        .rounded(px(2.))
+        .overflow_hidden()
+        .bg(palette.elevated_bg)
+        .child(div().w(relative(segments[0])).h_full().bg(palette.success))
+        .child(div().w(relative(segments[1])).h_full().bg(palette.amber))
+        .child(div().w(relative(segments[2])).h_full().bg(palette.danger))
+}
+
 pub(crate) fn merge_transfer_timeline<'a>(
     tasks: &'a [TaskSnapshot],
     records: &'a [CopyRecord],
@@ -198,6 +285,8 @@ pub(crate) fn merge_transfer_timeline<'a>(
             }
         }
     }
+    let now = now_unix_secs();
+    out.sort_by_key(|item| std::cmp::Reverse(item.started_at(now)));
     out
 }
 
@@ -738,11 +827,25 @@ impl Render for TransfersView {
             ));
         } else {
             let mut rows = v_flex().w_full().gap_2();
+            let now = now_unix_secs();
+            let mut last_day = None;
             for item in &timeline {
-                rows = rows.child(match item {
+                let day = transfer_day(item.started_at(now), now);
+                if last_day != Some(day) {
+                    rows = rows.child(transfer_day_header(day, &palette));
+                    last_day = Some(day);
+                }
+                let row = match item {
                     UnifiedTransferItem::Session(task) => self.render_session_task(task, cx),
                     UnifiedTransferItem::Journal(record) => self.render_journal_record(record, cx),
-                });
+                };
+                rows = rows.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(row)
+                        .child(transfer_ratio_bar(item, &palette)),
+                );
             }
             unified_card = unified_card.child(rows);
             if self.filter == TransferFilter::All
@@ -817,8 +920,9 @@ impl Render for TransfersView {
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
     use super::{
-        TransferFilter, TransferHistory, UnifiedTransferItem, counts_label,
-        merge_transfer_timeline, paths_label, record_age_label, retry_preview_items,
+        TransferDay, TransferFilter, TransferHistory, UnifiedTransferItem, counts_label,
+        merge_transfer_timeline, paths_label, progress_segments, record_age_label,
+        retry_preview_items, transfer_day,
     };
     use crate::services::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
     use gpui_kit::SharedString;
@@ -963,6 +1067,22 @@ mod tests {
             SharedString::from("drive:Projects → backup:Projects")
         );
         assert!(!record_age_label(&record).is_empty());
+    }
+
+    #[test]
+    fn transfer_day_groups_across_midnight_and_year_boundaries() {
+        let now = 1_767_240_000; // 2026-01-01 12:00 Asia/Shanghai
+        assert_eq!(transfer_day(1_767_196_800, now), TransferDay::Today);
+        assert_eq!(transfer_day(1_767_196_799, now), TransferDay::Yesterday);
+        assert_eq!(transfer_day(1_767_110_340, now), TransferDay::Earlier);
+    }
+
+    #[test]
+    fn transfer_ratio_segments_are_normalized_and_empty_without_evidence() {
+        let segments = progress_segments(2, 1, 1);
+        assert!((segments.iter().sum::<f32>() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(segments, [0.5, 0.25, 0.25]);
+        assert_eq!(progress_segments(0, 0, 0), [0.0; 3]);
     }
 
     #[test]

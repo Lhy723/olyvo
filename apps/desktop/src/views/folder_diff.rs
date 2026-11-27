@@ -553,15 +553,32 @@ impl FolderDiffView {
         (self.on_copy)(request, window, cx);
     }
 
-    fn row(name: &str, bytes: Option<u64>, palette: &Palette) -> Div {
+    fn row(kind: RowKind, name: &str, bytes: Option<u64>, palette: &Palette) -> Div {
+        let stripe = match kind {
+            RowKind::OnlyLeft => palette.amber,
+            RowKind::OnlyRight => palette.accent,
+            RowKind::Mismatch => palette.danger,
+            RowKind::Identical => gpui_kit::transparent_black(),
+        };
         h_flex()
             .w_full()
             .min_w_0()
+            .relative()
             .items_center()
             .gap_2()
-            .px_2()
+            .pl(px(10.))
+            .pr_2()
             .py_1()
             .text_xs()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .bg(stripe),
+            )
             .child(
                 div()
                     .flex_1()
@@ -598,16 +615,19 @@ impl FolderDiffView {
         );
         for row in rows.iter().take(MAX_GROUP_ROWS) {
             group = group.child(match row.kind {
-                RowKind::OnlyLeft | RowKind::OnlyRight | RowKind::Identical => {
-                    Self::row(&row.name, row.left_bytes.or(row.right_bytes), palette)
-                        .into_any_element()
-                }
+                RowKind::OnlyLeft | RowKind::OnlyRight | RowKind::Identical => Self::row(
+                    row.kind,
+                    &row.name,
+                    row.left_bytes.or(row.right_bytes),
+                    palette,
+                )
+                .into_any_element(),
                 RowKind::Mismatch => {
                     let state = self.hash_probes.get(&row.name);
                     let mut mismatch = v_flex()
                         .w_full()
                         .gap_0p5()
-                        .child(Self::row(&row.name, row.left_bytes, palette))
+                        .child(Self::row(row.kind, &row.name, row.left_bytes, palette))
                         .child(div().px_2().text_xs().text_color(palette.text_muted).child(
                             format!(
                                 "右侧 {} · 大小不同 {} · 修改时间不同 {}",

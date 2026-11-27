@@ -190,7 +190,7 @@ impl FileListView {
         let icon_color = if row.is_dir {
             p.accent_text
         } else {
-            p.text_muted
+            crate::views::format::file_kind_color(row.kind_label, p)
         };
         let mut frame = div()
             .w(style.box_size)
