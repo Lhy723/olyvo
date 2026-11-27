@@ -2,6 +2,7 @@ use crate::infra::media_meta::MediaMetadata;
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::sheets::preview_helpers::step_index;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -20,6 +21,7 @@ pub(super) fn render_image_view(
     local_path: PathBuf,
     meta: &MediaMetadata,
     p: &Palette,
+    window: &mut Window,
     cx: &mut Context<PreviewSheet>,
 ) -> AnyElement {
     let mut pills = h_flex().w_full().flex_wrap().gap_1p5();
@@ -148,6 +150,16 @@ pub(super) fn render_image_view(
                     this.rotate_image(90, cx);
                 })),
         );
+    let zoom_phase = transition(
+        SharedString::from(format!(
+            "preview-image-zoom-{}-{}-{}",
+            sheet.entry.name, sheet.image_zoom, sheet.image_actual
+        )),
+        1.0_f32,
+        crate::motion::micro_transition(cx.reduce_motion()),
+        window,
+        cx,
+    );
     v_flex()
         .w_full()
         .gap_2p5()
@@ -196,18 +208,8 @@ pub(super) fn render_image_view(
                         }
                     }
                 }))
-                .with_animation(
-                    "preview-image-reveal",
-                    Animation::new(crate::motion::effective_duration_ms(
-                        crate::motion::MICRO_MS,
-                        crate::motion::effective_reduce_motion(
-                            crate::infra::settings::MotionPreference::System,
-                            cx.reduce_motion(),
-                        ),
-                    ))
-                    .with_easing(gpui_kit::ease_out_quint()),
-                    |el, d| el.opacity(d.clamp(0.0, 1.0)),
-                ),
+                .opacity(zoom_phase)
+                .mt(px((1.0 - zoom_phase) * 3.0)),
         )
         .when_some(sheet.image_notice.clone(), |col, notice| {
             col.child(div().text_xs().text_color(p.amber).child(notice))

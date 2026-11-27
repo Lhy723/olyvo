@@ -15,7 +15,10 @@ use crate::session::{Command, ConfigScope};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::tokens::{SPACE_MD, SPACE_SM};
 use crate::theme::{INSPECTOR_WIDTH, Palette, tabular_figures};
-use crate::views::components::{FingerprintNoticeHandler, FingerprintView, compact_section_card};
+use crate::views::components::{
+    COPY_CONFIRM_MS, CopyFeedbackState, FingerprintNoticeHandler, FingerprintView,
+    compact_section_card,
+};
 use crate::views::format::{
     format_modified, human_bytes, kind_icon_and_label, selection_summary_label,
 };
@@ -30,8 +33,9 @@ use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_rclone::{AppOwnedConfigPath, RcloneClient};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const MAX_MEDIA_CACHE_ENTRIES: usize = 64;
 const HEADER_PROBE_MAX_BYTES: usize = 64 * 1024;
@@ -45,6 +49,7 @@ enum MediaProbeState {
 
 pub(crate) type InspectorDownloadHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
 pub(crate) type InspectorCopyHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type InspectorCopyPathHandler = Rc<dyn Fn(&mut App)>;
 
 pub(crate) struct InspectorActions {
     pub on_preview: InspectorDownloadHandler,
@@ -52,6 +57,7 @@ pub(crate) struct InspectorActions {
     pub on_rename: InspectorDownloadHandler,
     pub on_copy: InspectorCopyHandler,
     pub on_notice: FingerprintNoticeHandler,
+    pub on_copy_path: InspectorCopyPathHandler,
 }
 
 /// Formats a concise multi-item total size label. Returns `None` when any item
@@ -79,10 +85,12 @@ pub(crate) struct InspectorView {
     on_download: InspectorDownloadHandler,
     on_rename: InspectorDownloadHandler,
     on_copy: InspectorCopyHandler,
+    on_copy_path: InspectorCopyPathHandler,
     fingerprint: Entity<FingerprintView>,
     media_cache: HashMap<CloudPath, MediaProbeState>,
     tech_expanded: bool,
-    copied_path_feedback: bool,
+    copied_path_feedback: CopyFeedbackState,
+    copy_expiry: Option<(u64, Arc<AtomicBool>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -94,7 +102,7 @@ impl InspectorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let sub = cx.subscribe(&store, |this, _store, _event: &StoreEvent, cx| {
-            this.copied_path_feedback = false;
+            this.reset_copy_feedback();
             cx.notify();
         });
         let thumb_sub = cx.subscribe(&thumbnails, |_, _, _ev: &ThumbnailEvent, cx| {
@@ -108,12 +116,56 @@ impl InspectorView {
             on_download: actions.on_download,
             on_rename: actions.on_rename,
             on_copy: actions.on_copy,
+            on_copy_path: actions.on_copy_path,
             fingerprint,
             media_cache: HashMap::new(),
             tech_expanded: false,
-            copied_path_feedback: false,
+            copied_path_feedback: CopyFeedbackState::new(),
+            copy_expiry: None,
             _subscriptions: vec![sub, thumb_sub],
         }
+    }
+
+    fn reset_copy_feedback(&mut self) {
+        if let Some((_, cancelled)) = &self.copy_expiry {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        self.copy_expiry = None;
+        self.copied_path_feedback.reset();
+    }
+
+    fn copy_path(&mut self, path: String, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(path));
+        let on_copy_path = self.on_copy_path.clone();
+        cx.defer(move |cx| on_copy_path(cx));
+        let generation = self.copied_path_feedback.begin(Instant::now());
+        if let Some((_, cancelled)) = &self.copy_expiry {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.copy_expiry = Some((generation, Arc::clone(&cancelled)));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(COPY_CONFIRM_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some((current, current_cancel)) = &view.copy_expiry else {
+                    return;
+                };
+                if *current != generation || current_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if view
+                    .copied_path_feedback
+                    .finish_if_current(generation, Instant::now())
+                {
+                    view.copy_expiry = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn ensure_media_metadata(
@@ -646,7 +698,7 @@ impl Render for InspectorView {
                     )
                 })
                 .when_some(copy_path_target, |this, path_str| {
-                    let copied = self.copied_path_feedback;
+                    let copied = self.copied_path_feedback.is_confirmed_at(Instant::now());
                     this.child(
                         Button::new("inspector-copy-path")
                             .ghost()
@@ -667,10 +719,8 @@ impl Render for InspectorView {
                             } else {
                                 "复制云端路径"
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(path_str.clone()));
-                                this.copied_path_feedback = true;
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_path(path_str.clone(), window, cx);
                             })),
                     )
                 }),

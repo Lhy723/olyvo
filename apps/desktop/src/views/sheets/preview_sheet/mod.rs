@@ -993,7 +993,7 @@ fn download_and_quick_look(
 }
 
 impl Render for PreviewSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
         let mono = cx.theme().mono_font_family.clone();
         let (icon, kind_label) = kind_icon_and_label(&self.entry);
@@ -1062,7 +1062,7 @@ impl Render for PreviewSheet {
                 .into_any_element(),
             PreviewContent::Image {
                 local_path, meta, ..
-            } => image_view::render_image_view(self, local_path.clone(), meta, &p, cx)
+            } => image_view::render_image_view(self, local_path.clone(), meta, &p, window, cx)
                 .into_any_element(),
             PreviewContent::Text { .. } => text_view::render_text_view(self, &p, &mono, cx),
             PreviewContent::Editing(_) => text_view::render_editing_view(self, &p, cx),

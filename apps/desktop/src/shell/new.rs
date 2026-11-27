@@ -220,10 +220,17 @@ impl OlyvoApp {
                 })
             };
             let thumbs = thumbnails.clone();
+            let notice_app = weak_app.clone();
             let on_notice: crate::views::components::FingerprintNoticeHandler = {
                 let this = weak_app.clone();
                 Rc::new(move |text, _window, cx| {
                     let _ = this.update(cx, |app, cx| app.push_toast(text, cx));
+                })
+            };
+            let on_copy_path = {
+                let this = notice_app.clone();
+                Rc::new(move |cx: &mut App| {
+                    let _ = this.update(cx, |app, cx| app.push_toast("已复制云端路径", cx));
                 })
             };
             cx.new(|cx| {
@@ -236,6 +243,7 @@ impl OlyvoApp {
                         on_rename,
                         on_copy: on_cp,
                         on_notice,
+                        on_copy_path,
                     },
                     cx,
                 )

@@ -2,11 +2,13 @@
 //! the user clicks the button; no batch or automatic requests are made.
 
 use crate::infra::fingerprint::probe_file_fingerprint;
+use crate::motion::micro_transition;
 use crate::theme::{Palette, tabular_figures};
-use crate::views::components::compact_section_card;
+use crate::views::components::{COPY_CONFIRM_MS, CopyFeedbackState, compact_section_card};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::transition;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -14,11 +16,13 @@ use gpui_kit::*;
 use olyvo_domain::CloudPath;
 use olyvo_rclone::{FileFingerprint, RcloneFailure};
 use std::{
+    collections::HashMap,
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 pub(crate) type FingerprintNoticeHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
@@ -37,11 +41,16 @@ pub(crate) struct FingerprintView {
     state: FingerprintState,
     cancel: Arc<AtomicBool>,
     on_notice: FingerprintNoticeHandler,
+    copied_hashes: HashMap<String, CopyFeedbackState>,
+    copy_expiries: HashMap<String, (u64, Arc<AtomicBool>)>,
 }
 
 impl Drop for FingerprintView {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        for (_, cancelled) in self.copy_expiries.values() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -56,6 +65,8 @@ impl FingerprintView {
             state: FingerprintState::Idle,
             cancel: Arc::new(AtomicBool::new(false)),
             on_notice,
+            copied_hashes: HashMap::new(),
+            copy_expiries: HashMap::new(),
         }
     }
 
@@ -67,10 +78,62 @@ impl FingerprintView {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.path = path;
         self.state = FingerprintState::Idle;
+        self.copied_hashes.clear();
+        self.copy_expiries.clear();
+        cx.notify();
+    }
+
+    fn copy_hash(
+        &mut self,
+        key: String,
+        digest: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(digest));
+        (self.on_notice)("已复制云端哈希", window, cx);
+        let now = Instant::now();
+        let generation = self
+            .copied_hashes
+            .entry(key.clone())
+            .or_insert_with(CopyFeedbackState::new)
+            .begin(now);
+        if let Some((_, cancelled)) = self.copy_expiries.get_mut(&key) {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.copy_expiries
+            .insert(key.clone(), (generation, Arc::clone(&cancelled)));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(COPY_CONFIRM_MS))
+                .await;
+            let _ =
+                this.update(cx, |view, cx| {
+                    let Some((current, current_cancel)) = view.copy_expiries.get(&key) else {
+                        return;
+                    };
+                    if *current != generation || current_cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if view.copied_hashes.get_mut(&key).is_some_and(|feedback| {
+                        feedback.finish_if_current(generation, Instant::now())
+                    }) {
+                        view.copy_expiries.remove(&key);
+                        cx.notify();
+                    }
+                });
+        })
+        .detach();
         cx.notify();
     }
 
     fn probe(&mut self, cx: &mut Context<Self>) {
+        for (_, cancelled) in self.copy_expiries.values() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        self.copy_expiries.clear();
+        self.copied_hashes.clear();
         if matches!(self.state, FingerprintState::Loading) {
             return;
         }
@@ -110,6 +173,7 @@ impl Render for FingerprintView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let now = Instant::now();
         let mut card = compact_section_card(&palette, px(10.), px(6.)).child(
             h_flex()
                 .w_full()
@@ -166,8 +230,36 @@ impl Render for FingerprintView {
             }
             FingerprintState::Ready(fingerprint) => {
                 for (algorithm, digest) in &fingerprint.hashes {
-                    let digest = digest.clone();
-                    let on_notice = self.on_notice.clone();
+                    let key = algorithm.to_string();
+                    let digest_for_copy = digest.clone();
+                    let feedback = self
+                        .copied_hashes
+                        .get(&key)
+                        .is_some_and(|feedback| feedback.is_confirmed_at(now));
+                    let copied = transition(
+                        (
+                            SharedString::from(format!("fingerprint-copy-{algorithm}")),
+                            "copy-feedback",
+                        ),
+                        if feedback { 1.0_f32 } else { 0.0_f32 },
+                        micro_transition(cx.reduce_motion()),
+                        _window,
+                        cx,
+                    );
+                    let copy_button = Button::new(SharedString::from(format!(
+                        "fingerprint-copy-button-{algorithm}"
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Copy)
+                    .accessibility_label(if feedback {
+                        format!("已复制 {algorithm} 云端哈希")
+                    } else {
+                        format!("复制 {algorithm} 云端哈希")
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.copy_hash(key.clone(), digest_for_copy.clone(), window, cx);
+                    }));
                     card = card.child(
                         h_flex()
                             .w_full()
@@ -193,21 +285,22 @@ impl Render for FingerprintView {
                                     .child(digest.clone()),
                             )
                             .child(
-                                Button::new(SharedString::from(format!(
-                                    "fingerprint-copy-{algorithm}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Copy)
-                                .accessibility_label(format!("复制 {algorithm} 云端哈希"))
-                                .on_click(
-                                    move |_, window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            digest.clone(),
-                                        ));
-                                        on_notice("已复制云端哈希", window, cx);
-                                    },
-                                ),
+                                div()
+                                    .id(SharedString::from(format!("fingerprint-copy-{algorithm}")))
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .child(copy_button)
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(palette.success)
+                                            .opacity(copied)
+                                            .child(Icon::new(IconName::CircleCheck).xsmall()),
+                                    ),
                             ),
                     );
                 }
