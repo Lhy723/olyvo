@@ -759,6 +759,14 @@ impl SettingsView {
         });
     }
 
+    pub(crate) fn export_diagnostics(&mut self, cx: &mut Context<Self>) {
+        SettingsBridge::export_diagnostics(self.bridge.clone(), cx);
+    }
+
+    pub(crate) fn compact_index(&mut self, cx: &mut Context<Self>) {
+        SettingsBridge::start_index_compaction(self.bridge.clone(), cx);
+    }
+
     pub(crate) fn refresh_storage_stats(&mut self, cx: &mut Context<Self>) {
         let bridge = self.bridge.clone();
         SettingsBridge::start_data_dir_scan(bridge.clone(), cx);

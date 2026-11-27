@@ -40,7 +40,8 @@ use crate::theme::{
 };
 use crate::views::add_cloud::AddCloudView;
 use crate::views::command_search::{
-    CommandSearchOverlay, SavedSearchHandler, SearchCopyHandler, SearchDownloadHandler,
+    CommandActionHandler, CommandSearchOverlay, SavedSearchHandler, SearchCopyHandler,
+    SearchDownloadHandler,
 };
 use crate::views::file_list::{
     CopyRequestHandler, FileListView, InspectRequestHandler, OpenFileHandler, PasteRequestHandler,
@@ -79,6 +80,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+mod command_actions;
 mod export;
 mod focus_reclaim;
 mod new;
@@ -125,6 +127,18 @@ pub(crate) fn resolve_dark_mode(pref: ThemePreference, window: &Window) -> bool 
         ),
     }
 }
+
+/// The pane that regains keyboard focus when a modal palette closes.
+pub(super) fn focus_after_sheet_close(
+    previous: ActiveSheet,
+    current: ActiveSheet,
+    active_pane: PaneId,
+) -> Option<PaneId> {
+    (matches!(previous, ActiveSheet::CommandSearch | ActiveSheet::Help)
+        && current == ActiveSheet::None)
+        .then_some(active_pane)
+}
+
 fn sync_theme_for_window(pref: ThemePreference, window: &Window, cx: &mut App) {
     let target_dark = resolve_dark_mode(pref, window);
     if Theme::global(cx).mode.is_dark() != target_dark {

@@ -341,22 +341,7 @@ impl OlyvoApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prefs = SettingsInitialPrefs {
-            theme_pref: self.theme_pref,
-            row_density: self.row_density,
-            motion_pref: self.motion_pref,
-            startup_page: self.startup_page,
-            default_layout: self.default_layout,
-            probe_capabilities: self.probe_capabilities,
-            capability_timeout_ms: self.capability_timeout_ms,
-            transfer_bandwidth_limit: self.transfer_bandwidth_limit,
-            auto_index_refresh: self.auto_index_refresh,
-        };
-        self.settings_view.update(cx, |view, cx| {
-            view.sync_prefs(prefs, cx);
-            view.refresh_storage_stats(cx);
-        });
-        self.dispatch(Command::SetWorkspaceView(WorkspaceView::Settings), cx);
+        self.open_settings(cx);
     }
 
     pub(super) fn on_action_focus_filter(

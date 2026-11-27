@@ -409,9 +409,18 @@ impl OlyvoApp {
                 });
             })
         };
+        let on_command: CommandActionHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |action, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.execute_command_action(action, window, cx);
+                });
+            })
+        };
         let command_search = cx.new(|cx| {
             let mut overlay = CommandSearchOverlay::new(
                 store.clone(),
+                on_command,
                 on_save_saved_search,
                 search_copy,
                 search_download,
@@ -434,23 +443,7 @@ impl OlyvoApp {
                     let this = weak_app.clone();
                     Rc::new(move |pref: ThemePreference, cx: &mut App| {
                         let _ = this.update(cx, |app, cx| {
-                            app.theme_pref = pref;
-                            settings::save_theme_pref_async(pref, cx.background_executor());
-                            match pref {
-                                ThemePreference::Dark => {
-                                    Theme::change(ThemeMode::Dark, None, cx);
-                                    apply_theme_tuning(cx);
-                                    settings::save_theme_mode(ThemeMode::Dark);
-                                }
-                                ThemePreference::Light => {
-                                    Theme::change(ThemeMode::Light, None, cx);
-                                    apply_theme_tuning(cx);
-                                    settings::save_theme_mode(ThemeMode::Light);
-                                }
-                                ThemePreference::System => {}
-                            }
-                            cx.refresh_windows();
-                            cx.notify();
+                            app.apply_theme_preference(pref, cx);
                         });
                     })
                 },
@@ -633,12 +626,8 @@ impl OlyvoApp {
                 // returning focus to the pane, global shortcuts (⌘K, Space, F2,
                 // ⌘T…) stop dispatching until the user clicks somewhere.
                 let sheet = store.read(cx).state().active_sheet();
-                if matches!(
-                    this.last_sheet,
-                    ActiveSheet::CommandSearch | ActiveSheet::Help
-                ) && sheet == ActiveSheet::None
-                {
-                    let pane = store.read(cx).state().active_pane();
+                let pane = store.read(cx).state().active_pane();
+                if let Some(pane) = focus_after_sheet_close(this.last_sheet, sheet, pane) {
                     this.focus_pane(pane, window, cx);
                 }
                 this.last_sheet = sheet;

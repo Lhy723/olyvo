@@ -7,6 +7,8 @@ pub(crate) mod accounts_model;
 #[allow(dead_code)]
 pub(crate) mod backend_config_model;
 #[allow(dead_code)]
+pub(crate) mod command_actions;
+#[allow(dead_code)]
 pub(crate) mod download_model;
 #[allow(dead_code)]
 pub(crate) mod feedback;
