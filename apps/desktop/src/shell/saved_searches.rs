@@ -45,6 +45,18 @@ impl OlyvoApp {
         .detach();
     }
 
+    /// Opens a smart view from the Home "快速继续" bar: same exact-query
+    /// dispatch as the sidebar, with the stale notice cleared first.
+    pub(super) fn open_saved_search_from_quick_continue(
+        &mut self,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_search_notice = None;
+        self.sync_saved_search_views(cx);
+        self.dispatch(Command::OpenSearchWithQuery(query), cx);
+    }
+
     pub(super) fn request_save_saved_search(
         &mut self,
         title: String,
@@ -198,6 +210,9 @@ impl OlyvoApp {
 
     fn sync_saved_search_views(&mut self, cx: &mut Context<Self>) {
         let entries = self.saved_searches.clone();
+        self.home_view.update(cx, |view, cx| {
+            view.set_quick_saved_searches(entries.clone(), cx);
+        });
         self.sidebar.update(cx, |view, cx| {
             view.set_saved_searches(
                 entries.clone(),

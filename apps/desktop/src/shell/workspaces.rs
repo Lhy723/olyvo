@@ -22,6 +22,26 @@ impl OlyvoApp {
             }));
         });
 
+        // Home's "快速继续" bar shares the same shell-owned intents: opening a
+        // workspace restores its tabs/layout, opening a smart view reuses the
+        // exact saved query in the command palette.
+        let home_this = cx.entity().downgrade();
+        self.home_view.update(cx, |view, _| {
+            view.set_quick_continue_handler(Rc::new(move |intent, _window, cx| {
+                let this = home_this.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |app, cx| match intent {
+                        QuickContinueIntent::OpenWorkspace(id) => {
+                            app.request_open_workspace(&id, cx);
+                        }
+                        QuickContinueIntent::OpenSavedSearch(query) => {
+                            app.open_saved_search_from_quick_continue(query, cx);
+                        }
+                    });
+                });
+            }));
+        });
+
         let Some(data_dir) = self.workspaces_data_dir.clone() else {
             self.workspaces_ready = true;
             self.workspaces_load_failed = true;
@@ -206,6 +226,9 @@ impl OlyvoApp {
         let busy = self.workspaces_busy;
         let load_failed = self.workspaces_load_failed;
         let notice = self.workspace_notice;
+        self.home_view.update(cx, |view, cx| {
+            view.set_quick_workspaces(entries.clone(), cx);
+        });
         self.sidebar.update(cx, |view, cx| {
             view.set_workspaces(entries, busy, load_failed, cx);
             view.set_workspace_notice(notice, cx);

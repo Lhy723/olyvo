@@ -1,9 +1,15 @@
 // Explicit imports only: parent `gpui_kit::*` glob shadows `#[test]`.
 use super::charts::{QuotaWarningLevel, quota_bar_color, quota_tooltip, quota_usage};
-use super::{HomePieMetric, HomeSummaryViewModel, QuotaBarDatum};
+use super::{
+    HomePieMetric, HomeSummaryViewModel, QuickContinueKind, QuotaBarDatum, quick_continue_items,
+};
+use crate::infra::saved_searches::SavedSearch;
+use crate::infra::workspaces::Workspace;
 use crate::services::transfer_service::TransferHistory;
 use crate::session::ActiveSheet;
-use crate::session::{Command, Connection, Effect, Event, RemoteQuotaState, Route, SessionState};
+use crate::session::{
+    Command, Connection, Effect, Event, PaneLayout, RemoteQuotaState, Route, SessionState,
+};
 use crate::theme::palette::Palette;
 use crate::views::command_search::FilterChip;
 use gpui_kit::SharedString;
@@ -291,4 +297,84 @@ fn pie_metric_smart_fallback_prefers_populated_data_dimension() {
         vm_with_quota.effective_pie_metric(Some(HomePieMetric::IndexedFiles)),
         HomePieMetric::IndexedFiles
     );
+}
+
+fn quick_workspace(id: &str, name: &str) -> Workspace {
+    Workspace {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        pane_layout: PaneLayout::Single,
+        tabs: Vec::new(),
+        active_index: 0,
+    }
+}
+
+fn quick_saved_search(id: &str, title: &str, query: &str) -> SavedSearch {
+    SavedSearch {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        query_string: query.to_owned(),
+    }
+}
+
+#[test]
+fn quick_continue_collapses_when_both_stores_are_empty() {
+    assert!(quick_continue_items(&[], &[]).is_empty());
+}
+
+#[test]
+fn quick_continue_takes_the_three_newest_saves_across_both_kinds() {
+    let workspaces = [
+        quick_workspace("workspace-100-1-0", "旧工作区"),
+        quick_workspace("workspace-400-1-1", "新工作区"),
+    ];
+    let saved_searches = [
+        quick_saved_search("saved-500-1-2", "最新智能视图", "type:pdf"),
+        quick_saved_search("saved-200-1-3", "中间智能视图", "近 7 天"),
+    ];
+
+    let items = quick_continue_items(&workspaces, &saved_searches);
+    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels, ["最新智能视图", "新工作区", "中间智能视图"]);
+    assert_eq!(items[0].kind, QuickContinueKind::SavedSearch);
+    assert_eq!(items[1].kind, QuickContinueKind::Workspace);
+    assert_eq!(items[2].kind, QuickContinueKind::SavedSearch);
+}
+
+#[test]
+fn quick_continue_preserves_exact_reopen_values_and_caps_at_three() {
+    let workspaces = [
+        quick_workspace("workspace-900-1-0", "a"),
+        quick_workspace("workspace-500-1-1", "b"),
+        quick_workspace("workspace-100-1-2", "c"),
+    ];
+    let saved_searches = [quick_saved_search(
+        "saved-700-1-3",
+        "带空格的查询",
+        "type:image 合同",
+    )];
+
+    let items = quick_continue_items(&workspaces, &saved_searches);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].kind, QuickContinueKind::Workspace);
+    assert_eq!(items[0].value, "workspace-900-1-0");
+    assert_eq!(items[1].kind, QuickContinueKind::SavedSearch);
+    assert_eq!(items[1].value, "type:image 合同");
+    assert_eq!(items[2].value, "workspace-500-1-1");
+}
+
+#[test]
+fn quick_continue_without_timestamps_keeps_store_order_and_still_caps() {
+    let workspaces = [
+        quick_workspace("legacy-workspace", "旧格式工作区"),
+        quick_workspace("another-legacy", "再来一个"),
+    ];
+    let saved_searches = [
+        quick_saved_search("legacy-saved", "旧格式视图", "q1"),
+        quick_saved_search("legacy-saved-2", "第二个视图", "q2"),
+    ];
+
+    let items = quick_continue_items(&workspaces, &saved_searches);
+    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels, ["旧格式工作区", "再来一个", "旧格式视图"]);
 }

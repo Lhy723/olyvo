@@ -49,7 +49,7 @@ use crate::views::file_list::{
     CopyRequestHandler, FileListView, InspectRequestHandler, OpenFileHandler, PasteRequestHandler,
 };
 use crate::views::header::WorkspaceHeaderView;
-use crate::views::home::HomeView;
+use crate::views::home::{HomeView, QuickContinueIntent};
 use crate::views::inspector::InspectorView;
 use crate::views::recent::{RecentRetryRecordHandler, RecentView};
 use crate::views::settings_page::{SettingsCallbacks, SettingsInitialPrefs, SettingsView};

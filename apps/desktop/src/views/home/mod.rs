@@ -27,20 +27,98 @@ pub(crate) use insights::{DuplicateGroupRow, HomeInsightsState, InsightFileRow, 
 #[allow(unused_imports)]
 pub(crate) use overview::{HomeSummaryViewModel, StorageCardModel};
 
+use crate::infra::saved_searches::SavedSearch;
+use crate::infra::workspaces::Workspace;
 use crate::services::catalog::{InsightsAnswer, InsightsService};
 use crate::services::transfer_service::TransferHistory;
 use crate::session::{Command, WorkspaceView};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::palette::Palette;
+use crate::theme::tokens::RADIUS_PILL;
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, StyledExt as _,
+    Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
 use gpui_kit::*;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// At most this many recently saved presets / smart views fit in the Home
+/// "快速继续" bar. Both stores already keep newest first; the bar only reads
+/// that order and never writes anything.
+pub(crate) const QUICK_CONTINUE_LIMIT: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickContinueKind {
+    Workspace,
+    SavedSearch,
+}
+
+/// One entry of the Home "快速继续" bar. `value` is the workspace id or the
+/// saved search's exact query, so a click can reopen it losslessly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuickContinueItem {
+    pub kind: QuickContinueKind,
+    pub id: String,
+    pub label: String,
+    pub value: String,
+    saved_at_nanos: u128,
+}
+
+/// What a Home "快速继续" click asks the shell to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuickContinueIntent {
+    OpenWorkspace(String),
+    OpenSavedSearch(String),
+}
+
+pub(crate) type QuickContinueHandler = Rc<dyn Fn(QuickContinueIntent, &mut Window, &mut App)>;
+
+/// Merges the two newest-first stores into one newest-first list and keeps the
+/// first [`QUICK_CONTINUE_LIMIT`] entries.
+///
+/// The persisted id carries the save timestamp (`workspace-{nanos}-…` /
+/// `saved-{nanos}-…`); parsing it is what lets entries from both stores be
+/// interleaved by real save time instead of grouping one kind first. An id
+/// without a readable timestamp keeps its store order and sorts last.
+pub(crate) fn quick_continue_items(
+    workspaces: &[Workspace],
+    saved_searches: &[SavedSearch],
+) -> Vec<QuickContinueItem> {
+    let mut items = Vec::with_capacity(workspaces.len() + saved_searches.len());
+    for workspace in workspaces {
+        items.push(QuickContinueItem {
+            kind: QuickContinueKind::Workspace,
+            id: workspace.id.clone(),
+            label: workspace.name.clone(),
+            value: workspace.id.clone(),
+            saved_at_nanos: saved_at_nanos(&workspace.id),
+        });
+    }
+    for search in saved_searches {
+        items.push(QuickContinueItem {
+            kind: QuickContinueKind::SavedSearch,
+            id: search.id.clone(),
+            label: search.title.clone(),
+            value: search.query_string.clone(),
+            saved_at_nanos: saved_at_nanos(&search.id),
+        });
+    }
+    // Stable sort keeps each store's newest-first order for unparseable ids.
+    items.sort_by_key(|item| std::cmp::Reverse(item.saved_at_nanos));
+    items.truncate(QUICK_CONTINUE_LIMIT);
+    items
+}
+
+fn saved_at_nanos(id: &str) -> u128 {
+    id.split_once('-')
+        .and_then(|(_, rest)| rest.split('-').next())
+        .and_then(|nanos| nanos.parse().ok())
+        .unwrap_or(0)
+}
 
 pub(crate) struct HomeView {
     store: Entity<SessionStore>,
@@ -53,6 +131,11 @@ pub(crate) struct HomeView {
     insights_answer: Option<Receiver<InsightsAnswer>>,
     /// Outcome of the last row action (path copied, or why it was not).
     insight_notice: Option<&'static str>,
+    /// Newest-first snapshots owned by the shell. Empty lists collapse the
+    /// whole "快速继续" bar to zero height.
+    quick_workspaces: Vec<Workspace>,
+    quick_saved_searches: Vec<SavedSearch>,
+    on_quick_continue: QuickContinueHandler,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -84,6 +167,9 @@ impl HomeView {
             insights_service,
             insights_answer: None,
             insight_notice: None,
+            quick_workspaces: Vec::new(),
+            quick_saved_searches: Vec::new(),
+            on_quick_continue: Rc::new(|_, _, _| {}),
             _subscriptions: vec![sub],
         };
         // Asked once when Home is shown; afterwards only an explicit refresh
@@ -143,6 +229,97 @@ impl HomeView {
         self.active_transfers = active_transfers;
         self.history = history;
         cx.notify();
+    }
+
+    /// Shell-pushed newest-first workspace snapshot for the quick bar.
+    pub(crate) fn set_quick_workspaces(
+        &mut self,
+        workspaces: Vec<Workspace>,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_workspaces = workspaces;
+        cx.notify();
+    }
+
+    /// Shell-pushed newest-first smart-view snapshot for the quick bar.
+    pub(crate) fn set_quick_saved_searches(
+        &mut self,
+        saved_searches: Vec<SavedSearch>,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_saved_searches = saved_searches;
+        cx.notify();
+    }
+
+    /// Installed once by the shell, which owns both persisted stores.
+    pub(crate) fn set_quick_continue_handler(&mut self, handler: QuickContinueHandler) {
+        self.on_quick_continue = handler;
+    }
+
+    /// Compact one-line "快速继续" pill bar. Returns `None` — and therefore
+    /// adds no gap or height — while both snapshots are empty.
+    fn render_quick_continue(&self, palette: &Palette) -> Option<Div> {
+        let items = quick_continue_items(&self.quick_workspaces, &self.quick_saved_searches);
+        if items.is_empty() {
+            return None;
+        }
+        let handler = self.on_quick_continue.clone();
+        let mut bar = h_flex()
+            .w_full()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(RADIUS_PILL)
+            .bg(palette.elevated_bg)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                Icon::new(IconName::Clock)
+                    .xsmall()
+                    .text_color(palette.text_muted),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(palette.text_muted)
+                    .child("快速继续"),
+            );
+        for item in items {
+            let (prefix, icon, intent, spoken) = match item.kind {
+                QuickContinueKind::Workspace => (
+                    "workspace",
+                    IconName::LayoutGrid,
+                    QuickContinueIntent::OpenWorkspace(item.value),
+                    format!("快速继续：打开工作区预设 {}", item.label),
+                ),
+                QuickContinueKind::SavedSearch => (
+                    "saved-search",
+                    IconName::Search,
+                    QuickContinueIntent::OpenSavedSearch(item.value),
+                    format!("快速继续：打开智能视图 {}", item.label),
+                ),
+            };
+            let handler = handler.clone();
+            bar = bar.child(
+                Button::new(SharedString::from(format!(
+                    "home-quick-{prefix}-{}",
+                    item.id
+                )))
+                .ghost()
+                .xsmall()
+                .rounded(RADIUS_PILL)
+                .icon(icon)
+                .label(item.label.clone())
+                .tooltip(spoken.clone())
+                .accessibility_label(spoken)
+                .max_w(px(280.))
+                .on_click(move |_, window, cx| handler(intent.clone(), window, cx)),
+            );
+        }
+        Some(bar)
     }
 }
 
@@ -260,12 +437,14 @@ impl Render for HomeView {
                 &palette,
             ));
 
-        let mut content = v_flex()
-            .w_full()
-            .max_w(px(1160.))
-            .mx_auto()
-            .gap_4()
-            .child(kpis);
+        let mut content = v_flex().w_full().max_w(px(1160.)).mx_auto().gap_4();
+
+        // "快速继续" sits above everything else and occupies no space at all
+        // when neither store has a saved entry.
+        if let Some(quick) = self.render_quick_continue(&palette) {
+            content = content.child(quick);
+        }
+        content = content.child(kpis);
 
         if vm.total_remotes == 0 || vm.missing_rclone {
             content = content.child(self.render_onboarding_hero(&vm, &palette, cx));
