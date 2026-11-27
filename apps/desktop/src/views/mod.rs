@@ -12,6 +12,7 @@ pub(crate) mod recent;
 pub(crate) mod settings_page;
 pub(crate) mod sheets;
 pub(crate) mod sidebar;
+pub(crate) mod status_bar;
 pub(crate) mod toast;
 pub(crate) mod transfer_pill;
 pub(crate) mod transfers;

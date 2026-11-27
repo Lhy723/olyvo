@@ -1,5 +1,8 @@
 use super::HomeView;
-use super::charts::{BarUnit, HomePieMetric, PieSliceDatum, QuotaBarDatum, kind_label};
+use super::charts::{
+    BarUnit, HomePieMetric, PieSliceDatum, QuotaBarDatum, QuotaWarningLevel, kind_label,
+    quota_usage,
+};
 use super::insights::{DuplicateGroupRow, HomeInsightsState, InsightFileRow, InsightsFailure};
 use crate::models::index_model::index_phase;
 use crate::services::transfer_service::TransferHistory;
@@ -60,6 +63,9 @@ pub(crate) struct HomeSummaryViewModel {
     pub history_interrupted: usize,
     pub history_failed: usize,
     pub bar_unit: BarUnit,
+    /// Minimum painted bar length. Zero keeps an explicitly reported zero-used
+    /// drive at the baseline instead of drawing GPUI's visibility stub.
+    pub quota_bar_min_length: f32,
     pub quota_bars: Vec<QuotaBarDatum>,
     pub quota_slices: Vec<PieSliceDatum>,
     pub index_slices: Vec<PieSliceDatum>,
@@ -115,7 +121,7 @@ impl HomeSummaryViewModel {
             used: u64,
             total: Option<u64>,
             free: Option<u64>,
-            slot: usize,
+            color_slot: usize,
         }
 
         let mut raw_bars: Vec<RawQuotaBar> = Vec::new();
@@ -135,7 +141,10 @@ impl HomeSummaryViewModel {
             }
 
             let quota = state.remote_quota(&remote.raw_name).clone();
-            let mut usage_ratio = None;
+            let usage_ratio = match &quota {
+                RemoteQuotaState::Available(q) => quota_usage(q.used_bytes, q.total_bytes).ratio,
+                _ => None,
+            };
             let quota_summary = match &quota {
                 RemoteQuotaState::Unprobed => {
                     if matches!(remote.source, RemoteSource::ManagedOAuth) {
@@ -164,24 +173,30 @@ impl HomeSummaryViewModel {
                             used,
                             total: q.total_bytes,
                             free: q.free_bytes,
-                            slot: ix,
+                            color_slot: ix,
                         });
                     }
-                    if let Some(total) = q.total_bytes {
+                    if let Some(total) = q.total_bytes.filter(|total| *total > 0) {
                         total_sum = total_sum.saturating_add(total);
                         total_seen = true;
                     }
-                    if let (Some(used), Some(total)) = (q.used_bytes, q.total_bytes) {
-                        if total > 0 {
-                            usage_ratio = Some((used as f64 / total as f64).clamp(0.0, 1.0) as f32);
-                        }
+                    if usage_ratio.is_some() {
                         let free_part = q
                             .free_bytes
                             .map(|f| format!(" · 剩余 {}", human_bytes(f)))
                             .unwrap_or_default();
                         SharedString::from(format!(
                             "已用 {} / {}{free_part}",
-                            human_bytes(used),
+                            human_bytes(q.used_bytes.expect("usage requires used bytes")),
+                            human_bytes(q.total_bytes.expect("usage requires total bytes"))
+                        ))
+                    } else if let Some(total) = q.total_bytes {
+                        let used_part = q
+                            .used_bytes
+                            .map(|used| format!("已用 {} / ", human_bytes(used)))
+                            .unwrap_or_default();
+                        SharedString::from(format!(
+                            "{used_part}{}（总容量无效，无法计算使用率）",
                             human_bytes(total)
                         ))
                     } else if let Some(used) = q.used_bytes {
@@ -231,18 +246,27 @@ impl HomeSummaryViewModel {
         }
 
         let max_used = raw_bars.iter().map(|b| b.used).max().unwrap_or(0);
+        let has_zero_used = raw_bars.iter().any(|b| b.used == 0);
+        // GPUI draws a minimum-length stub for a zero-height bar. That would
+        // invent usage where `rclone about` explicitly reported zero, so keep
+        // an honest baseline in the comparison chart when such a drive exists.
+        let min_used = if has_zero_used { 0. } else { 4. };
         let bar_unit = BarUnit::choose(max_used);
 
         let quota_bars: Vec<QuotaBarDatum> = raw_bars
             .iter()
-            .map(|b| QuotaBarDatum {
-                raw_name: b.raw_name.clone(),
-                label: b.label.clone(),
-                used_bytes: b.used,
-                total_bytes: b.total,
-                free_bytes: b.free,
-                scaled_used: bar_unit.scale(b.used),
-                color_slot: b.slot,
+            .map(|b| {
+                let usage = quota_usage(Some(b.used), b.total);
+                QuotaBarDatum {
+                    raw_name: b.raw_name.clone(),
+                    label: b.label.clone(),
+                    used_bytes: b.used,
+                    total_bytes: b.total,
+                    free_bytes: b.free,
+                    scaled_used: bar_unit.scale(b.used),
+                    warning_level: usage.level,
+                    color_slot: b.color_slot,
+                }
             })
             .collect();
 
@@ -253,7 +277,7 @@ impl HomeSummaryViewModel {
                 label: b.label.clone(),
                 value: b.used as f32,
                 detail: human_bytes(b.used),
-                color_slot: b.slot,
+                color_slot: b.color_slot,
                 kind: None,
             })
             .collect();
@@ -393,6 +417,7 @@ impl HomeSummaryViewModel {
             history_interrupted,
             history_failed,
             bar_unit,
+            quota_bar_min_length: min_used,
             quota_bars,
             quota_slices,
             index_slices,
@@ -647,9 +672,8 @@ impl HomeView {
         let raw_probe = remote.raw_name.clone();
 
         let bar_color = match model.usage_ratio {
-            Some(r) if r >= 0.92 => palette.danger,
-            Some(r) if r >= 0.80 => palette.amber,
-            _ => palette.accent,
+            Some(ratio) => QuotaWarningLevel::from_ratio(ratio).color(palette),
+            None => palette.text_subtle,
         };
 
         v_flex()
@@ -756,7 +780,7 @@ impl HomeView {
                                 bar.child(
                                     div()
                                         .h_full()
-                                        .w(relative(ratio.clamp(0.02, 1.0)))
+                                        .w(relative(ratio))
                                         .rounded_full()
                                         .bg(bar_color),
                                 )

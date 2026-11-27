@@ -56,6 +56,7 @@ use crate::views::sheets::preview_sheet;
 use crate::views::sheets::receipt_sheet::{self, RetryHandler};
 use crate::views::sheets::rename_sheet;
 use crate::views::sidebar::SidebarView;
+use crate::views::status_bar::{STATUS_BAR_HEIGHT, StatusBarView};
 use crate::views::toast::{ToastActionHandler, ToastHost, ToastKind};
 use crate::views::transfer_pill::TransferPillView;
 use crate::views::transfers::{
@@ -83,6 +84,7 @@ mod new;
 mod sheets;
 mod shortcuts;
 mod tab_bar;
+mod welcome;
 const PANE_GAP_PX: f32 = 10.0;
 const CANVAS_PADDING_PX: f32 = 8.0;
 const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -166,6 +168,7 @@ pub(crate) struct OlyvoApp {
     add_cloud_view: Entity<AddCloudView>,
     settings_view: Entity<SettingsView>,
     transfer_pill: Entity<TransferPillView>,
+    status_bar: Entity<StatusBarView>,
     toast_host: Entity<ToastHost>,
     command_search: Entity<CommandSearchOverlay>,
     help_sheet: Entity<HelpSheet>,
@@ -339,6 +342,31 @@ impl OlyvoApp {
         prefs.transfer_bandwidth_limit = self.transfer_bandwidth_limit;
         prefs.auto_index_refresh = self.auto_index_refresh;
         prefs
+    }
+
+    pub(super) fn apply_row_density(&mut self, density: RowDensity, cx: &mut Context<Self>) {
+        self.row_density = density;
+        for list in &self.file_lists {
+            list.update(cx, |view, cx| view.set_row_density(density, cx));
+        }
+        self.status_bar
+            .update(cx, |view, cx| view.set_row_density(density, cx));
+        let settings_prefs = SettingsInitialPrefs {
+            theme_pref: self.theme_pref,
+            row_density: density,
+            motion_pref: self.motion_pref,
+            startup_page: self.startup_page,
+            default_layout: self.default_layout,
+            probe_capabilities: self.probe_capabilities,
+            capability_timeout_ms: self.capability_timeout_ms,
+            transfer_bandwidth_limit: self.transfer_bandwidth_limit,
+            auto_index_refresh: self.auto_index_refresh,
+        };
+        self.settings_view
+            .update(cx, |view, cx| view.sync_prefs(settings_prefs, cx));
+        let prefs = self.snapshot_prefs(cx);
+        settings::save_ui_prefs_async(prefs, cx.background_executor());
+        cx.notify();
     }
 
     pub(super) fn sync_transfer_views(&mut self, cx: &mut Context<Self>) {
@@ -547,128 +575,6 @@ impl OlyvoApp {
         let win_width = f32::from(self.last_bounds.size.width).max(760.0);
         let width = (win_width - left - CANVAS_PADDING_PX).max(1.0);
         (left, width)
-    }
-
-    fn render_welcome_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = Palette::current(cx);
-        let state = self.store.read(cx).state();
-        let conn = state.connection();
-        let missing_rclone = matches!(conn, Connection::MissingRclone | Connection::Broken(_));
-        let store_add = self.store.clone();
-        let store_probe = self.store.clone();
-        let welcome_entity = cx.entity().downgrade();
-
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .rounded(px(12.))
-            .bg(palette.card_bg)
-            .border_1()
-            .border_color(palette.border)
-            .overflow_hidden()
-            .child(div().w_full().h(px(1.)).bg(palette.inset_highlight))
-            .child(
-                self.header
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h(TOOLBAR_HEIGHT)),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .p_8()
-                    .gap_4()
-                    .child(
-                        div()
-                            .size(px(56.))
-                            .rounded(px(14.))
-                            .bg(palette.accent_soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(IconName::Cloud)
-                                    .large()
-                                    .text_color(palette.accent_text),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child(if missing_rclone {
-                                "需要本地 rclone"
-                            } else {
-                                "连接你的第一个云盘"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(460.))
-                            .text_center()
-                            .text_sm()
-                            .text_color(palette.text_muted)
-                            .child(if missing_rclone {
-                                "Olyvo 使用本机 rclone 只读浏览云端目录，并仅在显式确认后执行不覆盖复制。请先安装 rclone（>= 1.76.0）后重新检测。"
-                            } else {
-                                "所有浏览默认只读；跨盘复制必须经预览确认且绝不覆盖同名文件。现在添加一个网盘即可开始浏览和建立本机文件名索引。"
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .when(missing_rclone, |this| {
-                                this.child(
-                                    Button::new("welcome-copy-install-command")
-                                        .outline()
-                                        .icon(IconName::Copy)
-                                        .label("复制安装命令")
-                                        .tooltip("复制 brew install rclone 到剪贴板")
-                                        .accessibility_label("复制 rclone 安装命令")
-                                        .on_click(move |_, _, cx| {
-                                            let welcome_entity = welcome_entity.clone();
-                                            cx.defer(move |cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    crate::models::setup_model::INSTALL_COMMAND
-                                                        .to_owned(),
-                                                ));
-                                                let _ = welcome_entity.update(cx, |app, cx| {
-                                                    app.push_toast("已复制 rclone 安装命令", cx);
-                                                });
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("welcome-reprobe")
-                                        .primary()
-                                        .icon(IconName::RefreshCw)
-                                        .label("重新检测 rclone")
-                                        .on_click(move |_, _, cx| {
-                                            store_probe.update(cx, |s, cx| {
-                                                s.dispatch(Command::Probe, cx);
-                                            });
-                                        }),
-                                )
-                            })
-                            .child(
-                                Button::new("welcome-add-cloud")
-                                    .when(!missing_rclone, |b| b.primary())
-                                    .icon(IconName::Plus)
-                                    .label("添加网盘")
-                                    .on_click(move |_, _, cx| {
-                                        store_add.update(cx, |s, cx| {
-                                            s.dispatch(
-                                                Command::SetWorkspaceView(WorkspaceView::AddCloud),
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            ),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn render_dual_pane_cards(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1076,6 +982,7 @@ impl Render for OlyvoApp {
                             .when(!sidebar_collapsed, |d| d.pl(px(0.)))
                             .child(self.render_tab_bar(sidebar_collapsed, window, cx))
                             .child(main_surface)
+                            .child(self.status_bar.clone())
                             // Transient confirmations sit bottom-centre, above the
                             // pill's corner; the host renders nothing when idle.
                             .child(self.toast_host.clone())
@@ -1084,7 +991,7 @@ impl Render for OlyvoApp {
                                     div()
                                         .absolute()
                                         .right(px(16.))
-                                        .bottom(px(16.))
+                                        .bottom(STATUS_BAR_HEIGHT + px(16.))
                                         .child(self.transfer_pill.clone()),
                                 )
                             }),

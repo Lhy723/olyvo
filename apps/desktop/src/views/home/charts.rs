@@ -120,6 +120,78 @@ impl BarUnit {
     }
 }
 
+/// Severity for a quota reported by `rclone about`. An absent or non-positive
+/// total cannot establish a usage percentage, so it stays neutral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuotaWarningLevel {
+    Normal,
+    Elevated,
+    Critical,
+    Unknown,
+}
+
+impl QuotaWarningLevel {
+    pub(crate) const fn from_ratio(ratio: f32) -> Self {
+        if ratio >= 0.95 {
+            Self::Critical
+        } else if ratio >= 0.85 {
+            Self::Elevated
+        } else {
+            Self::Normal
+        }
+    }
+
+    pub(crate) fn color(self, palette: &Palette) -> Hsla {
+        match self {
+            Self::Normal => palette.accent,
+            Self::Elevated => palette.amber,
+            Self::Critical => palette.danger,
+            Self::Unknown => palette.text_subtle,
+        }
+    }
+}
+
+/// A real usage percentage and its warning level. `ratio` stays in `0..=1`
+/// for display, while the severity uses the uncapped percentage so an
+/// over-reported `used` value can never be downgraded below critical.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct QuotaUsage {
+    pub ratio: Option<f32>,
+    pub level: QuotaWarningLevel,
+}
+
+pub(crate) fn quota_usage(used_bytes: Option<u64>, total_bytes: Option<u64>) -> QuotaUsage {
+    let Some(used) = used_bytes else {
+        return QuotaUsage {
+            ratio: None,
+            level: QuotaWarningLevel::Unknown,
+        };
+    };
+    let Some(total) = total_bytes.filter(|total| *total > 0) else {
+        return QuotaUsage {
+            ratio: None,
+            level: QuotaWarningLevel::Unknown,
+        };
+    };
+
+    // Comparing in basis points avoids rounding 84.99% or 94.99% up across a
+    // warning boundary. u128 keeps even u64::MAX inputs exact.
+    let percentage_bps = u128::from(used) * 10_000 / u128::from(total);
+    let level = if percentage_bps >= 9_500 {
+        QuotaWarningLevel::Critical
+    } else if percentage_bps >= 8_500 {
+        QuotaWarningLevel::Elevated
+    } else {
+        QuotaWarningLevel::Normal
+    };
+    let ratio = (used as f64 / total as f64).clamp(0.0, 1.0) as f32;
+
+    QuotaUsage {
+        ratio: Some(ratio),
+        level,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct QuotaBarDatum {
     pub raw_name: String,
@@ -128,6 +200,7 @@ pub(crate) struct QuotaBarDatum {
     pub total_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
     pub scaled_used: f64,
+    pub warning_level: QuotaWarningLevel,
     pub color_slot: usize,
 }
 
@@ -141,6 +214,43 @@ pub(crate) struct PieSliceDatum {
     pub kind: Option<FileKind>,
 }
 
+pub(crate) fn quota_tooltip(datum: &QuotaBarDatum) -> SharedString {
+    if let Some(total) = datum.total_bytes.filter(|total| *total > 0) {
+        let percent = (datum.used_bytes as f64 / total as f64) * 100.0;
+        let level = quota_usage(Some(datum.used_bytes), Some(total)).level;
+        let warning = match level {
+            QuotaWarningLevel::Normal => "正常",
+            QuotaWarningLevel::Elevated => "注意",
+            QuotaWarningLevel::Critical => "危险",
+            QuotaWarningLevel::Unknown => unreachable!("valid quota has a level"),
+        };
+        SharedString::from(format!(
+            "{} / {} · {percent:.2}% · {warning}",
+            human_bytes(datum.used_bytes),
+            human_bytes(total)
+        ))
+    } else if let Some(total) = datum.total_bytes {
+        SharedString::from(format!(
+            "{} / {} · 总容量无效，无法计算使用率",
+            human_bytes(datum.used_bytes),
+            human_bytes(total)
+        ))
+    } else {
+        SharedString::from(format!(
+            "{} · 未报告总容量，无法计算使用率",
+            human_bytes(datum.used_bytes)
+        ))
+    }
+}
+
+pub(crate) fn quota_bar_color(datum: &QuotaBarDatum, palette: &Palette) -> Hsla {
+    if datum.total_bytes.is_some_and(|total| total > 0) {
+        datum.warning_level.color(palette)
+    } else {
+        palette.text_subtle
+    }
+}
+
 impl HomeView {
     fn slot_color(slot: usize, palette: &Palette) -> Hsla {
         match slot % 5 {
@@ -148,7 +258,7 @@ impl HomeView {
             1 => palette.success,
             2 => palette.amber,
             3 => palette.danger,
-            _ => palette.accent_text,
+            _ => palette.text_subtle,
         }
     }
 
@@ -254,18 +364,8 @@ impl HomeView {
             .value_axis(true)
             .value_tick_count(4)
             .value_tick_format(move |v| format!("{v:.1} {unit_suffix}"))
-            .tooltip_value(|d, _| {
-                if let Some(total) = d.total_bytes {
-                    SharedString::from(format!(
-                        "{} / {}",
-                        human_bytes(d.used_bytes),
-                        human_bytes(total)
-                    ))
-                } else {
-                    human_bytes(d.used_bytes)
-                }
-            })
-            .fill(move |d, _, _, _| Self::slot_color(d.color_slot, &p_copy))
+            .tooltip_value(|d, _| quota_tooltip(d))
+            .fill(move |d, _, _, _| quota_bar_color(d, &p_copy))
             .corner_radii(Corners {
                 top_left: px(6.),
                 top_right: px(6.),
@@ -273,7 +373,7 @@ impl HomeView {
                 bottom_right: px(0.),
             })
             .max_band_width(px(44.))
-            .min_length(4.);
+            .min_length(vm.quota_bar_min_length);
 
         card.child(div().w_full().h(px(210.)).child(chart))
     }

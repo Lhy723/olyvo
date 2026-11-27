@@ -429,14 +429,7 @@ impl OlyvoApp {
                 on_change_density: {
                     let this = weak_app.clone();
                     Rc::new(move |density: RowDensity, cx: &mut App| {
-                        let _ = this.update(cx, |app, cx| {
-                            app.row_density = density;
-                            for list in &app.file_lists {
-                                list.update(cx, |v, cx| v.set_row_density(density, cx));
-                            }
-                            save_prefs(app, cx);
-                            cx.notify();
-                        });
+                        let _ = this.update(cx, |app, cx| app.apply_row_density(density, cx));
                     })
                 },
                 on_change_default_layout: {
@@ -488,6 +481,8 @@ impl OlyvoApp {
                               cx: &mut App| {
                             let _ = this.update(cx, |app, cx| {
                                 app.transfer_bandwidth_limit = limit;
+                                app.status_bar
+                                    .update(cx, |view, cx| view.set_bandwidth_limit(limit, cx));
                                 save_prefs(app, cx);
                                 cx.notify();
                             });
@@ -539,6 +534,23 @@ impl OlyvoApp {
                     view.refresh_storage_stats(cx);
                 }
                 view
+            })
+        };
+        let status_bar = {
+            let on_change_density = {
+                let this = weak_app.clone();
+                Rc::new(move |density: RowDensity, cx: &mut App| {
+                    let _ = this.update(cx, |app, cx| app.apply_row_density(density, cx));
+                })
+            };
+            cx.new(|cx| {
+                StatusBarView::new(
+                    store.clone(),
+                    row_density,
+                    prefs.transfer_bandwidth_limit,
+                    on_change_density,
+                    cx,
+                )
             })
         };
         let help_sheet = cx.new(|_| HelpSheet::new(store.clone()));
@@ -725,6 +737,7 @@ impl OlyvoApp {
             add_cloud_view,
             settings_view,
             transfer_pill,
+            status_bar,
             toast_host,
             command_search,
             help_sheet,

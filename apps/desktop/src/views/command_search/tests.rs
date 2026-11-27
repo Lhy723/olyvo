@@ -134,10 +134,34 @@ fn search_row_labels_never_contain_sentinel_tokens() {
     assert!(!debug_str.contains("设计稿/2026"));
     assert!(!debug_str.contains("olyvo_google_work"));
 
-    // Match highlighting handles CJK and ASCII cleanly.
-    let segments = split_highlighted_segments("路线图_2026_RoadMap.pdf", "路线 roadmap");
-    assert!(segments.iter().any(|(s, m)| s == "路线" && *m));
-    assert!(segments.iter().any(|(s, m)| s == "RoadMap" && *m));
+    // Match highlighting handles CJK, ASCII case and Emoji on UTF-8 boundaries.
+    let original = "路线图_2026_RoadMap🚀.pdf";
+    let segments = split_highlighted_segments(original, "路线 roadmap 🚀");
+    assert_eq!(
+        segments
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<String>(),
+        original
+    );
+    let matched = segments
+        .iter()
+        .filter(|(_, is_match)| *is_match)
+        .map(|(text, _)| text.as_str())
+        .collect::<String>();
+    assert!(matched.contains("路线"));
+    assert!(matched.contains("RoadMap"));
+    assert!(matched.contains("🚀"));
+    assert!(
+        split_highlighted_segments(original, "")
+            .iter()
+            .all(|(_, matched)| !matched)
+    );
+    assert!(
+        split_highlighted_segments(original, "missing")
+            .iter()
+            .all(|(_, matched)| !matched)
+    );
     assert_eq!(
         format_hit_parent_label(&hit),
         "olyvo_google_work:设计稿/2026"
