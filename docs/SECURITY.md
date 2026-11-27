@@ -148,6 +148,7 @@ Rules:
 | `transfers.jsonl.1`/`.2` and `.lock` | `0600` | `0600` (implemented) |
 | `rclone.conf` | implemented (ADR-0012, M44/M45/M46) | App-owned generic remote config, written only after confirmation; directory `0700`, file `0600`. Immutable generation snapshots `rclone.conf.olyvo-backup.<n>` are `0600` and append-only. |
 | `settings.txt` | `0600` | follows the umask (open item) |
+| `saved_searches.json` | `0600` | Explicit saved titles/queries only; atomic private replacement, 12-entry cap, query deduplication, corrupt input degrades to empty. Never included in diagnostics; ordinary search history remains memory-only. |
 | `catalog.sqlite3`/`-wal`/`-shm` | `0600` | `0600` (implemented; wired via `CatalogService`) |
 
 Implemented: `olyvo_journal::ensure_data_dir()` creates the directory with `0700` from the start and narrows an existing one; `ensure_private_file_mode()` sets `0600` and is applied to the journal, its rotated segments and the lock file. The catalog has crate-local equivalents (same invariant). Fix `settings.txt` with the shared helper next. Permission tests exist for the journal and for the catalog (`crates/catalog/tests/permissions.rs`, Unix-only) and inspect `stat` modes.

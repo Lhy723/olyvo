@@ -14,6 +14,7 @@ pub(crate) mod orphan_sweep;
 pub(crate) mod pinned;
 pub(crate) mod rclone_backend;
 pub(crate) mod safe_write;
+pub(crate) mod saved_searches;
 #[allow(dead_code)]
 pub(crate) mod settings;
 #[cfg(test)]

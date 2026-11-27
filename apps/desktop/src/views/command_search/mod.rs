@@ -14,6 +14,7 @@
 
 #![allow(dead_code)]
 
+use crate::infra::saved_searches::SavedSearch;
 use crate::infra::settings::MotionPreference;
 use crate::models::index_model::{IndexFailure, IndexPhase, IndexScan, IndexSnapshot};
 use crate::models::search_model::SearchStatus;
@@ -25,7 +26,7 @@ use crate::views::components::workspace_card;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::transition;
 use gpui_kit::component::{
-    Icon, Sizable as _, StyledExt as _,
+    Disableable as _, Icon, Sizable as _, StyledExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -67,6 +68,10 @@ pub(crate) use results::{
 /// Arguments: `(validated_parent_path, validated_live_entry, window, cx)`.
 pub(crate) type SearchCopyHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
 
+/// Explicit save-button intent. The shell owns the private file and defers the
+/// mutation so this listener never re-enters its own entity borrow.
+pub(crate) type SavedSearchHandler = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+
 /// Invoked after live parent re-listing validates a search/recent hit for download/open.
 /// Arguments: `(validated_parent_path, validated_live_entry, window, cx)`.
 pub(crate) type SearchDownloadHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, &mut App)>;
@@ -104,8 +109,15 @@ pub(crate) struct CommandSearchOverlay {
     search_input: Entity<InputState>,
     overlay_focus: FocusHandle,
     focus_guard: SearchFocusGuard,
+    on_save: SavedSearchHandler,
     on_copy: SearchCopyHandler,
     on_download: SearchDownloadHandler,
+    saved_searches: Vec<SavedSearch>,
+    saved_searches_ready: bool,
+    saved_searches_busy: bool,
+    save_pending: bool,
+    /// `(success, message)`, kept inline rather than toast-only on failure.
+    saved_search_notice: Option<(bool, &'static str)>,
     revalidating_key: Option<String>,
     was_open: bool,
     motion_pref: MotionPreference,
@@ -122,6 +134,7 @@ pub(crate) struct CommandSearchOverlay {
 impl CommandSearchOverlay {
     pub(crate) fn new(
         store: Entity<SessionStore>,
+        on_save: SavedSearchHandler,
         on_copy: SearchCopyHandler,
         on_download: SearchDownloadHandler,
         window: &mut Window,
@@ -149,6 +162,7 @@ impl CommandSearchOverlay {
                 InputEvent::Change => {
                     let value = input.read(cx).value().to_string();
                     if value != this.store.read(cx).state().search().query() {
+                        this.saved_search_notice = None;
                         if !this.applying_history {
                             this.history.reset_cursor();
                         }
@@ -179,6 +193,7 @@ impl CommandSearchOverlay {
                 this.focus_guard.clear_for_close_or_pivot();
                 this.revalidating_key = None;
                 this.account_menu_open = false;
+                this.saved_search_notice = None;
             }
             cx.notify();
         });
@@ -190,8 +205,14 @@ impl CommandSearchOverlay {
             search_input,
             overlay_focus,
             focus_guard,
+            on_save,
             on_copy,
             on_download,
+            saved_searches: Vec::new(),
+            saved_searches_ready: false,
+            saved_searches_busy: false,
+            save_pending: false,
+            saved_search_notice: None,
             revalidating_key: None,
             was_open,
             motion_pref: MotionPreference::System,
@@ -206,6 +227,84 @@ impl CommandSearchOverlay {
     pub(crate) fn set_motion_pref(&mut self, pref: MotionPreference, cx: &mut Context<Self>) {
         self.motion_pref = pref;
         cx.notify();
+    }
+
+    pub(crate) fn set_saved_searches(
+        &mut self,
+        entries: Vec<SavedSearch>,
+        ready: bool,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_searches = entries;
+        self.saved_searches_ready = ready;
+        self.saved_searches_busy = busy;
+        if ready && !busy {
+            self.save_pending = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_saved_search_save(
+        &mut self,
+        success: bool,
+        message: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_pending = false;
+        self.saved_search_notice = Some((success, message));
+        cx.notify();
+    }
+
+    fn save_current_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.current_query(cx);
+        let duplicate = self
+            .saved_searches
+            .iter()
+            .any(|entry| entry.query_string == query.trim());
+        if !self.saved_searches_ready
+            || self.saved_searches_busy
+            || self.save_pending
+            || query.trim().is_empty()
+            || duplicate
+        {
+            return;
+        }
+        self.save_pending = true;
+        self.saved_search_notice = None;
+        cx.notify();
+        let title = SavedSearch::suggested_title(&query);
+        (self.on_save)(title, query, window, cx);
+    }
+
+    fn render_saved_search_button(&self, query: &str, cx: &mut Context<Self>) -> Button {
+        let duplicate = self
+            .saved_searches
+            .iter()
+            .any(|entry| entry.query_string == query.trim());
+        let disabled = !self.saved_searches_ready
+            || self.saved_searches_busy
+            || self.save_pending
+            || self.folder_only
+            || query.trim().is_empty()
+            || duplicate;
+        Button::new("cmd-search-save-view")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Pin)
+            .label("保存为智能视图")
+            .accessibility_label("保存为智能视图")
+            .tooltip(if self.folder_only {
+                "文件夹筛选仅在当前 ⌘K 生效；清除该筛选后才能保存"
+            } else if duplicate {
+                "相同查询已保存，可在侧栏智能视图中打开"
+            } else {
+                "将当前查询与筛选条件保存到本机侧栏"
+            })
+            .disabled(disabled)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.save_current_view(window, cx);
+            }))
     }
 
     /// Synchronizes an externally supplied structured query before focusing.
@@ -252,6 +351,7 @@ impl CommandSearchOverlay {
     /// palette already owns: the chips create no extra query, no extra thread
     /// and no second index handle.
     fn apply_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.saved_search_notice = None;
         self.store.update(cx, |store, cx| {
             store.dispatch(Command::SetSearchQuery(query.clone()), cx);
         });
@@ -622,6 +722,15 @@ impl Render for CommandSearchOverlay {
 
         let mut content = v_flex().w_full().gap_3().p_4();
 
+        if let Some((success, message)) = self.saved_search_notice {
+            let alert = if success {
+                Alert::success("cmd-search-saved-view-feedback", message)
+            } else {
+                Alert::error("cmd-search-saved-view-feedback", message)
+            };
+            content = content.child(alert.title("智能视图"));
+        }
+
         if let Some((action, failure)) = index_failure {
             content = content.child(
                 h_flex()
@@ -774,6 +883,7 @@ impl Render for CommandSearchOverlay {
                                 ),
                             ),
                     )
+                    .child(self.render_saved_search_button(&query, cx))
                     .child({
                         let store = self.store.clone();
                         let rows = export_rows;

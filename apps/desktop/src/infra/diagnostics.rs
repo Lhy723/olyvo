@@ -21,9 +21,9 @@
 //!   names, run ids, remotes and verification-issue text are dropped.
 //!
 //! What is deliberately absent: file/folder names, cloud or local paths,
-//! remote names, account e-mails, search queries, tokens, `client_secret`,
-//! rclone stderr and the local data-directory path (the UI shows a fixed
-//! `~/Library/Application Support/Olyvo` display string instead).
+//! remote names, account e-mails, search queries, saved-search titles/queries,
+//! tokens, `client_secret`, rclone stderr and the local data-directory path
+//! (the UI shows a fixed `~/Library/Application Support/Olyvo` display string instead).
 //!
 //! Exports are written `0600` inside the existing private `0700` data directory
 //! with `create_new`, so an export can never overwrite a user file.
@@ -129,7 +129,7 @@ pub(crate) const INCLUDED_ITEMS: [&str; 7] = [
 pub(crate) const EXCLUDED_ITEMS: [&str; 5] = [
     "任何文件名、文件夹名、云端路径或本地绝对路径",
     "remote 名称、账号邮箱或授权信息",
-    "搜索历史或查询词",
+    "搜索历史、已保存智能视图标题或查询词",
     "token、client_secret、密码或 rclone 配置内容",
     "rclone stderr、原始命令行或进程环境",
 ];
@@ -635,6 +635,8 @@ mod tests {
     // the export must still never print it.
     const REMOTE_SENTINEL: &str = "leak_remote_sentinel";
     const QUERY_SENTINEL: &str = "LEAK-QUERY-SENTINEL";
+    const SAVED_TITLE_SENTINEL: &str = "LEAK-SAVED-TITLE-SENTINEL";
+    const SAVED_QUERY_SENTINEL: &str = "LEAK-SAVED-QUERY-SENTINEL";
     const TOKEN_SENTINEL: &str = "LEAK-TOKEN-SENTINEL";
     const SECRET_SENTINEL: &str = "LEAK-CLIENT-SECRET-SENTINEL";
     const STDERR_SENTINEL: &str = "LEAK-STDERR-SENTINEL";
@@ -671,6 +673,13 @@ mod tests {
         let meta =
             format!(r#"{{"{REMOTE_SENTINEL}":{{"backend":"webdav","label":"{EMAIL_SENTINEL}"}}}}"#);
         fs::write(dir.path().join("remotes_meta.json"), meta).expect("meta");
+
+        // 1b. An explicitly saved search with sensitive title/query sentinels.
+        let mut saved = crate::infra::saved_searches::SavedSearchStore::load(dir.path());
+        saved
+            .add(SAVED_TITLE_SENTINEL, SAVED_QUERY_SENTINEL)
+            .expect("save sentinel search");
+        assert!(dir.path().join("saved_searches.json").exists());
 
         // 2. A real catalog containing a sentinel account and a sentinel path.
         {
@@ -728,6 +737,8 @@ mod tests {
             PATH_SENTINEL,
             REMOTE_SENTINEL,
             QUERY_SENTINEL,
+            SAVED_TITLE_SENTINEL,
+            SAVED_QUERY_SENTINEL,
             TOKEN_SENTINEL,
             SECRET_SENTINEL,
             STDERR_SENTINEL,

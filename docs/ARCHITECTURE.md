@@ -136,6 +136,7 @@ Contents (implemented unless marked):
 | `transfers.jsonl.lock` | implemented | Sibling lock file for the exclusive append lock (`0600`); contains no data. |
 | `settings.txt` | implemented | Theme mode only. Never credentials. Still written with `fs::write`, so its mode follows the umask until a later permissions task. |
 | `window.txt` | implemented (W5A/M11) | Window width/height and last route. Never credentials. Written with `fs::write`, so its mode follows the umask like `settings.txt`. |
+| `saved_searches.json` | implemented (V6-5A) | At most 12 explicitly saved `(id, title, query_string)` entries. Query-deduplicated, atomically replaced through a synced `0600` sibling; corrupt input degrades to an empty list. Ordinary search history is never persisted. |
 | `catalog.sqlite3` (+`-wal`, `-shm`) | implemented, wired via `CatalogService` (C3/U3/M26); `recent_files` merged (C5/M29) and consumed by Home/Recent (M32) | Opt-in filename metadata index. Migration backups `catalog.sqlite3.backup-*` may appear during an upgrade and are removed by clear. |
 | `logs/` | planned | Redacted diagnostic logs; no filenames, paths, queries or tokens. |
 | `rclone.conf` (+ `rclone.conf.olyvo-backup.<n>`) | implemented (ADR-0012, S7c/M46) | App-owned generic remote config (`0600`) and immutable generation snapshots (`0600`); never the user's config. |

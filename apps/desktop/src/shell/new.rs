@@ -15,6 +15,7 @@ impl OlyvoApp {
     /// `pub(super)` (visible in `shell`) constructor is unreachable (E0624).
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, prefs: UiPrefs) -> Self {
         let app_settings = settings::load_app_settings();
+        let saved_searches_data_dir = olyvo_journal::default_data_dir();
         let theme_pref = app_settings.theme;
         let list_column_widths = cx.new(|_| app_settings.list_column_widths);
         sync_theme_for_window(theme_pref, window, cx);
@@ -374,9 +375,26 @@ impl OlyvoApp {
 
         let toast_host = cx.new(|_| ToastHost::new());
 
+        let on_save_saved_search: SavedSearchHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |title, query, _window, cx| {
+                let this = this.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        app.request_save_saved_search(title, query, cx);
+                    });
+                });
+            })
+        };
         let command_search = cx.new(|cx| {
-            let mut overlay =
-                CommandSearchOverlay::new(store.clone(), search_copy, search_download, window, cx);
+            let mut overlay = CommandSearchOverlay::new(
+                store.clone(),
+                on_save_saved_search,
+                search_copy,
+                search_download,
+                window,
+                cx,
+            );
             overlay.set_motion_pref(motion_pref, cx);
             overlay
         });
@@ -760,6 +778,12 @@ impl OlyvoApp {
             capability_timeout_ms,
             transfer_bandwidth_limit: prefs.transfer_bandwidth_limit,
             auto_index_refresh: prefs.auto_index_refresh,
+            saved_searches: Vec::new(),
+            saved_searches_data_dir,
+            saved_searches_ready: false,
+            saved_searches_busy: false,
+            saved_searches_load_failed: false,
+            saved_search_notice: None,
             drag: WindowDragHandle::new(),
             elapsed_ticker_running: false,
             focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate::default(),
@@ -785,6 +809,7 @@ impl OlyvoApp {
         app.store.update(cx, |store, cx| {
             store.configure_auto_index(prefs.auto_index_refresh, cx);
         });
+        app.load_saved_searches(cx);
         app.update_window_focus(window.is_window_active(), cx);
         app.refresh_history(cx);
         // A fresh window has no focused element; without this, global

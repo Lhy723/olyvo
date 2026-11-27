@@ -4,6 +4,7 @@
 //! rebuilds the remote list, and `SidebarCollapsible::Offcanvas` collapses
 //! cleanly to `0px` (`⌘\`) without losing keyboard clarity.
 
+use crate::infra::saved_searches::SavedSearch;
 use crate::models::accounts_model::AccountsCommand;
 use crate::motion::{effective_spring, micro_transition};
 use crate::session::{
@@ -20,7 +21,9 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
 };
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::CloudPath;
@@ -45,6 +48,10 @@ pub(crate) fn remote_icon(remote: &SidebarRemote) -> IconName {
     }
 }
 
+fn saved_search_delete_label(title: &str) -> String {
+    format!("删除智能视图 {title}")
+}
+
 fn remote_root(raw_name: &str) -> Option<CloudPath> {
     let short = raw_name.strip_prefix("app/").unwrap_or(raw_name);
     let root = CloudPath::root(short).ok()?;
@@ -63,10 +70,23 @@ pub(crate) struct SidebarView {
     /// a snapshot and reports intents back through `on_pin_intent`.
     pinned: Vec<crate::infra::pinned::PinnedFolder>,
     on_pin_intent: PinIntentHandler,
+    saved_searches: Vec<SavedSearch>,
+    saved_searches_busy: bool,
+    saved_searches_load_failed: bool,
+    saved_search_notice: Option<&'static str>,
+    on_saved_search_intent: SavedSearchIntentHandler,
     _subscriptions: Vec<Subscription>,
 }
 
 pub(crate) type PinIntentHandler = Rc<dyn Fn(PinIntent, &mut Window, &mut App)>;
+pub(crate) type SavedSearchIntentHandler = Rc<dyn Fn(SavedSearchIntent, &mut Window, &mut App)>;
+
+/// Sidebar intents are deferred by the shell before it updates this view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SavedSearchIntent {
+    Open(String),
+    Delete(String),
+}
 
 /// What a click inside the "常用位置" group asks the shell to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +110,103 @@ impl SidebarView {
     /// Installed once by the shell, which owns the persisted store.
     pub(crate) fn set_pin_handler(&mut self, handler: PinIntentHandler) {
         self.on_pin_intent = handler;
+    }
+
+    pub(crate) fn set_saved_searches(
+        &mut self,
+        entries: Vec<SavedSearch>,
+        busy: bool,
+        load_failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_searches = entries;
+        self.saved_searches_busy = busy;
+        self.saved_searches_load_failed = load_failed;
+        cx.notify();
+    }
+
+    pub(crate) fn set_saved_search_handler(&mut self, handler: SavedSearchIntentHandler) {
+        self.on_saved_search_intent = handler;
+    }
+
+    pub(crate) fn set_saved_search_notice(
+        &mut self,
+        notice: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_search_notice = notice;
+        cx.notify();
+    }
+
+    /// A submenu gives the section a real caret and click-to-toggle behavior
+    /// while keeping the Kit's sidebar semantics and stable keyed open state.
+    fn saved_searches_group(&self) -> SidebarMenuItem {
+        let mut children: Vec<SidebarMenuItem> = Vec::new();
+        for entry in &self.saved_searches {
+            let label = SharedString::from(entry.title.clone());
+            let query = entry.query_string.clone();
+            let id = entry.id.clone();
+            let delete_id = id.clone();
+            let delete_label = saved_search_delete_label(&entry.title);
+            let handler = self.on_saved_search_intent.clone();
+            let delete_handler = handler.clone();
+            let busy = self.saved_searches_busy;
+            children.push(
+                SidebarMenuItem::new(label.clone())
+                    .accessibility_label(format!("打开智能视图 {label}"))
+                    .icon(IconName::Search)
+                    .suffix(move |_window, _cx| {
+                        let id = delete_id.clone();
+                        let handler = delete_handler.clone();
+                        div()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "sidebar-delete-saved-search-{id}"
+                                )))
+                                .icon(IconName::Close)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("删除智能视图")
+                                .accessibility_label(delete_label.clone())
+                                .disabled(busy)
+                                .on_click(
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        handler(SavedSearchIntent::Delete(id.clone()), window, cx);
+                                    },
+                                ),
+                            )
+                            .into_any_element()
+                    })
+                    .on_click(move |_, window, cx| {
+                        handler(SavedSearchIntent::Open(query.clone()), window, cx);
+                    }),
+            );
+        }
+        if let Some(notice) = self.saved_search_notice {
+            children.push(
+                SidebarMenuItem::new(notice)
+                    .icon(IconName::Info)
+                    .disable(true),
+            );
+        } else if self.saved_searches.is_empty() {
+            let label = if self.saved_searches_load_failed {
+                "智能视图读取失败，当前显示为空；保存新视图可修复"
+            } else {
+                "暂无智能视图，可在 ⌘K 点击“保存为智能视图”"
+            };
+            children.push(
+                SidebarMenuItem::new(label)
+                    .icon(IconName::Info)
+                    .disable(true),
+            );
+        }
+        SidebarMenuItem::new("智能视图")
+            .accessibility_label("智能视图，点击折叠或展开")
+            .icon(IconName::Pin)
+            .click_to_toggle(true)
+            .default_open(true)
+            .children(children)
     }
 
     /// `常用位置` group: pinned directories plus a `+` that pins whatever the
@@ -219,6 +336,11 @@ impl SidebarView {
             active_tasks_count: 0,
             pinned: Vec::new(),
             on_pin_intent: Rc::new(|_, _, _| {}),
+            saved_searches: Vec::new(),
+            saved_searches_busy: false,
+            saved_searches_load_failed: false,
+            saved_search_notice: None,
+            on_saved_search_intent: Rc::new(|_, _, _| {}),
             _subscriptions: vec![sub],
         }
     }
@@ -490,7 +612,7 @@ impl Render for SidebarView {
             })
             .child(remotes_menu);
 
-        let mut views_menu = SidebarMenu::new()
+        let views_menu = SidebarMenu::new()
             .child(
                 SidebarMenuItem::new("首页概览")
                     .icon(IconName::LayoutDashboard)
@@ -547,10 +669,8 @@ impl Render for SidebarView {
                         });
                     }),
             );
-        let views_group = SidebarGroup::new("视图").child({
-            let _ = &mut views_menu;
-            views_menu
-        });
+        let views_group =
+            SidebarGroup::new("视图").child(views_menu.child(self.saved_searches_group()));
         let pinned_group = self.pinned_group();
 
         let footer = h_flex()
@@ -677,7 +797,7 @@ impl Render for SidebarView {
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_indicator, remote_icon, remote_root};
+    use super::{probe_indicator, remote_icon, remote_root, saved_search_delete_label};
     use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
     use crate::theme::Palette;
     use gpui_kit::assets::IconName;
@@ -724,5 +844,17 @@ mod tests {
         assert_eq!(remote_root("drive").unwrap().to_string(), "drive:");
         assert_eq!(remote_root("app/nas").unwrap().to_string(), "app/nas:");
         assert!(remote_root("app/").is_none());
+    }
+
+    #[test]
+    fn saved_search_delete_buttons_have_chinese_accessibility_names() {
+        assert_eq!(
+            saved_search_delete_label("近 7 天 PDF"),
+            "删除智能视图 近 7 天 PDF"
+        );
+        let source = include_str!("sidebar.rs");
+        let implementation = source.split("#[cfg(test)]").next().unwrap();
+        assert!(implementation.contains(".click_to_toggle(true)"));
+        assert!(implementation.contains(".accessibility_label(delete_label.clone())"));
     }
 }

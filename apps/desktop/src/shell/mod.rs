@@ -11,6 +11,7 @@
 
 use crate::infra::async_signal::AsyncSignal;
 use crate::infra::rclone_backend::RcloneBackend;
+use crate::infra::saved_searches::SavedSearch;
 use crate::infra::settings::{
     self, AutoIndexRefreshInterval, BrowseViewMode, MotionPreference, RowDensity, StartupPage,
     TabSnapshot, ThemePreference, TransferBandwidthLimit, UiPrefs, normalize_capability_timeout_ms,
@@ -39,7 +40,7 @@ use crate::theme::{
 };
 use crate::views::add_cloud::AddCloudView;
 use crate::views::command_search::{
-    CommandSearchOverlay, SearchCopyHandler, SearchDownloadHandler,
+    CommandSearchOverlay, SavedSearchHandler, SearchCopyHandler, SearchDownloadHandler,
 };
 use crate::views::file_list::{
     CopyRequestHandler, FileListView, InspectRequestHandler, OpenFileHandler, PasteRequestHandler,
@@ -81,6 +82,7 @@ use std::time::{Duration, Instant};
 mod export;
 mod focus_reclaim;
 mod new;
+mod saved_searches;
 mod sheets;
 mod shortcuts;
 mod tab_bar;
@@ -187,6 +189,12 @@ pub(crate) struct OlyvoApp {
     capability_timeout_ms: u64,
     transfer_bandwidth_limit: TransferBandwidthLimit,
     auto_index_refresh: AutoIndexRefreshInterval,
+    saved_searches: Vec<SavedSearch>,
+    saved_searches_data_dir: Option<PathBuf>,
+    saved_searches_ready: bool,
+    saved_searches_busy: bool,
+    saved_searches_load_failed: bool,
+    saved_search_notice: Option<&'static str>,
     drag: WindowDragHandle,
     elapsed_ticker_running: bool,
     focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate,

@@ -67,6 +67,13 @@ Four atomic commits: `04832d9` (V6-1A), `b5fb019` (V6-1B), `e765632` (V6-2A), `H
 - `session/tests.rs` covers the eight-snapshot cap, LIFO restoration with a fresh owned listing, duplicate route/directory copying, max-tab protection, close-other/close-right boundaries, unknown IDs and the one-tab invariant. All non-test desktop implementation files remain ≤1,200 lines.
 - **Still unverified:** real macOS right-click menu, keyboard delivery and on-screen restore behavior.
 
+## V6-5A — Saved Searches / 智能视图 (2026-11-27)
+
+- **DONE in code; GUI unobserved.** The new `infra/saved_searches.rs` (346 lines including tests) owns only explicitly saved `(id, title, query_string)` entries. Save/delete intents are serialized by the shell and executed off the UI thread; a synced `0600` sibling is atomically renamed over `saved_searches.json` inside the `0700` data directory. Queries are trimmed and deduplicated, the 13th distinct query is refused without changing the list, and malformed/unreadable input becomes an empty list with `load_failed` surfaced in the sidebar.
+- ⌘K writes nothing until its “保存为智能视图” button is clicked. The sidebar's collapsible “智能视图” submenu reuses `OpenSearchWithQuery` (one query, the existing 150 ms debounce and local index), and every delete button has a Chinese `accessibility_label`. Save/delete failures stay inline with preserved-state/retry guidance.
+- `diagnostics.rs` seeds saved-title and saved-query sentinels into the real private file and asserts zero hits in the export. `command_search/history.rs` is unchanged and still has a source-level no-file-I/O regression.
+- **Still unverified:** on-screen save/reopen/delete/collapse behavior, Chinese IME around the new button and VoiceOver pronunciation.
+
 ## V5 Wave 1–2 acceptance scorecard (2026-11-26)
 
 Six atomic commits: `2dab151` (V5-1A Part 1), `0bb68a1` (V5-1A Part 2), `519db04` (V5-1B), `b36f89a` (V5-2A), `e4b1b8d` (V5-2B), `HEAD` (V5-2C). Every commit passed `scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo test -p olyvo-desktop --features keychain-oauth`.

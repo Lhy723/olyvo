@@ -141,6 +141,7 @@ Resolved by `olyvo_journal::default_data_dir()`:
 | `transfers.jsonl.lock` | Exclusive append lock; no data. | `0600` |
 | `settings.txt` | Theme mode only. | follows the umask (open item; target `0600`) |
 | `window.txt` | Window width/height and last route (W5A/M11); no credentials. | follows the umask (open item; target `0600`) |
+| `saved_searches.json` | Up to 12 explicitly saved search titles/queries; ordinary history stays memory-only. | `0600`, atomic sibling rename in `0700` directory |
 | `catalog.sqlite3` (+`-wal`, `-shm`) | Opt-in filename index (wired through `CatalogService`, C3/U3/M26; read-only `recent_files` query C5/M29, consumed by Home/Recent via M32 with journal records kept separate). Migration backups `catalog.sqlite3.backup-*` may appear during an upgrade. | `0600`, directory `0700` |
 | `rclone.conf` (+ `rclone.conf.olyvo-backup.<n>`) | App-owned generic remote config (`0600`, ADR-0012/S7c) and immutable generation backups (`0600`); never the user's config. Secrets are plaintext and may appear in argv. | `0600`, directory `0700` |
 
