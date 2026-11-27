@@ -341,6 +341,7 @@ impl OlyvoApp {
             probe_capabilities: self.probe_capabilities,
             capability_timeout_ms: self.capability_timeout_ms,
             transfer_bandwidth_limit: self.transfer_bandwidth_limit,
+            auto_index_refresh: self.auto_index_refresh,
         };
         self.settings_view.update(cx, |view, cx| {
             view.sync_prefs(prefs, cx);

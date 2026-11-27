@@ -157,6 +157,8 @@ pub struct IndexAccount {
     pub status: AccountStatus,
     pub entry_count: u64,
     pub stale: bool,
+    /// Last successful scan completion, used by optional idle refresh.
+    pub last_scan_finished_at: Option<i64>,
     /// Last persisted scan failure token, mapped to an actionable reason.
     pub scan_error: Option<IndexFailure>,
 }
@@ -227,6 +229,7 @@ impl IndexSnapshot {
                 status: AccountStatus::Never,
                 entry_count: 0,
                 stale: false,
+                last_scan_finished_at: None,
                 scan_error: None,
             })
     }
@@ -364,6 +367,7 @@ mod tests {
             status,
             entry_count: entries,
             stale: false,
+            last_scan_finished_at: None,
             scan_error: None,
         }
     }

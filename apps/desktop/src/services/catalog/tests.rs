@@ -295,6 +295,46 @@ fn enabling_and_scanning_reports_progress_and_writes_rows() {
 }
 
 #[test]
+fn targeted_scan_visits_only_requested_enabled_accounts() {
+    let source = FakeSource::new(vec![file("docs/report.pdf")]);
+    let calls = source.calls.clone();
+    let (_dir, mut service) = enabled_service("targeted-scan", source);
+    service.refresh_status(vec!["drive".to_owned(), "backup".to_owned()]);
+    wait_for(
+        &mut service,
+        Duration::from_secs(5),
+        |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.accounts.len() == 2),
+    );
+    for remote in ["drive", "backup"] {
+        service.set_account_enabled(remote.to_owned(), true);
+    }
+    wait_for(
+        &mut service,
+        Duration::from_secs(5),
+        |event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.enabled_count() == 2),
+    );
+
+    service.start_scan_for(vec!["drive".to_owned(), "not-enabled".to_owned()]);
+    let events = wait_until(&mut service, Duration::from_secs(10), |events| {
+        events.iter().any(
+            |event| matches!(event, CatalogEvent::ScanFinished { remote, .. } if remote == "drive"),
+        ) && events
+            .iter()
+            .any(|event| matches!(event, CatalogEvent::Snapshot(snapshot) if snapshot.entries == 1))
+    });
+    assert!(!events.iter().any(|event| {
+        matches!(event, CatalogEvent::ScanFinished { remote, .. } if remote == "backup")
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let snapshot = last_snapshot(&events);
+    assert_eq!(
+        snapshot.account("backup").unwrap().status,
+        AccountStatus::Never
+    );
+    service.shutdown();
+}
+
+#[test]
 fn a_cancelled_scan_is_not_reported_as_complete() {
     let files: Vec<ListedEntry> = (0..80)
         .map(|index| file(&format!("docs/file-{index:03}.txt")))

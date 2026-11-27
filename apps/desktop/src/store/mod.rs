@@ -8,16 +8,18 @@
 //! events. A search is sent only after the 150 ms debounce, and a new query
 //! cancels the in-flight [`CancelToken`] before it starts another one.
 
+use crate::infra::settings::AutoIndexRefreshInterval;
 use crate::models::search_model::SearchRequestId;
 use crate::services::catalog::CatalogService;
 use crate::session::{
     ActiveSheet, Command, Effect, Event, PaneId, Route, SessionState, TabState, WorkspaceView,
 };
-use gpui_kit::{Context, EventEmitter};
+use gpui_kit::{Context, EventEmitter, Task};
 use olyvo_catalog::CancelToken;
 use olyvo_domain::CloudEntry;
 use std::{collections::BTreeMap, sync::Arc};
 
+mod auto_index;
 mod config;
 pub(crate) mod diff;
 mod listing;
@@ -57,6 +59,11 @@ pub(crate) struct SessionStore {
     accounts: Arc<dyn crate::models::accounts_contract::AccountGateway>,
     /// The one debounce timer alive for the current query generation.
     scheduled_search: Option<SearchRequestId>,
+    auto_index_refresh: AutoIndexRefreshInterval,
+    auto_index_generation: u64,
+    auto_index_task: Option<Task<()>>,
+    auto_index_transfer_busy: bool,
+    auto_index_retry_at: Option<i64>,
     /// Active cancellation flag for the running `rclone authorize` Quick OAuth
     /// task, if any. Flipped on cancel or `SessionStore` drop so no child stays
     /// bound to `127.0.0.1:53682`.
@@ -107,6 +114,11 @@ impl SessionStore {
             recent_tokens: BTreeMap::new(),
             accounts: crate::models::accounts_contract::production_gateway(),
             scheduled_search: None,
+            auto_index_refresh: prefs.auto_index_refresh,
+            auto_index_generation: 0,
+            auto_index_task: None,
+            auto_index_transfer_busy: false,
+            auto_index_retry_at: None,
             quick_oauth_cancel: None,
             listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,
@@ -143,6 +155,11 @@ impl SessionStore {
             recent_tokens: BTreeMap::new(),
             accounts: crate::models::accounts_contract::production_gateway(),
             scheduled_search: None,
+            auto_index_refresh: prefs.auto_index_refresh,
+            auto_index_generation: 0,
+            auto_index_task: None,
+            auto_index_transfer_busy: false,
+            auto_index_retry_at: None,
             quick_oauth_cancel: None,
             listing_cache: crate::infra::listing_cache::DirListingCache::default(),
             clipboard: None,

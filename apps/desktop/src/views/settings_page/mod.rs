@@ -9,8 +9,8 @@
 
 use crate::infra::diagnostics::{self, EXCLUDED_ITEMS, INCLUDED_ITEMS};
 use crate::infra::settings::{
-    MotionPreference, RowDensity, StartupPage, ThemePreference, TransferBandwidthLimit,
-    normalize_capability_timeout_ms,
+    AutoIndexRefreshInterval, MotionPreference, RowDensity, StartupPage, ThemePreference,
+    TransferBandwidthLimit, normalize_capability_timeout_ms,
 };
 use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::ConfigCommand;
@@ -65,6 +65,7 @@ pub(crate) struct SettingsInitialPrefs {
     pub probe_capabilities: bool,
     pub capability_timeout_ms: u64,
     pub transfer_bandwidth_limit: TransferBandwidthLimit,
+    pub auto_index_refresh: AutoIndexRefreshInterval,
 }
 
 pub(crate) type ThemePrefHandler = Rc<dyn Fn(ThemePreference, &mut App)>;
@@ -75,6 +76,7 @@ pub(crate) type StartupPageHandler = Rc<dyn Fn(StartupPage, &mut App)>;
 pub(crate) type BrowseDefaultsHandler = Rc<dyn Fn(&mut App)>;
 pub(crate) type CapabilityProbeHandler = Rc<dyn Fn(bool, u64, &mut App)>;
 pub(crate) type BandwidthPrefHandler = Rc<dyn Fn(TransferBandwidthLimit, &mut App)>;
+pub(crate) type AutoIndexPrefHandler = Rc<dyn Fn(AutoIndexRefreshInterval, &mut App)>;
 pub(crate) type ActiveDownloadDirsFn = Rc<dyn Fn(&App) -> BTreeSet<PathBuf>>;
 
 /// App-level callbacks invoked by `SettingsView` controls with only `&mut App` / `&App`.
@@ -88,6 +90,7 @@ pub(crate) struct SettingsCallbacks {
     pub on_browse_defaults_changed: BrowseDefaultsHandler,
     pub on_change_capability_probe: CapabilityProbeHandler,
     pub on_change_bandwidth: BandwidthPrefHandler,
+    pub on_change_auto_index: AutoIndexPrefHandler,
     pub active_download_dirs: ActiveDownloadDirsFn,
 }
 
@@ -417,6 +420,7 @@ struct SettingsBridge {
     probe_capabilities: bool,
     capability_timeout_ms: u64,
     transfer_bandwidth_limit: TransferBandwidthLimit,
+    auto_index_refresh: AutoIndexRefreshInterval,
     callbacks: SettingsCallbacks,
     temp_scan: Option<ReclaimableScanReport>,
     temp_scanning: bool,
@@ -642,6 +646,7 @@ impl SettingsView {
             probe_capabilities: initial.probe_capabilities,
             capability_timeout_ms: normalize_capability_timeout_ms(initial.capability_timeout_ms),
             transfer_bandwidth_limit: initial.transfer_bandwidth_limit,
+            auto_index_refresh: initial.auto_index_refresh,
             callbacks,
             temp_scan: None,
             temp_scanning: false,
@@ -674,7 +679,8 @@ impl SettingsView {
                 || b.default_layout != prefs.default_layout
                 || b.probe_capabilities != prefs.probe_capabilities
                 || b.capability_timeout_ms != next_timeout
-                || b.transfer_bandwidth_limit != prefs.transfer_bandwidth_limit;
+                || b.transfer_bandwidth_limit != prefs.transfer_bandwidth_limit
+                || b.auto_index_refresh != prefs.auto_index_refresh;
             b.theme_pref = prefs.theme_pref;
             b.row_density = prefs.row_density;
             b.motion_pref = prefs.motion_pref;
@@ -683,6 +689,7 @@ impl SettingsView {
             b.probe_capabilities = prefs.probe_capabilities;
             b.capability_timeout_ms = next_timeout;
             b.transfer_bandwidth_limit = prefs.transfer_bandwidth_limit;
+            b.auto_index_refresh = prefs.auto_index_refresh;
             if changed {
                 cx.notify();
             }

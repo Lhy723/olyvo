@@ -41,12 +41,16 @@ impl SessionStore {
             self.run_effects(effects, cx);
         }
         self.schedule_search(cx);
+        self.rearm_auto_index(cx);
         self.changed(cx);
     }
 
     pub(crate) fn set_indexing_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.begin_index_action();
         self.catalog.set_indexing_enabled(enabled);
+        if !enabled {
+            self.cancel_auto_index();
+        }
         self.changed(cx);
     }
 
@@ -58,6 +62,7 @@ impl SessionStore {
     ) {
         self.begin_index_action();
         self.catalog.set_account_enabled(remote, enabled);
+        self.rearm_auto_index(cx);
         self.changed(cx);
     }
 

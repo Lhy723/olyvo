@@ -110,6 +110,59 @@ impl MotionPreference {
     }
 }
 
+/// Optional idle-only index refresh. `Off` is the sole default and no timer is
+/// armed until the user explicitly opts in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AutoIndexRefreshInterval {
+    #[default]
+    Off,
+    Every6Hours,
+    Every12Hours,
+    Every24Hours,
+}
+
+impl AutoIndexRefreshInterval {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Off,
+        Self::Every6Hours,
+        Self::Every12Hours,
+        Self::Every24Hours,
+    ];
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Every6Hours => "6h",
+            Self::Every12Hours => "12h",
+            Self::Every24Hours => "24h",
+        }
+    }
+
+    pub(crate) fn from_key(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|interval| interval.key() == raw.trim())
+    }
+
+    pub(crate) const fn seconds(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Every6Hours => Some(6 * 60 * 60),
+            Self::Every12Hours => Some(12 * 60 * 60),
+            Self::Every24Hours => Some(24 * 60 * 60),
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Every6Hours => "每 6 小时",
+            Self::Every12Hours => "每 12 小时",
+            Self::Every24Hours => "每 24 小时",
+        }
+    }
+}
+
 pub(crate) fn normalize_capability_timeout_ms(ms: u64) -> u64 {
     match ms {
         2000 | 3000 | 5000 => ms,
@@ -423,6 +476,7 @@ pub(crate) struct UiPrefs {
     pub capability_timeout_ms: u64,
     pub browse_view_mode: BrowseViewMode,
     pub transfer_bandwidth_limit: TransferBandwidthLimit,
+    pub auto_index_refresh: AutoIndexRefreshInterval,
 }
 
 impl Default for UiPrefs {
@@ -446,6 +500,7 @@ impl Default for UiPrefs {
             capability_timeout_ms: DEFAULT_CAPABILITY_TIMEOUT_MS,
             browse_view_mode: BrowseViewMode::List,
             transfer_bandwidth_limit: TransferBandwidthLimit::Unlimited,
+            auto_index_refresh: AutoIndexRefreshInterval::Off,
         }
     }
 }
@@ -744,6 +799,11 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                     prefs.browse_view_mode = mode;
                 }
             }
+            "auto_index_refresh" => {
+                if let Some(interval) = AutoIndexRefreshInterval::from_key(value) {
+                    prefs.auto_index_refresh = interval;
+                }
+            }
             "transfer_bwlimit" => {
                 if let Some(limit) = TransferBandwidthLimit::from_key(value.trim()) {
                     prefs.transfer_bandwidth_limit = limit;
@@ -795,7 +855,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
     let mut raw = format!(
         "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nrow_density={}\n\
          startup_page={}\ndefault_layout={}\ndefault_sort_col={}\ndefault_sort_dir={}\n\
-         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\ntransfer_bwlimit={}\n",
+         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\ntransfer_bwlimit={}\nauto_index_refresh={}\n",
         prefs.width.round() as i64,
         prefs.height.round() as i64,
         prefs.route.key(),
@@ -812,6 +872,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
         normalize_capability_timeout_ms(prefs.capability_timeout_ms),
         prefs.browse_view_mode.key(),
         prefs.transfer_bandwidth_limit.key(),
+        prefs.auto_index_refresh.key(),
     );
     if let Some(last_remote) = &prefs.last_remote {
         raw.push_str(&format!("last_remote={last_remote}\n"));

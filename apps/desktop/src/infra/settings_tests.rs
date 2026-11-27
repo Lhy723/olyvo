@@ -1,9 +1,10 @@
 // Explicit imports only: the parent's `gpui_kit::*` glob would otherwise
 // shadow the standard `#[test]` attribute with GPUI's test macro.
 use super::{
-    DEFAULT_CAPABILITY_TIMEOUT_MS, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_TABS,
-    MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference,
-    TransferBandwidthLimit, UiPrefs, format_prefs, parse_prefs, write_private_text_file,
+    AutoIndexRefreshInterval, DEFAULT_CAPABILITY_TIMEOUT_MS, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, MAX_TABS, MotionPreference, RowDensity, StartupPage, TabSnapshot,
+    ThemePreference, TransferBandwidthLimit, UiPrefs, format_prefs, parse_prefs,
+    write_private_text_file,
 };
 use crate::session::{PaneLayout, Route, SortColumn, SortDirection};
 use olyvo_domain::CloudPath;
@@ -54,6 +55,25 @@ fn bandwidth_limit_round_trips_and_rejects_invalid_values() {
     }
     assert!(TransferBandwidthLimit::new(0).is_none());
     assert!(TransferBandwidthLimit::new(1024 * 1024 + 1).is_none());
+}
+
+#[test]
+fn auto_index_refresh_defaults_off_and_round_trips_only_known_intervals() {
+    assert_eq!(
+        UiPrefs::default().auto_index_refresh,
+        AutoIndexRefreshInterval::Off
+    );
+    for interval in AutoIndexRefreshInterval::ALL {
+        let prefs = UiPrefs {
+            auto_index_refresh: interval,
+            ..UiPrefs::default()
+        };
+        assert_eq!(parse_prefs(&format_prefs(&prefs)), prefs);
+    }
+    assert_eq!(
+        parse_prefs("auto_index_refresh=every-minute").auto_index_refresh,
+        AutoIndexRefreshInterval::Off
+    );
 }
 
 #[test]
@@ -120,6 +140,7 @@ fn saved_settings_and_window_files_enforce_0600_mode() {
     write_private_text_file(&settings_file, ThemePreference::Dark.key()).unwrap();
     let prefs = UiPrefs {
         transfer_bandwidth_limit: TransferBandwidthLimit::LimitKiBps(5120),
+        auto_index_refresh: AutoIndexRefreshInterval::Every12Hours,
         ..UiPrefs::default()
     };
     write_private_text_file(&window_file, &format_prefs(&prefs)).unwrap();

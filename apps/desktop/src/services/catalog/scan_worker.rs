@@ -40,6 +40,7 @@ pub(super) enum CatalogCommand {
         enabled: bool,
     },
     StartScan,
+    StartScanFor(Vec<String>),
     ClearIndex,
     /// Apply one successful live browse listing to an existing index (G5 #2).
     /// Fire-and-forget: the worker answers with nothing, not even a failure.
@@ -195,6 +196,7 @@ impl Worker {
                 self.set_account_enabled(&remote, enabled)
             }
             CatalogCommand::StartScan => self.start_scan(),
+            CatalogCommand::StartScanFor(remotes) => self.start_scan_for(Some(remotes)),
             CatalogCommand::ClearIndex => self.clear_index(),
             CatalogCommand::UpsertDirectory {
                 remote,
@@ -314,6 +316,7 @@ impl Worker {
                 status: AccountStatus::Never,
                 entry_count: 0,
                 stale: false,
+                last_scan_finished_at: None,
                 scan_error: None,
             })
             .collect();
@@ -335,6 +338,7 @@ impl Worker {
                     status: AccountStatus::Never,
                     entry_count: 0,
                     stale: false,
+                    last_scan_finished_at: None,
                     scan_error: None,
                 });
             }
@@ -363,6 +367,7 @@ impl Worker {
                     status: account.status,
                     entry_count: account.entry_count.max(0) as u64,
                     stale,
+                    last_scan_finished_at: account.last_scan_finished_at,
                     scan_error: account.scan_error.and_then(scan_error_from_token),
                 }
             })
@@ -448,6 +453,10 @@ impl Worker {
     }
 
     fn start_scan(&mut self) {
+        self.start_scan_for(None);
+    }
+
+    fn start_scan_for(&mut self, requested: Option<Vec<String>>) {
         match self.index_state_readonly() {
             Err(failure) => {
                 self.fail(IndexAction::Scan, failure);
@@ -467,7 +476,12 @@ impl Worker {
         let remotes: Vec<String> = match catalog.accounts() {
             Ok(accounts) => accounts
                 .into_iter()
-                .filter(|account| account.enabled)
+                .filter(|account| {
+                    account.enabled
+                        && requested
+                            .as_ref()
+                            .is_none_or(|wanted| wanted.contains(&account.remote))
+                })
                 .map(|account| account.remote)
                 .collect(),
             Err(error) => {

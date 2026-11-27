@@ -476,6 +476,22 @@ impl OlyvoApp {
                         },
                     )
                 },
+                on_change_auto_index: {
+                    let this = weak_app.clone();
+                    Rc::new(
+                        move |interval: crate::infra::settings::AutoIndexRefreshInterval,
+                              cx: &mut App| {
+                            let _ = this.update(cx, |app, cx| {
+                                app.auto_index_refresh = interval;
+                                app.store.update(cx, |store, cx| {
+                                    store.configure_auto_index(interval, cx);
+                                });
+                                save_prefs(app, cx);
+                                cx.notify();
+                            });
+                        },
+                    )
+                },
                 active_download_dirs: {
                     let dirs = Arc::clone(&active_download_dirs);
                     Rc::new(move |_cx: &App| -> BTreeSet<PathBuf> {
@@ -496,6 +512,7 @@ impl OlyvoApp {
                         probe_capabilities,
                         capability_timeout_ms,
                         transfer_bandwidth_limit: prefs.transfer_bandwidth_limit,
+                        auto_index_refresh: prefs.auto_index_refresh,
                     },
                     callbacks,
                     cx,
@@ -707,6 +724,7 @@ impl OlyvoApp {
             probe_capabilities,
             capability_timeout_ms,
             transfer_bandwidth_limit: prefs.transfer_bandwidth_limit,
+            auto_index_refresh: prefs.auto_index_refresh,
             drag: WindowDragHandle::new(),
             elapsed_ticker_running: false,
             focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate::default(),
@@ -729,6 +747,9 @@ impl OlyvoApp {
             ],
             _async_tasks: vec![transfer_task, download_task, catalog_task],
         };
+        app.store.update(cx, |store, cx| {
+            store.configure_auto_index(prefs.auto_index_refresh, cx);
+        });
         app.update_window_focus(window.is_window_active(), cx);
         app.refresh_history(cx);
         // A fresh window has no focused element; without this, global

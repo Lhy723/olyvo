@@ -30,6 +30,41 @@ impl SettingsView {
         )
         .keywords(["索引", "搜索", "Cmd+K", "fts5", "index"]);
 
+        let auto_options = AutoIndexRefreshInterval::ALL
+            .iter()
+            .map(|interval| {
+                (
+                    SharedString::from(interval.key()),
+                    SharedString::from(interval.label()),
+                )
+            })
+            .collect();
+        let b_auto_get = bridge.clone();
+        let b_auto_set = bridge.clone();
+        let auto_refresh_item = SettingItem::new(
+            "可选定时增量索引",
+            SettingField::dropdown(
+                auto_options,
+                move |cx| SharedString::from(b_auto_get.read(cx).auto_index_refresh.key()),
+                move |key, cx| {
+                    let Some(interval) = AutoIndexRefreshInterval::from_key(key.as_ref()) else {
+                        return;
+                    };
+                    let cb = b_auto_set.update(cx, |b, cx| {
+                        b.auto_index_refresh = interval;
+                        cx.notify();
+                        b.callbacks.on_change_auto_index.clone()
+                    });
+                    cb(interval, cx);
+                },
+            )
+            .default_value("off"),
+        )
+        .description(
+            "默认关闭。仅当全局索引已开启、没有传输/下载/扫描，且已勾选账号的成功扫描时间超过间隔时触发；关闭后立即取消",
+        )
+        .keywords(["定时", "增量", "刷新", "索引", "隐私", "auto"]);
+
         let b_status = bridge.clone();
         let index_status_item = SettingItem::render(move |_options, _window, cx| {
             let palette = Palette::current(cx);
@@ -73,11 +108,13 @@ impl SettingsView {
                 ));
             }
 
+            let auto_refresh = b_status.read(cx).auto_index_refresh;
             let summary_text = format!(
-                "当前状态：{} · 已收录 {} 个文件 · {} 个云盘已开启索引",
+                "当前状态：{} · 已收录 {} 个文件 · {} 个云盘已开启索引 · 定时刷新：{}",
                 phase.label(),
                 snapshot.entries,
-                snapshot.enabled_count()
+                snapshot.enabled_count(),
+                auto_refresh.label()
             );
 
             let can_scan = snapshot.enabled && snapshot.enabled_count() > 0 && scanning.is_none();
@@ -378,6 +415,7 @@ impl SettingsView {
                 SettingGroup::new()
                     .title("索引总开关与维护")
                     .item(global_switch_item)
+                    .item(auto_refresh_item)
                     .item(index_status_item),
             )
             .group(

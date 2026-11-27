@@ -244,6 +244,12 @@ impl CatalogService {
         let _ = self.commands.send(CatalogCommand::StartScan);
     }
 
+    /// Refreshes only the requested accounts that are still globally and
+    /// per-account opted in. The worker re-checks both flags before listing.
+    pub(crate) fn start_scan_for(&self, remotes: Vec<String>) {
+        let _ = self.commands.send(CatalogCommand::StartScanFor(remotes));
+    }
+
     pub(crate) fn clear_index(&self) {
         let _ = self.commands.send(CatalogCommand::ClearIndex);
     }

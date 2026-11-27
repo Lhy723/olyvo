@@ -69,6 +69,24 @@ impl OlyvoApp {
         self.thumbnails
             .update(cx, |thumbnails, _| thumbnails.clear_failures());
     }
+    /// Runs the idle reclaim pass: expired directory listings, the catalog
+    /// reader's SQLite page cache, and every cached thumbnail that is neither
+    /// in the active directory nor worth retrying.
+    ///
+    /// `main.rs` calls this from the window-closed callback once `LIVE_WINDOWS`
+    /// reaches zero: nothing is on screen, so the only state worth keeping is
+    /// what the window would show first when it reopens. Nothing is logged and
+    /// nothing is scheduled — the pass only drops state and hands memory back.
+    pub(crate) fn reclaim_idle_memory(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
+        let active = self
+            .store
+            .update(cx, |store, _| store.reclaim_idle_memory(now));
+        self.thumbnails
+            .update(cx, |thumbs, _| thumbs.clear_inactive(active.as_ref()));
+        for list in &self.file_lists {
+            list.update(cx, |view, cx| view.release_row_cache(cx));
+        }
+    }
 }
 
 /// Pure activity predicate kept separate from service/GPUI polling.

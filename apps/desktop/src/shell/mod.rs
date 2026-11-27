@@ -12,8 +12,8 @@
 use crate::infra::async_signal::AsyncSignal;
 use crate::infra::rclone_backend::RcloneBackend;
 use crate::infra::settings::{
-    self, BrowseViewMode, MotionPreference, RowDensity, StartupPage, TabSnapshot, ThemePreference,
-    TransferBandwidthLimit, UiPrefs, normalize_capability_timeout_ms,
+    self, AutoIndexRefreshInterval, BrowseViewMode, MotionPreference, RowDensity, StartupPage,
+    TabSnapshot, ThemePreference, TransferBandwidthLimit, UiPrefs, normalize_capability_timeout_ms,
 };
 use crate::models::backend_config_model::ConfigCommand;
 use crate::models::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
@@ -183,6 +183,7 @@ pub(crate) struct OlyvoApp {
     probe_capabilities: bool,
     capability_timeout_ms: u64,
     transfer_bandwidth_limit: TransferBandwidthLimit,
+    auto_index_refresh: AutoIndexRefreshInterval,
     drag: WindowDragHandle,
     elapsed_ticker_running: bool,
     focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate,
@@ -249,25 +250,6 @@ impl OlyvoApp {
         self.toast_host.update(cx, |host, cx| {
             host.push_with_action(ToastKind::Success, text, action_label, handler, cx);
         });
-    }
-
-    /// Runs the idle reclaim pass: expired directory listings, the catalog
-    /// reader's SQLite page cache, and every cached thumbnail that is neither
-    /// in the active directory nor worth retrying.
-    ///
-    /// `main.rs` calls this from the window-closed callback once `LIVE_WINDOWS`
-    /// reaches zero: nothing is on screen, so the only state worth keeping is
-    /// what the window would show first when it reopens. Nothing is logged and
-    /// nothing is scheduled — the pass only drops state and hands memory back.
-    pub(crate) fn reclaim_idle_memory(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
-        let active = self
-            .store
-            .update(cx, |store, _| store.reclaim_idle_memory(now));
-        self.thumbnails
-            .update(cx, |thumbs, _| thumbs.clear_inactive(active.as_ref()));
-        for list in &self.file_lists {
-            list.update(cx, |view, cx| view.release_row_cache(cx));
-        }
     }
 
     /// Prunes queued thumbnail fetches that no longer belong to what is on
@@ -355,11 +337,18 @@ impl OlyvoApp {
         prefs.probe_capabilities = self.probe_capabilities;
         prefs.capability_timeout_ms = self.capability_timeout_ms;
         prefs.transfer_bandwidth_limit = self.transfer_bandwidth_limit;
+        prefs.auto_index_refresh = self.auto_index_refresh;
         prefs
     }
 
     pub(super) fn sync_transfer_views(&mut self, cx: &mut Context<Self>) {
         let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
+        let transfer_busy = tasks
+            .iter()
+            .any(|task| task.is_running() || task.is_queued());
+        self.store.update(cx, |store, cx| {
+            store.set_auto_index_transfer_busy(transfer_busy, cx);
+        });
         let active_count = tasks.iter().filter(|t| t.is_running()).count();
         let interrupted_count = self.history.interrupted_count();
         let history_for_home = self.history.clone();

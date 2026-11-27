@@ -737,6 +737,7 @@ fn index_account(
         status,
         entry_count,
         stale: false,
+        last_scan_finished_at: None,
         scan_error: None,
     }
 }
