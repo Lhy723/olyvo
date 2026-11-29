@@ -4,12 +4,15 @@
 //! Split out of `file_compare_sheet.rs` so the byte-difference rule, the
 //! activation-independent hash state machine and the bounded media read each
 //! stay small and testable without a window. Nothing here writes: the head read
-//! uses `rclone cat --count` with null stderr and the hash read goes through
-//! `infra::fingerprint`, which keeps the adapter's 15-second budget, shared
-//! cancellation and null stderr.
+//! uses `rclone cat --offset 0 --count <n>` with null stderr and the hash read
+//! goes through `infra::fingerprint`, which runs `rclone lsjson --hash --stat`
+//! and keeps the adapter's 15-second budget, shared cancellation and null
+//! stderr.
 
 use crate::infra::fingerprint::probe_file_fingerprint;
-use crate::infra::media_meta::{MediaMetadata, parse_media_metadata};
+use crate::infra::media_meta::{
+    MediaMetadata, parse_media_metadata, supports_header_metadata_probe,
+};
 use crate::views::format::human_bytes;
 use olyvo_domain::{CloudPath, HashComparison, compare_hash_maps};
 use olyvo_rclone::{AppOwnedConfigPath, FileFingerprint, RcloneClient, RcloneFailure};
@@ -264,9 +267,71 @@ fn media_lines(meta: &MediaMetadata) -> Vec<(&'static str, String)> {
     lines
 }
 
+/// The one cancellation token both columns' bounded media head reads share.
+///
+/// `probe_media(0/1)` hands each spawn a clone of [`Self::token`], so a single
+/// flip stops both sides; dropping the owner is what closing the card does, and
+/// it flips the token too — an in-flight `rclone cat --offset 0 --count <n>` is
+/// killed and reaped at once instead of running to its 10-second budget.
+#[derive(Debug)]
+pub(crate) struct MediaCancel {
+    token: Arc<AtomicBool>,
+}
+
+impl MediaCancel {
+    pub(crate) fn new() -> Self {
+        Self {
+            token: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The handle one spawn receives; every clone is the same token.
+    pub(crate) fn token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.token)
+    }
+
+    /// True once the card has started closing.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.token.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.token.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Default for MediaCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MediaCancel {
+    fn drop(&mut self) {
+        // Closing the card must never leave a media child process running.
+        self.cancel();
+    }
+}
+
+/// Whether one side's head read may run at all: only extensions with a parser
+/// are probed, and a card that is already closing reads nothing, so no child is
+/// spawned after the token was cancelled.
+pub(crate) fn should_read_media_head(name: &str, cancel: &AtomicBool) -> bool {
+    supports_header_metadata_probe(name) && !cancel.load(Ordering::Relaxed)
+}
+
 /// Reads at most one header slice of one file. App-owned remotes go through the
 /// app-owned config, exactly like the listing path; nothing is written.
-pub(crate) fn read_media_head(name: &str, path: &CloudPath) -> Option<MediaMetadata> {
+pub(crate) fn read_media_head(
+    name: &str,
+    path: &CloudPath,
+    cancel: &AtomicBool,
+) -> Option<MediaMetadata> {
+    // The check happens before the client is built, so a cancelled token skips
+    // the read head rather than starting and immediately killing a child.
+    if !should_read_media_head(name, cancel) {
+        return None;
+    }
     let owned = path
         .is_app_owned()
         .then(olyvo_journal::default_data_dir)
@@ -277,12 +342,7 @@ pub(crate) fn read_media_head(name: &str, path: &CloudPath) -> Option<MediaMetad
         None => RcloneClient::new(),
     };
     let bytes = client
-        .read_head_bytes(
-            path,
-            HEADER_PROBE_MAX_BYTES,
-            HEADER_PROBE_TIMEOUT,
-            &AtomicBool::new(false),
-        )
+        .read_head_bytes(path, HEADER_PROBE_MAX_BYTES, HEADER_PROBE_TIMEOUT, cancel)
         .ok()?;
     Some(parse_media_metadata(name, &bytes))
 }

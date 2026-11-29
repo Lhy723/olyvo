@@ -8,12 +8,13 @@ use crate::session::{
     Route, SessionState, compare_pair_gate,
 };
 use crate::views::sheets::file_compare_state::{
-    ByteDiff, HashCompare, HashState, ProbeOutcome, byte_diff, bytes_label, format_size_cell,
-    hash_message,
+    ByteDiff, HashCompare, HashState, MediaCancel, ProbeOutcome, byte_diff, bytes_label,
+    format_size_cell, hash_message, read_media_head, should_read_media_head,
 };
 use olyvo_domain::{CloudEntry, CloudPath, HashComparison};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn file(name: &str, bytes: Option<u64>) -> CloudEntry {
     CloudEntry {
@@ -278,6 +279,57 @@ fn parallel_hash_probe_reports_differing_cancelled_and_timed_out_pairs() {
     let (epoch, _) = failed.begin();
     assert!(failed.finish(epoch, ProbeOutcome::Failed, left("aaaa")));
     assert!(matches!(failed.state(), Some(HashState::Failed(_))));
+}
+
+#[test]
+fn closing_the_card_cancels_both_media_reads_through_one_shared_token() {
+    let media = MediaCancel::new();
+    // `probe_media(0)` and `probe_media(1)` each spawn with a clone of this
+    // token, so one flip has to reach both columns.
+    let left_read = media.token();
+    let right_read = media.token();
+    assert!(
+        Arc::ptr_eq(&left_read, &right_read),
+        "one shared token per card"
+    );
+    assert!(!media.is_cancelled());
+    assert!(!left_read.load(Ordering::Relaxed));
+    assert!(!right_read.load(Ordering::Relaxed));
+
+    // Closing the card drops the sheet, which drops this token owner.
+    drop(media);
+    assert!(
+        left_read.load(Ordering::Relaxed),
+        "Drop must cancel the left bounded head read"
+    );
+    assert!(
+        right_read.load(Ordering::Relaxed),
+        "Drop must cancel the right bounded head read"
+    );
+
+    // The token a closed card left behind skips any further head read outright.
+    let path = CloudPath::parse("drive:photos/pic.png").unwrap();
+    assert!(read_media_head("pic.png", &path, &left_read).is_none());
+}
+
+#[test]
+fn an_already_cancelled_token_skips_the_media_head() {
+    let live = AtomicBool::new(false);
+    assert!(should_read_media_head("pic.png", &live));
+    assert!(
+        should_read_media_head("clip.MP4", &live),
+        "extension is case-insensitive"
+    );
+    // Two text files are the whole point of the card and issue no request.
+    assert!(!should_read_media_head("notes.txt", &live));
+    assert!(!should_read_media_head("no-extension", &live));
+
+    // A token flipped before the read starts returns without building a client
+    // or spawning a child, so the media state never leaves "loading" behind.
+    let cancelled = AtomicBool::new(true);
+    assert!(!should_read_media_head("pic.png", &cancelled));
+    let path = CloudPath::parse("drive:photos/pic.png").unwrap();
+    assert!(read_media_head("pic.png", &path, &cancelled).is_none());
 }
 
 #[test]

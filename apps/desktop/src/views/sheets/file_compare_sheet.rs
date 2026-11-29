@@ -9,21 +9,22 @@
 //! demand from a bounded head slice, and one explicit parallel provider-hash
 //! comparison.
 //!
-//! Every read is read-only: `rclone cat --count` for a header, `hashsum` for a
-//! checksum, both with null stderr. Nothing is written, overwritten or moved,
-//! no probe starts by itself, and `Esc` closes the card through
-//! `Command::CloseSheet`, so `focus_after_sheet_close` hands the keyboard back
-//! to the active pane.
+//! Every read is read-only: `rclone cat --offset 0 --count <n>` for a header,
+//! `rclone lsjson --hash --stat <remote:path>` for a checksum, both with null
+//! stderr. Nothing is written, overwritten or moved and no probe starts by
+//! itself. Closing the card — `Esc` through `Command::CloseSheet`, or a click on
+//! 关闭 — drops this view, which cancels the parallel hash pair and the shared
+//! media token, so no child process outlives the card.
 
 use super::file_compare_state::{
-    ByteDiff, HashCompare, HashState, MediaState, ProbeOutcome, byte_diff, format_size_cell,
-    hash_message, read_hashes, read_media_head,
+    ByteDiff, HashCompare, HashState, MediaCancel, MediaState, ProbeOutcome, byte_diff,
+    format_size_cell, hash_message, read_hashes, read_media_head,
 };
 use crate::infra::media_meta::supports_header_metadata_probe;
 use crate::session::{Command, FileComparePair, FileCompareTarget};
 use crate::store::SessionStore;
 use crate::theme::Palette;
-use crate::views::components::section_card;
+use crate::views::components::{COPY_CONFIRM_MS, CopyFeedbackState, section_card};
 use crate::views::format::format_modified;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -34,6 +35,8 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use olyvo_domain::HashComparison;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub(crate) struct FileCompareSheet {
     store: Entity<SessionStore>,
@@ -41,12 +44,25 @@ pub(crate) struct FileCompareSheet {
     right: FileCompareTarget,
     hash: HashCompare,
     media: [MediaState; 2],
+    /// One token for both columns' bounded head reads; `Drop` flips it so a
+    /// closed card cannot leave a media child behind.
+    media_cancel: MediaCancel,
+    /// 800 ms "已复制" confirmation, one per column.
+    copied_path: [CopyFeedbackState; 2],
+    /// Expiry generation and cancellation token of each column's confirmation.
+    copy_expiries: [Option<(u64, Arc<AtomicBool>)>; 2],
 }
 
 impl Drop for FileCompareSheet {
     fn drop(&mut self) {
-        // Closing the card must never leave a child process running.
+        // Closing the card must never leave a child process running: the
+        // parallel hash pair and both bounded media head reads stop here, and
+        // any pending copy confirmation expires with the card.
         self.hash.cancel_running();
+        self.media_cancel.cancel();
+        for (_, cancelled) in self.copy_expiries.iter().flatten() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -62,6 +78,9 @@ impl FileCompareSheet {
             right: pair.right,
             hash: HashCompare::default(),
             media: [MediaState::Unsupported, MediaState::Unsupported],
+            media_cancel: MediaCancel::new(),
+            copied_path: [CopyFeedbackState::new(), CopyFeedbackState::new()],
+            copy_expiries: [None, None],
         };
         view.probe_media(0, cx);
         view.probe_media(1, cx);
@@ -74,7 +93,8 @@ impl FileCompareSheet {
     }
 
     /// Reads one bounded head slice. Only extensions with a parser are probed,
-    /// so comparing two text files issues no request at all.
+    /// so comparing two text files issues no request at all, and both sides
+    /// share one cancellation token so closing the card stops both at once.
     fn probe_media(&mut self, side: usize, cx: &mut Context<Self>) {
         let target = self.target(side);
         if !supports_header_metadata_probe(&target.entry.name) {
@@ -83,9 +103,13 @@ impl FileCompareSheet {
         let Some(path) = target.path() else {
             return;
         };
+        if self.media_cancel.is_cancelled() {
+            return;
+        }
         let name = target.entry.name.clone();
+        let cancel = self.media_cancel.token();
         self.media[side] = MediaState::Loading;
-        let work = cx.background_spawn(async move { read_media_head(&name, &path) });
+        let work = cx.background_spawn(async move { read_media_head(&name, &path, &cancel) });
         cx.spawn(async move |this, cx| {
             let meta = work.await;
             let _ = this.update(cx, |view, cx| {
@@ -142,6 +166,45 @@ impl FileCompareSheet {
             .update(cx, |store, cx| store.dispatch(Command::CloseSheet, cx));
     }
 
+    /// Copies one column's exact cloud location. Two remotes can share a
+    /// friendly display name, so the raw string is the only thing that tells
+    /// the two sides apart when the user pastes it elsewhere.
+    ///
+    /// The check icon lives exactly 800 ms, and a newer copy invalidates the
+    /// older expiry, so a stale timer can never clear a fresher confirmation.
+    fn copy_path(&mut self, side: usize, cx: &mut Context<Self>) {
+        let location = self.location_of(cx, side);
+        cx.write_to_clipboard(ClipboardItem::new_string(location));
+        let generation = self.copied_path[side].begin(Instant::now());
+        if let Some((_, cancelled)) = self.copy_expiries[side].take() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.copy_expiries[side] = Some((generation, Arc::clone(&cancelled)));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(COPY_CONFIRM_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some((current, _)) = &view.copy_expiries[side] else {
+                    return;
+                };
+                if *current != generation {
+                    return;
+                }
+                if view.copied_path[side].finish_if_current(generation, Instant::now()) {
+                    view.copy_expiries[side] = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// One aligned row: label, left value, right value. Rows share the column
     /// widths, which is what makes two different file names comparable.
     fn row(label: &'static str, left: String, right: String, palette: &Palette) -> Div {
@@ -169,6 +232,89 @@ impl FileCompareSheet {
             )
             .child(cell(left))
             .child(cell(right))
+    }
+
+    /// One path cell: the cloud location plus its copy button, so either
+    /// column can be copied without leaving the card. An invalid path has
+    /// nothing worth copying, so it gets no button at all.
+    fn path_cell(
+        side: usize,
+        location: String,
+        copyable: bool,
+        confirmed: bool,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let column = if side == 0 { "左栏" } else { "右栏" };
+        let mut cell = h_flex().flex_1().min_w_0().items_center().gap_1().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(palette.text)
+                .child(location),
+        );
+        if copyable {
+            cell = cell.child(
+                Button::new(SharedString::from(format!("file-compare-copy-path-{side}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(if confirmed {
+                        IconName::CircleCheck
+                    } else {
+                        IconName::Copy
+                    })
+                    .accessibility_label(if confirmed {
+                        format!("已复制{column}路径")
+                    } else {
+                        format!("复制{column}路径")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy_path(side, cx))),
+            );
+        }
+        cell
+    }
+
+    /// The 路径 row: same two columns as [`Self::row`], each with its own copy
+    /// button and its own 800 ms confirmation.
+    fn path_row(&self, palette: &Palette, cx: &mut Context<Self>) -> Div {
+        let now = Instant::now();
+        let left = self.location_of(cx, 0);
+        let right = self.location_of(cx, 1);
+        let left_copyable = self.target(0).path().is_some();
+        let right_copyable = self.target(1).path().is_some();
+        let left_confirmed = self.copied_path[0].is_confirmed_at(now);
+        let right_confirmed = self.copied_path[1].is_confirmed_at(now);
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(64.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("路径"),
+            )
+            .child(Self::path_cell(
+                0,
+                left,
+                left_copyable,
+                left_confirmed,
+                palette,
+                cx,
+            ))
+            .child(Self::path_cell(
+                1,
+                right,
+                right_copyable,
+                right_confirmed,
+                palette,
+                cx,
+            ))
     }
 
     fn name_of(&self, side: usize) -> String {
@@ -313,12 +459,7 @@ impl Render for FileCompareSheet {
                         self.remote_of(cx, 1),
                         &palette,
                     ))
-                    .child(Self::row(
-                        "路径",
-                        self.location_of(cx, 0),
-                        self.location_of(cx, 1),
-                        &palette,
-                    ))
+                    .child(self.path_row(&palette, cx))
                     .child(Self::row(
                         "字节",
                         format_size_cell(self.left.entry.bytes),
