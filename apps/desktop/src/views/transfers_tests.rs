@@ -6,6 +6,7 @@ use super::{
     retry_preview_items, transfer_day, transfer_item_matches,
 };
 use crate::services::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
+use crate::views::transfers_insights::{TransferInsights, fold_transfer_insights};
 use gpui_kit::SharedString;
 use olyvo_domain::{
     CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState, FailureCause,
@@ -383,4 +384,237 @@ fn keyword_filter_combines_with_the_status_filter_without_io() {
     let keyword_conflict =
         merge_transfer_timeline(&tasks, &[], TransferFilter::FailedOrInterrupted, "财务");
     assert!(keyword_conflict.is_empty());
+}
+
+/// A session snapshot carrying observed per-item counts.
+fn session_task_with_counts(
+    run_id: &str,
+    state: TaskState,
+    (copied, skipped, failed, pending): (usize, usize, usize, usize),
+) -> TaskSnapshot {
+    let mut task = session_task(run_id, "drive:Projects", "backup:Projects", state);
+    task.copied = copied;
+    task.skipped = skipped;
+    task.failed = failed;
+    task.pending = pending;
+    task
+}
+
+/// A journal record whose declared root is a folder, checkpointed per file.
+///
+/// `state: None` leaves the run without a `Finished` event, which is exactly how
+/// an interrupted run looks after a crash.
+fn folder_record(
+    id: &str,
+    state: Option<TransferState>,
+    root: &str,
+    checkpoints: &[(&str, CopyItemStatus)],
+) -> CopyRecord {
+    let source = CloudPath::parse("drive:").unwrap();
+    let destination = CloudPath::parse("backup:").unwrap();
+    let roots = vec![(root.to_owned(), true)];
+    let mut events = vec![JournalEvent::started(
+        id,
+        1_700_000_000,
+        &source,
+        &destination,
+        &roots,
+    )];
+    events.extend(
+        checkpoints
+            .iter()
+            .enumerate()
+            .map(|(index, (path, status))| JournalEvent::ItemFinished {
+                id: id.to_owned(),
+                at: 1_700_000_010 + index as u64,
+                path: (*path).to_owned(),
+                status: *status,
+                verification: olyvo_domain::VerificationLevel::Size,
+            }),
+    );
+    if let Some(state) = state {
+        let finished: Vec<olyvo_domain::CopyJobItem> = roots
+            .iter()
+            .map(|(name, is_dir)| olyvo_domain::CopyJobItem {
+                name: name.clone(),
+                is_dir: *is_dir,
+                status: CopyItemStatus::Copied,
+            })
+            .collect();
+        events.push(JournalEvent::finished(
+            id,
+            1_700_000_100,
+            state,
+            &finished,
+            Vec::new(),
+        ));
+    }
+    fold_journal(events).remove(0)
+}
+
+#[test]
+fn insights_fold_mixed_completed_interrupted_cancelled_and_failed_runs() {
+    let mut completed = record_with(
+        TransferState::Completed,
+        &[CopyItemStatus::Copied, CopyItemStatus::Copied],
+        Vec::new(),
+    );
+    completed.id = "run-completed".to_owned();
+    let mut cancelled = record_with(
+        TransferState::Cancelled,
+        &[CopyItemStatus::Skipped],
+        Vec::new(),
+    );
+    cancelled.id = "run-cancelled".to_owned();
+    let mut failed = record_with(
+        TransferState::Failed,
+        &[CopyItemStatus::Failed, CopyItemStatus::Pending],
+        Vec::new(),
+    );
+    failed.id = "run-failed".to_owned();
+    let interrupted = folder_record(
+        "run-interrupted",
+        None,
+        "olyvo-bench",
+        &[
+            ("olyvo-bench/a.txt", CopyItemStatus::Copied),
+            ("olyvo-bench/b.txt", CopyItemStatus::Copied),
+            ("olyvo-bench/c.txt", CopyItemStatus::Skipped),
+        ],
+    );
+
+    let insights = fold_transfer_insights(&[], &[completed, cancelled, failed, interrupted]);
+    assert_eq!(insights.runs, 4);
+    // Two completed files plus the two files the interrupted folder run
+    // confirmed; the folder root itself is not a third file.
+    assert_eq!(insights.confirmed_files, 4);
+    // One cancelled same-name skip plus one checkpointed same-name skip.
+    assert_eq!(insights.skipped_same_name, 2);
+    // One failed item plus one item the failed run never started.
+    assert_eq!(insights.pending_or_failed, 2);
+    assert_eq!(
+        insights.summary_label(),
+        "累计运行 4 次 · 已确认文件 4 · 跳过同名 2 · 待处理/失败 2"
+    );
+    assert!(insights.has_unfinished_items());
+}
+
+#[test]
+fn insights_never_count_a_folder_root_as_a_file() {
+    let record = folder_record(
+        "run-folder",
+        Some(TransferState::Completed),
+        "olyvo-bench",
+        &[
+            ("olyvo-bench/a.txt", CopyItemStatus::Copied),
+            ("olyvo-bench/b.txt", CopyItemStatus::Copied),
+        ],
+    );
+
+    let insights = fold_transfer_insights(&[], std::slice::from_ref(&record));
+    assert_eq!(insights.runs, 1);
+    assert_eq!(
+        insights.confirmed_files, 2,
+        "the folder root must not be added on top of its two files"
+    );
+    assert_eq!(insights.skipped_same_name, 0);
+    assert_eq!(insights.pending_or_failed, 0);
+    // The same tally the row itself shows, so bar and row cannot disagree.
+    assert!(counts_label(&record).contains("已确认文件 2 个"));
+    assert!(counts_label(&record).contains("文件夹根 1 个"));
+}
+
+#[test]
+fn insights_skip_the_checkpoint_of_an_empty_folder_root() {
+    // An empty folder root is checkpointed as the directory itself, which is a
+    // folder: it must not count as one more confirmed file.
+    let record = folder_record(
+        "run-empty",
+        None,
+        "empty-folder",
+        &[
+            ("empty-folder", CopyItemStatus::Copied),
+            ("empty-folder/inner.txt", CopyItemStatus::Copied),
+        ],
+    );
+
+    let insights = fold_transfer_insights(&[], std::slice::from_ref(&record));
+    assert_eq!(insights.runs, 1);
+    assert_eq!(insights.confirmed_files, 1);
+}
+
+#[test]
+fn insights_do_not_invent_pending_files_for_a_folder_root() {
+    // The journal only declared the folder root: nothing is known about the
+    // files inside it, so no pending file may be claimed.
+    let record = folder_record("run-interrupted", None, "olyvo-bench", &[]);
+
+    let insights = fold_transfer_insights(&[], std::slice::from_ref(&record));
+    assert_eq!(insights.runs, 1);
+    assert_eq!(insights.confirmed_files, 0);
+    assert_eq!(insights.skipped_same_name, 0);
+    assert_eq!(
+        insights.pending_or_failed, 0,
+        "a folder root must never read as one pending file"
+    );
+    assert!(!insights.has_unfinished_items());
+}
+
+#[test]
+fn insights_count_each_run_once_across_session_snapshots_and_journal_records() {
+    let mut record = record_with(
+        TransferState::Completed,
+        &[CopyItemStatus::Copied],
+        Vec::new(),
+    );
+    record.id = "run-live".to_owned();
+    let live = session_task_with_counts("run-live", TaskState::Running, (3, 1, 0, 2));
+
+    let insights = fold_transfer_insights(&[live], &[record.clone(), record]);
+    assert_eq!(
+        insights.runs, 1,
+        "a live snapshot, its journal copy and a repeated id are one run"
+    );
+    assert_eq!(
+        insights.confirmed_files, 3,
+        "the live snapshot is the fresher evidence"
+    );
+    assert_eq!(insights.skipped_same_name, 1);
+    assert_eq!(insights.pending_or_failed, 2);
+}
+
+#[test]
+fn insights_start_empty_without_evidence() {
+    let insights = fold_transfer_insights(&[], &[]);
+    assert_eq!(insights, TransferInsights::default());
+    assert_eq!(
+        insights.headline_label(),
+        "累计运行 0 次 · 已确认文件 0 · 跳过同名 0"
+    );
+    assert_eq!(insights.problems_label(), "待处理/失败 0");
+    assert_eq!(
+        insights.summary_label(),
+        "累计运行 0 次 · 已确认文件 0 · 跳过同名 0 · 待处理/失败 0"
+    );
+    assert!(!insights.has_unfinished_items());
+}
+
+#[test]
+fn insights_problem_count_matches_the_failure_filter_it_opens() {
+    let completed = session_task_with_counts("run-ok", TaskState::Completed, (2, 0, 0, 0));
+    let failed = session_task_with_counts("run-bad", TaskState::Failed, (1, 0, 1, 0));
+    let tasks = [completed, failed];
+
+    let insights = fold_transfer_insights(&tasks, &[]);
+    assert_eq!(insights.pending_or_failed, 1);
+    assert!(insights.has_unfinished_items());
+
+    // Clicking the problem count narrows the timeline to exactly the run that
+    // still needs attention.
+    let problem_rows =
+        merge_transfer_timeline(&tasks, &[], TransferFilter::FailedOrInterrupted, "");
+    assert_eq!(problem_rows.len(), 1);
+    assert!(
+        matches!(problem_rows[0], UnifiedTransferItem::Session(task) if task.run_id == "run-bad")
+    );
 }

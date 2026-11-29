@@ -12,7 +12,10 @@
 use crate::models::feedback::{cause_explanation, cause_label, receipt_failure, summary_label};
 use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use crate::theme::palette::{Palette, empty_state, tabular_figures};
-use crate::views::components::{BadgeTone, outlined_section_card, record_card, status_badge};
+use crate::views::components::{
+    BadgeTone, outlined_section_card, record_card, record_row_card, status_badge,
+};
+use crate::views::transfers_insights::{TransferInsights, fold_transfer_insights};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
@@ -442,6 +445,54 @@ impl TransfersView {
         cx.notify();
     }
 
+    /// Compact cumulative summary folded from the timeline already in memory.
+    ///
+    /// The problem count is the control itself: one click narrows the timeline
+    /// to failed / interrupted / cancelled runs, so triage starts without
+    /// opening the journal, the catalog or the network.
+    fn render_insights_bar(&self, insights: &TransferInsights, cx: &mut Context<Self>) -> Div {
+        let palette = Palette::current(cx);
+        let problems_button = Button::new("transfers-insights-problems")
+            .xsmall()
+            .when(insights.has_unfinished_items(), |button| button.danger())
+            .when(!insights.has_unfinished_items(), |button| button.ghost())
+            .label(insights.problems_label())
+            .tooltip(if insights.has_unfinished_items() {
+                format!(
+                    "{}；点击只看失败 / 中断 / 取消的记录",
+                    insights.summary_label()
+                )
+            } else {
+                format!("{}；当前没有待处理或失败的对象", insights.summary_label())
+            })
+            .accessibility_label(format!(
+                "{}，切换到失败 / 中断筛选",
+                insights.problems_label()
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.filter = TransferFilter::FailedOrInterrupted;
+                cx.notify();
+            }));
+
+        record_row_card(&palette, px(10.))
+            .child(
+                Icon::new(IconName::Sigma)
+                    .small()
+                    .text_color(palette.accent_text),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(palette.text_muted)
+                    .child(SharedString::from(insights.headline_label())),
+            )
+            .child(problems_button)
+    }
+
     fn render_session_task(&self, task: &TaskSnapshot, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let mono_font_family = cx.theme().mono_font_family.clone();
@@ -816,6 +867,10 @@ impl Render for TransfersView {
         let keyword = self.keyword.clone();
         let timeline =
             merge_transfer_timeline(&self.tasks, &self.history.records, self.filter, &keyword);
+        // V9-3B: cumulative summary of every run this view already holds. Folded
+        // here, from memory only, so the bar never adds a journal or backend read.
+        let insights = fold_transfer_insights(&self.tasks, &self.history.records);
+        let insights_bar = (insights.runs > 0).then(|| self.render_insights_bar(&insights, cx));
 
         let filter_pills =
             h_flex()
@@ -1060,6 +1115,7 @@ impl Render for TransfersView {
                                     .child("只复制不覆盖、不删除；跨重启记录按任务编号自动去重合并展示，重试始终需重新确认。"),
                             ),
                     )
+                    .when_some(insights_bar, |this, bar| this.child(bar))
                     .child(unified_card),
             )
     }

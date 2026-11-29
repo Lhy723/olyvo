@@ -16,4 +16,5 @@ pub(crate) mod status_bar;
 pub(crate) mod toast;
 pub(crate) mod transfer_pill;
 pub(crate) mod transfers;
+pub(crate) mod transfers_insights;
 pub(crate) mod window_drag;
