@@ -15,6 +15,11 @@
 //! itself. Closing the card — `Esc` through `Command::CloseSheet`, or a click on
 //! 关闭 — drops this view, which cancels the parallel hash pair and the shared
 //! media token, so no child process outlives the card.
+//!
+//! The card's entrance rides the shell's shared `motion::overlay_transition`
+//! (`OlyvoApp::render_sheet_overlay`), so it opens on the same curve and duration
+//! as the other modal overlays and snaps open in one frame under Reduce Motion.
+//! The view deliberately adds no entrance of its own, which would fade it twice.
 
 use super::file_compare_state::{
     ByteDiff, HashCompare, HashState, MediaCancel, MediaState, ProbeOutcome, byte_diff,

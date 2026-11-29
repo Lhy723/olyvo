@@ -1,7 +1,7 @@
 //! Read-only Folder Diff 2.0: direct or bounded recursive comparison, keyword
 //! and kind filters, and safe single-sided copy projections.
 
-use crate::motion::micro_transition;
+use crate::motion::{micro_transition, overlay_transition};
 use crate::services::transfer_service::TransferRequest;
 use crate::session::Command;
 use crate::store::SessionStore;
@@ -17,6 +17,7 @@ use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
+    dialog::DialogEntrance,
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,7 +33,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -345,6 +346,20 @@ enum DiffLoad {
     Cancelled,
 }
 
+/// A process-unique key for one opened sheet's entrance [`Presence`].
+///
+/// `Presence` only animates from zero for a key it has not sampled before.
+/// Handing every `FolderDiffView` a fresh key makes the shared
+/// `overlay_transition` replay on each open instead of resuming at rest, even
+/// though the dialog and the view mount again at the same layout position.
+fn next_appear_id() -> SharedString {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    SharedString::from(format!(
+        "folder-diff-appear-{}",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 pub(crate) struct FolderDiffView {
     store: Entity<SessionStore>,
     left: CloudPath,
@@ -362,6 +377,9 @@ pub(crate) struct FolderDiffView {
     keyword: String,
     keyword_input: Entity<InputState>,
     on_copy: FolderDiffCopyHandler,
+    /// One entrance key per opened card, so the shared `overlay_transition`
+    /// plays from transparent every time rather than only on the first mount.
+    appear_id: SharedString,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -414,6 +432,7 @@ impl FolderDiffView {
             keyword: String::new(),
             keyword_input,
             on_copy,
+            appear_id: next_appear_id(),
             _subscriptions: vec![subscription],
         };
         view.start_load(false, cx);
@@ -874,6 +893,18 @@ impl FolderDiffView {
 impl Render for FolderDiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
+        // `FolderDiff` opens inside a dialog rather than through
+        // `render_sheet_overlay`, so it cannot ride that wrapper's
+        // `arc-sheet-appear` fade. It samples the same `overlay_transition` here
+        // instead: the fresh per-open key starts `Presence` at zero, so the first
+        // frame is transparent and the card settles over the shared `160 ms` Arc
+        // ease-out, then holds at rest while the user filters. Under Reduce
+        // Motion the transition is zero-length and `Presence` adopts the target
+        // in one frame, matching every other modal overlay.
+        let appear = Presence::new(self.appear_id.clone(), true)
+            .transition(overlay_transition(cx.reduce_motion()))
+            .sample(window, cx)
+            .progress;
         let loading_recursive = self.recursive && matches!(self.load, DiffLoad::Loading);
         let mut body = v_flex().w_full().gap_3().child(
             section_card(&palette)
@@ -1051,7 +1082,7 @@ impl Render for FolderDiffView {
                 content.into_any_element()
             }
         });
-        body
+        body.opacity(appear)
     }
 }
 
@@ -1065,7 +1096,14 @@ pub(crate) fn open_folder_diff_sheet(
 ) {
     let view = cx.new(|cx| FolderDiffView::new(store, left, right, on_copy, window, cx));
     window.open_dialog(cx, move |dialog, _window, _cx| {
-        dialog.title("对比两栏目录").w(px(760.)).child(view.clone())
+        // The card paints its own `overlay_transition` entrance inside
+        // `FolderDiffView`, so the dialog's built-in slide is disabled: exactly
+        // one motion plays (and one frame under Reduce Motion), not two stacked.
+        dialog
+            .title("对比两栏目录")
+            .w(px(760.))
+            .entrance(DialogEntrance::None)
+            .child(view.clone())
     });
 }
 

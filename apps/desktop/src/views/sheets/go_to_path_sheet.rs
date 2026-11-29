@@ -13,6 +13,13 @@
 //! deeper, and `↵` validates before it navigates. `Esc` closes it through
 //! `Command::CloseSheet`, and `focus_after_sheet_close` returns keyboard focus
 //! to the active pane.
+//!
+//! The sheet's entrance rides the shell's shared `motion::overlay_transition`
+//! (`OlyvoApp::render_sheet_overlay`), so it opens on the same curve and duration
+//! as the other modal overlays and snaps open in one frame under Reduce Motion.
+//! The 135 ms row-highlight transition below is a separate in-sheet
+//! micro-interaction; the view adds no entrance of its own, which would double
+//! the modal fade.
 
 use crate::motion::micro_transition;
 use crate::session::{Command, ProbeStatus, SidebarRemote, WorkspaceView};

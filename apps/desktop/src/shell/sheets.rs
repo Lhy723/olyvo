@@ -540,15 +540,19 @@ impl OlyvoApp {
         // first frame that renders the sheet. Under Reduce Motion the policy is
         // zero-length, so this resolves to exactly `1.0` in one frame and no
         // animation callback survives to fade the modal in.
+        //
+        // Every sheet this overlay can mount shares the one channel: any sheet
+        // that is not `None` or the palette (`CommandSearch`) targets `1.0`, so a
+        // new sheet cannot open without the entrance. `FolderDiff` cannot ride
+        // this wrapper because it opens inside a dialog; it samples the same
+        // `overlay_transition` in its own `render`, so the whole app keeps one
+        // modal curve and duration.
         let appear = transition(
             "arc-sheet-appear",
-            if matches!(
-                active_sheet,
-                ActiveSheet::Help | ActiveSheet::GoToPath | ActiveSheet::FileCompare
-            ) {
-                1.0_f32
-            } else {
+            if matches!(active_sheet, ActiveSheet::None | ActiveSheet::CommandSearch) {
                 0.0_f32
+            } else {
+                1.0_f32
             },
             overlay_transition(reduce_motion),
             window,
