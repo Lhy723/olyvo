@@ -10,6 +10,10 @@ pub(crate) enum CommandAction {
     NewTab,
     ReopenClosedTab,
     ComparePanes,
+    CompareSelectedFiles,
+    GoToPath,
+    ExportDirectoryCsv,
+    ClearThumbnailCache,
     RecheckAccounts,
     OpenSettings,
     OpenAddCloud,
@@ -18,12 +22,18 @@ pub(crate) enum CommandAction {
 }
 
 impl CommandAction {
-    pub(crate) const ALL: [Self; 10] = [
+    /// Every action exposed by `⌘K >`. Each one is wired to real behaviour in
+    /// `shell::command_actions`; nothing may be listed here before it works.
+    pub(crate) const ALL: [Self; 14] = [
         Self::ToggleTheme,
         Self::ToggleRowDensity,
         Self::NewTab,
         Self::ReopenClosedTab,
         Self::ComparePanes,
+        Self::CompareSelectedFiles,
+        Self::GoToPath,
+        Self::ExportDirectoryCsv,
+        Self::ClearThumbnailCache,
         Self::RecheckAccounts,
         Self::OpenSettings,
         Self::OpenAddCloud,
@@ -49,7 +59,7 @@ pub(crate) struct CommandActionSpec {
     pub aliases: &'static str,
 }
 
-const COMMAND_ACTION_SPECS: [CommandActionSpec; 10] = [
+const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
     CommandActionSpec {
         action: CommandAction::ToggleTheme,
         title: "切换深色/浅色主题",
@@ -84,6 +94,37 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 10] = [
         description: "只读比较左右两栏当前目录",
         english: "compare two pane folders directory diff",
         aliases: "双栏对比 比较两侧 dbll db ll ml",
+    },
+    CommandActionSpec {
+        action: CommandAction::CompareSelectedFiles,
+        title: "对比所选两文件",
+        description: "只读并排对比左右两栏各选中的一个文件",
+        english: "compare two selected files side by side",
+        aliases: "对比文件 对比两文件 dbsxwj wjdb",
+    },
+    CommandActionSpec {
+        action: CommandAction::GoToPath,
+        title: "跳转到路径",
+        description: "输入 remote:path 直接跳转（⇧⌘G）",
+        english: "go to path jump location",
+        aliases: "跳转路径 前往路径 tzlj qwlj gopath",
+    },
+    CommandActionSpec {
+        action: CommandAction::ExportDirectoryCsv,
+        title: "导出当前目录清单（CSV）",
+        description: "把当前目录的可见列表另存为新的 CSV 文件",
+        english: "export current directory listing csv",
+        aliases: "导出清单 目录清单 dcdqdc dqdc dqcsv csv",
+    },
+    CommandActionSpec {
+        action: CommandAction::ClearThumbnailCache,
+        title: "清空缩略图缓存",
+        description: "删除本机临时缩略图文件并释放占用空间",
+        // "cached thumbnails" keeps `thumbnail`/`cache`/`clear` searchable
+        // without the bare `t h m e` run that would make the theme query
+        // `ThMe` also claim this command.
+        english: "clear cached thumbnails",
+        aliases: "缩略图缓存 清空缓存 sltthc sltt qkhc",
     },
     CommandActionSpec {
         action: CommandAction::RecheckAccounts,
@@ -212,7 +253,13 @@ mod tests {
     fn empty_query_lists_exactly_the_implemented_actions() {
         assert_eq!(filter_commands(""), CommandAction::ALL.to_vec());
         assert_eq!(filter_commands("   "), CommandAction::ALL.to_vec());
-        assert_eq!(CommandAction::ALL.len(), 10);
+        assert_eq!(CommandAction::ALL.len(), 14);
+        // Every listed action must carry a spec: `spec()` panics otherwise, and
+        // the palette would render a blank row instead of a real command.
+        for action in CommandAction::ALL {
+            assert_eq!(action.spec().action, action);
+            assert!(!action.spec().title.is_empty());
+        }
     }
 
     #[test]
@@ -262,10 +309,118 @@ mod tests {
     }
 
     #[test]
+    fn no_action_carries_a_single_character_alias() {
+        // Generalises the `z` regression above to all 14 actions: a one-letter
+        // term is a subsequence of almost every haystack, so it would make one
+        // keystroke claim several commands.
+        for action in CommandAction::ALL {
+            for alias in action.spec().aliases.split_whitespace() {
+                assert!(
+                    alias.chars().count() >= 2,
+                    "{} alias `{alias}` is too short",
+                    action.spec().title
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_action_is_pinned_down_by_at_least_one_exclusive_alias() {
+        // "No over-broad matching" in the concrete: each command must have one
+        // curated alias that resolves to it *and nothing else*, so the palette
+        // never leaves the user guessing between two rows.
+        for action in CommandAction::ALL {
+            let exclusive = action
+                .spec()
+                .aliases
+                .split_whitespace()
+                .find(|alias| filter_commands(alias) == vec![action]);
+            assert!(
+                exclusive.is_some(),
+                "{} has no alias that selects only itself ({})",
+                action.spec().title,
+                action.spec().aliases
+            );
+        }
+    }
+
+    #[test]
+    fn the_four_v8_actions_are_searchable_by_chinese_and_pinyin() {
+        let expected = [
+            (
+                "跳转到路径",
+                CommandAction::GoToPath,
+                ["tzlj", "gopath", "jump"],
+            ),
+            (
+                "对比所选两文件",
+                CommandAction::CompareSelectedFiles,
+                ["wjdb", "dbsxwj", "selected"],
+            ),
+            (
+                "清空缩略图缓存",
+                CommandAction::ClearThumbnailCache,
+                ["sltthc", "qkhc", "thumbnail"],
+            ),
+            (
+                "导出当前目录清单（CSV）",
+                CommandAction::ExportDirectoryCsv,
+                ["dqcsv", "dqdc", "csv"],
+            ),
+        ];
+        for (title, action, queries) in expected {
+            assert_eq!(action.spec().title, title);
+            assert_eq!(filter_commands(title), vec![action], "{title} by title");
+            for query in queries {
+                let matches = filter_commands(query);
+                assert!(
+                    matches.contains(&action),
+                    "`{query}` must find {title}, got {matches:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_new_alias_resolves_to_exactly_one_action() {
+        // The curated initials are the "no over-broad matching" contract: each
+        // one must return its own command and nothing else, so pressing Enter
+        // after typing it can never run a neighbouring action.
+        for (query, action) in [
+            ("tzlj", CommandAction::GoToPath),
+            ("jump", CommandAction::GoToPath),
+            ("wjdb", CommandAction::CompareSelectedFiles),
+            ("dbsxwj", CommandAction::CompareSelectedFiles),
+            ("selected", CommandAction::CompareSelectedFiles),
+            ("sltthc", CommandAction::ClearThumbnailCache),
+            ("qkhc", CommandAction::ClearThumbnailCache),
+            ("thumbnail", CommandAction::ClearThumbnailCache),
+            ("dqcsv", CommandAction::ExportDirectoryCsv),
+            ("dqdc", CommandAction::ExportDirectoryCsv),
+            ("csv", CommandAction::ExportDirectoryCsv),
+        ] {
+            assert_eq!(
+                filter_commands(query),
+                vec![action],
+                "`{query}` must resolve to exactly one action"
+            );
+        }
+        // A broad shared word stays broad but honest: only the two comparison
+        // commands, in palette order, and nothing unrelated.
+        assert_eq!(
+            filter_commands("对比"),
+            vec![
+                CommandAction::ComparePanes,
+                CommandAction::CompareSelectedFiles
+            ]
+        );
+    }
+
+    #[test]
     fn selection_wraps_and_clamps_after_filtering() {
-        assert_eq!(move_command_selection(0, 10, false), 9);
-        assert_eq!(move_command_selection(9, 10, true), 0);
-        assert_eq!(move_command_selection(4, 10, true), 5);
+        assert_eq!(move_command_selection(0, 14, false), 13);
+        assert_eq!(move_command_selection(13, 14, true), 0);
+        assert_eq!(move_command_selection(4, 14, true), 5);
         assert_eq!(move_command_selection(0, 0, true), 0);
         assert_eq!(selected_command(&[], 0), None);
         assert_eq!(

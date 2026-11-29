@@ -1,5 +1,8 @@
 use super::*;
 use crate::models::command_actions::CommandAction;
+use crate::views::export::rows_from_entries;
+use crate::views::format::human_bytes;
+use olyvo_domain::ExportFormat;
 
 impl OlyvoApp {
     pub(super) fn execute_command_action(
@@ -46,6 +49,74 @@ impl OlyvoApp {
                     return;
                 }
                 self.push_toast_kind(ToastKind::Error, "请先在左右两栏分别打开要对比的目录", cx);
+            }
+            CommandAction::CompareSelectedFiles => {
+                // Same gate as the toolbar button and the sheet itself: one
+                // *file* selected in each pane. Focusing the pane first keeps
+                // Esc focus return pointing at the listing, not the palette.
+                if self.store.read(cx).state().file_compare_pair().is_none() {
+                    self.push_toast_kind(
+                        ToastKind::Error,
+                        "请先在左右两栏各选中一个文件（不能是文件夹）",
+                        cx,
+                    );
+                } else {
+                    let pane = self.store.read(cx).state().active_pane();
+                    self.focus_pane(pane, window, cx);
+                    self.open_file_compare(window, cx);
+                    return;
+                }
+            }
+            CommandAction::GoToPath => {
+                // The sheet takes focus itself; refocusing the pane afterwards
+                // would steal it back from the path input.
+                self.open_go_to_path(window, cx);
+                return;
+            }
+            CommandAction::ExportDirectoryCsv => {
+                let (parent, rows) = {
+                    let state = self.store.read(cx).state();
+                    let pane = state.pane(state.active_pane());
+                    let rows = pane.location().map_or_else(Vec::new, |parent| {
+                        rows_from_entries(
+                            parent,
+                            (0..pane.rows_count()).filter_map(|index| pane.visible_row(index)),
+                        )
+                    });
+                    (pane.location().cloned(), rows)
+                };
+                match parent {
+                    Some(_) if rows.is_empty() => {
+                        self.push_toast_kind(ToastKind::Error, "当前目录没有可导出的项目", cx)
+                    }
+                    Some(_) => {
+                        // Same private `0600` write the toolbar menu uses; the
+                        // save panel still asks for the target before anything
+                        // is written, and an existing file is never replaced.
+                        self.dispatch(
+                            Command::ExportListing {
+                                rows,
+                                format: ExportFormat::Csv,
+                                save: true,
+                            },
+                            cx,
+                        );
+                    }
+                    None => self.push_toast_kind(ToastKind::Error, "请先打开一个云盘目录", cx),
+                }
+            }
+            CommandAction::ClearThumbnailCache => {
+                let (removed, freed) = self.thumbnails.update(cx, |store, cx| {
+                    let outcome = store.clear_all();
+                    cx.notify();
+                    outcome
+                });
+                let text = if removed == 0 {
+                    "缩略图缓存已是空的".to_owned()
+                } else {
+                    format!("已清空 {removed} 张缩略图缓存，释放 {}", human_bytes(freed))
+                };
+                self.push_toast_kind(ToastKind::Success, &text, cx);
             }
             CommandAction::RecheckAccounts => {
                 self.dispatch(Command::HealthCheckAll, cx);

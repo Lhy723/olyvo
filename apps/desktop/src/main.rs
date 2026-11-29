@@ -111,95 +111,7 @@ fn main() {
         diagnostics::add_settings_load_ms(settings_started.elapsed());
         theme::apply_theme_tuning(cx);
         let is_mac = cx.platform_info().is_mac();
-        // Cmd/Ctrl-1..8 select tabs by position; 9 selects the last tab.
-        let (refresh, inspector, back, forward, settings, dock, filter) = shell_keystrokes(is_mac);
-        let (focus_primary, focus_secondary) = pane_focus_keystrokes(is_mac);
-        let [sort_name, sort_size, sort_modified] = sort_keystrokes(is_mac);
-        cx.bind_keys([
-            KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("space", PreviewSelected, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("f2", RenameSelected, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("backspace", NavigateUp, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("alt-left", NavigateBack, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("alt-right", NavigateForward, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new(back, NavigateBack, None),
-            KeyBinding::new(forward, NavigateForward, None),
-            KeyBinding::new(refresh, RefreshRemotes, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new(inspector, ToggleInspector, None),
-            KeyBinding::new(toggle_sidebar_keystroke(is_mac), ToggleSidebar, None),
-            KeyBinding::new(new_tab_keystroke(is_mac), NewTab, None),
-            KeyBinding::new(close_tab_keystroke(is_mac), CloseTab, None),
-            KeyBinding::new(reopen_closed_tab_keystroke(is_mac), ReopenClosedTab, None),
-            KeyBinding::new(dock, ToggleDock, None),
-            KeyBinding::new(
-                cancel_transfer_keystroke(is_mac),
-                CancelActiveTransfer,
-                None,
-            ),
-            KeyBinding::new(retry_transfer_keystroke(is_mac), RetryTransfer, None),
-            KeyBinding::new(filter, FocusFilter, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new(settings, OpenSettings, None),
-            KeyBinding::new(show_help_keystroke(is_mac), ShowHelp, None),
-            KeyBinding::new(go_to_path_keystroke(is_mac), GoToPath, None),
-            KeyBinding::new(if is_mac { "cmd-1" } else { "ctrl-1" }, SelectTab1, None),
-            KeyBinding::new(if is_mac { "cmd-2" } else { "ctrl-2" }, SelectTab2, None),
-            KeyBinding::new(if is_mac { "cmd-3" } else { "ctrl-3" }, SelectTab3, None),
-            KeyBinding::new(if is_mac { "cmd-4" } else { "ctrl-4" }, SelectTab4, None),
-            KeyBinding::new(if is_mac { "cmd-5" } else { "ctrl-5" }, SelectTab5, None),
-            KeyBinding::new(if is_mac { "cmd-6" } else { "ctrl-6" }, SelectTab6, None),
-            KeyBinding::new(if is_mac { "cmd-7" } else { "ctrl-7" }, SelectTab7, None),
-            KeyBinding::new(if is_mac { "cmd-8" } else { "ctrl-8" }, SelectTab8, None),
-            KeyBinding::new(if is_mac { "cmd-9" } else { "ctrl-9" }, SelectTab9, None),
-            KeyBinding::new(search_keystroke(is_mac), FocusSearch, None),
-            KeyBinding::new(focus_primary, FocusPrimaryPane, None),
-            KeyBinding::new(focus_secondary, FocusSecondaryPane, None),
-            KeyBinding::new(
-                select_all_keystroke(is_mac),
-                SelectAllRows,
-                Some(EXPLORER_CONTEXT),
-            ),
-            KeyBinding::new(
-                copy_selection_keystroke(is_mac),
-                CopySelection,
-                Some(EXPLORER_CONTEXT),
-            ),
-            KeyBinding::new(
-                copy_cloud_path_keystroke(is_mac),
-                CopyCloudPath,
-                Some(EXPLORER_CONTEXT),
-            ),
-            KeyBinding::new(
-                paste_items_keystroke(is_mac),
-                PasteItems,
-                Some(EXPLORER_CONTEXT),
-            ),
-            // V8-5A: ⌘⌥1/2/3 sort by name/size/modified; pressing the same
-            // digit again flips ascending/descending (`Sort::toggled`).
-            KeyBinding::new(sort_name, SortByName, None),
-            KeyBinding::new(sort_size, SortBySize, None),
-            KeyBinding::new(sort_modified, SortByModified, None),
-            KeyBinding::new("left", SelectLeft, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("right", SelectRight, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("shift-left", ExtendSelectionLeft, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("shift-right", ExtendSelectionRight, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("shift-up", ExtendSelectionUp, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("shift-down", ExtendSelectionDown, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("shift-home", ExtendSelectionFirst, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new("shift-end", ExtendSelectionLast, Some(EXPLORER_CONTEXT)),
-            KeyBinding::new(
-                "shift-pageup",
-                ExtendSelectionPageUp,
-                Some(EXPLORER_CONTEXT),
-            ),
-            KeyBinding::new(
-                "shift-pagedown",
-                ExtendSelectionPageDown,
-                Some(EXPLORER_CONTEXT),
-            ),
-            // macOS convention: closing the last window keeps the app alive,
-            // so Cmd-Q must be an explicit, working quit path.
-            KeyBinding::new(if is_mac { "cmd-q" } else { "ctrl-q" }, QuitApp, None),
-        ]);
+        cx.bind_keys(app_key_bindings(is_mac));
         // macOS handles Cmd-Q as a menu key equivalent before it reaches the
         // window, so the quit path must also exist as an application menu
         // item; the platform derives the shortcut from the binding above.
@@ -220,6 +132,103 @@ fn main() {
         std::mem::forget(closed);
         open_main_window(cx);
     });
+}
+
+/// Every static shortcut this app registers, in one list.
+///
+/// Kept out of `main()` so the uniqueness test can inspect exactly what
+/// `cx.bind_keys` installs: a chord may only ever resolve to one action inside
+/// one key context, otherwise the later binding silently wins.
+fn app_key_bindings(is_mac: bool) -> Vec<KeyBinding> {
+    // Cmd/Ctrl-1..8 select tabs by position; 9 selects the last tab.
+    let (refresh, inspector, back, forward, settings, dock, filter) = shell_keystrokes(is_mac);
+    let (focus_primary, focus_secondary) = pane_focus_keystrokes(is_mac);
+    let [sort_name, sort_size, sort_modified] = sort_keystrokes(is_mac);
+    vec![
+        KeyBinding::new("enter", OpenSelected, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("space", PreviewSelected, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("f2", RenameSelected, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("backspace", NavigateUp, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("alt-left", NavigateBack, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("alt-right", NavigateForward, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new(back, NavigateBack, None),
+        KeyBinding::new(forward, NavigateForward, None),
+        KeyBinding::new(refresh, RefreshRemotes, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new(inspector, ToggleInspector, None),
+        KeyBinding::new(toggle_sidebar_keystroke(is_mac), ToggleSidebar, None),
+        KeyBinding::new(new_tab_keystroke(is_mac), NewTab, None),
+        KeyBinding::new(close_tab_keystroke(is_mac), CloseTab, None),
+        KeyBinding::new(reopen_closed_tab_keystroke(is_mac), ReopenClosedTab, None),
+        KeyBinding::new(dock, ToggleDock, None),
+        KeyBinding::new(
+            cancel_transfer_keystroke(is_mac),
+            CancelActiveTransfer,
+            None,
+        ),
+        KeyBinding::new(retry_transfer_keystroke(is_mac), RetryTransfer, None),
+        KeyBinding::new(filter, FocusFilter, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new(settings, OpenSettings, None),
+        KeyBinding::new(show_help_keystroke(is_mac), ShowHelp, None),
+        KeyBinding::new(go_to_path_keystroke(is_mac), GoToPath, None),
+        KeyBinding::new(if is_mac { "cmd-1" } else { "ctrl-1" }, SelectTab1, None),
+        KeyBinding::new(if is_mac { "cmd-2" } else { "ctrl-2" }, SelectTab2, None),
+        KeyBinding::new(if is_mac { "cmd-3" } else { "ctrl-3" }, SelectTab3, None),
+        KeyBinding::new(if is_mac { "cmd-4" } else { "ctrl-4" }, SelectTab4, None),
+        KeyBinding::new(if is_mac { "cmd-5" } else { "ctrl-5" }, SelectTab5, None),
+        KeyBinding::new(if is_mac { "cmd-6" } else { "ctrl-6" }, SelectTab6, None),
+        KeyBinding::new(if is_mac { "cmd-7" } else { "ctrl-7" }, SelectTab7, None),
+        KeyBinding::new(if is_mac { "cmd-8" } else { "ctrl-8" }, SelectTab8, None),
+        KeyBinding::new(if is_mac { "cmd-9" } else { "ctrl-9" }, SelectTab9, None),
+        KeyBinding::new(search_keystroke(is_mac), FocusSearch, None),
+        KeyBinding::new(focus_primary, FocusPrimaryPane, None),
+        KeyBinding::new(focus_secondary, FocusSecondaryPane, None),
+        KeyBinding::new(
+            select_all_keystroke(is_mac),
+            SelectAllRows,
+            Some(EXPLORER_CONTEXT),
+        ),
+        KeyBinding::new(
+            copy_selection_keystroke(is_mac),
+            CopySelection,
+            Some(EXPLORER_CONTEXT),
+        ),
+        KeyBinding::new(
+            copy_cloud_path_keystroke(is_mac),
+            CopyCloudPath,
+            Some(EXPLORER_CONTEXT),
+        ),
+        KeyBinding::new(
+            paste_items_keystroke(is_mac),
+            PasteItems,
+            Some(EXPLORER_CONTEXT),
+        ),
+        // V8-5A: ⌘⌥1/2/3 sort by name/size/modified; pressing the same
+        // digit again flips ascending/descending (`Sort::toggled`).
+        KeyBinding::new(sort_name, SortByName, None),
+        KeyBinding::new(sort_size, SortBySize, None),
+        KeyBinding::new(sort_modified, SortByModified, None),
+        KeyBinding::new("left", SelectLeft, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("right", SelectRight, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("shift-left", ExtendSelectionLeft, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("shift-right", ExtendSelectionRight, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("shift-up", ExtendSelectionUp, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("shift-down", ExtendSelectionDown, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("shift-home", ExtendSelectionFirst, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new("shift-end", ExtendSelectionLast, Some(EXPLORER_CONTEXT)),
+        KeyBinding::new(
+            "shift-pageup",
+            ExtendSelectionPageUp,
+            Some(EXPLORER_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-pagedown",
+            ExtendSelectionPageDown,
+            Some(EXPLORER_CONTEXT),
+        ),
+        // macOS convention: closing the last window keeps the app alive,
+        // so Cmd-Q must be an explicit, working quit path.
+        KeyBinding::new(if is_mac { "cmd-q" } else { "ctrl-q" }, QuitApp, None),
+    ]
 }
 
 fn open_main_window(cx: &mut App) {
@@ -383,14 +392,113 @@ fn retry_transfer_keystroke(is_mac: bool) -> &'static str {
 mod tests {
     // Explicit import only: the parent's `gpui_kit::*` glob would otherwise
     // shadow the standard `#[test]` attribute with GPUI's test macro.
+    use super::{ShowHelp, ToggleSidebar};
     use super::{
-        cancel_transfer_keystroke, close_tab_keystroke, copy_selection_keystroke,
+        app_key_bindings, cancel_transfer_keystroke, close_tab_keystroke, copy_selection_keystroke,
         go_to_path_keystroke, new_tab_keystroke, pane_focus_keystrokes, paste_items_keystroke,
         reopen_closed_tab_keystroke, retry_transfer_keystroke, search_keystroke,
         select_all_keystroke, shell_keystrokes, show_help_keystroke, sort_keystrokes,
         toggle_sidebar_keystroke,
     };
-    use gpui_kit::Keystroke;
+    use gpui_kit::{Action as _, KeyBinding, Keystroke};
+
+    /// One chord identity: `(key context, modifiers + key per stroke)`.
+    ///
+    /// Two different actions sharing one identity in one context means the
+    /// later `KeyBinding` silently shadows the earlier one, so the shortcut the
+    /// `HelpSheet` prints and the action that actually runs apart.
+    fn chord_identity(binding: &KeyBinding) -> (String, String) {
+        let context = binding
+            .predicate()
+            .map_or_else(|| "<global>".to_owned(), |predicate| predicate.to_string());
+        let chord = binding
+            .keystrokes()
+            .iter()
+            .map(|stroke| format!("{:?}+{}", stroke.modifiers(), stroke.key()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (context, chord)
+    }
+
+    /// Every `(context, chord)` that carries two or more distinct actions.
+    fn shortcut_conflicts(bindings: &[KeyBinding]) -> Vec<String> {
+        let mut seen: std::collections::HashMap<(String, String), &'static str> =
+            std::collections::HashMap::new();
+        let mut conflicts = Vec::new();
+        for binding in bindings {
+            let action = binding.action().name();
+            let (context, chord) = chord_identity(binding);
+            match seen.get(&(context.clone(), chord.clone())) {
+                Some(existing) if *existing != action => {
+                    conflicts.push(format!("{context} · {chord}: {existing} and {action}"))
+                }
+                // The same action rebound twice is redundant but harmless, so it
+                // is not a conflict; only a different action is.
+                _ => {
+                    seen.insert((context, chord), action);
+                }
+            }
+        }
+        conflicts
+    }
+
+    #[test]
+    fn no_two_actions_share_a_chord_in_the_same_context() {
+        for is_mac in [true, false] {
+            let bindings = app_key_bindings(is_mac);
+            assert!(
+                bindings.len() >= 50,
+                "the binding list must not silently shrink ({} entries)",
+                bindings.len()
+            );
+            assert_eq!(
+                shortcut_conflicts(&bindings),
+                Vec::<String>::new(),
+                "duplicate chords (macOS = {is_mac})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hand_made_chord_collision_is_detected() {
+        // Proves the guard actually fails: the same chord as `⇧⌘G` (global Go to
+        // Path) re-bound to `⌘/` Help must be reported, and no other pair may be
+        // invented along the way.
+        let help = app_key_bindings(true)
+            .into_iter()
+            .find(|binding| binding.action().name() == ShowHelp.name())
+            .expect("Help must be bound");
+        assert_eq!(help.action().name(), ShowHelp.name());
+
+        // Cross-context is not a conflict: the explorer-scoped chord differs.
+        let scoped = KeyBinding::new(
+            go_to_path_keystroke(true),
+            ShowHelp,
+            Some(super::EXPLORER_CONTEXT),
+        );
+        assert_eq!(shortcut_conflicts(&[scoped]), Vec::<String>::new());
+
+        let mut bindings = app_key_bindings(true);
+        bindings.push(KeyBinding::new("cmd-shift-g", ShowHelp, None));
+        let conflicts = shortcut_conflicts(&bindings);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].contains("GoToPath"), "{conflicts:?}");
+        assert!(conflicts[0].contains("ShowHelp"), "{conflicts:?}");
+
+        // A different action on a chord that is already used in another context
+        // stays legal: `⌘I` only toggles the inspector globally.
+        let mut cross_context = app_key_bindings(true);
+        cross_context.push(KeyBinding::new(
+            shell_keystrokes(true).1,
+            ToggleSidebar,
+            Some(super::EXPLORER_CONTEXT),
+        ));
+        assert_eq!(
+            shortcut_conflicts(&cross_context),
+            Vec::<String>::new(),
+            "different contexts may reuse a chord"
+        );
+    }
 
     #[test]
     fn every_registered_shortcut_parses() {

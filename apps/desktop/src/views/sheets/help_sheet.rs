@@ -1,8 +1,10 @@
 //! Keyboard-shortcut reference sheet (`HelpSheet`) generated from the active
-//! macOS / cross-platform shortcut table in the Arc Floating Canvas workspace.
+//! macOS / cross-platform shortcut table in the Arc Floating Canvas workspace,
+//! plus the `⌘K >` command-palette section derived from `CommandAction::ALL`.
 //!
 //! Fixes the legacy `help.rs` bug where `Cmd-K` was labeled `"即将支持"`.
 
+use crate::models::command_actions::CommandAction;
 use crate::session::Command;
 use crate::store::SessionStore;
 use crate::theme::palette::Palette;
@@ -41,7 +43,37 @@ impl ShortcutRow {
 }
 
 /// Active shortcut table for macOS (`is_mac = true`) or other platforms (`is_mac = false`).
+///
+/// The chord table is followed by the `⌘K >` command-palette section, which is
+/// generated from [`CommandAction::ALL`]: adding a command to the palette makes
+/// it appear here in the same commit, so the reference sheet cannot drift.
 pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
+    let mut rows = platform_shortcuts(is_mac);
+    rows.extend(command_palette_rows(is_mac));
+    rows
+}
+
+/// One row per implemented `⌘K >` action. The palette is a launcher rather than
+/// a chord, so the glyph shows how to reach it and the keystroke column stays
+/// empty; the action column already carries the searchable title.
+pub(crate) fn command_palette_rows(is_mac: bool) -> Vec<ShortcutRow> {
+    let (category, glyph) = if is_mac {
+        ("命令面板（⌘K >）", "⌘K >")
+    } else {
+        ("命令面板（Ctrl+K >）", "Ctrl+K >")
+    };
+    CommandAction::ALL
+        .into_iter()
+        .map(|action| ShortcutRow {
+            category,
+            action: action.spec().title,
+            glyph,
+            keystroke: "",
+        })
+        .collect()
+}
+
+fn platform_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
     if is_mac {
         vec![
             ShortcutRow {
@@ -551,19 +583,25 @@ fn render_shortcut_row(row: &ShortcutRow, palette: &Palette, cx: &App) -> Div {
                         .text_color(palette.text)
                         .child(row.glyph),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(palette.text_subtle)
-                        .child(row.keystroke),
-                ),
+                .when(!row.keystroke.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.text_subtle)
+                            .child(row.keystroke),
+                    )
+                }),
         )
 }
 
 #[cfg(test)]
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
-    use super::{active_shortcuts, filter_shortcuts, format_help_summary};
+    use super::{
+        active_shortcuts, command_palette_rows, filter_shortcuts, format_help_summary,
+        platform_shortcuts,
+    };
+    use crate::models::command_actions::CommandAction;
     use crate::views::header::{SORT_TARGETS, sort_shortcut_glyph, sort_target_label};
 
     #[test]
@@ -584,8 +622,8 @@ mod tests {
     fn help_sheet_lists_cmd_k_as_active_not_coming_soon() {
         let mac_rows = active_shortcuts(true);
         let other_rows = active_shortcuts(false);
-        assert_eq!(mac_rows.len(), 22);
-        assert_eq!(other_rows.len(), 22);
+        assert_eq!(mac_rows.len(), 22 + 14);
+        assert_eq!(other_rows.len(), 22 + 14);
 
         let mac_cmd_k = mac_rows
             .iter()
@@ -629,6 +667,62 @@ mod tests {
             assert!(summary.contains("重试中断/失败传输"));
             assert!(summary.contains("打开设置"));
             assert!(summary.contains("关闭浮层或清空选择"));
+            // V9-5A: the `⌘K >` launcher is documented in the same sheet.
+            assert!(summary.contains("命令面板"));
+        }
+    }
+
+    #[test]
+    fn command_palette_section_lists_every_implemented_action() {
+        for is_mac in [true, false] {
+            let palette = command_palette_rows(is_mac);
+            assert_eq!(palette.len(), CommandAction::ALL.len());
+            assert_eq!(palette.len(), 14);
+            let category = if is_mac {
+                "命令面板（⌘K >）"
+            } else {
+                "命令面板（Ctrl+K >）"
+            };
+            let glyph = if is_mac { "⌘K >" } else { "Ctrl+K >" };
+            for row in &palette {
+                assert_eq!(row.category, category);
+                assert_eq!(row.glyph, glyph);
+                assert!(row.keystroke.is_empty(), "the palette is not a chord");
+            }
+            // Exactly one row per action: the sheet is generated, not retyped,
+            // so a duplicated or missing title would mean a broken `ALL`.
+            for action in CommandAction::ALL {
+                let rows = palette
+                    .iter()
+                    .filter(|row| row.action == action.spec().title)
+                    .count();
+                assert_eq!(rows, 1, "{} must appear once", action.spec().title);
+            }
+            for title in [
+                "跳转到路径",
+                "对比所选两文件",
+                "清空缩略图缓存",
+                "导出当前目录清单（CSV）",
+            ] {
+                assert!(
+                    palette.iter().any(|row| row.action == title),
+                    "{title} must be documented"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_palette_section_follows_the_chord_table_without_duplicating_it() {
+        for is_mac in [true, false] {
+            let rows = active_shortcuts(is_mac);
+            let chords = platform_shortcuts(is_mac);
+            assert_eq!(rows.len(), chords.len() + CommandAction::ALL.len());
+            assert_eq!(&rows[..chords.len()], chords.as_slice());
+            let palette = &rows[chords.len()..];
+            assert!(palette.iter().all(|row| row.keystroke.is_empty()));
+            // The chord rows keep their own categories untouched.
+            assert!(chords.iter().all(|row| !row.category.contains("命令面板")));
         }
     }
 
@@ -640,8 +734,20 @@ mod tests {
         assert!(tags.iter().all(|row| row.action.contains("标签")));
         let cmd_k = filter_shortcuts(&rows, "⌘K");
         assert!(cmd_k.iter().any(|row| row.action == "全局跨云搜索"));
+        // The launcher rows share the `⌘K >` glyph, so the uppercase check is
+        // scoped to the chord's spelled-out keystroke.
         let lower = filter_shortcuts(&rows, "cmd-k");
-        assert_eq!(lower.len(), cmd_k.len());
+        assert!(lower.iter().any(|row| row.action == "全局跨云搜索"));
+        assert_eq!(
+            filter_shortcuts(&rows, "CMD-K").len(),
+            lower.len(),
+            "key matching stays case-insensitive"
+        );
+        assert!(
+            filter_shortcuts(&rows, "缩略图")
+                .iter()
+                .any(|row| row.action == "清空缩略图缓存")
+        );
         assert!(filter_shortcuts(&rows, "不存在的快捷键").is_empty());
         assert_eq!(filter_shortcuts(&rows, "  ").len(), rows.len());
     }
