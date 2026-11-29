@@ -582,6 +582,7 @@ impl SettingsBridge {
             let state = b.store.read(cx).state();
             let (listing_directories, listing_entries) = b.store.read(cx).listing_cache_stats();
             let (thumbnail_count, thumbnail_bytes) = b.thumbnails.read(cx).stats();
+            let temp_hygiene = crate::infra::temp_hygiene::last_sweep();
             (
                 connection_status_token(state.connection()),
                 state.rclone_version().map(str::to_owned),
@@ -592,6 +593,8 @@ impl SettingsBridge {
                     listing_entries,
                     thumbnail_count,
                     thumbnail_bytes,
+                    temp_dirs_removed: temp_hygiene.removed_dirs,
+                    temp_bytes_freed: temp_hygiene.freed_bytes,
                 },
             )
         };

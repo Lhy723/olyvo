@@ -182,7 +182,7 @@ pub(crate) const INCLUDED_ITEMS: [&str; 7] = [
     "本地索引聚合统计：账号/条目/目录数量与扫描状态计数（零文件名与路径）",
     "传输日志聚合计数：运行状态、条目状态与错误/校验问题数量（零路径与项目名）",
     "关键阶段耗时：本次运行时长、索引最近一次扫描距今时间",
-    "运行水位：RSS、目录缓存目录/条目数、缩略图张数/字节数（仅纯数字）",
+    "运行水位：RSS、目录缓存目录/条目数、缩略图张数/字节数、启动临时清理目录数/字节数（仅纯数字）",
 ];
 
 /// Shown to the user before export — the hard exclusion list.
@@ -251,6 +251,11 @@ pub(crate) struct RuntimeStats {
     pub listing_entries: usize,
     pub thumbnail_count: usize,
     pub thumbnail_bytes: u64,
+    /// Startup `temp_hygiene` sweep: how many abandoned private temp
+    /// directories were removed and how many bytes they held. The sweep hands
+    /// over numbers only, so no path can reach this struct.
+    pub temp_dirs_removed: usize,
+    pub temp_bytes_freed: u64,
 }
 
 /// Builds the export text from a private data directory (if one exists) and the
@@ -361,6 +366,10 @@ fn render(facts: &Facts) -> String {
     out.push_str(&format!(
         "缩略图缓存: {} 张 · {} bytes\n",
         facts.runtime.thumbnail_count, facts.runtime.thumbnail_bytes
+    ));
+    out.push_str(&format!(
+        "启动临时清理: {} 个目录 · {} bytes\n",
+        facts.runtime.temp_dirs_removed, facts.runtime.temp_bytes_freed
     ));
 
     out.push_str("\n[rclone]\n");
@@ -938,6 +947,8 @@ mod tests {
             listing_entries: 8_910,
             thumbnail_count: 11,
             thumbnail_bytes: 12_345,
+            temp_dirs_removed: 3,
+            temp_bytes_freed: 4_096,
         };
         let export =
             build_export_with_runtime(None, "已就绪", Some("v1.76.0"), 0, Duration::ZERO, runtime);
@@ -950,6 +961,10 @@ mod tests {
             export.contains("缩略图缓存: 11 张 · 12345 bytes"),
             "{export}"
         );
+        assert!(
+            export.contains("启动临时清理: 3 个目录 · 4096 bytes"),
+            "{export}"
+        );
         for sentinel in [
             FILE_SENTINEL,
             PATH_SENTINEL,
@@ -957,6 +972,36 @@ mod tests {
             USER_PATH_SENTINEL,
         ] {
             assert!(!export.contains(sentinel), "{sentinel} leaked");
+        }
+    }
+
+    #[test]
+    fn temp_hygiene_watermarks_are_numbers_and_never_a_path() {
+        let runtime = RuntimeStats {
+            temp_dirs_removed: 12,
+            temp_bytes_freed: 9_876_543,
+            ..RuntimeStats::default()
+        };
+        let export =
+            build_export_with_runtime(None, "已就绪", Some("v1.76.0"), 0, Duration::ZERO, runtime);
+        let line = export
+            .lines()
+            .find(|line| line.starts_with("启动临时清理: "))
+            .expect("the export must report the startup temp sweep");
+        // The whole line is fixed labels plus two numbers: no name, no path.
+        assert_eq!(line, "启动临时清理: 12 个目录 · 9876543 bytes");
+        for sentinel in [
+            PATH_SENTINEL,
+            USER_PATH_SENTINEL,
+            FILE_SENTINEL,
+            "/tmp/",
+            "/var/folders/",
+            "/private/var/",
+        ] {
+            assert!(
+                !export.contains(sentinel),
+                "{sentinel:?} leaked into the diagnostics export:\n{export}"
+            );
         }
     }
 

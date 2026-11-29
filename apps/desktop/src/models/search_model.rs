@@ -194,9 +194,14 @@ impl fmt::Debug for SearchCopyPlan {
 }
 
 /// The live listing lookup result for one indexed hit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LiveEntry {
-    Found(CloudEntry),
+///
+/// The found entry is borrowed from the listing: the lookup is a hot path after
+/// a search action, and cloning the whole `CloudEntry` (name, MIME and
+/// modification `String`s) just to read three fields was wasted work. Callers
+/// that must own the entry clone it once, explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveEntry<'a> {
+    Found(&'a CloudEntry),
     Missing,
     KindChanged,
 }
@@ -204,11 +209,15 @@ pub enum LiveEntry {
 /// Matches the indexed hit against a fresh directory listing. Existence and
 /// kind are the only facts taken from the listing; size/time come from the
 /// live entry, not from the index.
-pub fn find_live_entry(entries: &[CloudEntry], name: &str, expected_dir: bool) -> LiveEntry {
+pub fn find_live_entry<'a>(
+    entries: &'a [CloudEntry],
+    name: &str,
+    expected_dir: bool,
+) -> LiveEntry<'a> {
     match entries.iter().find(|entry| entry.name == name) {
         None => LiveEntry::Missing,
         Some(entry) if entry.is_dir != expected_dir => LiveEntry::KindChanged,
-        Some(entry) => LiveEntry::Found(entry.clone()),
+        Some(entry) => LiveEntry::Found(entry),
     }
 }
 
@@ -265,7 +274,9 @@ pub fn copy_plan_from_listing(
         source,
         destination: destination.clone(),
         items: vec![CopyPreviewItem {
-            name: entry.name,
+            // The plan owns its items, so this one clone is required; the
+            // borrowed lookup means it is the only one.
+            name: entry.name.clone(),
             is_dir: entry.is_dir,
             bytes: entry.bytes,
         }],

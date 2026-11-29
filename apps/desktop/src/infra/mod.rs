@@ -19,6 +19,7 @@ pub(crate) mod safe_write;
 pub(crate) mod saved_searches;
 #[allow(dead_code)]
 pub(crate) mod settings;
+pub(crate) mod temp_hygiene;
 #[cfg(test)]
 pub(crate) mod ui_path_bench;
 pub(crate) mod workspaces;

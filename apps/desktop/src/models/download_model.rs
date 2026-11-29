@@ -162,7 +162,9 @@ pub fn download_from_live_entry(
         .map_err(|_| DownloadFailure::UnsupportedAccount)?;
     Ok(DownloadPlan {
         source,
-        name: live.name,
+        // The worker owns the plan; the borrowed lookup keeps this the only
+        // `String` clone on the path.
+        name: live.name.clone(),
         bytes: live.bytes,
     })
 }

@@ -264,7 +264,9 @@ impl CommandSearchOverlay {
                                 this.store.update(cx, |store, cx| {
                                     store.dispatch(Command::CloseSheet, cx);
                                 });
-                                (this.on_download)(parent, entry, window, cx);
+                                // The download handler owns its entry; this is
+                                // the one place the clone is required.
+                                (this.on_download)(parent, entry.clone(), window, cx);
                             }
                             LiveEntry::Missing => {
                                 this.store.update(cx, |store, cx| {
@@ -348,7 +350,7 @@ impl CommandSearchOverlay {
                                 this.store.update(cx, |store, cx| {
                                     store.dispatch(Command::CloseSheet, cx);
                                 });
-                                (this.on_copy)(parent, entry, window, cx);
+                                (this.on_copy)(parent, entry.clone(), window, cx);
                             }
                             LiveEntry::Missing => {
                                 this.store.update(cx, |store, cx| {

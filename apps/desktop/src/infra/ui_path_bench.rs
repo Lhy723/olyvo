@@ -95,14 +95,18 @@ fn ui_path_ten_thousand_rows_rebuild_display_data_within_one_frame() {
 #[test]
 #[ignore = "P2-A benchmark; run in release"]
 fn ui_path_grouping_a_full_result_page_stays_sub_millisecond() {
-    let build = || response((0..HITS).map(hit).collect());
+    let payload = || response((0..HITS).map(hit).collect());
 
-    let warm = group_search_hits(build());
+    let warm = group_search_hits(payload());
     assert_eq!(warm.groups.len(), ACCOUNTS);
     assert_eq!(warm.hit_count, HITS);
 
+    // Fixtures are allocated before the timer, so this measures grouping — not
+    // the 250 `SearchHit`s' string allocations that the real pipeline performs
+    // upstream of the debounce.
+    let measured = payload();
     let started = Instant::now();
-    let results = group_search_hits(build());
+    let results = group_search_hits(measured);
     let elapsed = started.elapsed();
     println!(
         "ui_path: grouped {HITS} hits into {} accounts in {elapsed:?}",

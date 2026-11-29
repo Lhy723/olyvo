@@ -148,7 +148,7 @@ impl RecentView {
                         };
                         match find_live_entry(&entries, &hit.name, hit.is_dir) {
                             LiveEntry::Found(entry) => {
-                                (this.on_download)(parent, entry, window, cx);
+                                (this.on_download)(parent, entry.clone(), window, cx);
                             }
                             LiveEntry::Missing => {
                                 this.notice =
@@ -202,7 +202,7 @@ impl RecentView {
                         };
                         match find_live_entry(&entries, &hit.name, hit.is_dir) {
                             LiveEntry::Found(entry) => {
-                                (this.on_copy)(parent, entry, window, cx);
+                                (this.on_copy)(parent, entry.clone(), window, cx);
                             }
                             LiveEntry::Missing => {
                                 this.notice =

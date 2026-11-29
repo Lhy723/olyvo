@@ -32,7 +32,10 @@ pub(crate) fn build_row_display_data(entry: &CloudEntry) -> RowDisplayData {
         .map(format_modified_short)
         .unwrap_or_else(|| SharedString::from("—"));
     RowDisplayData {
-        name: SharedString::from(entry.name.clone()),
+        // Borrow the name: `SharedString::from(&str)` copies straight into the
+        // `SmolStr`, while `entry.name.clone()` first allocated a whole `String`
+        // per row — 10k of them on a full-page rebuild.
+        name: SharedString::from(entry.name.as_str()),
         size_label,
         modified_label,
         is_dir: entry.is_dir,
@@ -77,10 +80,17 @@ pub(crate) fn find_type_ahead_match(rows: &[RowDisplayData], query: &str) -> Opt
     if needle.is_empty() {
         return None;
     }
-    rows.iter()
-        .position(|row| row.name.to_lowercase().starts_with(&needle))
-        .or_else(|| {
-            rows.iter()
-                .position(|row| row.name.to_lowercase().contains(&needle))
-        })
+    // One pass and one folded copy per row instead of a second scan (and a
+    // second allocation) for the substring fallback.
+    let mut substring_match = None;
+    for (index, row) in rows.iter().enumerate() {
+        let folded = row.name.to_lowercase();
+        if folded.starts_with(&needle) {
+            return Some(index);
+        }
+        if substring_match.is_none() && folded.contains(&needle) {
+            substring_match = Some(index);
+        }
+    }
+    substring_match
 }

@@ -18,7 +18,7 @@ mod views;
 use gpui_kit::component::Theme;
 use gpui_kit::*;
 use infra::settings::load_theme_mode;
-use infra::{diagnostics, memory_reclaim, orphan_sweep, settings};
+use infra::{diagnostics, memory_reclaim, orphan_sweep, settings, temp_hygiene};
 use shell::OlyvoApp;
 
 pub(crate) const EXPLORER_CONTEXT: &str = "OlyvoExplorer";
@@ -87,6 +87,10 @@ fn main() {
     // writing until that file finishes. Terminate those leftovers before this
     // instance can start its own copy on the same paths.
     orphan_sweep::sweep_orphaned_children();
+    // A killed run also skips the `Drop` that removes its private scratch
+    // directories. The scan is strictly prefix-gated and never binds startup;
+    // only the numeric outcome reaches the diagnostics export.
+    temp_hygiene::start_background_sweep();
     let application = application().with_assets(assets::AllAssets);
     // Closing the last window keeps the process alive (macOS document-style);
     // the Dock icon must bring a window back. `cx.windows()` can still list a

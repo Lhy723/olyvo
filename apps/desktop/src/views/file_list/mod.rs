@@ -144,8 +144,8 @@ struct SnapshotSignature {
     filter: String,
     doc_filter: DocFilter,
     sort: Sort,
-    first_name: Option<String>,
-    last_name: Option<String>,
+    first_name: Option<SharedString>,
+    last_name: Option<SharedString>,
     is_loading: bool,
     has_error: bool,
 }
@@ -344,11 +344,15 @@ impl FileListView {
         let state = self.store.read(cx).state();
         let pane = state.pane(self.pane);
         let visible_count = pane.rows_count();
-        let first_name = pane.visible_row(0).map(|e| e.name.clone());
+        // `SharedString` keeps the signature cheap: typical names are inline,
+        // so a re-sync no longer allocates two full `String`s just to compare.
+        let first_name = pane
+            .visible_row(0)
+            .map(|entry| SharedString::from(entry.name.as_str()));
         let last_name = visible_count
             .checked_sub(1)
             .and_then(|ix| pane.visible_row(ix))
-            .map(|e| e.name.clone());
+            .map(|entry| SharedString::from(entry.name.as_str()));
         let sig = SnapshotSignature {
             location: pane.location().cloned(),
             total_count: pane.total_count(),
