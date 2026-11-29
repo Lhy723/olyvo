@@ -8,6 +8,7 @@
 //! refusing to start is not acceptable.
 
 use crate::infra::private_fs::write_private_atomic;
+use crate::infra::{RenameOutcome, clean_private_text};
 use olyvo_domain::CloudPath;
 use std::{
     fs, io,
@@ -17,6 +18,8 @@ use std::{
 /// More than this many pins stops being "one click away".
 pub(crate) const MAX_PINNED: usize = 20;
 pub(crate) const PINNED_FILE_NAME: &str = "pinned_folders.json";
+/// Longest alias the sidebar shows and the file accepts.
+pub(crate) const MAX_ALIAS_CHARS: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PinnedFolder {
@@ -102,8 +105,14 @@ impl PinnedStore {
         &self.entries
     }
 
+    /// A pin's id is its qualified path: the list is a set of directories, so
+    /// the path already identifies a row uniquely.
+    fn index_of(&self, path: &CloudPath) -> Option<usize> {
+        self.entries.iter().position(|pin| &pin.path == path)
+    }
+
     pub(crate) fn is_pinned(&self, path: &CloudPath) -> bool {
-        self.entries.iter().any(|pin| &pin.path == path)
+        self.index_of(path).is_some()
     }
 
     /// Adds a pin and persists. Duplicates are a no-op, and the cap is enforced
@@ -116,27 +125,95 @@ impl PinnedStore {
             return Ok(PinOutcome::Full);
         }
         let alias = alias.filter(|value| !value.trim().is_empty());
-        self.entries.push(PinnedFolder { path, alias });
-        self.save()?;
+        let mut candidate = self.entries.clone();
+        candidate.push(PinnedFolder { path, alias });
+        self.save_entries(&candidate)?;
+        self.entries = candidate;
         Ok(PinOutcome::Added)
     }
 
     /// Removes a pin; returns whether anything changed.
     pub(crate) fn remove(&mut self, path: &CloudPath) -> io::Result<bool> {
-        let before = self.entries.len();
-        self.entries.retain(|pin| &pin.path != path);
-        if self.entries.len() == before {
+        let Some(index) = self.index_of(path) else {
             return Ok(false);
-        }
-        self.save()?;
+        };
+        let mut candidate = self.entries.clone();
+        candidate.remove(index);
+        self.save_entries(&candidate)?;
+        self.entries = candidate;
         Ok(true)
     }
 
-    /// Writes the list with `0600` through the shared atomic writer: the `0700`
-    /// directory and the synced sibling-then-rename dance are handled there.
-    fn save(&self) -> io::Result<()> {
-        let stored: Vec<serde_json::Value> = self
+    /// Renames one pin to `new_title`, the alias the sidebar shows.
+    ///
+    /// The name is bounded and stripped of control characters like every other
+    /// private field, a name another pin already shows is refused, and the
+    /// write is committed to memory only after it reaches disk.
+    pub(crate) fn rename(
+        &mut self,
+        path: &CloudPath,
+        new_title: &str,
+    ) -> io::Result<RenameOutcome> {
+        let Some(index) = self.index_of(path) else {
+            return Ok(RenameOutcome::NotFound);
+        };
+        let Some(title) = clean_private_text(new_title, MAX_ALIAS_CHARS) else {
+            return Ok(RenameOutcome::Invalid);
+        };
+        if self
             .entries
+            .iter()
+            .enumerate()
+            .any(|(other, pin)| other != index && pin.alias.as_deref() == Some(title.as_str()))
+        {
+            return Ok(RenameOutcome::Duplicate);
+        }
+        if self.entries[index].alias.as_deref() == Some(title.as_str()) {
+            // Same name: nothing to write, but the row did what was asked.
+            return Ok(RenameOutcome::Renamed);
+        }
+        let mut candidate = self.entries.clone();
+        candidate[index].alias = Some(title);
+        self.save_entries(&candidate)?;
+        self.entries = candidate;
+        Ok(RenameOutcome::Renamed)
+    }
+
+    /// Moves a pin one row toward the top. The first row is already there, so
+    /// the call is a no-op that never rewrites the file.
+    pub(crate) fn move_up(&mut self, path: &CloudPath) -> io::Result<bool> {
+        let Some(index) = self.index_of(path) else {
+            return Ok(false);
+        };
+        if index == 0 {
+            return Ok(false);
+        }
+        self.swap(index, index - 1)
+    }
+
+    /// Moves a pin one row toward the bottom, a no-op on the last row.
+    pub(crate) fn move_down(&mut self, path: &CloudPath) -> io::Result<bool> {
+        let Some(index) = self.index_of(path) else {
+            return Ok(false);
+        };
+        if index + 1 >= self.entries.len() {
+            return Ok(false);
+        }
+        self.swap(index, index + 1)
+    }
+
+    fn swap(&mut self, left: usize, right: usize) -> io::Result<bool> {
+        let mut candidate = self.entries.clone();
+        candidate.swap(left, right);
+        self.save_entries(&candidate)?;
+        self.entries = candidate;
+        Ok(true)
+    }
+
+    /// Writes `entries` with `0600` through the shared atomic writer: the `0700`
+    /// directory and the synced sibling-then-rename dance are handled there.
+    fn save_entries(&self, entries: &[PinnedFolder]) -> io::Result<()> {
+        let stored: Vec<serde_json::Value> = entries
             .iter()
             .map(|pin| {
                 let mut value = serde_json::json!({ "path": pin.path.to_string() });
@@ -290,5 +367,104 @@ mod tests {
             alias: None,
         };
         assert_eq!(root.label(), "onedrive");
+    }
+
+    #[test]
+    fn renaming_a_pin_refuses_invalid_and_duplicate_aliases_without_writing() {
+        let dir = temp_dir("rename");
+        let mut store = PinnedStore::load(&dir);
+        store.add(path("app/onedrive:docs"), None).unwrap();
+        store
+            .add(path("app/onedrive:media"), Some("照片".to_owned()))
+            .unwrap();
+        let file = dir.join(PINNED_FILE_NAME);
+        let before = fs::read(&file).unwrap();
+
+        let too_long = "长".repeat(MAX_ALIAS_CHARS + 1);
+        for invalid in ["", "   ", "带\n换行", too_long.as_str()] {
+            assert_eq!(
+                store.rename(&path("app/onedrive:docs"), invalid).unwrap(),
+                RenameOutcome::Invalid,
+                "an invalid alias must be refused"
+            );
+        }
+        assert_eq!(
+            store.rename(&path("app/onedrive:docs"), "照片").unwrap(),
+            RenameOutcome::Duplicate
+        );
+        assert_eq!(
+            store.rename(&path("app/onedrive:missing"), "新名").unwrap(),
+            RenameOutcome::NotFound
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            before,
+            "a refused rename must not rewrite the file"
+        );
+
+        assert_eq!(
+            store
+                .rename(&path("app/onedrive:docs"), "  文档  ")
+                .unwrap(),
+            RenameOutcome::Renamed
+        );
+        let reloaded = PinnedStore::load(&dir);
+        let renamed = reloaded
+            .entries()
+            .iter()
+            .find(|pin| pin.path == path("app/onedrive:docs"))
+            .unwrap();
+        assert_eq!(renamed.label(), "文档");
+        assert_eq!(
+            renamed.alias.as_deref(),
+            Some("文档"),
+            "the name is trimmed"
+        );
+
+        // Renaming to the name it already shows is not a new write.
+        let settled = fs::read(&file).unwrap();
+        assert_eq!(
+            store.rename(&path("app/onedrive:docs"), "文档").unwrap(),
+            RenameOutcome::Renamed
+        );
+        assert_eq!(fs::read(&file).unwrap(), settled);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "a rename must keep the file private");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn moving_a_pin_stops_at_both_ends_without_rewriting() {
+        let dir = temp_dir("move");
+        let mut store = PinnedStore::load(&dir);
+        for name in ["first", "second", "third"] {
+            store
+                .add(path(&format!("app/onedrive:{name}")), None)
+                .unwrap();
+        }
+        let file = dir.join(PINNED_FILE_NAME);
+        let before = fs::read(&file).unwrap();
+
+        assert!(!store.move_up(&path("app/onedrive:first")).unwrap());
+        assert!(!store.move_down(&path("app/onedrive:third")).unwrap());
+        assert!(!store.move_up(&path("app/onedrive:absent")).unwrap());
+        assert!(!store.move_down(&path("app/onedrive:absent")).unwrap());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            before,
+            "an out-of-range move must not rewrite the file"
+        );
+
+        assert!(store.move_down(&path("app/onedrive:first")).unwrap());
+        assert!(store.move_up(&path("app/onedrive:third")).unwrap());
+        let reloaded = PinnedStore::load(&dir);
+        let order: Vec<String> = reloaded.entries().iter().map(PinnedFolder::label).collect();
+        assert_eq!(order, ["second", "third", "first"]);
+        let _ = fs::remove_dir_all(dir);
     }
 }

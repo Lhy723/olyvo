@@ -101,6 +101,9 @@ pub(crate) type WorkspaceIntentHandler = Rc<dyn Fn(WorkspaceIntent, &mut Window,
 pub(crate) enum SavedSearchIntent {
     Open(String),
     Delete(String),
+    Rename { id: String, title: String },
+    MoveUp(String),
+    MoveDown(String),
 }
 
 /// What a click inside the "工作区预设" group asks the shell to do. `Save` is
@@ -118,6 +121,12 @@ pub(crate) enum PinIntent {
     /// Pin the directory the active pane is showing right now.
     PinActivePane,
     Unpin(olyvo_domain::CloudPath),
+    Rename {
+        path: olyvo_domain::CloudPath,
+        title: String,
+    },
+    MoveUp(olyvo_domain::CloudPath),
+    MoveDown(olyvo_domain::CloudPath),
 }
 
 impl SidebarView {
@@ -287,6 +296,7 @@ impl SidebarView {
         let mut children: Vec<SidebarMenuItem> = Vec::new();
         for entry in &self.saved_searches {
             let label = SharedString::from(entry.title.clone());
+            let title_for_menu = entry.title.clone();
             let query = entry.query_string.clone();
             let id = entry.id.clone();
             let delete_id = id.clone();
@@ -301,7 +311,81 @@ impl SidebarView {
                     .suffix(move |_window, _cx| {
                         let id = delete_id.clone();
                         let handler = delete_handler.clone();
-                        div()
+                        let rename_id = id.clone();
+                        let rename_title = title_for_menu.clone();
+                        let rename_handler = handler.clone();
+                        let up_id = id.clone();
+                        let up_handler = handler.clone();
+                        let down_id = id.clone();
+                        let down_handler = handler.clone();
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "sidebar-rename-saved-search-{id}"
+                                )))
+                                .icon(IconName::File)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("重命名智能视图")
+                                .accessibility_label(format!("重命名智能视图 {rename_title}"))
+                                .disabled(busy)
+                                .on_click(
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        rename_handler(
+                                            SavedSearchIntent::Rename {
+                                                id: rename_id.clone(),
+                                                title: rename_title.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "sidebar-up-saved-search-{id}"
+                                )))
+                                .icon(IconName::ChevronUp)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("上移智能视图")
+                                .accessibility_label(format!("上移智能视图 {title_for_menu}"))
+                                .disabled(busy)
+                                .on_click(
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        up_handler(
+                                            SavedSearchIntent::MoveUp(up_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "sidebar-down-saved-search-{id}"
+                                )))
+                                .icon(IconName::ChevronDown)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("下移智能视图")
+                                .accessibility_label(format!("下移智能视图 {title_for_menu}"))
+                                .disabled(busy)
+                                .on_click(
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        down_handler(
+                                            SavedSearchIntent::MoveDown(down_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            )
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "sidebar-delete-saved-search-{id}"
@@ -364,6 +448,7 @@ impl SidebarView {
         }
         for pin in &self.pinned {
             let label = SharedString::from(pin.label());
+            let title_for_menu = pin.label();
             let path_for_click = pin.path.clone();
             let store = self.store.clone();
             let handler = self.on_pin_intent.clone();
@@ -390,8 +475,79 @@ impl SidebarView {
                                 window,
                                 cx,
                             );
-                            div()
+                            let rename_path = path.clone();
+                            let rename_title = title_for_menu.clone();
+                            let rename_handler = handler.clone();
+                            let up_path = path.clone();
+                            let up_handler = handler.clone();
+                            let down_path = path.clone();
+                            let down_handler = handler.clone();
+                            h_flex()
+                                .gap_0p5()
                                 .opacity(phase)
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "sidebar-rename-pin-{}",
+                                        path.relative_path()
+                                    )))
+                                    .icon(IconName::File)
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("重命名常用位置")
+                                    .accessibility_label(format!("重命名常用位置 {rename_title}"))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            rename_handler(
+                                                PinIntent::Rename {
+                                                    path: rename_path.clone(),
+                                                    title: rename_title.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "sidebar-up-pin-{}",
+                                        path.relative_path()
+                                    )))
+                                    .icon(IconName::ChevronUp)
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("上移常用位置")
+                                    .accessibility_label(format!("上移常用位置 {title_for_menu}"))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            up_handler(
+                                                PinIntent::MoveUp(up_path.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "sidebar-down-pin-{}",
+                                        path.relative_path()
+                                    )))
+                                    .icon(IconName::ChevronDown)
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("下移常用位置")
+                                    .accessibility_label(format!("下移常用位置 {title_for_menu}"))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            down_handler(
+                                                PinIntent::MoveDown(down_path.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                )
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "sidebar-unpin-{}",
@@ -401,7 +557,7 @@ impl SidebarView {
                                     .ghost()
                                     .xsmall()
                                     .tooltip("取消置顶")
-                                    .accessibility_label("取消置顶")
+                                    .accessibility_label(format!("取消置顶 {title_for_menu}"))
                                     .on_click(
                                         move |_, window, cx| {
                                             handler(PinIntent::Unpin(path.clone()), window, cx);

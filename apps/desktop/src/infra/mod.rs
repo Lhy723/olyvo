@@ -23,3 +23,32 @@ pub(crate) mod temp_hygiene;
 #[cfg(test)]
 pub(crate) mod ui_path_bench;
 pub(crate) mod workspaces;
+
+/// What one inline rename of a user-authored sidebar entry did.
+///
+/// Both private lists ([`pinned`] aliases and [`saved_searches`] titles) share
+/// this vocabulary so the shell can answer with the same honest sentence no
+/// matter which list refused the change. A refusal never touches the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenameOutcome {
+    Renamed,
+    /// No entry carries that id (or path) any more.
+    NotFound,
+    /// Another entry already shows that exact name.
+    Duplicate,
+    /// Empty, over-long, or carrying control characters.
+    Invalid,
+}
+
+/// Trims user-authored private text and rejects what must never be stored:
+/// an empty name, more than `max_chars` characters, or a control character.
+///
+/// Shared by the saved-search and pinned-folder stores so a rename and an add
+/// accept exactly the same names.
+pub(crate) fn clean_private_text(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()
+        && trimmed.chars().count() <= max_chars
+        && !trimmed.chars().any(char::is_control))
+    .then(|| trimmed.to_owned())
+}

@@ -89,7 +89,7 @@ impl OlyvoApp {
             let pins = pinned_store.clone();
             sidebar.update(cx, |view, cx| {
                 view.set_pinned(pins.borrow().entries().to_vec(), cx);
-                view.set_pin_handler(Rc::new(move |intent, _window, cx| {
+                view.set_pin_handler(Rc::new(move |intent, window, cx| {
                     let mut store = pins.borrow_mut();
                     match intent {
                         crate::views::sidebar::PinIntent::PinActivePane => {
@@ -101,6 +101,35 @@ impl OlyvoApp {
                         }
                         crate::views::sidebar::PinIntent::Unpin(path) => {
                             let _ = store.remove(&path);
+                        }
+                        crate::views::sidebar::PinIntent::Rename { path, title } => {
+                            drop(store);
+                            let pins_for_rename = pins.clone();
+                            let sidebar_for_rename = sidebar_for_pins.clone();
+                            crate::views::sheets::sidebar_rename_sheet::open_sidebar_rename_sheet(
+                                "重命名常用位置",
+                                "别名只保存在本机，目录不会移动",
+                                &title,
+                                crate::infra::pinned::MAX_ALIAS_CHARS,
+                                Rc::new(move |new_title, _window, cx| {
+                                    let mut store = pins_for_rename.borrow_mut();
+                                    let _ = store.rename(&path, &new_title);
+                                    let snapshot = store.entries().to_vec();
+                                    drop(store);
+                                    sidebar_for_rename.update(cx, |view, cx| {
+                                        view.set_pinned(snapshot, cx);
+                                    });
+                                }),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        crate::views::sidebar::PinIntent::MoveUp(path) => {
+                            let _ = store.move_up(&path);
+                        }
+                        crate::views::sidebar::PinIntent::MoveDown(path) => {
+                            let _ = store.move_down(&path);
                         }
                     }
                     let snapshot = store.entries().to_vec();

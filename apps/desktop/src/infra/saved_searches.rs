@@ -5,6 +5,7 @@
 //! empty list with a warning flag rather than a startup failure.
 
 use crate::infra::private_fs::write_private_atomic;
+use crate::infra::{RenameOutcome, clean_private_text};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -15,7 +16,7 @@ use std::{
 pub(crate) const MAX_SAVED_SEARCHES: usize = 12;
 pub(crate) const SAVED_SEARCHES_FILE_NAME: &str = "saved_searches.json";
 const MAX_FILE_BYTES: u64 = 64 * 1024;
-const MAX_TITLE_CHARS: usize = 80;
+pub(crate) const MAX_TITLE_CHARS: usize = 80;
 const MAX_QUERY_CHARS: usize = 512;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -115,7 +116,7 @@ impl SavedSearchStore {
     }
 
     pub(crate) fn add(&mut self, title: &str, query: &str) -> io::Result<SaveOutcome> {
-        let query = clean_text(query, MAX_QUERY_CHARS)
+        let query = clean_private_text(query, MAX_QUERY_CHARS)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid saved query"))?;
         if self.entries.iter().any(|entry| entry.query_string == query) {
             return Ok(SaveOutcome::Duplicate);
@@ -123,7 +124,7 @@ impl SavedSearchStore {
         if self.entries.len() >= MAX_SAVED_SEARCHES {
             return Ok(SaveOutcome::Full);
         }
-        let title = clean_text(title, MAX_TITLE_CHARS)
+        let title = clean_private_text(title, MAX_TITLE_CHARS)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid saved title"))?;
         let mut candidate = self.entries.clone();
         candidate.insert(
@@ -140,11 +141,75 @@ impl SavedSearchStore {
     }
 
     pub(crate) fn remove(&mut self, id: &str) -> io::Result<bool> {
+        let Some(index) = self.index_of(id) else {
+            return Ok(false);
+        };
         let mut candidate = self.entries.clone();
-        candidate.retain(|entry| entry.id != id);
-        if candidate.len() == self.entries.len() {
+        candidate.remove(index);
+        self.write(&candidate)?;
+        self.entries = candidate;
+        Ok(true)
+    }
+
+    /// Renames one saved view. The query string is never touched: only the
+    /// label the sidebar shows, which is why an invalid or repeated title is
+    /// refused before anything reaches the file.
+    pub(crate) fn rename(&mut self, id: &str, new_title: &str) -> io::Result<RenameOutcome> {
+        let Some(index) = self.index_of(id) else {
+            return Ok(RenameOutcome::NotFound);
+        };
+        let Some(title) = clean_private_text(new_title, MAX_TITLE_CHARS) else {
+            return Ok(RenameOutcome::Invalid);
+        };
+        if self
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(other, entry)| other != index && entry.title == title)
+        {
+            return Ok(RenameOutcome::Duplicate);
+        }
+        if self.entries[index].title == title {
+            // Same name: nothing to write, but the row did what was asked.
+            return Ok(RenameOutcome::Renamed);
+        }
+        let mut candidate = self.entries.clone();
+        candidate[index].title = title;
+        self.write(&candidate)?;
+        self.entries = candidate;
+        Ok(RenameOutcome::Renamed)
+    }
+
+    /// Moves a saved view one row toward the top. The first row is already
+    /// there, so the call is a no-op that never rewrites the file.
+    pub(crate) fn move_up(&mut self, id: &str) -> io::Result<bool> {
+        let Some(index) = self.index_of(id) else {
+            return Ok(false);
+        };
+        if index == 0 {
             return Ok(false);
         }
+        self.swap(index, index - 1)
+    }
+
+    /// Moves a saved view one row toward the bottom, a no-op on the last row.
+    pub(crate) fn move_down(&mut self, id: &str) -> io::Result<bool> {
+        let Some(index) = self.index_of(id) else {
+            return Ok(false);
+        };
+        if index + 1 >= self.entries.len() {
+            return Ok(false);
+        }
+        self.swap(index, index + 1)
+    }
+
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
+
+    fn swap(&mut self, left: usize, right: usize) -> io::Result<bool> {
+        let mut candidate = self.entries.clone();
+        candidate.swap(left, right);
         self.write(&candidate)?;
         self.entries = candidate;
         Ok(true)
@@ -177,18 +242,10 @@ fn parse_entry(value: &serde_json::Value) -> Option<SavedSearch> {
         return None;
     }
     Some(SavedSearch {
-        id: clean_text(fields.get("id")?.as_str()?, 128)?,
-        title: clean_text(fields.get("title")?.as_str()?, MAX_TITLE_CHARS)?,
-        query_string: clean_text(fields.get("query_string")?.as_str()?, MAX_QUERY_CHARS)?,
+        id: clean_private_text(fields.get("id")?.as_str()?, 128)?,
+        title: clean_private_text(fields.get("title")?.as_str()?, MAX_TITLE_CHARS)?,
+        query_string: clean_private_text(fields.get("query_string")?.as_str()?, MAX_QUERY_CHARS)?,
     })
-}
-
-fn clean_text(raw: &str, max_chars: usize) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()
-        && trimmed.chars().count() <= max_chars
-        && !trimmed.chars().any(char::is_control))
-    .then(|| trimmed.to_owned())
 }
 
 fn deduplicate(entries: &mut Vec<SavedSearch>) {
@@ -307,5 +364,127 @@ mod tests {
         let reloaded = SavedSearchStore::load(dir.0.as_path());
         assert!(reloaded.entries().is_empty());
         assert!(!reloaded.load_failed);
+    }
+
+    #[test]
+    fn renaming_a_saved_view_refuses_invalid_and_duplicate_titles_without_writing() {
+        let dir = TempDir::new("rename");
+        let mut store = SavedSearchStore::load(dir.0.as_path());
+        store.add("近 7 天 PDF", "ext:pdf after:7d").unwrap();
+        store.add("工作云盘代码", "in:work ext:rs").unwrap();
+        let file = dir.0.join(SAVED_SEARCHES_FILE_NAME);
+        let before = fs::read(&file).unwrap();
+        let id = store
+            .entries()
+            .iter()
+            .find(|entry| entry.title == "近 7 天 PDF")
+            .unwrap()
+            .id
+            .clone();
+
+        let too_long = "长".repeat(MAX_TITLE_CHARS + 1);
+        for invalid in ["", "  ", "带\n换行", too_long.as_str()] {
+            assert_eq!(
+                store.rename(&id, invalid).unwrap(),
+                RenameOutcome::Invalid,
+                "an invalid title must be refused"
+            );
+        }
+        assert_eq!(
+            store.rename(&id, "工作云盘代码").unwrap(),
+            RenameOutcome::Duplicate
+        );
+        assert_eq!(
+            store.rename("saved-missing", "新名").unwrap(),
+            RenameOutcome::NotFound
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            before,
+            "a refused rename must not rewrite the file"
+        );
+
+        assert_eq!(
+            store.rename(&id, "  近 30 天 PDF  ").unwrap(),
+            RenameOutcome::Renamed
+        );
+        let reloaded = SavedSearchStore::load(dir.0.as_path());
+        let renamed = reloaded
+            .entries()
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap();
+        assert_eq!(renamed.title, "近 30 天 PDF", "the title is trimmed");
+        assert_eq!(
+            renamed.query_string, "ext:pdf after:7d",
+            "a rename never edits the query"
+        );
+
+        let settled = fs::read(&file).unwrap();
+        assert_eq!(
+            store.rename(&id, "近 30 天 PDF").unwrap(),
+            RenameOutcome::Renamed
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            settled,
+            "same name writes nothing"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "a rename must keep the file private"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_a_saved_view_stops_at_both_ends_without_rewriting() {
+        let dir = TempDir::new("move");
+        let mut store = SavedSearchStore::load(dir.0.as_path());
+        // New views land on top, so this list reads `third, second, first`.
+        store.add("first", "query-first").unwrap();
+        store.add("second", "query-second").unwrap();
+        store.add("third", "query-third").unwrap();
+        let file = dir.0.join(SAVED_SEARCHES_FILE_NAME);
+        let before = fs::read(&file).unwrap();
+        let id = |store: &SavedSearchStore, title: &str| -> String {
+            store
+                .entries()
+                .iter()
+                .find(|entry| entry.title == title)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let first = id(&store, "first");
+        let third = id(&store, "third");
+
+        assert!(!store.move_up("saved-missing").unwrap());
+        assert!(!store.move_down("saved-missing").unwrap());
+        assert!(!store.move_up(&third).unwrap(), "first row cannot move up");
+        assert!(
+            !store.move_down(&first).unwrap(),
+            "last row cannot move down"
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            before,
+            "an out-of-range move must not rewrite the file"
+        );
+
+        assert!(store.move_up(&first).unwrap());
+        assert!(store.move_down(&third).unwrap());
+        let reloaded = SavedSearchStore::load(dir.0.as_path());
+        let order: Vec<&str> = reloaded
+            .entries()
+            .iter()
+            .map(|entry| entry.title.as_str())
+            .collect();
+        assert_eq!(order, ["first", "third", "second"]);
     }
 }

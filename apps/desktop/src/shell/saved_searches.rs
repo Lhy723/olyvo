@@ -9,7 +9,13 @@ impl OlyvoApp {
     pub(super) fn load_saved_searches(&mut self, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         self.sidebar.update(cx, |view, _| {
-            view.set_saved_search_handler(Rc::new(move |intent, _window, cx| {
+            view.set_saved_search_handler(Rc::new(move |intent, window, cx| {
+                if let SavedSearchIntent::Rename { id, title } = intent {
+                    let _ = this.update(cx, |app, cx| {
+                        app.request_rename_saved_search(id, title, window, cx);
+                    });
+                    return;
+                }
                 let this = this.clone();
                 cx.defer(move |cx| {
                     let _ = this.update(cx, |app, cx| match intent {
@@ -20,6 +26,13 @@ impl OlyvoApp {
                         }
                         SavedSearchIntent::Delete(id) => {
                             app.request_delete_saved_search(id, cx);
+                        }
+                        SavedSearchIntent::Rename { .. } => {}
+                        SavedSearchIntent::MoveUp(id) => {
+                            app.request_move_saved_search(id, true, cx);
+                        }
+                        SavedSearchIntent::MoveDown(id) => {
+                            app.request_move_saved_search(id, false, cx);
                         }
                     });
                 });
@@ -151,6 +164,107 @@ impl OlyvoApp {
             ),
         }
         self.sync_saved_search_views(cx);
+    }
+
+    fn request_rename_saved_search(
+        &mut self,
+        id: String,
+        current_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let on_submit: crate::views::sheets::sidebar_rename_sheet::RenameSubmitHandler =
+            Rc::new(move |title, _window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.rename_saved_search_now(id.clone(), title, cx);
+                });
+            });
+        crate::views::sheets::sidebar_rename_sheet::open_sidebar_rename_sheet(
+            "重命名智能视图",
+            "名称只会保存在本机；查询条件不会改变",
+            &current_title,
+            crate::infra::saved_searches::MAX_TITLE_CHARS,
+            on_submit,
+            window,
+            cx,
+        );
+    }
+
+    fn rename_saved_search_now(&mut self, id: String, title: String, cx: &mut Context<Self>) {
+        if !self.saved_searches_ready || self.saved_searches_busy {
+            return;
+        }
+        let Some(data_dir) = self.saved_searches_data_dir.clone() else {
+            self.saved_search_notice = Some("无法定位本机数据目录，重命名未执行。");
+            self.sync_saved_search_views(cx);
+            return;
+        };
+        self.saved_searches_busy = true;
+        self.sync_saved_search_views(cx);
+        let entries = self.saved_searches.clone();
+        let work = cx.background_spawn(async move {
+            let mut store = SavedSearchStore::with_entries(&data_dir, entries);
+            let result = store.rename(&id, &title);
+            (store.entries().to_vec(), result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (entries, result) = work.await;
+            let _ = this.update(cx, |app, cx| {
+                app.saved_searches_busy = false;
+                match result {
+                    Ok(crate::infra::RenameOutcome::Renamed) => {
+                        app.saved_searches = entries;
+                        app.saved_search_notice = None;
+                    }
+                    Ok(crate::infra::RenameOutcome::Duplicate) => {
+                        app.saved_search_notice = Some("同名智能视图已存在，名称未改变。");
+                    }
+                    Ok(crate::infra::RenameOutcome::Invalid) => {
+                        app.saved_search_notice = Some("名称不合法，重命名未执行。");
+                    }
+                    Ok(crate::infra::RenameOutcome::NotFound) => {
+                        app.saved_search_notice = Some("该智能视图已不存在，列表未改变。");
+                    }
+                    Err(_) => {
+                        app.saved_search_notice = Some("重命名未成功，原列表已保留。");
+                    }
+                }
+                app.sync_saved_search_views(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn request_move_saved_search(&mut self, id: String, up: bool, cx: &mut Context<Self>) {
+        if !self.saved_searches_ready || self.saved_searches_busy {
+            return;
+        }
+        let Some(data_dir) = self.saved_searches_data_dir.clone() else {
+            return;
+        };
+        self.saved_searches_busy = true;
+        let entries = self.saved_searches.clone();
+        let work = cx.background_spawn(async move {
+            let mut store = SavedSearchStore::with_entries(&data_dir, entries);
+            let result = if up {
+                store.move_up(&id)
+            } else {
+                store.move_down(&id)
+            };
+            (store.entries().to_vec(), result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (entries, result) = work.await;
+            let _ = this.update(cx, |app, cx| {
+                app.saved_searches_busy = false;
+                if result.is_ok() {
+                    app.saved_searches = entries;
+                }
+                app.sync_saved_search_views(cx);
+            });
+        })
+        .detach();
     }
 
     fn request_delete_saved_search(&mut self, id: String, cx: &mut Context<Self>) {
