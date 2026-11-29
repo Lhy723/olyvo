@@ -4,6 +4,23 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## V9 Wave 1–5 acceptance scorecard (2026-11-29)
+
+Nine atomic commits: `cb5ea75` (V9-1A), `53e2fde` (V9-1B), `205f8f2` (V9-2A), `88d24c2` (V9-3A), `776e214` (V9-3B), `41abfd7` (V9-4A), `db1f901` (V9-4B), `cebbad6` (V9-5A), `HEAD` (V9-5B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.
+
+| Metric | Final result | Evidence / boundary |
+| --- | --- | --- |
+| Workspace tests | **1,196 passed / 3 ignored** | Default desktop **561 passed / 2 ignored**; `keychain-oauth` desktop **578 passed / 2 ignored**. |
+| File-wide dead-code allows | **0** | `grep` zero; scaffold guard plus self-check rejects new file-level allows. |
+| Largest non-test desktop implementation | **1,186 (`views/sidebar.rs`)** | **0** files over 1,200; `temp_hygiene.rs` 219, `file_compare_sheet.rs` under 400. |
+| Release / 1M | **19.136 MB / Lite DMG 9.179 MB / 85.521 ms** | Full DMG 44.571 MB, icon 260,083 bytes. Binary **missed the ≤18.8 MB target**; recorded honestly. |
+| Compare cancellation | Done in code and tests | Shared media token passed to both bounded reads, Drop cancels hash+media, cancelled token skips the head read, both paths copy with 800ms feedback. |
+| Temp / sidebar / insights | Done in code and tests | Four-class temp guards and numeric diagnostics; atomic rename/reorder/remove; deduplicated transfer fold with folder-root exclusion. |
+| Theme / overlay / palette | Done in code and tests | WCAG 2.1 thresholds + compositing tests; shared overlay transition with Reduce Motion; 14 actions and generated HelpSheet rows; app-wide chord uniqueness. |
+| Cross-module closure | Done in code and tests | Duplicate report is formula-safe, relative-path-only, `0600`, and compares the first two distinct copies through the existing File Compare sheet. |
+
+**V9-6A human macOS/cloud checklist:** export diagnostics for real `[启动耗时]`, five-stage RSS and temp-sweep counts; exercise sidebar rename/reorder/remove, transfer insight failure filter, 14-action `⌘K>`, Go-to-Path Tab completion, dual-pane preset right path, Home duplicate report and one-click compare with real cloud hashes, CSV/MD receipts and VoiceOver. No GUI, real-account or live RSS observation is claimed.
+
 ## V8 Wave 4–5 acceptance scorecard (2026-11-27)
 
 Four atomic commits: `654ef25` (V8-4A), `90c195b` (V8-4B), `5f88c7c` (V8-5A), `HEAD` (V8-5B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.

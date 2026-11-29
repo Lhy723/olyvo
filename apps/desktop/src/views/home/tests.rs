@@ -1,19 +1,22 @@
 // Explicit imports only: parent `gpui_kit::*` glob shadows `#[test]`.
 use super::charts::{QuotaWarningLevel, quota_bar_color, quota_tooltip, quota_usage};
 use super::{
-    HomePieMetric, HomeSummaryViewModel, QuickContinueKind, QuotaBarDatum, quick_continue_items,
+    DuplicateGroupRow, HomePieMetric, HomeSummaryViewModel, QuickContinueKind, QuotaBarDatum,
+    duplicate_export_rows, quick_continue_items,
 };
 use crate::infra::saved_searches::SavedSearch;
 use crate::infra::workspaces::Workspace;
 use crate::services::transfer_service::TransferHistory;
 use crate::session::ActiveSheet;
 use crate::session::{
-    Command, Connection, Effect, Event, PaneLayout, RemoteQuotaState, Route, SessionState,
+    Command, Connection, Effect, Event, FileCompareTarget, PaneLayout, RemoteQuotaState, Route,
+    SessionState, duplicate_compare_pair,
 };
 use crate::theme::palette::Palette;
 use crate::views::command_search::FilterChip;
 use gpui_kit::SharedString;
-use olyvo_catalog::FileKind;
+use olyvo_catalog::{DuplicateCopy, DuplicateGroup, FileKind};
+use olyvo_domain::{CloudEntry, CloudPath};
 use olyvo_rclone::StorageQuota;
 
 fn quota_bar(used: u64, total: Option<u64>) -> QuotaBarDatum {
@@ -377,4 +380,189 @@ fn quick_continue_without_timestamps_keeps_store_order_and_still_caps() {
     let items = quick_continue_items(&workspaces, &saved_searches);
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
     assert_eq!(labels, ["旧格式工作区", "再来一个", "旧格式视图"]);
+}
+
+fn duplicate_copy(
+    account: &str,
+    path: &str,
+    name: &str,
+    modified_at: Option<i64>,
+) -> DuplicateCopy {
+    DuplicateCopy {
+        account: account.to_owned(),
+        path: path.to_owned(),
+        name: name.to_owned(),
+        modified_at,
+        indexed_at: 0,
+    }
+}
+
+fn duplicate_group(name: &str, size_bytes: u64, copies: Vec<DuplicateCopy>) -> DuplicateGroup {
+    DuplicateGroup {
+        normalized_name: name.to_owned(),
+        size_bytes,
+        copies,
+        truncated: false,
+    }
+}
+
+fn compare_target(parent: &str, entry: CloudEntry) -> FileCompareTarget {
+    FileCompareTarget {
+        parent: CloudPath::parse(parent).unwrap(),
+        entry,
+    }
+}
+
+fn compare_file(name: &str) -> CloudEntry {
+    CloudEntry {
+        name: name.to_owned(),
+        is_dir: false,
+        bytes: Some(4_096),
+        mime_type: None,
+        modified_at: None,
+    }
+}
+
+#[test]
+fn duplicate_group_builds_a_pair_from_its_first_two_distinct_copies() {
+    let row = DuplicateGroupRow::from_group(&duplicate_group(
+        "report.pdf",
+        4_096,
+        vec![
+            duplicate_copy("drive", "docs/report.pdf", "report.pdf", Some(100)),
+            duplicate_copy("s3", "backup/report.pdf", "report.pdf", Some(200)),
+            duplicate_copy("onedrive", "archive/report.pdf", "report.pdf", None),
+        ],
+    ));
+
+    let pair = row.compare_pair().expect("two distinct copies compare");
+    // Exactly the first two copies, in group order, and both stay files.
+    assert_eq!(pair.left.entry.name, "report.pdf");
+    assert_eq!(pair.right.entry.name, "report.pdf");
+    assert_eq!(pair.left.entry.bytes, Some(4_096));
+    assert_eq!(
+        pair.left.path().unwrap().to_string(),
+        "drive:docs/report.pdf"
+    );
+    assert_eq!(
+        pair.right.path().unwrap().to_string(),
+        "s3:backup/report.pdf"
+    );
+}
+
+#[test]
+fn duplicate_group_without_two_distinct_files_has_no_compare_pair() {
+    // A one-copy group has nothing to compare.
+    let single = DuplicateGroupRow::from_group(&duplicate_group(
+        "single.pdf",
+        10,
+        vec![duplicate_copy("drive", "single.pdf", "single.pdf", None)],
+    ));
+    assert_eq!(single.compare_pair(), None);
+
+    // The same account and path twice is one file, not two copies.
+    let same_location = duplicate_group(
+        "same.pdf",
+        20,
+        vec![
+            duplicate_copy("drive", "docs/same.pdf", "same.pdf", None),
+            duplicate_copy("drive", "docs/same.pdf", "same.pdf", None),
+        ],
+    );
+    assert_eq!(
+        DuplicateGroupRow::from_group(&same_location).compare_pair(),
+        None
+    );
+
+    // An account that cannot form a legal CloudPath never reaches the card.
+    let invalid_account = duplicate_group(
+        "bad.pdf",
+        30,
+        vec![
+            duplicate_copy("bad:name", "docs/bad.pdf", "bad.pdf", None),
+            duplicate_copy("s3", "docs/bad.pdf", "bad.pdf", None),
+        ],
+    );
+    assert_eq!(
+        DuplicateGroupRow::from_group(&invalid_account).compare_pair(),
+        None
+    );
+}
+
+#[test]
+fn duplicate_compare_gate_rejects_folders_and_same_locations() {
+    let left = compare_target("drive:v1", compare_file("a.pdf"));
+    let right = compare_target("s3:v2", compare_file("a.pdf"));
+    assert!(duplicate_compare_pair(Some(left.clone()), Some(right.clone())).is_some());
+
+    let folder = CloudEntry {
+        name: "v1".to_owned(),
+        is_dir: true,
+        bytes: None,
+        mime_type: None,
+        modified_at: None,
+    };
+    assert_eq!(
+        duplicate_compare_pair(
+            Some(compare_target("drive:v1", folder)),
+            Some(right.clone())
+        ),
+        None
+    );
+    assert_eq!(
+        duplicate_compare_pair(Some(left.clone()), Some(left.clone())),
+        None,
+        "the same cloud location is one file"
+    );
+    assert_eq!(duplicate_compare_pair(Some(left), None), None);
+}
+
+#[test]
+fn duplicate_export_rows_keep_group_order_and_never_carry_the_account() {
+    let groups = [
+        DuplicateGroupRow::from_group(&duplicate_group(
+            "report.pdf",
+            4_096,
+            vec![
+                duplicate_copy("PRIVATE-ACCOUNT", "docs/report.pdf", "report.pdf", Some(0)),
+                duplicate_copy("PRIVATE-ACCOUNT", "backup/report.pdf", "report.pdf", None),
+            ],
+        )),
+        DuplicateGroupRow::from_group(&duplicate_group(
+            "notes.txt",
+            12,
+            vec![
+                duplicate_copy("PRIVATE-ACCOUNT", "notes.txt", "notes.txt", None),
+                duplicate_copy("PRIVATE-ACCOUNT", "old/notes.txt", "notes.txt", None),
+            ],
+        )),
+    ];
+
+    let rows = duplicate_export_rows(&groups);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].group_index, 1);
+    assert_eq!(rows[0].copy_index, 1);
+    assert_eq!(rows[0].copy_count, 2);
+    assert_eq!(rows[0].name, "report.pdf");
+    assert_eq!(rows[0].relative_path, "docs/report.pdf");
+    assert_eq!(rows[1].copy_index, 2);
+    assert_eq!(rows[1].relative_path, "backup/report.pdf");
+    assert_eq!(rows[2].group_index, 2);
+    assert_eq!(rows[2].relative_path, "notes.txt");
+    assert_eq!(rows[3].relative_path, "old/notes.txt");
+    assert_eq!(rows[0].size_bytes, 4_096);
+
+    // The report is built from remote-relative paths only: no account name can
+    // reach a cell, and no local filesystem path exists in the rows.
+    let exported = rows
+        .iter()
+        .map(|row| format!("{}:{}", row.name, row.relative_path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!exported.contains("PRIVATE-ACCOUNT"), "{exported}");
+    assert!(
+        rows.iter()
+            .all(|row| !row.relative_path.starts_with('/') && !row.relative_path.contains(':')),
+        "relative paths never carry a local root or a remote qualifier"
+    );
 }

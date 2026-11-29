@@ -102,9 +102,17 @@ impl OlyvoApp {
         let Some(pair) = pair else {
             return;
         };
+        self.mount_file_compare(pair, cx);
+        self.dispatch(Command::OpenSheet(ActiveSheet::FileCompare), cx);
+    }
+
+    /// Mounts the compare card for an explicit pair. The duplicate-candidate
+    /// route reaches this through `Command::OpenFileCompare`, which already
+    /// opened the sheet slot in the store; the pair is the only thing that
+    /// route adds to the two-pane selection path.
+    pub(super) fn mount_file_compare(&mut self, pair: FileComparePair, cx: &mut Context<Self>) {
         let sheet = build_file_compare_sheet(self.store.clone(), pair, cx);
         self.file_compare_sheet = Some(sheet);
-        self.dispatch(Command::OpenSheet(ActiveSheet::FileCompare), cx);
     }
 
     pub(super) fn open_folder_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {

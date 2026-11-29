@@ -3,6 +3,7 @@
 use crate::models::index_model::IndexFailure;
 use crate::models::recent_model::RecentResults;
 use crate::models::search_model::{SearchNotice, SearchRequestId, SearchResults, SearchStatus};
+use olyvo_catalog::SearchHit;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -480,6 +481,17 @@ impl FileCompareTarget {
     pub fn path(&self) -> Option<CloudPath> {
         self.parent.join(&self.entry.name).ok()
     }
+
+    /// The compare card's view of one indexed search hit.
+    ///
+    /// `None` for a directory, an account name that cannot form a legal
+    /// `CloudPath`, or a parent path that fails the same rules — exactly the
+    /// conditions that already block the index-backed preview action. The card
+    /// never invents a location it cannot read.
+    pub fn from_hit(hit: &SearchHit) -> Option<Self> {
+        let (parent, entry) = crate::models::search_model::preview_from_hit(hit)?;
+        Some(Self { parent, entry })
+    }
 }
 
 /// The two files the compare card shows side by side.
@@ -506,6 +518,29 @@ pub fn compare_pair_gate(
     }
     let (left, right) = (left?, right?);
     if left.entry.is_dir || right.entry.is_dir {
+        return None;
+    }
+    Some(FileComparePair { left, right })
+}
+
+/// Activation gate for "对比前两项" inside a duplicate candidate group.
+///
+/// Unlike [`compare_pair_gate`] this does not need the two-pane layout: the pair
+/// comes from one indexed group, not from the panes. It still refuses a missing
+/// side, a folder, an unjoinable cloud path, and two entries that resolve to the
+/// same cloud location — one file is not two copies.
+pub fn duplicate_compare_pair(
+    left: Option<FileCompareTarget>,
+    right: Option<FileCompareTarget>,
+) -> Option<FileComparePair> {
+    let (left, right) = (left?, right?);
+    if left.entry.is_dir || right.entry.is_dir {
+        return None;
+    }
+    if left.path().is_none() || right.path().is_none() {
+        return None;
+    }
+    if left.parent == right.parent && left.entry.name == right.entry.name {
         return None;
     }
     Some(FileComparePair { left, right })

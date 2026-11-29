@@ -86,6 +86,16 @@ pub(crate) struct SessionStore {
         olyvo_domain::ExportFormat,
         bool,
     )>,
+    /// Duplicate-candidate report the shell must save through its private
+    /// export path. Set by `Command::ExportDuplicateReport`.
+    duplicate_report_request: Option<(
+        Vec<olyvo_domain::DuplicateExportRow>,
+        olyvo_domain::ExportFormat,
+    )>,
+    /// Explicit compare pair routed from a duplicate group. Set by
+    /// `Command::OpenFileCompare`, drained by the shell, which then mounts the
+    /// card instead of reading the two-pane selection.
+    file_compare_request: Option<crate::session::FileComparePair>,
     /// Prevents overlapping all-account inspections and their Toast summaries.
     health_check_running: bool,
 }
@@ -129,6 +139,8 @@ impl SessionStore {
             search_request: None,
             rename_request: None,
             export_request: None,
+            duplicate_report_request: None,
+            file_compare_request: None,
             health_check_running: false,
         }
     }
@@ -170,6 +182,8 @@ impl SessionStore {
             search_request: None,
             rename_request: None,
             export_request: None,
+            duplicate_report_request: None,
+            file_compare_request: None,
             health_check_running: false,
         }
     }
@@ -210,6 +224,19 @@ impl SessionStore {
         bool,
     )> {
         self.export_request.take()
+    }
+
+    pub(crate) fn take_duplicate_report_request(
+        &mut self,
+    ) -> Option<(
+        Vec<olyvo_domain::DuplicateExportRow>,
+        olyvo_domain::ExportFormat,
+    )> {
+        self.duplicate_report_request.take()
+    }
+
+    pub(crate) fn take_file_compare_request(&mut self) -> Option<crate::session::FileComparePair> {
+        self.file_compare_request.take()
     }
 
     pub(crate) fn tabs(&self) -> &[crate::session::TabState] {
@@ -454,6 +481,17 @@ impl SessionStore {
             Command::ExportListing { rows, format, save } => {
                 self.export_request = Some((rows, format, save));
                 Vec::new()
+            }
+            Command::ExportDuplicateReport { rows, format } => {
+                self.duplicate_report_request = Some((rows, format));
+                Vec::new()
+            }
+            Command::OpenFileCompare { pair } => {
+                self.file_compare_request = Some(pair);
+                self.apply_command_in_tab(
+                    self.active_tab,
+                    Command::OpenSheet(ActiveSheet::FileCompare),
+                )
             }
             Command::RenameRemoteLabel { raw_name, backend } => {
                 self.rename_request = Some((raw_name, backend));

@@ -12,6 +12,28 @@ pub struct ExportRow {
     pub modified_at: Option<String>,
 }
 
+/// One copy inside the read-only duplicate-candidate report.
+///
+/// Only remote-relative data leaves the app: the group's shared basename, this
+/// copy's remote-relative path and its reported facts. No account name, remote
+/// name, local filesystem path or credential has a field here, so none can
+/// reach an exported report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateExportRow {
+    /// 1-based group ordinal so the copies of one group stay together.
+    pub group_index: usize,
+    /// Basename the group's copies share (the catalog's normalized form).
+    pub name: String,
+    /// 1-based index of this copy inside the group.
+    pub copy_index: usize,
+    /// How many copies the group reported (a bounded count).
+    pub copy_count: usize,
+    /// Remote-relative path only; never a local filesystem path.
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub modified_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     Csv,
@@ -165,10 +187,68 @@ pub fn render_markdown(rows: &[ExportRow]) -> String {
     output
 }
 
+/// Renders the duplicate-candidate report as CSV.
+///
+/// Every text cell goes through [`csv_cell`], so a filename or path that starts
+/// with `=`, `+`, `-`, `@`, a tab or a carriage return is exported as data with
+/// the same `'` guard as the listing and receipt exporters. A copy whose path is
+/// not remote-relative is dropped rather than exported.
+pub fn render_duplicate_csv(rows: &[DuplicateExportRow]) -> String {
+    let mut output = String::from("组,文件名,副本,相对路径,大小,修改时间\r\n");
+    for row in rows {
+        if !is_exportable_relative_path(&row.relative_path) {
+            continue;
+        }
+        output.push_str(&row.group_index.to_string());
+        output.push(',');
+        output.push_str(&csv_cell(&row.name));
+        output.push(',');
+        output.push_str(&csv_cell(&format!("{}/{}", row.copy_index, row.copy_count)));
+        output.push(',');
+        output.push_str(&csv_cell(&row.relative_path));
+        output.push(',');
+        output.push_str(&row.size_bytes.to_string());
+        output.push(',');
+        output.push_str(&csv_cell(row.modified_at.as_deref().unwrap_or("未知")));
+        output.push_str("\r\n");
+    }
+    output
+}
+
+/// Renders the same report as a Markdown table. Pipes and newlines are escaped
+/// so one hostile filename cannot break the table apart.
+pub fn render_duplicate_markdown(rows: &[DuplicateExportRow]) -> String {
+    let mut output = String::from("| 组 | 文件名 | 副本 | 相对路径 | 大小 | 修改时间 |\n");
+    output.push_str("| --- | --- | --- | --- | --- | --- |\n");
+    for row in rows {
+        if !is_exportable_relative_path(&row.relative_path) {
+            continue;
+        }
+        output.push_str("| ");
+        output.push_str(&row.group_index.to_string());
+        output.push_str(" | ");
+        output.push_str(&markdown_cell(&row.name));
+        output.push_str(" | ");
+        output.push_str(&markdown_cell(&format!(
+            "{}/{}",
+            row.copy_index, row.copy_count
+        )));
+        output.push_str(" | ");
+        output.push_str(&markdown_cell(&row.relative_path));
+        output.push_str(" | ");
+        output.push_str(&row.size_bytes.to_string());
+        output.push_str(" | ");
+        output.push_str(&markdown_cell(row.modified_at.as_deref().unwrap_or("未知")));
+        output.push_str(" |\n");
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ExportFormat, ExportRow, ReceiptExportRow, render_csv, render_markdown, render_receipt_csv,
+        DuplicateExportRow, ExportFormat, ExportRow, ReceiptExportRow, render_csv,
+        render_duplicate_csv, render_duplicate_markdown, render_markdown, render_receipt_csv,
         render_receipt_markdown,
     };
 
@@ -319,5 +399,111 @@ mod tests {
         ] {
             assert!(markdown.contains(label), "{label} missing from {markdown}");
         }
+    }
+
+    fn duplicate_row(
+        group_index: usize,
+        name: &str,
+        copy_index: usize,
+        copy_count: usize,
+        path: &str,
+    ) -> DuplicateExportRow {
+        DuplicateExportRow {
+            group_index,
+            name: name.to_owned(),
+            copy_index,
+            copy_count,
+            relative_path: path.to_owned(),
+            size_bytes: 4_096,
+            modified_at: Some("2026-11-27T10:00:00Z".to_owned()),
+        }
+    }
+
+    #[test]
+    fn duplicate_csv_prefixes_formula_cells_and_keeps_group_order() {
+        // A filename or path that starts with a spreadsheet formula prefix is
+        // data, not a formula: every text cell carries the same `'` guard as
+        // the listing and receipt exporters.
+        let rows = [
+            duplicate_row(1, "=HYPERLINK(1).pdf", 1, 2, "docs/=HYPERLINK(1).pdf"),
+            duplicate_row(1, "=HYPERLINK(1).pdf", 2, 2, "backup/=HYPERLINK(1).pdf"),
+            duplicate_row(2, "+SUM(A1)", 1, 2, "+SUM(A1)"),
+            duplicate_row(2, "+SUM(A1)", 2, 2, "-1/@SUM(A1)"),
+            duplicate_row(
+                3,
+                "report,\"最终版\".csv",
+                1,
+                3,
+                "docs/report,\"最终版\".csv",
+            ),
+        ];
+        let csv = render_duplicate_csv(&rows);
+        assert!(
+            csv.starts_with("组,文件名,副本,相对路径,大小,修改时间\r\n"),
+            "{csv}"
+        );
+        // Group/copy ordinals stay plain numbers; text cells are guarded.
+        assert!(
+            csv.contains("\r\n1,'=HYPERLINK(1).pdf,1/2,docs/=HYPERLINK(1).pdf,4096,"),
+            "{csv}"
+        );
+        assert!(csv.contains("2,'+SUM(A1),1/2,'+SUM(A1),4096,"), "{csv}");
+        assert!(csv.contains("2,'+SUM(A1),2/2,'-1/@SUM(A1),4096,"), "{csv}");
+        assert!(csv.contains("\"report,\"\"最终版\"\".csv\""), "{csv}");
+        assert!(csv.contains("\"docs/report,\"\"最终版\"\".csv\""), "{csv}");
+        // Header plus one line per copy.
+        assert_eq!(csv.lines().count(), rows.len() + 1, "{csv}");
+    }
+
+    #[test]
+    fn duplicate_markdown_escapes_pipes_and_newlines_without_breaking_the_table() {
+        let rows = [duplicate_row(1, "a|b\nc", 1, 2, "docs/a.csv")];
+        let markdown = render_duplicate_markdown(&rows);
+        assert!(
+            markdown.starts_with("| 组 | 文件名 | 副本 | 相对路径 | 大小 | 修改时间 |\n"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("| 1 | a\\|b<br>c | 1/2 | docs/a.csv | 4096 |"),
+            "{markdown}"
+        );
+        // Header, separator and one row only — the embedded newline is gone.
+        assert_eq!(markdown.lines().count(), 3, "{markdown}");
+    }
+
+    #[test]
+    fn duplicate_report_drops_local_and_remote_qualified_paths() {
+        let rows = [
+            duplicate_row(1, "report.csv", 1, 2, "docs/report.csv"),
+            duplicate_row(1, "report.csv", 2, 2, "/Users/someone/Library/secret.txt"),
+            duplicate_row(2, "secret.txt", 1, 2, "drive:docs/secret.txt"),
+            duplicate_row(2, "secret.txt", 2, 2, "C:\\Users\\someone\\secret.txt"),
+            duplicate_row(3, "passwd", 1, 2, "../../etc/passwd"),
+            duplicate_row(3, "passwd", 2, 2, "docs/line\nbreak.txt"),
+        ];
+        let csv = render_duplicate_csv(&rows);
+        assert!(csv.contains("docs/report.csv"), "{csv}");
+        for leaked in [
+            "Users",
+            "secret.txt",
+            "C:",
+            "drive:",
+            "passwd",
+            "../",
+            "break.txt",
+        ] {
+            assert!(!csv.contains(leaked), "{leaked} leaked into {csv}");
+        }
+        assert_eq!(csv.lines().count(), 2, "{csv}");
+
+        let markdown = render_duplicate_markdown(&rows);
+        assert!(markdown.contains("docs/report.csv"), "{markdown}");
+        for leaked in ["Users", "secret.txt", "drive:", "passwd"] {
+            assert!(
+                !markdown.contains(leaked),
+                "{leaked} leaked into {markdown}"
+            );
+        }
+        assert_eq!(markdown.lines().count(), 3, "{markdown}");
     }
 }

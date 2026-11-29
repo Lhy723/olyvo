@@ -665,7 +665,12 @@ impl SessionState {
                 vec![Effect::ProbeRemotes(targets)]
             }
             Command::HealthCheckAll => vec![Effect::HealthCheckAll],
-            Command::RenameRemoteLabel { .. } | Command::ExportListing { .. } => Vec::new(),
+            Command::RenameRemoteLabel { .. }
+            | Command::ExportListing { .. }
+            // Both are routed by `SessionStore::apply_store_command`, which owns
+            // the shell-facing request slots and the compare sheet switch.
+            | Command::ExportDuplicateReport { .. }
+            | Command::OpenFileCompare { .. } => Vec::new(),
             Command::SetSplitRatio(ratio) => {
                 self.pane_split_ratio = if ratio.is_finite() {
                     ratio.clamp(0.25, 0.75)

@@ -2,7 +2,9 @@ use super::HomeSummaryViewModel;
 use super::HomeView;
 use crate::models::index_model::IndexFailure;
 use crate::models::search_model::{hit_cloud_path, preview_from_hit};
-use crate::session::{Command, WorkspaceView};
+use crate::session::{
+    Command, FileComparePair, FileCompareTarget, WorkspaceView, duplicate_compare_pair,
+};
 use crate::theme::palette::{Palette, tabular_figures};
 use crate::views::command_search::format_epoch_utc;
 use crate::views::components::{compact_empty_box, section_card};
@@ -18,6 +20,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_catalog::{DuplicateCopy, DuplicateGroup, LargestFile, SearchHit, StorageInsights};
+use olyvo_domain::{DuplicateExportRow, ExportFormat};
 
 /// Shown on every insights panel while the index is partial or stale, so a
 /// number read from an unfinished scan is never presented as the whole picture.
@@ -54,6 +57,9 @@ impl std::fmt::Debug for InsightFileRow {
 pub(crate) struct DuplicateGroupRow {
     pub name: SharedString,
     pub size_label: SharedString,
+    /// Exact reported size, shared by every copy. Kept beside the display
+    /// label so the exported report never has to parse a human string.
+    pub size_bytes: u64,
     pub copies: Vec<InsightFileRow>,
     /// The catalog bounded the copies it returned; more exist.
     pub truncated: bool,
@@ -64,6 +70,7 @@ impl std::fmt::Debug for DuplicateGroupRow {
         formatter
             .debug_struct("DuplicateGroupRow")
             .field("size_label", &self.size_label)
+            .field("size_bytes", &self.size_bytes)
             .field("copies", &self.copies.len())
             .field("truncated", &self.truncated)
             .finish_non_exhaustive()
@@ -142,6 +149,7 @@ impl DuplicateGroupRow {
         Self {
             name: SharedString::from(group.normalized_name.clone()),
             size_label: human_bytes(group.size_bytes),
+            size_bytes: group.size_bytes,
             copies: group
                 .copies
                 .iter()
@@ -150,6 +158,55 @@ impl DuplicateGroupRow {
             truncated: group.truncated,
         }
     }
+
+    /// The first two copies as the read-only compare pair, when the group really
+    /// holds two distinct files. A one-copy group, an unreadable location, or
+    /// two rows that resolve to the same cloud file all yield `None`, so the
+    /// "对比前两项" button stays off instead of opening an empty comparison.
+    pub(crate) fn compare_pair(&self) -> Option<FileComparePair> {
+        let mut copies = self.copies.iter();
+        let left = copies
+            .next()
+            .and_then(|row| FileCompareTarget::from_hit(&row.hit));
+        let right = copies
+            .next()
+            .and_then(|row| FileCompareTarget::from_hit(&row.hit));
+        duplicate_compare_pair(left, right)
+    }
+
+    /// One report row per copy, tagged with the group's 1-based position.
+    fn export_rows(&self, group_index: usize) -> Vec<DuplicateExportRow> {
+        let copy_count = self.copies.len();
+        self.copies
+            .iter()
+            .enumerate()
+            .map(|(index, copy)| DuplicateExportRow {
+                group_index,
+                name: self.name.to_string(),
+                copy_index: index + 1,
+                copy_count,
+                // `hit.path` is the remote-relative path; never the account or a
+                // local filesystem path.
+                relative_path: copy.hit.path.clone(),
+                size_bytes: self.size_bytes,
+                modified_at: copy
+                    .hit
+                    .modified_at
+                    .map(|seconds| format_epoch_utc(seconds).to_string()),
+            })
+            .collect()
+    }
+}
+
+/// Builds the privacy-safe report rows for every duplicate group currently on
+/// screen. Only the group basename, each copy's remote-relative path, its size
+/// and modified time leave the app — no account name, remote name or local path.
+pub(crate) fn duplicate_export_rows(groups: &[DuplicateGroupRow]) -> Vec<DuplicateExportRow> {
+    groups
+        .iter()
+        .enumerate()
+        .flat_map(|(index, group)| group.export_rows(index + 1))
+        .collect()
 }
 
 /// Why the insights read produced no snapshot. Both variants are actionable and
@@ -459,15 +516,15 @@ impl HomeView {
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let card = section_card(palette).child(self.render_insights_header(
-                "跨云同名同大小文件（只读检视）",
-                SharedString::from(
-                    "按规范化文件名与大小聚合得到的候选副本；Olyvo 不提供删除或自动去重，请自行确认后再处理",
-                ),
-                vm,
-                palette,
-                cx,
-            ));
+        let mut card = section_card(palette).child(self.render_insights_header(
+            "跨云同名同大小文件（只读检视）",
+            SharedString::from(
+                "按规范化文件名与大小聚合得到的候选副本；Olyvo 不提供删除或自动去重，请自行确认后再处理",
+            ),
+            vm,
+            palette,
+            cx,
+        ));
 
         if let Some(error) = vm.insight_error {
             return card.child(Self::insight_empty_box(palette, error));
@@ -489,8 +546,108 @@ impl HomeView {
             ));
         }
 
+        // One report built from exactly the groups below. Each button captures
+        // its own copy because dispatching consumes the rows.
+        let export_rows = duplicate_export_rows(&vm.duplicate_groups);
+        let csv_rows = export_rows.clone();
+        card = card.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .pt_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("报告只含文件名、相对路径与大小，不含账号或凭据；只读导出，不会改动任何文件"),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(
+                            Button::new("home-duplicate-export-csv")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Download)
+                                .label("导出 CSV")
+                                .accessibility_label("导出重复候选报告（CSV）")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| {
+                                        store.dispatch(
+                                            Command::ExportDuplicateReport {
+                                                rows: csv_rows.clone(),
+                                                format: ExportFormat::Csv,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new("home-duplicate-export-markdown")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Download)
+                                .label("导出 Markdown")
+                                .accessibility_label("导出重复候选报告（Markdown）")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| {
+                                        store.dispatch(
+                                            Command::ExportDuplicateReport {
+                                                rows: export_rows.clone(),
+                                                format: ExportFormat::Markdown,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                })),
+                        ),
+                ),
+        );
+
         let mut list = v_flex().w_full().pt_1();
         for group in &vm.duplicate_groups {
+            let compare = group.compare_pair();
+            let mut status = h_flex().flex_shrink_0().items_center().gap_2().child(
+                div()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(palette.text_muted)
+                    .child(SharedString::from(format!(
+                        "{} · {} 份副本{}",
+                        group.size_label,
+                        group.copies.len(),
+                        if group.truncated {
+                            "（还有更多）"
+                        } else {
+                            ""
+                        }
+                    ))),
+            );
+            if let Some(pair) = compare {
+                status = status.child(
+                    Button::new(SharedString::from(format!(
+                        "home-dup-compare-{}-{}",
+                        group.name, group.size_bytes
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::GitCompare)
+                    .label("对比前两项")
+                    .accessibility_label(format!("对比 {} 的前两项副本", group.name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.dispatch(Command::OpenFileCompare { pair: pair.clone() }, cx);
+                        });
+                    })),
+                );
+            }
             let mut group_card = v_flex()
                 .w_full()
                 .gap_1()
@@ -507,6 +664,7 @@ impl HomeView {
                         .gap_2()
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
@@ -514,23 +672,7 @@ impl HomeView {
                                 .text_color(palette.text)
                                 .child(group.name.clone()),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_features(tabular_figures())
-                                .text_color(palette.text_muted)
-                                .child(SharedString::from(format!(
-                                    "{} · {} 份副本{}",
-                                    group.size_label,
-                                    group.copies.len(),
-                                    if group.truncated {
-                                        "（还有更多）"
-                                    } else {
-                                        ""
-                                    }
-                                ))),
-                        ),
+                        .child(status),
                 );
             for copy in &group.copies {
                 group_card = group_card.child(self.render_insight_row(copy, palette, cx));

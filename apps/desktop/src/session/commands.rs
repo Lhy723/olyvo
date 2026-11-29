@@ -10,7 +10,7 @@ use crate::models::index_model::{IndexAction, IndexFailure, IndexSnapshot, ScanO
 use crate::models::search_model::{SearchNotice, SearchRequestId, SearchResults};
 use crate::models::setup_model::{SetupCommand, SetupEffect};
 use olyvo_catalog::SearchHit;
-use olyvo_domain::{CloudEntry, CloudPath, ExportFormat, ExportRow};
+use olyvo_domain::{CloudEntry, CloudPath, DuplicateExportRow, ExportFormat, ExportRow};
 use std::collections::BTreeMap;
 
 #[allow(dead_code)]
@@ -175,6 +175,19 @@ pub enum Command {
         rows: Vec<ExportRow>,
         format: ExportFormat,
         save: bool,
+    },
+    /// Save the Home duplicate-candidate report. The rows are already
+    /// privacy-safe (`domain::DuplicateExportRow`); the shell owns the native
+    /// save panel, the private `0600` write and the Finder toast.
+    ExportDuplicateReport {
+        rows: Vec<DuplicateExportRow>,
+        format: ExportFormat,
+    },
+    /// Open the read-only compare card for an explicit pair routed from a
+    /// duplicate candidate group, instead of the two-pane selection. The shell
+    /// mounts the sheet from the pair this command carries.
+    OpenFileCompare {
+        pair: FileComparePair,
     },
 }
 

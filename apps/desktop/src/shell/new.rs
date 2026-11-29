@@ -685,6 +685,16 @@ impl OlyvoApp {
                 {
                     this.export_listing(rows, format, save, cx);
                 }
+                if let Some((rows, format)) =
+                    store.update(cx, |store, _| store.take_duplicate_report_request())
+                {
+                    this.export_duplicate_report(rows, format, cx);
+                }
+                if let Some(pair) = store.update(cx, |store, _| store.take_file_compare_request()) {
+                    // `Command::OpenFileCompare` already switched the store to
+                    // `ActiveSheet::FileCompare`; only the pair was missing.
+                    this.mount_file_compare(pair, cx);
+                }
                 store.update(cx, |s, cx| s.auto_open_initial_remote(cx));
                 // Closing the palette removes the only focused element; without
                 // returning focus to the pane, global shortcuts (⌘K, Space, F2,

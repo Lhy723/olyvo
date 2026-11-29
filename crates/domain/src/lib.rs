@@ -19,7 +19,8 @@ pub use diff::{
     compare_relative_files,
 };
 pub use export::{
-    ExportFormat, ExportRow, ReceiptExportRow, render_csv, render_markdown, render_receipt_csv,
+    DuplicateExportRow, ExportFormat, ExportRow, ReceiptExportRow, render_csv,
+    render_duplicate_csv, render_duplicate_markdown, render_markdown, render_receipt_csv,
     render_receipt_markdown,
 };
 pub use fmt_util::{

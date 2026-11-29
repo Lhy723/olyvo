@@ -23,7 +23,9 @@ mod tests;
 #[allow(unused_imports)]
 pub(crate) use charts::{BarUnit, HomePieMetric, PieSliceDatum, QuotaBarDatum, kind_label};
 #[allow(unused_imports)]
-pub(crate) use insights::{DuplicateGroupRow, HomeInsightsState, InsightFileRow, InsightsFailure};
+pub(crate) use insights::{
+    DuplicateGroupRow, HomeInsightsState, InsightFileRow, InsightsFailure, duplicate_export_rows,
+};
 #[allow(unused_imports)]
 pub(crate) use overview::{HomeSummaryViewModel, StorageCardModel};
 

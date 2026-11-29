@@ -33,8 +33,8 @@ use crate::services::transfer_service::{
     TransferService,
 };
 use crate::session::{
-    ActiveSheet, Command, Connection, FocusMovement, PaneId, PaneLayout, Route, SortColumn,
-    TransferSnapshot, WorkspaceView,
+    ActiveSheet, Command, Connection, FileComparePair, FocusMovement, PaneId, PaneLayout, Route,
+    SortColumn, TransferSnapshot, WorkspaceView,
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
