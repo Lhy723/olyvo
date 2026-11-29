@@ -14,8 +14,6 @@
 //! - Cancellation shows `"正在取消…"` until the adapter confirms the child
 //!   process has been killed and reaped (`TaskState::Cancelled` -> `"已取消"`).
 
-#![allow(dead_code)]
-
 use crate::infra::settings::MotionPreference;
 use crate::motion::{effective_reduce_motion, micro_transition};
 use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};

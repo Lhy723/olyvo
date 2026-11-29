@@ -12,8 +12,6 @@
 //!   [`InputState`] focus (`window.blur(cx)`) so macOS Chinese Pinyin IME
 //!   candidate windows never linger over the next modal.
 
-#![allow(dead_code)]
-
 use crate::infra::saved_searches::SavedSearch;
 use crate::infra::settings::MotionPreference;
 use crate::models::command_actions::{
@@ -105,6 +103,10 @@ impl SearchFocusGuard {
         self.input_focused.set(false);
     }
 
+    /// Test-only observer for the focus invariant: production code drives the
+    /// guard through `mark_focused` / `clear_for_close_or_pivot` and never needs
+    /// to read it back, so the accessor is not compiled into the binary.
+    #[cfg(test)]
     pub(crate) fn is_focused(&self) -> bool {
         self.input_focused.get()
     }
@@ -360,10 +362,6 @@ impl CommandSearchOverlay {
     pub(crate) fn clear_input_focus(&mut self, window: &mut Window, cx: &mut App) {
         self.focus_guard.clear_for_close_or_pivot();
         window.blur(cx);
-    }
-
-    pub(crate) fn is_input_focused(&self) -> bool {
-        self.focus_guard.is_focused()
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {

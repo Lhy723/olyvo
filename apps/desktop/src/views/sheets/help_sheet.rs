@@ -3,8 +3,6 @@
 //!
 //! Fixes the legacy `help.rs` bug where `Cmd-K` was labeled `"即将支持"`.
 
-#![allow(dead_code)]
-
 use crate::session::Command;
 use crate::store::SessionStore;
 use crate::theme::palette::Palette;
@@ -28,7 +26,12 @@ pub(crate) struct ShortcutRow {
 }
 
 impl ShortcutRow {
-    /// Human-readable summary line for testing and accessibility.
+    /// Human-readable summary line for the `format_help_summary` regression test.
+    ///
+    /// Test-only by design (V9-1A): the rendered sheet draws category, action,
+    /// glyph and keystroke as separate spans; nothing in the shipped UI joins
+    /// them, so the helper is not compiled into the binary.
+    #[cfg(test)]
     pub(crate) fn summary_line(&self) -> String {
         format!(
             "[{}] {} — {} ({})",
@@ -312,7 +315,11 @@ pub(crate) fn active_shortcuts(is_mac: bool) -> Vec<ShortcutRow> {
     }
 }
 
-/// Formats all active shortcut lines for unit testing and plain-text inspection.
+/// Formats all active shortcut lines for the shortcut-table regression test.
+///
+/// Test-only by design (V9-1A): the sheet renders the table directly, so the
+/// plain-text projection is not compiled into the shipped binary.
+#[cfg(test)]
 pub(crate) fn format_help_summary(is_mac: bool) -> Vec<String> {
     active_shortcuts(is_mac)
         .into_iter()
@@ -351,10 +358,6 @@ impl HelpSheet {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::with_store(Some(store), window, cx)
-    }
-
-    pub(crate) fn without_store(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_store(None, window, cx)
     }
 
     fn with_store(
@@ -555,20 +558,6 @@ fn render_shortcut_row(row: &ShortcutRow, palette: &Palette, cx: &App) -> Div {
                         .child(row.keystroke),
                 ),
         )
-}
-
-/// Opens the keyboard shortcuts reference as a GPUI Kit dialog when invoked
-/// outside an inline sheet host.
-pub(crate) fn open_help_sheet(window: &mut Window, cx: &mut App) {
-    let sheet = cx.new(|cx| HelpSheet::without_store(window, cx));
-    window.open_dialog(cx, move |dialog, _window, _cx| {
-        dialog.w(px(560.)).child(sheet.clone())
-    });
-}
-
-/// Alias for legacy `help::open_help` call sites.
-pub(crate) fn open_help(window: &mut Window, cx: &mut App) {
-    open_help_sheet(window, cx);
 }
 
 #[cfg(test)]

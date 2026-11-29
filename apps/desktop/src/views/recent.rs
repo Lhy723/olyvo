@@ -9,8 +9,6 @@
 //!   `transfers.jsonl`), never merged into one invented list with the index
 //!   snapshot, offering `重试` to reopen `CopySheet`.
 
-#![allow(dead_code)]
-
 use crate::models::feedback::{render_failure_panel, search_failure};
 use crate::models::index_model::IndexSnapshot;
 use crate::models::recent_model::{RECENT_UI_LIMIT, RecentDay, RecentResults, RecentRow};

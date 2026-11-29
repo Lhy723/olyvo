@@ -6,8 +6,6 @@
 //! a single spawned task per service, completely eliminating idle polling
 //! timers when no work is in flight.
 
-#![allow(dead_code)]
-
 use std::{
     future::Future,
     pin::Pin,

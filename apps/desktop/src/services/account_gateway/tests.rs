@@ -1,6 +1,6 @@
 use super::*;
 use olyvo_credentials::MemoryStore;
-use olyvo_oauth::{BrowserError, HttpResponse, OAuthError, TransportError};
+use olyvo_oauth::{BrowserError, BrowserOpener, HttpResponse, OAuthError, TransportError};
 use std::{
     collections::VecDeque,
     io::{Read, Write},

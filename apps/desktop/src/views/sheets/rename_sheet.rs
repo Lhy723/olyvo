@@ -5,8 +5,6 @@
 //! --no-traverse`, prompts explicitly for non-atomic directory renames, and
 //! writes `Started`/`Finished` audit events to `transfers.jsonl`.
 
-#![allow(dead_code)]
-
 use crate::infra::safe_write::{
     RenamePreflight, execute_rename, preflight_rename, validate_new_entry_name,
 };

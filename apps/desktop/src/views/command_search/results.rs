@@ -66,6 +66,11 @@ impl SearchRowViewModel {
     }
 
     /// Formats the metadata line shown under the filename.
+    ///
+    /// Test-only by design (V9-1A): the result row renders `parent_label`,
+    /// `size_label` and `modified_label` as separately styled spans, so this
+    /// plain-text join exists purely for the subtitle regression assertions.
+    #[cfg(test)]
     pub(crate) fn subtitle_summary(&self) -> String {
         let mut parts = vec![self.parent_label.to_string()];
         if let Some(size) = &self.size_label {

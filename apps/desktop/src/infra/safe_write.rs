@@ -2,8 +2,6 @@
 //! and optimistic-locking `SafeEditWriteBack` (`rclone copyto --stats=0` after
 //! baseline verification and private `.olyvo-edit-backup` snapshot).
 
-#![allow(dead_code)]
-
 use olyvo_domain::{
     CloudEntry, CloudPath, CopyItemStatus, JournalEvent, JournalItem, TransferState, now_unix_secs,
 };
@@ -316,9 +314,11 @@ pub(crate) fn create_edit_backup(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WriteBackResult {
     Saved(CloudEntry),
+    /// The optimistic-lock check rejected the write-back. Only the user-facing
+    /// explanation travels with it: the sheet shows `reason` and offers
+    /// 「另存为新文件名」, so the live conflicting entry is never rendered.
     Conflict {
         reason: String,
-        remote_entry: Option<CloudEntry>,
     },
 }
 
@@ -379,7 +379,6 @@ pub(crate) fn execute_edit_write_back_with_client(
             return Ok(WriteBackResult::Conflict {
                 reason: "打开编辑后，云端原文件已被删除或移动；为防止误建/覆盖，已中止写回。"
                     .to_owned(),
-                remote_entry: None,
             });
         };
         if current.bytes != baseline.original_bytes
@@ -388,7 +387,6 @@ pub(crate) fn execute_edit_write_back_with_client(
             return Ok(WriteBackResult::Conflict {
                 reason: "打开编辑后，云端文件已被其他设备/客户端修改；已阻止覆盖，请选择「另存为新文件名」或放弃写回（本地备份已保留）。"
                     .to_owned(),
-                remote_entry: Some(current.clone()),
             });
         }
     }

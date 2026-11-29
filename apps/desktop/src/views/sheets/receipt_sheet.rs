@@ -9,8 +9,6 @@
 //! copy diagnostics`) with an optional `"重新确认并重试"` action when the run
 //! is safely retryable.
 
-#![allow(dead_code)]
-
 use crate::models::feedback::{FailurePanel, cause_explanation, receipt_failure};
 use crate::services::transfer_service::{TaskSnapshot, TaskState};
 use crate::theme::palette::{Palette, tabular_figures};

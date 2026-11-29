@@ -5,8 +5,6 @@
 //! child kill+reap cancellation), while launching the macOS default app runs
 //! strictly off the UI thread via `cx.background_spawn`.
 
-#![allow(dead_code)]
-
 use crate::models::download_model::{CLEANUP_NOTICE, DownloadFailure, DownloadResult};
 use crate::services::download_service::{DownloadId, DownloadSnapshot, DownloadState};
 use crate::theme::palette::{Palette, tabular_figures};

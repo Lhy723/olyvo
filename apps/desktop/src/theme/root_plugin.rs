@@ -2,8 +2,6 @@
 //! background so macOS `WindowBackgroundAppearance::Blurred` vibrancy shines
 //! through, while locking line-height (`1.4`) and `PingFang SC` font fallback.
 
-#![allow(dead_code)]
-
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::*;
 

@@ -1,8 +1,6 @@
 //! WCAG-checked semantic color palette, GPUI Kit theme tuning, and shared
 //! layout/typography helpers for the Arc Floating Canvas desktop shell.
 
-#![allow(dead_code)]
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme, v_flex};
 use gpui_kit::*;
@@ -17,12 +15,8 @@ pub(crate) const SIDEBAR_WIDTH: Pixels = px(220.);
 pub(crate) const INSPECTOR_WIDTH: Pixels = px(280.);
 /// Centered Cmd-K global cross-cloud search overlay width (spec §5.3).
 pub(crate) const SEARCH_MODAL_WIDTH: Pixels = px(640.);
-/// Alias retained for search field max-width compatibility.
-pub(crate) const SEARCH_MAX_WIDTH: Pixels = SEARCH_MODAL_WIDTH;
 /// Minimum width of each pane in ArcMD dual-card split mode (spec §5.3).
 pub(crate) const MIN_PANE_WIDTH: Pixels = px(320.);
-/// Minimum width for a dashboard/info card.
-pub(crate) const CARD_MIN_WIDTH: Pixels = px(260.);
 /// Expanded floating transfer capsule max height (spec §5.3).
 pub(crate) const DOCK_MAX_HEIGHT: Pixels = px(320.);
 
@@ -182,6 +176,11 @@ impl Palette {
     }
 
     /// Computes WCAG 2.1 relative luminance `L` in `[0.0, 1.0]` for an sRGB color.
+    ///
+    /// Test-only by design (V9-1A): the WCAG AA regression assertions in
+    /// `theme/palette.rs` and `views/components/empty_state.rs` are the only
+    /// callers, so the helper is not compiled into the shipped binary.
+    #[cfg(test)]
     fn relative_luminance(color: Hsla) -> f32 {
         fn linearize(channel: f32) -> f32 {
             let c = channel.clamp(0.0, 1.0);
@@ -198,6 +197,10 @@ impl Palette {
 
     /// Computes WCAG 2.1 contrast ratio `(L_lighter + 0.05) / (L_darker + 0.05)`.
     /// Semi-transparent foregrounds are composited over `bg` before computing luminance.
+    ///
+    /// Test-only by design (V9-1A): consumed by the WCAG AA assertions in
+    /// `theme/palette.rs` and `views/components/empty_state.rs`.
+    #[cfg(test)]
     pub(crate) fn contrast_ratio(fg: Hsla, bg: Hsla) -> f32 {
         let composited_fg = if fg.a < 1.0 { bg.blend(fg) } else { fg };
         let l1 = Self::relative_luminance(composited_fg);
@@ -305,11 +308,6 @@ pub(crate) fn tune_theme(theme: &mut Theme) {
 /// Call on startup and after every light/dark mode change.
 pub(crate) fn apply_theme_tuning(cx: &mut App) {
     Theme::update(cx, tune_theme);
-}
-
-/// Elevated card surface helper.
-pub(crate) fn card_surface(theme: &Theme) -> Hsla {
-    Palette::for_mode(theme.mode.is_dark()).elevated_bg
 }
 
 /// Shared empty-state component using `Palette::current(cx)`.

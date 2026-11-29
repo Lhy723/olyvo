@@ -107,8 +107,46 @@ def source_text(member):
     return '\n'.join(chunks)
 
 
+_INNER_ATTRIBUTE_RE = re.compile(r'(?m)^[ \t]*#!\[')
+_DEAD_CODE_RE = re.compile(r'\bdead_code\b')
+
+
+def file_level_dead_code_allows(text):
+    """Line numbers of every whole-file `#![… dead_code …]` inner attribute.
+
+    An inner attribute applies to the entire file/module it sits in, so such an
+    allow silences dead code for every item below it — exactly how 15 of them
+    accumulated before V9-1A. Item-level `#[allow(dead_code)]` is not matched
+    here; it stays legal when it is scoped to one item and explains itself.
+    """
+    offenders = []
+    for match in _INNER_ATTRIBUTE_RE.finditer(text):
+        close = text.find(']', match.end())
+        if close == -1:
+            continue
+        if _DEAD_CODE_RE.search(text, match.start(), close):
+            offenders.append(text.count('\n', 0, match.start()) + 1)
+    return offenders
+
+
 def scaffold_self_check():
-    """Regression for the two blind spots the docs review found."""
+    """Regression for the blind spots the docs reviews found."""
+    dead_code_samples = {
+        '#![allow(dead_code)]\n': [1],
+        '#![allow(unused_imports)]\n': [],
+        '#[allow(dead_code)]\n': [],
+        '#![allow(\n    dead_code,\n    unused_imports,\n)]\n': [1],
+        '#![cfg_attr(all(), allow(dead_code))]\n': [1],
+        '//! Mentioning `#![allow(dead_code)]` in a doc line is not an attribute.\n': [],
+        '/// #![allow(dead_code)]\n': [],
+        '#![allow(dead_code)]\nfn a() {}\n#![allow(dead_code)]\n': [1, 3],
+    }
+    for sample, expected in dead_code_samples.items():
+        if file_level_dead_code_allows(sample) != expected:
+            errors.append(
+                'scaffold self-check: whole-file dead_code detection is wrong for '
+                + repr(sample)
+            )
     sample_cargo = {
         'dependencies': {'serde': '1'},
         'target': {
@@ -262,6 +300,17 @@ version = tomllib.loads(
 )['dependencies']['gpui-kit']
 if version != '=0.10.0':
     errors.append('GPUI Kit expected =0.10.0')
+
+# Dead code: no whole-file `#![allow(dead_code)]` may return to the desktop app.
+# V9-1A cleared the 15 historical ones and this guard keeps them from creeping
+# back; scope a leftover allow to the single item that needs it and say why.
+for path in sorted((ROOT / 'apps' / 'desktop' / 'src').rglob('*.rs')):
+    for line in file_level_dead_code_allows(path.read_text(errors='replace')):
+        errors.append(
+            'whole-file #![allow(dead_code)] is forbidden at '
+            f'{path.relative_to(ROOT)}:{line}; delete the dead code or scope the '
+            'allow to the one item with a reason comment'
+        )
 
 # Accessibility: an icon-only Button must carry an accessible name, otherwise
 # VoiceOver announces an unnamed "button". Text buttons are fine as-is; the

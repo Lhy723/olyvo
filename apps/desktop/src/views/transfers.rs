@@ -9,8 +9,6 @@
 //!    verification/issue paths, and `重试` reopening `CopySheet` — never
 //!    claiming in-memory per-file receipts for historical journal lines.
 
-#![allow(dead_code)]
-
 use crate::models::feedback::{cause_explanation, cause_label, receipt_failure, summary_label};
 use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use crate::theme::palette::{Palette, empty_state, tabular_figures};
@@ -256,6 +254,11 @@ pub(crate) fn transfer_search_text(item: &UnifiedTransferItem<'_>) -> String {
 /// True when `keyword` matches one timeline row's source, destination, status
 /// or failure reason. An empty or whitespace-only keyword matches everything;
 /// matching is case-insensitive and performs no I/O.
+///
+/// Test-only by design (V9-1A): `merge_transfer_timeline` narrows the keyword
+/// once and reuses the lowercased needle for every row, so it inlines the same
+/// predicate instead of paying a per-row trim/lowercase through this helper.
+#[cfg(test)]
 pub(crate) fn transfer_item_matches(item: &UnifiedTransferItem<'_>, keyword: &str) -> bool {
     let needle = keyword.trim().to_lowercase();
     needle.is_empty() || transfer_search_text(item).contains(&needle)

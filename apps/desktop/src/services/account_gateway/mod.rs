@@ -18,8 +18,8 @@ use olyvo_credentials::{
 };
 use olyvo_domain::now_unix_secs;
 use olyvo_oauth::{
-    AUTHORIZATION_TIMEOUT, BrowserOpener, HttpTransport, OAuthClient, REFRESH_SKEW, RevokeOutcome,
-    SecretString, UreqTransport,
+    AUTHORIZATION_TIMEOUT, HttpTransport, OAuthClient, REFRESH_SKEW, RevokeOutcome, SecretString,
+    UreqTransport,
 };
 use olyvo_rclone::ManagedError;
 
@@ -33,7 +33,11 @@ mod probe;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use oauth::{BrowserHandle, ProviderSettings, parse_loopback_redirect};
+pub(crate) use oauth::{BrowserHandle, ProviderSettings};
+// Test-only surface: `parse_loopback_redirect` documents the accepted redirect
+// shapes for the loopback listener, and only the gateway tests call it.
+#[cfg(test)]
+pub(crate) use oauth::parse_loopback_redirect;
 pub(crate) use probe::{ManagedProbe, RealManagedProbe};
 
 use self::helpers::{

@@ -8,8 +8,6 @@
 //! - PDF / Audio / Video / Office: shows header-parsed metadata (duration, ID3
 //!   tags) and offers one-click download + macOS Quick Look / default app open.
 
-#![allow(dead_code)]
-
 use crate::infra::media_meta::{
     MediaMetadata, PreviewKind, classify_preview_kind, parse_media_metadata,
     supports_header_metadata_probe,
@@ -71,10 +69,7 @@ pub(crate) struct PreviewCallbacks {
 pub(super) enum EditPhase {
     Editing,
     Saving,
-    Conflict {
-        reason: String,
-        remote_entry: Option<CloudEntry>,
-    },
+    Conflict { reason: String },
     SaveError(String),
 }
 
@@ -801,20 +796,14 @@ impl PreviewSheet {
                             cb(saved_parent, updated_entry, cx);
                         }
                     }
-                    Ok(WriteBackResult::Conflict {
-                        reason,
-                        remote_entry,
-                    }) => {
+                    Ok(WriteBackResult::Conflict { reason }) => {
                         if let Some(bl) = current_baseline {
                             sheet.content = PreviewContent::Editing(Rc::new(EditSession {
                                 editor,
                                 save_as_input,
                                 backup,
                                 baseline: bl,
-                                phase: EditPhase::Conflict {
-                                    reason,
-                                    remote_entry,
-                                },
+                                phase: EditPhase::Conflict { reason },
                                 keep_backup_on_drop: true,
                             }));
                         }

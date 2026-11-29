@@ -14,8 +14,6 @@
 //! Dropping `CopySheet` cancels ONLY the read-only planning pass, never an
 //! approved background transfer.
 
-#![allow(dead_code)]
-
 use crate::infra::settings::TransferBandwidthLimit;
 use crate::services::transfer_service::{self, PlanFailure, TransferCapabilities, TransferRequest};
 use crate::theme::palette::{Palette, tabular_figures};
