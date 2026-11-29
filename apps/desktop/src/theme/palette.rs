@@ -27,7 +27,10 @@ pub(crate) fn tabular_figures() -> FontFeatures {
 }
 
 /// Complete semantic color tokens for Dark Vibrant and Light Vibrant modes
-/// (spec §5.2). All foreground/background pairs meet WCAG 2.1 AA (`>= 4.5:1`).
+/// (spec §5.2). Every foreground/background pair meets WCAG 2.1 AA on
+/// `card_bg`: body text (`text`, `text_muted`, `accent_text`) clears the
+/// `>= 4.5:1` normal-text bar, and the semantic `success`/`amber`/`danger` and
+/// file-type colors clear the `>= 3.0:1` large-text/icon bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Palette {
     pub sidebar_bg: Hsla,
@@ -175,39 +178,17 @@ impl Palette {
         })
     }
 
-    /// Computes WCAG 2.1 relative luminance `L` in `[0.0, 1.0]` for an sRGB color.
+    /// WCAG 2.1 contrast ratio `(L_lighter + 0.05) / (L_darker + 0.05)` of `fg`
+    /// painted over `bg`.
     ///
-    /// Test-only by design (V9-1A): the WCAG AA regression assertions in
-    /// `theme/palette.rs` and `views/components/empty_state.rs` are the only
-    /// callers, so the helper is not compiled into the shipped binary.
-    #[cfg(test)]
-    fn relative_luminance(color: Hsla) -> f32 {
-        fn linearize(channel: f32) -> f32 {
-            let c = channel.clamp(0.0, 1.0);
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        }
-
-        let rgba = Rgba::from(color);
-        0.2126 * linearize(rgba.r) + 0.7152 * linearize(rgba.g) + 0.0722 * linearize(rgba.b)
-    }
-
-    /// Computes WCAG 2.1 contrast ratio `(L_lighter + 0.05) / (L_darker + 0.05)`.
-    /// Semi-transparent foregrounds are composited over `bg` before computing luminance.
-    ///
-    /// Test-only by design (V9-1A): consumed by the WCAG AA assertions in
-    /// `theme/palette.rs` and `views/components/empty_state.rs`.
+    /// Test-only by design: the WCAG 2.1 relative luminance / contrast math lives
+    /// in the `tests` module below (V9-4A) so the accessibility gate owns exactly
+    /// one implementation. This thin entry point keeps the cross-module assertion
+    /// in `views/components/empty_state.rs` on that same code path; neither the
+    /// shim nor the math is compiled into the shipped binary.
     #[cfg(test)]
     pub(crate) fn contrast_ratio(fg: Hsla, bg: Hsla) -> f32 {
-        let composited_fg = if fg.a < 1.0 { bg.blend(fg) } else { fg };
-        let l1 = Self::relative_luminance(composited_fg);
-        let l2 = Self::relative_luminance(bg);
-        let lighter = l1.max(l2);
-        let darker = l1.min(l2);
-        (lighter + 0.05) / (darker + 0.05)
+        tests::contrast_ratio(fg, bg)
     }
 }
 
@@ -353,7 +334,141 @@ mod tests {
         SIDEBAR_WIDTH, TOOLBAR_HEIGHT, tabular_figures, tune_theme,
     };
     use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
-    use gpui_kit::{Hsla, px, rgb};
+    use gpui_kit::{Hsla, Rgba, px, rgb};
+
+    /// WCAG 2.1 AA minimum contrast for normal-size body text.
+    const AA_BODY_TEXT: f32 = 4.5;
+    /// WCAG 2.1 AA minimum contrast for large text (>= 18pt / 24px, or >= 14pt
+    /// bold), icons and other non-text affordances drawn in a semantic hue.
+    const AA_LARGE_TEXT: f32 = 3.0;
+
+    /// sRGB channel (`0.0..=1.0`) to linear-light, WCAG 2.1 §relative luminance.
+    fn linearize(channel: f32) -> f32 {
+        let c = channel.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    /// WCAG 2.1 relative luminance `L` in `[0.0, 1.0]`, computed in plain Rust so
+    /// the palette gate needs no contrast crate and no renderer math of its own.
+    fn relative_luminance(color: Hsla) -> f32 {
+        let rgba = Rgba::from(color);
+        0.2126 * linearize(rgba.r) + 0.7152 * linearize(rgba.g) + 0.0722 * linearize(rgba.b)
+    }
+
+    /// WCAG 2.1 contrast ratio `(L_lighter + 0.05) / (L_darker + 0.05)`, i.e.
+    /// `1.0` for identical colors up to `21.0` for black on white.
+    ///
+    /// A translucent foreground is first composited over `bg`, so the measured
+    /// ratio is the one the user actually perceives rather than the raw token.
+    pub(super) fn contrast_ratio(fg: Hsla, bg: Hsla) -> f32 {
+        let composited_fg = if fg.a < 1.0 { bg.blend(fg) } else { fg };
+        let l1 = relative_luminance(composited_fg);
+        let l2 = relative_luminance(bg);
+        let lighter = l1.max(l2);
+        let darker = l1.min(l2);
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// Asserts `fg` clears `min` against `bg`, naming the token so a future
+    /// palette tweak fails with the offender instead of a bare number.
+    fn assert_contrast(label: &str, fg: Hsla, bg: Hsla, min: f32) {
+        let ratio = contrast_ratio(fg, bg);
+        assert!(
+            ratio >= min,
+            "{label} contrast {ratio:.2} < {min:.1} (WCAG 2.1 AA floor)"
+        );
+    }
+
+    #[test]
+    fn wcag_math_matches_published_reference_values() {
+        let white: Hsla = rgb(0xffffff).into();
+        let black: Hsla = rgb(0x000000).into();
+        let mid_grey: Hsla = rgb(0x808080).into();
+        let boundary: Hsla = rgb(0x767676).into();
+
+        // `#808080` sits at the midpoint of the gamma curve, so its luminance is
+        // ~0.216 rather than a naive 0.5.
+        assert!((relative_luminance(white) - 1.0).abs() < 1e-4);
+        assert!(relative_luminance(black).abs() < 1e-4);
+        assert!((relative_luminance(mid_grey) - 0.2159).abs() < 0.001);
+
+        // 21:1 is the highest ratio WCAG 2.1 defines; a color against itself is 1:1.
+        assert!((contrast_ratio(white, black) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(white, white) - 1.0).abs() < 1e-4);
+        // `#767676` on white is the canonical "just clears 4.5:1" grey.
+        assert!((contrast_ratio(boundary, white) - 4.54).abs() < 0.01);
+        // The lighter/darker ordering must make the ratio symmetric.
+        assert!((contrast_ratio(boundary, white) - contrast_ratio(white, boundary)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn translucent_foreground_is_composited_before_measuring() {
+        let white: Hsla = rgb(0xffffff).into();
+        let half_black = Hsla::from(rgb(0x000000)).opacity(0.5);
+
+        // 50% black over white lands on mid-grey (~3.98:1), nowhere near the
+        // 21:1 the raw token would score if alpha were ignored.
+        let composited = contrast_ratio(half_black, white);
+        assert!(
+            (composited - 3.98).abs() < 0.01,
+            "composited 50% black/white contrast {composited:.3}"
+        );
+        assert!(composited < contrast_ratio(rgb(0x000000).into(), white));
+    }
+
+    #[test]
+    fn core_body_text_meets_wcag_aa_on_card_bg() {
+        for is_dark in [true, false] {
+            let p = Palette::for_mode(is_dark);
+            let mode = if is_dark { "dark" } else { "light" };
+            for (token, color) in [
+                ("text", p.text),
+                ("text_muted", p.text_muted),
+                ("accent_text", p.accent_text),
+            ] {
+                assert_contrast(
+                    &format!("{mode} {token}/card_bg"),
+                    color,
+                    p.card_bg,
+                    AA_BODY_TEXT,
+                );
+            }
+        }
+    }
+
+    /// The `>= 3.0:1` floor is the AA bar for icons and large text; the stricter
+    /// `>= 4.5:1` normal-text regression for these same tokens stays in
+    /// `dark_and_light_palettes_meet_wcag_aa_contrast` so shipping a value that
+    /// only clears the icon bar cannot go unnoticed.
+    #[test]
+    fn semantic_colors_clear_wcag_aa_for_icons_and_large_text() {
+        for is_dark in [true, false] {
+            let p = Palette::for_mode(is_dark);
+            let mode = if is_dark { "dark" } else { "light" };
+            for (token, color) in [
+                ("success", p.success),
+                ("amber", p.amber),
+                ("danger", p.danger),
+                ("file_image", p.file_image),
+                ("file_video", p.file_video),
+                ("file_audio", p.file_audio),
+                ("file_document", p.file_document),
+                ("file_code", p.file_code),
+                ("file_archive", p.file_archive),
+            ] {
+                assert_contrast(
+                    &format!("{mode} {token}/card_bg"),
+                    color,
+                    p.card_bg,
+                    AA_LARGE_TEXT,
+                );
+            }
+        }
+    }
 
     #[test]
     fn dark_and_light_palettes_meet_wcag_aa_contrast() {
