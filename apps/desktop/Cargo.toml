@@ -13,7 +13,7 @@ default = []
 keychain-oauth = ["dep:olyvo-credentials", "dep:olyvo-oauth"]
 
 [dependencies]
-gpui-kit = "=0.10.0"
+gpui-kit = "=0.13.0"
 olyvo-catalog.workspace = true
 olyvo-catalog-rclone.workspace = true
 olyvo-credentials = { workspace = true, optional = true }

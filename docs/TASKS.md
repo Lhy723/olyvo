@@ -4,6 +4,19 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## Stack refresh (2026-12-08)
+
+Owner-requested upgrade to the latest published stack; only `apps/desktop/src/main.rs` needed source changes.
+
+| Item | Result | Evidence / boundary |
+| --- | --- | --- |
+| GPUI Kit | `=0.10.0` → **`=0.13.0`** (`gpui-pre 0.3.16`) | Facade diff: async `open_window` returning `Task<Result<..>>`; `WindowBounds::centered(None, size, cx)`. |
+| Workspace pins | `sha2 =0.11.3`, `ureq =3.6.0`, `url =2.5.9`; lock `serde_json 1.0.157` | Others already latest; licenses unchanged; no new dependency category. |
+| Toolchain | Rust `1.100.1` | `rustup check`: up to date (2026-12-08). |
+| Tests | **1,196 passed / 3 ignored** | desktop 561 default; `keychain-oauth` desktop 578. |
+| Headless UI tests | Still blocked | `gpui-pre 0.3.16` requires unpublished `gpui-pre-bench-metrics =0.3.16`. |
+| Runtime window | Created, content unobserved | 2026-12-08 launch: focused 1354×760 window on pid 95451, `window.txt` rewritten 23:38:29, clean SIGTERM exit; Screen Recording/Accessibility not granted, so no on-screen claim. |
+
 ## V9 Wave 1–5 acceptance scorecard (2026-11-29)
 
 Nine atomic commits: `cb5ea75` (V9-1A), `53e2fde` (V9-1B), `205f8f2` (V9-2A), `88d24c2` (V9-3A), `776e214` (V9-3B), `41abfd7` (V9-4A), `db1f901` (V9-4B), `cebbad6` (V9-5A), `HEAD` (V9-5B). Every commit passed scaffold, fmt, workspace clippy, workspace tests and desktop `keychain-oauth` tests.

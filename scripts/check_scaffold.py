@@ -298,8 +298,8 @@ json.loads((ROOT / 'fixtures/rclone-lsjson.sample.json').read_text())
 version = tomllib.loads(
     (ROOT / 'apps/desktop/Cargo.toml').read_text()
 )['dependencies']['gpui-kit']
-if version != '=0.10.0':
-    errors.append('GPUI Kit expected =0.10.0')
+if version != '=0.13.0':
+    errors.append('GPUI Kit expected =0.13.0')
 
 # Dead code: no whole-file `#![allow(dead_code)]` may return to the desktop app.
 # V9-1A cleared the 15 historical ones and this guard keeps them from creeping

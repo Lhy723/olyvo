@@ -237,6 +237,7 @@ fn open_main_window(cx: &mut App) {
     diagnostics::add_settings_load_ms(settings_started.elapsed());
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(
+            None,
             size(px(prefs.width), px(prefs.height)),
             cx,
         )),
@@ -254,17 +255,30 @@ fn open_main_window(cx: &mut App) {
         ..Default::default()
     };
     let window_started = std::time::Instant::now();
-    open_window(options, cx, move |window, cx| {
+    // GPUI Kit 0.13 opens windows asynchronously; dropping the pending task
+    // cancels the request, so the open must be driven to completion here.
+    let opened = open_window(options, cx, move |window, cx| {
         let root = cx.new(|cx| OlyvoApp::new(window, cx, prefs));
         // The Dock-only reclaim pass needs a way back to this window's caches;
         // the handle stays weak so it never keeps a closing window alive.
         memory_reclaim::register_window(root.downgrade());
         root
+    });
+    cx.spawn(async move |cx| match opened.await {
+        Ok(_) => {
+            diagnostics::record_window_open_ms(window_started.elapsed());
+            LIVE_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            cx.update(|cx| cx.activate(true));
+        }
+        Err(error) => {
+            // No window exists yet, so this failure has no in-app surface:
+            // report it on stderr and end the process instead of idling on a
+            // menu bar that can never open a window.
+            eprintln!("olyvo: failed to create the main window: {error}");
+            cx.update(|cx| cx.quit());
+        }
     })
-    .expect("Failed to create Olyvo window");
-    diagnostics::record_window_open_ms(window_started.elapsed());
-    LIVE_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    cx.activate(true);
+    .detach();
 }
 
 /// Windows this process has open. Closed windows may linger briefly in

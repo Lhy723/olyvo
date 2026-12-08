@@ -4,9 +4,10 @@ Reviewed 2026-11-15 for the product/architecture reset. These are pin decisions 
 
 ## Pins in this repository
 
-- Rust 1.99.1 (2026-10-15) — https://blog.rust-lang.org/releases/ ; release table https://forge.rust-lang.org/
-- GPUI Kit **`=0.9.0`** (2026-11-02) — https://github.com/longbridge/gpui-kit/releases/tag/v0.9.0 ; quick start https://gpui-kit.com/docs/getting-started ; async patterns https://github.com/longbridge/gpui-kit/blob/main/skills/gpui-kit/references/gpui/context.md
-  - 0.9.1 (2026-11-09) exists and includes a `rustls-webpki` / `webpki-root-certs` security upgrade (CVE-2026-111943; advisory detail unavailable, severity unconfirmed). Not adopted; separate approval/task.
+- Rust 1.100.1 (2026-11-25) — https://blog.rust-lang.org/releases/ ; release table https://forge.rust-lang.org/
+- GPUI Kit **`=0.13.0`** (2026-12-07, `gpui-pre 0.3.16`) — https://github.com/longbridge/gpui-kit/releases ; quick start https://gpui-kit.com/docs/getting-started ; async patterns https://github.com/longbridge/gpui-kit/blob/main/skills/gpui-kit/references/gpui/context.md
+  - Adopted 2026-12-08 by the owner-approved stack refresh (ADR-0001), superseding the 0.9.0/0.10.0 pins. Migration surface: `open_window` returns a `Task` (drive it or `.detach_and_log_err(cx)`), `WindowBounds::centered` takes `(Option<DisplayId>, size, cx)`, and `Assets` should be attached with `application().with_assets(...)`.
+  - `gpui-kit/test-support` still cannot resolve: `gpui-pre 0.3.16` requires the unpublished `gpui-pre-bench-metrics =0.3.16`; headless UI tests remain unavailable.
   - Packaging is manual: `Info.plist` → `codesign` → `hdiutil` → `notarytool` → `stapler`; no bundler/updater. https://gpui-kit.com/docs/packaging
 - rclone 1.76.0 (2026-11-06) — https://rclone.org/changelog/ ; docs https://rclone.org/docs/ ; `lsjson` https://rclone.org/commands/rclone_lsjson/
 - rclone RC security — https://rclone.org/rc/ (equivalent to shell access; not used)

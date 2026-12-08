@@ -1,7 +1,7 @@
 # Olyvo Agent 后续开发指导手册
 
 > **适用对象**：Claude Code、Codex、Cursor、omp/Oh My Pi 及任何自主编码 Agent。  
-> **生效基线**：`main` 分支 `c1af73e`（2026-11-21，Workbench v2 Waves 1–4 + ADR-0013/0014），工作区 **847 passed / 1 ignored**。  
+> **生效基线**：`main` 分支（2026-12-08 栈刷新后，GPUI Kit `0.13.0`），工作区 **1,196 passed / 3 ignored**。  
 > **定位说明**：本文档是 [`AGENTS.md`](../AGENTS.md) 契约的**工程落地版与后续迭代蓝图**，用于在“不破坏安全护栏、不引入架构退化”的前提下，指导 Agent 按 **P0 → P1 → P2** 优先级推进 Olyvo 至 v1 可发布状态。
 
 ---
@@ -12,9 +12,9 @@
 
 | 维度 | 当前真实状态（`c1af73e`） |
 | --- | --- |
-| 工具链与核心依赖 | Rust `1.100.1`（Edition 2024）、`gpui-kit = "=0.10.0"`（`gpui-pre 0.3.12`）、`rusqlite = "=0.43.0"`（bundled SQLite）、`rclone >= 1.76.0` |
+| 工具链与核心依赖 | Rust `1.100.1`（Edition 2024）、`gpui-kit = "=0.13.0"`（`gpui-pre 0.3.16`，2026-12-08 栈刷新，见 ADR-0001）、`rusqlite = "=0.43.0"`（bundled SQLite）、`rclone >= 1.76.0` |
 | 代码规模 | 11 个 workspace crate，总源码约 **80.3k LOC**；其中 `apps/desktop` 占 **50.7k LOC（63.2%）** |
-| 测试基线 | `cargo test --workspace`：**847 passed, 0 failed, 1 ignored**（`benchmark_1m`） |
+| 测试基线 | `cargo test --workspace`：**1,196 passed, 0 failed, 3 ignored**（`benchmark_1m` 等；桌面端 561，`--features keychain-oauth` 桌面端 578） |
 | 桌面端形态 | Arc Floating Canvas 单窗口外壳：多标签（`MAX_TABS=8`）、5 种浏览视图、懒加载缩略图、`PreviewSheet`（图片/代码预览/编辑写回/Quick Look）、`RenameSheet`、`HomeView` 配额图表、全页 `AddCloudView`（3 步 Quick OAuth + 71 后端通用表单）、4 页 `SettingsView`、`⌘K` 搜索浮层、统一传输时间线与逐文件收据 |
 | 鉴权现状（双轨并行） | **主用路径（ADR-0013）**：`AppOwnedRclone::authorize_oauth` + `0600` 应用独占 `rclone.conf`；**阻塞路径（ADR-0009）**：`crates/oauth` + `crates/credentials` + `apps/oauth-spike` + `account_gateway.rs`，因无 Apple provisioning profile 在真机 Keychain 返回 `-34018` |
 | 必读参考顺序 | `AGENTS.md` → 本文档 → `CHANGELOG.md`（顶部最新 2 节）→ `docs/DECISIONS.md`（ADR-0012/0013/0014）→ `docs/SECURITY.md` → `docs/TASKS.md` |

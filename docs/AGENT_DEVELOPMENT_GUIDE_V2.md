@@ -1,7 +1,7 @@
 # Olyvo Agent 后续开发指导手册（V2 — v1.0 RC 收官篇）
 
 > **适用对象**：Claude Code、Codex、Cursor、omp/Oh My Pi 及任何自主编码 Agent。  
-> **生效基线**：`main` 分支 `68d5078`（2026-11-24），工作区 **847 passed / 3 ignored**（开启 `--features keychain-oauth` 为 **862 passed**）。  
+> **生效基线**：`main` 分支（2026-12-08 栈刷新后，GPUI Kit `0.13.0`），工作区 **1,196 passed / 3 ignored**（开启 `--features keychain-oauth` 时桌面端 **578 passed**）。  
 > **与 V1 手册的关系**：[`AGENT_DEVELOPMENT_GUIDE.md`](AGENT_DEVELOPMENT_GUIDE.md)（V1）中的 P0-A/B/C、P1-A/B/C/D、P2-A 及 §5 实机/中文 IME 验收均已落地并验收通过。本手册（V2）聚焦 **v1.0 Release Candidate（RC）发布门禁收官、打包运行时关键缺陷修复、第二轮架构瘦身与分发闭环**。
 
 ---
@@ -10,9 +10,9 @@
 
 | 维度 | 当前真实状态（`68d5078`） |
 | --- | --- |
-| 工具链与依赖 | Rust `1.100.1`（Edition 2024）、`gpui-kit = "=0.10.0"`、`rusqlite = "=0.43.0"`、`rclone >= 1.76.0` |
+| 工具链与依赖 | Rust `1.100.1`（Edition 2024）、`gpui-kit = "=0.13.0"`（`gpui-pre 0.3.16`）、`rusqlite = "=0.43.0"`、`rclone >= 1.76.0` |
 | 鉴权架构（ADR-0015） | ADR-0013（App-Owned `0600` Quick OAuth）为 v1 唯一默认路径；`olyvo-credentials` / `olyvo-oauth` 收口至可选 `--features keychain-oauth` |
-| 质量与测试基线 | `check_scaffold.py` PASS；默认 `cargo test --workspace` **847 passed / 3 ignored**；`--features keychain-oauth` **862 passed**；Ubuntu CI 已覆盖全部 8 个平台无关 crate |
+| 质量与测试基线 | `check_scaffold.py` PASS；默认 `cargo test --workspace` **1,196 passed / 3 ignored**（桌面端 561）；`--features keychain-oauth` 桌面端 **578 passed**；Ubuntu CI 已覆盖全部 8 个平台无关 crate |
 | 性能实测（Release） | 1M 行索引扫描 **60,156 rows/s**、DB **154.6 MiB**、中文最慢 p95 **69.4 ms**（≤120 ms）、取消 **329 µs**；10k 行 UI 重建 **2.20 ms**（≤16 ms）、250 条结果分组 **82 µs**（≤5 ms） |
 | 已修复的真机 Bug | OneDrive `Personal Vault` 部分可读子树转 `SourcePartial`；`⌘Q` 退出与 Dock `LIVE_WINDOWS` reopen；取消传输重入借用 `SIGABRT`；`⌘K` 焦点击穿与圆角裁切；冷目录列举超时（75s/60s）与能力探测重试；预填充缓存行横幅提示 |
 | 剩余关键缺口 | **Finder 双击 `.app` 无法发现内置 `rclone`（严重发布阻断）**；取消 `<1s` 精确耗时未插桩；第二批 2k+ 行桌面大文件待拆分；`.dmg`/图标/干净账户安装未闭环；本地残留 59 个旧分支 |
