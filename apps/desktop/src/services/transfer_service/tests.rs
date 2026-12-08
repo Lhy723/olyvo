@@ -261,7 +261,9 @@ impl RemoteBackend for FakeBackend {
                 self.state.lock().unwrap().reaped += 1;
                 return Ok(CopyOutcome::Cancelled);
             }
-            let step = remaining.min(Duration::from_millis(1));
+            // Sleep in larger chunks: 1 ms wakeups overshoot under CI load,
+            // making a 1.2 s copy take several seconds of wall clock.
+            let step = remaining.min(Duration::from_millis(5));
             thread::sleep(step);
             remaining = remaining.saturating_sub(step);
         }
@@ -853,7 +855,9 @@ fn elapsed_updates_at_least_once_per_second_without_faking_progress() {
         "elapsed time must advance while a large item copies"
     );
 
-    let finished = run_until_terminal(&mut service, Duration::from_secs(5));
+    // The copy itself is wall-clock delayed; CI runners can stall it well
+    // past the nominal 1.2 s.
+    let finished = run_until_terminal(&mut service, Duration::from_secs(15));
     assert_eq!(finished.state, TaskState::Completed);
     let _ = fs::remove_dir_all(&dir);
 }
