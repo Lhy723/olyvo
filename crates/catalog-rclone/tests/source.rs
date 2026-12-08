@@ -31,11 +31,38 @@ fn collect(
     (result, entries)
 }
 
+/// The shim script is written immediately before it is spawned, so on a loaded
+/// multi-threaded test binary a fork can inherit the write handle and make the
+/// fresh script fail to exec (`ETXTBSY`); that surfaced as one
+/// `CatalogErrorKind::Network` failure on an Ubuntu runner. Retrying the
+/// spawn-proximal error keeps that race from failing the run without hiding a
+/// real probe failure, which is returned immediately.
+fn probe_retrying_spawn(
+    source: &mut RcloneListingSource,
+    account: &str,
+) -> Result<ProbeOutcome, CatalogError> {
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match source.probe_account(account) {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) if error.kind() == CatalogErrorKind::Network && attempt < 2 => {
+                thread::sleep(Duration::from_millis(25));
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.expect("a retried error"))
+}
+
 #[test]
 fn probe_reports_present_after_a_live_listing() {
     let shim = Shim::new("probe-present", &stream_body(&[], true, 0));
     let mut source = shim.source();
-    assert_eq!(source.probe_account("acct").unwrap(), ProbeOutcome::Present);
+    assert_eq!(
+        probe_retrying_spawn(&mut source, "acct").unwrap(),
+        ProbeOutcome::Present
+    );
     assert_eq!(shim.args(), vec!["lsjson", "--max-depth", "1", "acct:"]);
 }
 

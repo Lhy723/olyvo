@@ -3,8 +3,11 @@ on:
   push:
   pull_request:
 jobs:
-  headless:
-    runs-on: ubuntu-latest
+  # The only job that runs tests. GPUI Kit builds on macOS and the workspace
+  # already includes every portable crate, so a second Linux test+clippy run
+  # was pure duplication.
+  mac-workspace:
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -13,42 +16,29 @@ jobs:
           components: rustfmt, clippy
       - run: python3 scripts/check_scaffold.py
       - run: cargo fmt --all -- --check
-      # Platform-independent crates only. `olyvo-credentials` (Keychain) and
-      # `olyvo-desktop` (GPUI Kit) are macOS-only and stay in the mac job.
-      - run: >
-          cargo test
-          -p olyvo-domain
-          -p olyvo-journal
-          -p olyvo-rclone
-          -p olyvo-cli
-          -p olyvo-transfer
-          -p olyvo-catalog
-          -p olyvo-catalog-rclone
-          -p olyvo-oauth
-      - run: >
-          cargo clippy
-          -p olyvo-domain
-          -p olyvo-journal
-          -p olyvo-rclone
-          -p olyvo-cli
-          -p olyvo-transfer
-          -p olyvo-catalog
-          -p olyvo-catalog-rclone
-          -p olyvo-oauth
-          --all-targets -- -D warnings
-  mac-workspace:
-    # GPUI Kit builds on macOS; this job is what actually runs the desktop
-    # tests (journal-before-write, conflict skipping, journal hardening).
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.1
-          components: clippy
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # ADR-0015: the opt-in Keychain/olyvo-oauth path must keep compiling even
       # though the default build does not link it.
       - run: cargo test -p olyvo-desktop --features keychain-oauth
       - run: cargo clippy -p olyvo-desktop --all-targets --features keychain-oauth -- -D warnings
+  linux-check:
+    # Portability signal only: type-check the platform-independent crates on
+    # Linux. Tests and clippy run once, on macOS.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - run: >
+          cargo check
+          -p olyvo-domain
+          -p olyvo-journal
+          -p olyvo-rclone
+          -p olyvo-cli
+          -p olyvo-transfer
+          -p olyvo-catalog
+          -p olyvo-catalog-rclone
+          -p olyvo-oauth
+          --all-targets

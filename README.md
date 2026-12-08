@@ -6,7 +6,7 @@
 >
 > **当前状态：单窗口 Arc Floating Canvas 桌面端 + 服务拥有的复制/安全写入路径 + 可选本地索引搜索 + 通用 rclone 后端配置 + 应用独占 Quick OAuth（ADR-0013/0014），不是 v1。** 已实现：多标签（`MAX_TABS = 8`）、5 种浏览视图、懒加载缩略图、`PreviewSheet`（图片 / 512 KiB 代码预览 / 编辑写回 / Quick Look）、`RenameSheet`、`HomeView` 配额与索引概览、全页 `AddCloudView`（3 步 Quick OAuth + 通用后端表单）、4 页 `SettingsView`、`⌘K` 搜索浮层、统一传输时间线与逐文件收据。
 >
-> 2026-11-23 在 `c1af73e` 之上完成 P0-A / P0-B / P0-C / P1-C / P1-D：文档基线与测试数同步；索引读写分离补上「扫描中并发搜索/最近文件 < 100 ms」与「扫描中取消 + 清除索引」回归测试；`CloudPath` 与 rclone 的 remote 名规则对齐（含空格 / `+` / `@` / 非 ASCII 的导入账号可索引、搜索、定位、下载与跨云复制）；落地 R5 脱敏诊断导出；扩展 Ubuntu CI 并新增 `scripts/package_macos.sh`（可一键产出未签名本地 `Olyvo.app`）。质量门禁：`check_scaffold` PASS、`cargo fmt --check` 通过、`cargo clippy --workspace --all-targets -- -D warnings` 零告警、`cargo test --workspace` **1,196 passed / 0 failed / 3 ignored**（默认构建，2026-12-08 实测；桌面端 561）。**仍未实机验证**：GUI 交互与中文 IME、真实云账号 OAuth/复制、1M 性能基准。
+> 2026-11-23 在 `c1af73e` 之上完成 P0-A / P0-B / P0-C / P1-C / P1-D：文档基线与测试数同步；索引读写分离补上「扫描中并发搜索/最近文件 < 100 ms」与「扫描中取消 + 清除索引」回归测试；`CloudPath` 与 rclone 的 remote 名规则对齐（含空格 / `+` / `@` / 非 ASCII 的导入账号可索引、搜索、定位、下载与跨云复制）；落地 R5 脱敏诊断导出；扩展 Ubuntu CI 并新增 `scripts/package_macos.sh`（可一键产出未签名本地 `Olyvo.app`）。质量门禁：`check_scaffold` PASS、`cargo fmt --check` 通过、`cargo clippy --workspace --all-targets -- -D warnings` 零告警、`cargo test --workspace` **1,196 passed / 0 failed / 4 ignored**（默认构建，2026-12-09 实测；桌面端 561）。**仍未实机验证**：GUI 交互与中文 IME、真实云账号 OAuth/复制、1M 性能基准。
 
 ## 产品方向
 
@@ -67,7 +67,7 @@ schemas/                 001 为历史设计；catalog migrations 在 crates/cat
 fixtures/                脱敏的 rclone 输出样本
 scripts/                 静态工程验收脚本
 docs/                    PRD、设计、架构、安全、决策、路线图、任务与开发指南
-.github/workflows/       CI：headless（Ubuntu）+ mac-workspace（workspace tests/clippy）
+.github/workflows/       CI：mac-workspace（完整测试/clippy）+ linux-check（`cargo check`）
 ```
 
 上述 crate 均已在 main 实现。桌面已通过 `TransferService` 调用 `olyvo-transfer`，通过 U5/M28 的收据/失败面板呈现逐文件结果并通过 W4D 的 `rclone mkdir` 创建计划中的空目录，还通过 `CatalogService` 调用 `catalog`/`catalog-rclone`；M32 已把 `recent_files` 只读查询接到 Home/Recent；O5/M31 提供 mock 引导界面，但 `credentials`/`oauth` 仍未接到真实流程。M44/M45/M46 已将 rclone 的 backend schema、通用 Add Cloud 表单和应用独占 config sink 接到 Accounts/配置感知 Browse；详见 [架构](docs/ARCHITECTURE.md)。
@@ -81,7 +81,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 python3 scripts/check_scaffold.py
 ```
 
-CI 有两个 job：`headless`（Ubuntu：`check_scaffold`、`cargo fmt --check`，以及 domain / journal / rclone / cli / transfer / catalog / catalog-rclone / oauth 的测试与 clippy）和 `mac-workspace`（macOS：`cargo test --workspace` + workspace clippy，默认 **1,196 tests**（`apps/desktop` 561；catalog 74（+1 ignored 1M benchmark））。`olyvo-credentials`（Keychain）与 `olyvo-desktop`（GPUI Kit）仍只在 macOS job 运行。合并前请本地跑 `cargo test --workspace`。真实 GUI 内容验证需要在有屏幕录制权限的机器上人工观察：本轮（2026-11-23）未做屏幕观察，因此 Home/Search/索引界面、`⌘K`、诊断导出按钮、多视图、`RenameSheet`、`PreviewSheet`、中文 IME 与拖拽仍属「仅单测覆盖」。
+CI 有两个 job：`mac-workspace`（macOS：`check_scaffold`、`cargo fmt --check`、`cargo test --workspace`、workspace clippy，以及 `keychain-oauth` 桌面测试与 clippy；默认 **1,196 passed / 4 ignored**（`apps/desktop` 561；catalog 74（+2 ignored：1M benchmark 与 insights 预算），`olyvo-credentials` 与 `olyvo-desktop` 只在此运行）和 `linux-check`（Ubuntu：对 8 个平台无关 crate 跑 `cargo check --all-targets`，不重复测试与 clippy；Linux 无运行时测试覆盖）。合并前请本地跑 `cargo test --workspace`。真实 GUI 内容验证需要在有屏幕录制权限的机器上人工观察：本轮（2026-11-23）未做屏幕观察，因此 Home/Search/索引界面、`⌘K`、诊断导出按钮、多视图、`RenameSheet`、`PreviewSheet`、中文 IME 与拖拽仍属「仅单测覆盖」。
 
 ## 本地数据
 

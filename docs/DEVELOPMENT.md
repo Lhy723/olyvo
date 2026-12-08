@@ -55,7 +55,7 @@ Install the Rust MSVC toolchain and Visual Studio C++ Build Tools, rclone 1.76+,
 
 ## Linux
 
-Follow the GPUI Kit platform prerequisites at https://gpui-kit.com/docs/getting-started. Packages differ by distribution; for Ubuntu/Debian the ecosystem typically needs fontconfig, freetype, X11/Wayland and Vulkan/graphics development libraries. Do not guess a universal `apt install` list. Linux is not a v1 release target; OAuth is disabled. The headless CI job does not build the desktop, transfer or catalog today (see CI requirements).
+Follow the GPUI Kit platform prerequisites at https://gpui-kit.com/docs/getting-started. Packages differ by distribution; for Ubuntu/Debian the ecosystem typically needs fontconfig, freetype, X11/Wayland and Vulkan/graphics development libraries. Do not guess a universal `apt install` list. Linux is not a v1 release target; OAuth is disabled. The Ubuntu `linux-check` job only runs `cargo check` on the platform-independent crates and does not build the desktop (see CI requirements).
 
 ## First run
 
@@ -91,13 +91,13 @@ On main `82482d6`, `cargo test --workspace` passes **728 tests** and ignores 1 b
 
 Current `.github/workflows/ci.yml` has two jobs:
 
-- `headless` (Ubuntu): `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test -p olyvo-domain -p olyvo-journal -p olyvo-rclone -p olyvo-cli`, and `cargo clippy` for those crates with `-D warnings`.
-- `mac-workspace` (macOS): `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`. This is where the desktop, credentials, OAuth and the full workspace run.
+- `mac-workspace` (macOS): `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, plus the ADR-0015 `--features keychain-oauth` desktop test and clippy. This is the only job that runs tests; the desktop, credentials, OAuth and the full workspace run here.
+- `linux-check` (Ubuntu): `cargo check --all-targets` for `olyvo-domain`, `olyvo-journal`, `olyvo-rclone`, `olyvo-cli`, `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone` and `olyvo-oauth` — a portability type-check with no duplicate test or clippy run.
 
 Requirements for new work:
 
 - A test that covers the change must run in CI; merging while it is red is not allowed.
-- `olyvo-transfer`, `olyvo-catalog`, `olyvo-catalog-rclone`, `olyvo-credentials`, `olyvo-oauth` and `olyvo-oauth-spike` are mostly platform-neutral but currently run only on the macOS job. **Known gap:** the Ubuntu `headless` job should include the portable crates (or a separate portable job should); until then, do not assume a Linux-only change in those crates was tested in CI.
+- **Known gap:** no test runs on Linux. The Ubuntu `linux-check` job only type-checks the eight portable crates, so a Linux-only runtime defect in them is not caught by CI; do not infer Linux behavior from a green run.
 - No real accounts, no network OAuth, no user data. The live Keychain test tolerates a blocked environment and writes only to a unique test service; it does not prove the production entitlement path.
 - A package job (Phase 5) builds the signed/notarized artifact; credentials stay in CI secrets and never in logs.
 

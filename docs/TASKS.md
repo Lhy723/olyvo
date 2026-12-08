@@ -13,7 +13,8 @@ Owner-requested upgrade to the latest published stack; only `apps/desktop/src/ma
 | GPUI Kit | `=0.10.0` → **`=0.13.0`** (`gpui-pre 0.3.16`) | Facade diff: async `open_window` returning `Task<Result<..>>`; `WindowBounds::centered(None, size, cx)`. |
 | Workspace pins | `sha2 =0.11.3`, `ureq =3.6.0`, `url =2.5.9`; lock `serde_json 1.0.157` | Others already latest; licenses unchanged; no new dependency category. |
 | Toolchain | Rust `1.100.1` | `rustup check`: up to date (2026-12-08). |
-| Tests | **1,196 passed / 3 ignored** | desktop 561 default; `keychain-oauth` desktop 578. |
+| Tests | **1,196 passed / 4 ignored** | desktop 561 default; `keychain-oauth` desktop 578; catalog 74（+2 ignored：1M benchmark、insights 预算）。 |
+| CI | 2 jobs：`mac-workspace`（唯一跑测试）+ `linux-check`（仅 `cargo check`） | 2026-12-09 移除 Ubuntu 上重复的 test/clippy job；Linux 无运行时测试覆盖。 |
 | Headless UI tests | Still blocked | `gpui-pre 0.3.16` requires unpublished `gpui-pre-bench-metrics =0.3.16`. |
 | Runtime window | Created, content unobserved | 2026-12-08 launch: focused 1354×760 window on pid 95451, `window.txt` rewritten 23:38:29, clean SIGTERM exit; Screen Recording/Accessibility not granted, so no on-screen claim. |
 

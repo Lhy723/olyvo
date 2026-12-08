@@ -61,7 +61,7 @@ cargo test -p olyvo-transfer -p olyvo-catalog -p olyvo-catalog-rclone -p olyvo-c
 cargo test --release -p olyvo-catalog --test benchmark_1m -- --ignored --nocapture
 ```
 
-CI must run the workspace tests (including journal/desktop/credentials/oauth) and workspace clippy; the macOS `mac-workspace` job runs `cargo test --workspace`, while the Ubuntu `headless` job still omits the newer portable crates. Do not merge with a red test that covers the change.
+CI must run the workspace tests (including journal/desktop/credentials/oauth) and workspace clippy on the macOS `mac-workspace` job; the Ubuntu `linux-check` job only type-checks the eight platform-independent crates (`cargo check --all-targets`) and does not run tests, so no Linux runtime test runs in CI. Do not merge with a red test that covers the change.
 
 ## Definition of Done
 
