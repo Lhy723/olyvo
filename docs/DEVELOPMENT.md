@@ -6,7 +6,7 @@ Status: refreshed 2026-11-17 after the S7a/M44, S7b/M45 and S7c/M46 merges on ma
 
 | Component | Choice | Why |
 | --- | --- | --- |
-| Rust | `1.99.1` / 2024 edition | Pinned by `rust-toolchain.toml`; MSRV is the workspace `rust-version`. |
+| Rust | `1.100.1` / 2024 edition | Pinned by `rust-toolchain.toml`; MSRV is the workspace `rust-version`. |
 | GPUI Kit | `=0.9.0` | Pinned for reproducibility. 0.9.1 (2026-11-09) exists and carries a dependency security upgrade; it is a separate, human-approved task (G-KIT). Do not change the pin silently. |
 | rclone | `>=1.76.0` | Tested target; release builds bundle a signed copy. Dev may use `PATH` with a warning. |
 | SQLite | 3.54.1 (via `rusqlite =0.41.1`, `bundled`) | Implemented catalog dependency; must be ≥3.51.3 for the WAL-reset race fix. `unicode-normalization =0.1.26` provides NFKC (`(MIT OR Apache-2.0) AND Unicode-3.0`). |
@@ -42,7 +42,7 @@ Rules: `domain` cannot depend on GPUI/rclone/SQLite/network and holds no secret 
 ```bash
 xcode-select --install
 brew install rclone
-rustup toolchain install 1.99.1 --component rustfmt clippy
+rustup toolchain install 1.100.1 --component rustfmt clippy
 rclone version          # must be >= 1.76.0
 cargo run -p olyvo-desktop
 ```

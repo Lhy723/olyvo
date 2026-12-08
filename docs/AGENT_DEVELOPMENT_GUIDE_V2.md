@@ -10,7 +10,7 @@
 
 | 维度 | 当前真实状态（`68d5078`） |
 | --- | --- |
-| 工具链与依赖 | Rust `1.99.1`（Edition 2024）、`gpui-kit = "=0.10.0"`、`rusqlite = "=0.43.0"`、`rclone >= 1.76.0` |
+| 工具链与依赖 | Rust `1.100.1`（Edition 2024）、`gpui-kit = "=0.10.0"`、`rusqlite = "=0.43.0"`、`rclone >= 1.76.0` |
 | 鉴权架构（ADR-0015） | ADR-0013（App-Owned `0600` Quick OAuth）为 v1 唯一默认路径；`olyvo-credentials` / `olyvo-oauth` 收口至可选 `--features keychain-oauth` |
 | 质量与测试基线 | `check_scaffold.py` PASS；默认 `cargo test --workspace` **847 passed / 3 ignored**；`--features keychain-oauth` **862 passed**；Ubuntu CI 已覆盖全部 8 个平台无关 crate |
 | 性能实测（Release） | 1M 行索引扫描 **60,156 rows/s**、DB **154.6 MiB**、中文最慢 p95 **69.4 ms**（≤120 ms）、取消 **329 µs**；10k 行 UI 重建 **2.20 ms**（≤16 ms）、250 条结果分组 **82 µs**（≤5 ms） |

@@ -12,7 +12,7 @@
 
 | 维度 | 当前真实状态（`c1af73e`） |
 | --- | --- |
-| 工具链与核心依赖 | Rust `1.99.1`（Edition 2024）、`gpui-kit = "=0.10.0"`（`gpui-pre 0.3.12`）、`rusqlite = "=0.43.0"`（bundled SQLite）、`rclone >= 1.76.0` |
+| 工具链与核心依赖 | Rust `1.100.1`（Edition 2024）、`gpui-kit = "=0.10.0"`（`gpui-pre 0.3.12`）、`rusqlite = "=0.43.0"`（bundled SQLite）、`rclone >= 1.76.0` |
 | 代码规模 | 11 个 workspace crate，总源码约 **80.3k LOC**；其中 `apps/desktop` 占 **50.7k LOC（63.2%）** |
 | 测试基线 | `cargo test --workspace`：**847 passed, 0 failed, 1 ignored**（`benchmark_1m`） |
 | 桌面端形态 | Arc Floating Canvas 单窗口外壳：多标签（`MAX_TABS=8`）、5 种浏览视图、懒加载缩略图、`PreviewSheet`（图片/代码预览/编辑写回/Quick Look）、`RenameSheet`、`HomeView` 配额图表、全页 `AddCloudView`（3 步 Quick OAuth + 71 后端通用表单）、4 页 `SettingsView`、`⌘K` 搜索浮层、统一传输时间线与逐文件收据 |
