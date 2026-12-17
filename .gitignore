@@ -17,9 +17,13 @@
 local-data/
 .DS_Store
 
-# Local agent session logs (not part of the project)
-.claude/logs/
-.alma-snapshots
+# Local agent state and transcripts (never part of the project)
+.claude/
+.alma-snapshots/
+.mimosa/
+.tower/
+.v2c/
+.mimocode-project-id
 
 # Local agent tooling (not part of the project)
 /skills/
