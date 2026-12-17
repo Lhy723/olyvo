@@ -551,7 +551,7 @@ impl AddCloudView {
                     div()
                         .text_xs()
                         .text_color(palette.text_subtle)
-                        .child("凭证仅保存于应用隔离的 0600 配置，绝不触碰你自己的 rclone.conf。"),
+                        .child("凭证仅保存于应用配置。"),
                 )
                 .child(
                     Button::new(SharedString::from(format!(

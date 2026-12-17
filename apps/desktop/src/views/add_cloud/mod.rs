@@ -286,8 +286,7 @@ impl AddCloudView {
             InputState::new(window, cx).placeholder("可选远端名（留空自动生成，如 google_drive）")
         });
         let quick_label_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("可选友好名称，例如：个人 Google Drive（仅存于 0600 元数据）")
+            InputState::new(window, cx).placeholder("可选友好名称，例如：个人 Google Drive")
         });
         let quick_client_id_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -306,10 +305,8 @@ impl AddCloudView {
             InputState::new(window, cx)
                 .placeholder("remote 名：小写字母、数字、下划线，例如 nas_home")
         });
-        let label_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("可选友好名称，例如：家用 NAS（仅存于本机 0600 元数据）")
-        });
+        let label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选友好名称，例如：家用 NAS"));
         let editing_label_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入新的显示名称（留空则恢复默认标识）")
         });
@@ -858,7 +855,7 @@ impl Render for AddCloudView {
                         div()
                             .text_sm()
                             .text_color(palette.text_muted)
-                            .child("快速连接常用 OAuth 云盘，或配置 rclone 支持的全部存储协议；所有写入只针对 Olyvo 应用独占配置，绝不触碰个人全局配置。"),
+                            .child("连接 OAuth 云盘或 rclone 支持的存储；只写入 Olyvo 应用配置。"),
                     ),
             )
             .child(
@@ -923,7 +920,7 @@ impl Render for AddCloudView {
                 div()
                     .text_xs()
                     .text_color(palette.text_subtle)
-                    .child("绝不读取或修改你的个人 ~/.config/rclone/rclone.conf · 任何外部已导入云盘在此仅作只读连接展示"),
+                    .child("不读写你的个人 rclone 配置 · 外部导入云盘只读"),
             );
 
         div()

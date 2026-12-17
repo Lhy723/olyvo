@@ -629,7 +629,7 @@ impl Render for InspectorView {
                     div()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("仅执行不覆盖复制（--ignore-existing）；未实测远端哈希能力前，回执按保守级别标注校验结果。"),
+                        .child("不覆盖复制；未实测哈希能力时按保守级别标注。"),
                 ),
         );
 

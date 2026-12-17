@@ -165,11 +165,6 @@ impl Render for FileListView {
                     .child(selection_summary_label(&entries))
             })
         };
-        let focus_color = if self.focus_handle.is_focused(window) {
-            p.accent
-        } else {
-            cx.theme().transparent
-        };
         let pane_id = self.pane;
         let has_prefill = prefill.is_some();
         let header = (view_mode == BrowseViewMode::List).then(|| self.render_column_header(&p, cx));
@@ -191,9 +186,7 @@ impl Render for FileListView {
                     } else {
                         "为对侧分屏选择目标目录"
                     },
-                    Some(SharedString::from(
-                        "选择云盘后即可高速浏览文件；跨云复制默认跳过同名文件，绝不覆盖或删除。",
-                    )),
+                    Some(SharedString::from("选择云盘后开始浏览。")),
                     cx,
                 ))
                 .into_any_element()
@@ -243,9 +236,7 @@ impl Render for FileListView {
                     .child(empty_state(
                         IconName::Search,
                         "没有匹配当前筛选条件的文件",
-                        Some(SharedString::from(
-                            "按 Esc 或点击下方按钮可清空当前目录筛选。",
-                        )),
+                        None,
                         cx,
                     ))
                     .child(
@@ -275,12 +266,7 @@ impl Render for FileListView {
                     .w_full()
                     .items_center()
                     .justify_center()
-                    .child(empty_state(
-                        IconName::FolderOpen,
-                        "此文件夹为空",
-                        Some(SharedString::from("该云端目录下没有任何文件或子文件夹。")),
-                        cx,
-                    ))
+                    .child(empty_state(IconName::FolderOpen, "此文件夹为空", None, cx))
                     .into_any_element()
             }
         } else {
@@ -469,7 +455,7 @@ impl Render for FileListView {
             .relative()
             .rounded(px(10.))
             .border_2()
-            .border_color(focus_color)
+            .border_color(cx.theme().transparent)
             .track_focus(&self.focus_handle)
             .key_context(crate::EXPLORER_CONTEXT)
             .size_full()
@@ -537,6 +523,8 @@ impl Render for FileListView {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .opacity(content_phase)
                     .mt(px((1.0 - content_phase) * 4.0))
                     .child(body),

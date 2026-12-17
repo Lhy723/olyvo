@@ -17,9 +17,9 @@ use crate::infra::settings::MotionPreference;
 use crate::models::command_actions::{
     CommandAction, CommandMode, command_keyword, command_mode, filter_commands, selected_command,
 };
-use crate::models::index_model::{IndexFailure, IndexPhase, IndexScan, IndexSnapshot};
+use crate::models::index_model::{IndexFailure, IndexScan, IndexSnapshot};
 use crate::models::search_model::SearchStatus;
-use crate::motion::{OVERLAY_MS, effective_reduce_motion, micro_transition, overlay_transition};
+use crate::motion::{effective_reduce_motion, micro_transition, overlay_transition};
 use crate::session::{ActiveSheet, Command, SidebarRemote};
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, SEARCH_MODAL_WIDTH, tabular_figures};
@@ -27,7 +27,7 @@ use crate::views::components::workspace_card;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::transition;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, StyledExt as _,
+    Icon, Sizable as _, StyledExt as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -157,7 +157,7 @@ impl CommandSearchOverlay {
         let initial_query = store.read(cx).state().search().query().to_owned();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索文件，或输入 > 使用快捷命令…")
+                .placeholder("搜索文件或命令…")
                 .default_value(initial_query)
         });
         let overlay_focus = cx.focus_handle();
@@ -311,34 +311,84 @@ impl CommandSearchOverlay {
         (self.on_save)(title, query, window, cx);
     }
 
-    fn render_saved_search_button(&self, query: &str, cx: &mut Context<Self>) -> Button {
+    /// Top-bar overflow: saving a smart view and exporting hit lists live
+    /// behind one icon so the search field stays the visual focus.
+    fn render_more_menu(
+        &self,
+        query: &str,
+        export_rows: Vec<olyvo_domain::ExportRow>,
+        can_reindex: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let duplicate = self
             .saved_searches
             .iter()
             .any(|entry| entry.query_string == query.trim());
-        let disabled = !self.saved_searches_ready
+        let save_disabled = !self.saved_searches_ready
             || self.saved_searches_busy
             || self.save_pending
             || self.folder_only
             || query.trim().is_empty()
             || duplicate;
-        Button::new("cmd-search-save-view")
+        let view = cx.entity().downgrade();
+        let store = self.store.clone();
+        let export_disabled = export_rows.is_empty();
+        Button::new("cmd-search-more-menu")
             .ghost()
             .xsmall()
-            .icon(IconName::Pin)
-            .label("保存为智能视图")
-            .accessibility_label("保存为智能视图")
-            .tooltip(if self.folder_only {
-                "文件夹筛选仅在当前 ⌘K 生效；清除该筛选后才能保存"
-            } else if duplicate {
-                "相同查询已保存，可在侧栏智能视图中打开"
-            } else {
-                "将当前查询与筛选条件保存到本机侧栏"
+            .icon(IconName::Ellipsis)
+            .tooltip("更多操作")
+            .accessibility_label("更多搜索操作")
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.item(
+                    PopupMenuItem::new("保存为智能视图")
+                        .disabled(save_disabled)
+                        .on_click({
+                            let view = view.clone();
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.save_current_view(window, cx);
+                                });
+                            }
+                        }),
+                );
+                if can_reindex {
+                    let store = store.clone();
+                    menu = menu.item(PopupMenuItem::new("更新索引").on_click(move |_, _, cx| {
+                        store.update(cx, |store, cx| {
+                            store.start_index_scan(cx);
+                        });
+                    }));
+                }
+                for (format, save) in [
+                    (ExportFormat::Csv, false),
+                    (ExportFormat::Csv, true),
+                    (ExportFormat::Markdown, false),
+                    (ExportFormat::Markdown, true),
+                ] {
+                    let store = store.clone();
+                    let rows = export_rows.clone();
+                    let label =
+                        format!("{} {}", if save { "保存" } else { "复制" }, format.label());
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .disabled(export_disabled)
+                            .on_click(move |_, _, cx| {
+                                store.update(cx, |store, cx| {
+                                    store.dispatch(
+                                        Command::ExportListing {
+                                            rows: rows.clone(),
+                                            format,
+                                            save,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+                menu
             })
-            .disabled(disabled)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.save_current_view(window, cx);
-            }))
     }
 
     /// Synchronizes an externally supplied structured query before focusing.
@@ -439,7 +489,7 @@ impl CommandSearchOverlay {
                     div()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("为保护隐私，Olyvo 默认不创建本地索引数据库。开启后，仅在本机 0700/0600 私有目录记录已选云盘的文件名、相对路径、大小和修改时间；绝不读取文件内容、不计算哈希、不生成缩略图，也不上传任何数据。"),
+                        .child("本地索引默认关闭；开启后仅在本机记录文件名、路径、大小与修改时间，不读内容、不算哈希、不上传。"),
                 )
                 .child(
                     h_flex()
@@ -498,7 +548,7 @@ impl CommandSearchOverlay {
                 div()
                     .text_xs()
                     .text_color(palette.text_subtle)
-                    .child("当前尚未检测到已探测通过的云盘；请先在浏览页连接云盘后再建立索引。"),
+                    .child("尚无已探测云盘；先连接云盘再建立索引。"),
             );
         } else {
             let mut list = v_flex().w_full().gap_1p5();
@@ -603,76 +653,15 @@ impl CommandSearchOverlay {
                     })),
             )
     }
-
-    fn render_footer(
-        &self,
-        snapshot: &IndexSnapshot,
-        phase: IndexPhase,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let palette = Palette::current(cx);
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_4()
-            .py_2p5()
-            .border_t_1()
-            .border_color(palette.border)
-            // Same reason as the header: no full-bleed tint over the radius.
-            .bg(palette.card_bg)
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .font_features(tabular_figures())
-                    .text_color(palette.text_muted)
-                    .child(SharedString::from(format!(
-                        "{} · 已收录 {} 个文件 · {} 个云盘已启用",
-                        phase.label(),
-                        snapshot.entries,
-                        snapshot.enabled_count()
-                    ))),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_subtle)
-                            .child(format!("Enter 定位首项 · Esc 关闭 ({OVERLAY_MS}ms)")),
-                    )
-                    .when(snapshot.enabled && snapshot.enabled_count() > 0, |this| {
-                        this.child(
-                            Button::new("cmd-search-trigger-scan")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::RefreshCw)
-                                .label("更新索引")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.update(cx, |s, cx| {
-                                        s.start_index_scan(cx);
-                                    });
-                                })),
-                        )
-                    }),
-            )
-    }
 }
 
 impl Render for CommandSearchOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_open, snapshot, phase, scanning, index_failure, search, remotes) = {
+        let (is_open, snapshot, scanning, index_failure, search, remotes) = {
             let state = self.store.read(cx).state();
             (
                 state.active_sheet() == ActiveSheet::CommandSearch,
                 state.index_snapshot().clone(),
-                state.index_phase(),
                 state.scanning().cloned(),
                 state.index_failure(),
                 state.search().clone(),
@@ -723,6 +712,13 @@ impl Render for CommandSearchOverlay {
                 .map(|group| group.hits.len())
                 .sum::<usize>()
         });
+        let count_label = if self.mode == CommandMode::Commands {
+            format!("{} 个命令", filter_commands(&self.command_query).len())
+        } else if query.trim().is_empty() {
+            format!("{} 个文件", snapshot.entries)
+        } else {
+            format!("{} 个结果", result_count)
+        };
         let first_result = search
             .results()
             .and_then(|results| results.groups.first())
@@ -832,29 +828,25 @@ impl Render for CommandSearchOverlay {
                     }
                 }
                 SearchStatus::Idle => {
-                    file_content =
-                        file_content.child(
-                            v_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_center()
-                                .gap_1p5()
-                                .py_8()
-                                .child(
-                                    Icon::new(IconName::Search)
-                                        .large()
-                                        .text_color(palette.text_subtle),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(palette.text_muted)
-                                        .child("输入文件名的一部分即可跨云盘搜索"),
-                                )
-                                .child(div().text_xs().text_color(palette.text_subtle).child(
-                                    "支持英文前缀与中文双字（CJK 二元组）检索 · 150ms 防抖",
-                                )),
-                        );
+                    file_content = file_content.child(
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .py_8()
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .large()
+                                    .text_color(palette.text_subtle),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(palette.text_muted)
+                                    .child("输入文件名开始搜索"),
+                            ),
+                    );
                 }
             }
         }
@@ -925,76 +917,35 @@ impl Render for CommandSearchOverlay {
                                 }
                             }))
                             .child(
-                                Input::new(&self.search_input).cleanable(true).prefix(
-                                    Icon::new(if self.mode == CommandMode::Commands {
-                                        IconName::Command
-                                    } else {
-                                        IconName::Search
-                                    })
-                                    .small()
-                                    .text_color(palette.text_muted),
-                                ),
+                                Input::new(&self.search_input)
+                                    .cleanable(true)
+                                    .prefix(
+                                        Icon::new(if self.mode == CommandMode::Commands {
+                                            IconName::Command
+                                        } else {
+                                            IconName::Search
+                                        })
+                                        .small()
+                                        .text_color(palette.text_muted),
+                                    )
+                                    .suffix(
+                                        div()
+                                            .text_xs()
+                                            .font_features(tabular_figures())
+                                            .text_color(palette.text_muted)
+                                            .child(count_label),
+                                    ),
                             ),
                     )
                     .child(self.render_mode_switch(cx))
                     .when(self.mode == CommandMode::Files, |this| {
-                        this.child(self.render_saved_search_button(&query, cx))
-                    })
-                    .when(self.mode == CommandMode::Files, |this| {
-                        this.child({
-                            let store = self.store.clone();
-                            let rows = export_rows;
-                            Button::new("cmd-search-export-list")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Download)
-                                .label("导出清单")
-                                .accessibility_label("导出搜索结果清单")
-                                .dropdown_menu(move |menu, _, _| {
-                                    let mut menu = menu;
-                                    for (format, save) in [
-                                        (ExportFormat::Csv, false),
-                                        (ExportFormat::Csv, true),
-                                        (ExportFormat::Markdown, false),
-                                        (ExportFormat::Markdown, true),
-                                    ] {
-                                        let store = store.clone();
-                                        let rows = rows.clone();
-                                        let label = format!(
-                                            "{} {}",
-                                            if save { "保存" } else { "复制" },
-                                            format.label()
-                                        );
-                                        menu = menu.item(PopupMenuItem::new(label).on_click(
-                                            move |_, _, cx| {
-                                                store.update(cx, |store, cx| {
-                                                    store.dispatch(
-                                                        Command::ExportListing {
-                                                            rows: rows.clone(),
-                                                            format,
-                                                            save,
-                                                        },
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    menu
-                                })
-                        })
-                    })
-                    .child(
-                        Button::new("cmd-search-close-btn")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::X)
-                            .label("Esc")
-                            .tooltip("关闭跨云搜索并释放输入法焦点")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_overlay(window, cx);
-                            })),
-                    ),
+                        this.child(self.render_more_menu(
+                            &query,
+                            export_rows,
+                            snapshot.enabled && snapshot.enabled_count() > 0,
+                            cx,
+                        ))
+                    }),
             )
             .when(
                 self.mode == CommandMode::Files && snapshot.enabled && snapshot.enabled_count() > 0,
@@ -1017,11 +968,6 @@ impl Render for CommandSearchOverlay {
                     .overflow_y_scroll()
                     .child(content),
             )
-            .child(if self.mode == CommandMode::Commands {
-                self.render_command_footer(cx)
-            } else {
-                self.render_footer(&snapshot, phase, cx)
-            })
             .opacity(appear)
             .mt(px((1.0 - appear) * 8.0));
 

@@ -156,7 +156,7 @@ mod rows;
 
 pub(crate) use rows::{
     RowDisplayData, build_row_display_data, find_type_ahead_match, project_rows,
-    release_rows_on_tab_change,
+    release_rows_on_tab_change, rows_need_rebuild,
 };
 
 #[allow(dead_code)]
@@ -335,6 +335,7 @@ impl FileListView {
             &mut self.display,
         );
         if tab_changed {
+            self.signature = None;
             self.hover_target = None;
             self.dwell_ready_target = None;
             self.hover_started_at = None;
@@ -365,7 +366,11 @@ impl FileListView {
             is_loading: pane.is_loading(),
             has_error: pane.error().is_some(),
         };
-        if self.signature.as_ref() == Some(&sig) {
+        if !rows_need_rebuild(
+            self.signature.as_ref() == Some(&sig),
+            self.rows.len(),
+            visible_count,
+        ) {
             return;
         }
         let location_changed = self

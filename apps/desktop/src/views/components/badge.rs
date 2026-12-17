@@ -3,7 +3,7 @@ use crate::theme::palette::tabular_figures;
 use crate::theme::tokens::{RADIUS_PILL, RADIUS_SM};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex};
 use gpui_kit::*;
 use gpui_kit::{App, ClickEvent, Div, SharedString, Window, div};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,15 +35,19 @@ pub(crate) fn colored_badge(
         .child(label.into())
 }
 
-pub(crate) fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, cx: &App) -> Div {
-    let palette = Palette::current(cx);
-    let (foreground, background) = match tone {
+fn badge_colors(tone: BadgeTone, palette: &Palette) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+    match tone {
         BadgeTone::Accent => (palette.accent_text, palette.accent_soft),
         BadgeTone::Success => (palette.success, palette.success_soft),
         BadgeTone::Warning => (palette.amber, palette.amber_soft),
         BadgeTone::Danger => (palette.danger, palette.danger_soft),
         BadgeTone::Neutral => (palette.text_muted, palette.elevated_bg),
-    };
+    }
+}
+
+pub(crate) fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, cx: &App) -> Div {
+    let palette = Palette::current(cx);
+    let (foreground, background) = badge_colors(tone, &palette);
     div()
         .px_2()
         .py_0p5()
@@ -56,6 +60,44 @@ pub(crate) fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, cx: 
         .text_color(foreground)
         .child(label.into())
 }
+
+pub(crate) fn tone_icon(tone: BadgeTone) -> IconName {
+    match tone {
+        BadgeTone::Accent => IconName::RefreshCw,
+        BadgeTone::Success => IconName::CircleCheck,
+        BadgeTone::Warning => IconName::TriangleAlert,
+        BadgeTone::Danger => IconName::CircleX,
+        BadgeTone::Neutral => IconName::CircleDashed,
+    }
+}
+
+/// Compact icon-first status tag: the label stays a short noun phrase and the
+/// explanatory detail belongs in the owning control's tooltip, not in the badge.
+pub(crate) fn status_badge_with_icon(
+    icon: IconName,
+    label: impl Into<SharedString>,
+    tone: BadgeTone,
+    cx: &App,
+) -> Div {
+    let palette = Palette::current(cx);
+    let (foreground, background) = badge_colors(tone, &palette);
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_0p5()
+        .rounded(RADIUS_SM)
+        .border_1()
+        .border_color(foreground.opacity(0.35))
+        .bg(background)
+        .text_xs()
+        .font_features(tabular_figures())
+        .text_color(foreground)
+        .child(Icon::new(icon).xsmall().text_color(foreground))
+        .child(label.into())
+}
+
 pub(crate) fn filter_pill(
     id: impl Into<gpui_kit::ElementId>,
     label: impl Into<SharedString>,

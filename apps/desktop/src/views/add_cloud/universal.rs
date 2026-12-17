@@ -59,12 +59,9 @@ impl AddCloudView {
                                 .text_color(palette.text)
                                 .child("读取本机 rclone 支持的全部协议 schema"),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("列表、模板与表单字段均直接读取本机 `rclone config providers`（携带 `--config=` 空配置），绝不读取你的个人 rclone.conf。"),
-                        )
+                        .child(div().text_xs().text_color(palette.text_muted).child(
+                            "读取本机 rclone providers（空 --config=），不读取你的 rclone.conf。",
+                        ))
                         .child(
                             h_flex().child(
                                 Button::new("universal-load-catalog")

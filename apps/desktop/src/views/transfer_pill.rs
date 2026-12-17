@@ -635,7 +635,7 @@ impl TransferPillView {
                             .text_xs()
                             .text_color(palette.amber)
                             .child(SharedString::from(format!(
-                                "检测到 {} 个上次未完成的复制任务；重试会跳过同名文件且绝不覆盖。",
+                                "{} 个上次未完成的复制任务；重试会跳过同名文件。",
                                 self.interrupted_journal_count
                             ))),
                     )

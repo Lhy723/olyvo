@@ -54,6 +54,8 @@ pub(crate) struct CommandActionSpec {
     pub action: CommandAction,
     pub title: &'static str,
     pub description: &'static str,
+    /// Human-facing English name shown beside the Chinese title.
+    pub english_title: &'static str,
     pub english: &'static str,
     /// Curated Chinese aliases and pinyin initials keep matching dependency-free.
     pub aliases: &'static str,
@@ -64,6 +66,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::ToggleTheme,
         title: "切换深色/浅色主题",
         description: "在深色与浅色外观之间切换",
+        english_title: "Toggle Theme",
         english: "toggle dark light theme appearance",
         aliases: "主题 深浅 暗色 亮色 外观 qhsqszt qhqszt qszt",
     },
@@ -71,6 +74,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::ToggleRowDensity,
         title: "切换舒适/紧凑行高",
         description: "在舒适与紧凑列表密度之间切换",
+        english_title: "Toggle Row Density",
         english: "toggle comfortable compact row height density",
         aliases: "行高 密度 列表 qhssjchg hg hgld",
     },
@@ -78,6 +82,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::NewTab,
         title: "新建标签页",
         description: "打开一个新的工作标签",
+        english_title: "New Tab",
         english: "new tab",
         aliases: "新标签 标签 xjbq xj bq",
     },
@@ -85,6 +90,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::ReopenClosedTab,
         title: "恢复刚关闭的标签页",
         description: "恢复最近一次关闭的标签",
+        english_title: "Reopen Closed Tab",
         english: "reopen restore closed tab",
         aliases: "恢复标签 重新打开标签 hfgb bq hf gb bq",
     },
@@ -92,6 +98,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::ComparePanes,
         title: "对比两栏目录",
         description: "只读比较左右两栏当前目录",
+        english_title: "Compare Two Panes",
         english: "compare two pane folders directory diff",
         aliases: "双栏对比 比较两侧 dbll db ll ml",
     },
@@ -99,6 +106,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::CompareSelectedFiles,
         title: "对比所选两文件",
         description: "只读并排对比左右两栏各选中的一个文件",
+        english_title: "Compare Selected Files",
         english: "compare two selected files side by side",
         aliases: "对比文件 对比两文件 dbsxwj wjdb",
     },
@@ -106,6 +114,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::GoToPath,
         title: "跳转到路径",
         description: "输入 remote:path 直接跳转（⇧⌘G）",
+        english_title: "Go to Path",
         english: "go to path jump location",
         aliases: "跳转路径 前往路径 tzlj qwlj gopath",
     },
@@ -113,6 +122,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::ExportDirectoryCsv,
         title: "导出当前目录清单（CSV）",
         description: "把当前目录的可见列表另存为新的 CSV 文件",
+        english_title: "Export Directory CSV",
         english: "export current directory listing csv",
         aliases: "导出清单 目录清单 dcdqdc dqdc dqcsv csv",
     },
@@ -120,6 +130,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::ClearThumbnailCache,
         title: "清空缩略图缓存",
         description: "删除本机临时缩略图文件并释放占用空间",
+        english_title: "Clear Thumbnail Cache",
         // "cached thumbnails" keeps `thumbnail`/`cache`/`clear` searchable
         // without the bare `t h m e` run that would make the theme query
         // `ThMe` also claim this command.
@@ -130,6 +141,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::RecheckAccounts,
         title: "全部重新检测账号",
         description: "重新检查所有已配置云盘的健康状态",
+        english_title: "Recheck Accounts",
         english: "recheck all accounts probe health",
         aliases: "重新检测 检测云盘 账号检查 qbcxjczh cx jc zh jk",
     },
@@ -137,6 +149,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::OpenSettings,
         title: "打开设置",
         description: "打开外观、浏览、索引与诊断设置",
+        english_title: "Open Settings",
         english: "open settings preferences",
         aliases: "设置 偏好 dksz sz ph",
     },
@@ -144,6 +157,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::OpenAddCloud,
         title: "打开添加云盘",
         description: "连接新的云端账号或网盘",
+        english_title: "Add Cloud Storage",
         english: "open add cloud drive connect",
         aliases: "添加网盘 连接账号 dktjyp dtj typ tjyp tj wp lj zh",
     },
@@ -151,6 +165,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::ExportDiagnostics,
         title: "导出脱敏诊断",
         description: "生成可分享诊断摘要并复制到剪贴板",
+        english_title: "Export Diagnostics",
         english: "export redacted diagnostics report",
         aliases: "诊断摘要 分享排障 dctmzd zys pz",
     },
@@ -158,6 +173,7 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
         action: CommandAction::CompactIndex,
         title: "整理并压缩索引库",
         description: "清理已移除账号并压缩本地索引数据库",
+        english_title: "Compact Index",
         english: "vacuum compact index database",
         aliases: "压缩索引 整理数据库 zlbysk zlysk yszk",
     },
@@ -214,6 +230,52 @@ fn is_subsequence(
     needle
         .into_iter()
         .all(|wanted| haystack.by_ref().any(|candidate| candidate == wanted))
+}
+
+/// Splits a command's English display name into `(segment, highlighted)` runs
+/// for a query. Each whitespace term matches as a case-insensitive subsequence
+/// (the same rule as [`filter_commands`]), so non-contiguous letters highlight
+/// individually.
+pub(crate) fn split_command_english_segments(text: &str, query: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut matched = vec![false; chars.len()];
+    for term in query.split_whitespace() {
+        let needle: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() {
+            continue;
+        }
+        let mut ti = 0;
+        let mut hits = Vec::new();
+        for (ix, ch) in chars.iter().enumerate() {
+            if matched[ix] {
+                continue;
+            }
+            if ch.to_ascii_lowercase() == needle[ti] {
+                hits.push(ix);
+                ti += 1;
+                if ti == needle.len() {
+                    break;
+                }
+            }
+        }
+        if ti == needle.len() {
+            for ix in hits {
+                matched[ix] = true;
+            }
+        }
+    }
+    let mut segments = Vec::new();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let is_match = matched[idx];
+        let mut run = String::new();
+        while idx < chars.len() && matched[idx] == is_match {
+            run.push(chars[idx]);
+            idx += 1;
+        }
+        segments.push((run, is_match));
+    }
+    segments
 }
 
 pub(crate) fn move_command_selection(current: usize, count: usize, down: bool) -> usize {
@@ -427,5 +489,22 @@ mod tests {
             selected_command(&CommandAction::ALL, usize::MAX),
             Some(CommandAction::CompactIndex)
         );
+    }
+
+    #[test]
+    fn english_title_highlights_matched_subsequence_letters() {
+        let highlighted = |text: &str, query: &str| -> String {
+            split_command_english_segments(text, query)
+                .into_iter()
+                .filter(|(_, hit)| *hit)
+                .map(|(segment, _)| segment)
+                .collect()
+        };
+        assert_eq!(highlighted("Go to Path", "go"), "Go");
+        assert_eq!(highlighted("Go to Path", "gp"), "GP");
+        assert_eq!(highlighted("Toggle Theme", "thme"), "Thme");
+        assert_eq!(highlighted("Toggle Theme", "zzz"), "");
+        assert_eq!(highlighted("New Tab", ""), "");
+        assert_eq!(highlighted("New Tab", "tab"), "Tab");
     }
 }

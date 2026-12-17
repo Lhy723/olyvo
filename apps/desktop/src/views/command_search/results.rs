@@ -406,7 +406,7 @@ impl CommandSearchOverlay {
             );
 
         if results.stale {
-            bar = bar.child(status_badge("索引已过时 (>7天)", BadgeTone::Warning, cx));
+            bar = bar.child(status_badge("快照过期", BadgeTone::Warning, cx));
         }
         if results.partial {
             bar = bar.child(status_badge("索引不完整", BadgeTone::Warning, cx));
@@ -714,9 +714,9 @@ impl CommandSearchOverlay {
                     "没有匹配的文件名"
                 },
                 if folder_only {
-                    "本地索引目前只记录文件，文件夹未收录：取消「文件夹」筛选即可看到文件结果。"
+                    "本地索引只记录文件；取消「文件夹」筛选查看文件。"
                 } else {
-                    "试试文件名的一部分；中文两个字符即可检索，结果仅覆盖已开启索引的云盘。"
+                    "试试文件名的一部分。"
                 },
                 &palette,
             );

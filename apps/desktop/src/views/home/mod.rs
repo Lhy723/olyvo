@@ -37,6 +37,7 @@ use crate::session::{Command, WorkspaceView};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::palette::Palette;
 use crate::theme::tokens::RADIUS_PILL;
+use crate::views::components::{BadgeTone, status_badge};
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -358,9 +359,11 @@ impl Render for HomeView {
             }
         };
         let quota_subtitle = if vm.quota_reported_count > 0 {
-            format!("{} 个云盘已返回实时配额", vm.quota_reported_count)
+            format!("{} 个盘有实时配额", vm.quota_reported_count)
+        } else if vm.quota_probing_count > 0 {
+            "正在探测".to_owned()
         } else {
-            "支持配额的协议可实时查询容量".to_owned()
+            "尚未探测".to_owned()
         };
 
         let index_value = if vm.index_enabled {
@@ -368,15 +371,34 @@ impl Render for HomeView {
         } else {
             "未开启".to_owned()
         };
-        let index_subtitle = if vm.index_enabled {
-            format!(
-                "{} · {} 个盘启用{}",
-                vm.index_phase_label,
-                vm.index_enabled_accounts,
-                if vm.index_stale { " · 含过期" } else { "" }
-            )
+        let index_detail: AnyElement = if vm.index_enabled {
+            let phase_tone = match vm.index_phase_label {
+                "索引完整" => BadgeTone::Success,
+                "索引部分完成" => BadgeTone::Warning,
+                "索引出错" => BadgeTone::Danger,
+                "正在索引" => BadgeTone::Accent,
+                _ => BadgeTone::Neutral,
+            };
+            let mut detail = h_flex().w_full().flex_wrap().gap_1().child(status_badge(
+                vm.index_phase_label.trim_start_matches("索引"),
+                phase_tone,
+                cx,
+            ));
+            detail = detail.child(status_badge(
+                format!("{} 个盘启用", vm.index_enabled_accounts),
+                BadgeTone::Neutral,
+                cx,
+            ));
+            if vm.index_stale {
+                detail = detail.child(status_badge("含过期", BadgeTone::Warning, cx));
+            }
+            detail.into_any_element()
         } else {
-            "Opt-in 默认关闭 · 可在设置启用".to_owned()
+            div()
+                .text_xs()
+                .text_color(palette.text_subtle)
+                .child("默认关闭 · 在设置启用")
+                .into_any_element()
         };
 
         let transfer_value = if vm.active_transfers > 0 {
@@ -384,10 +406,38 @@ impl Render for HomeView {
         } else {
             format!("{} 条记录", vm.history_total)
         };
-        let transfer_subtitle = format!(
-            "完成 {} · 待重试 {} · 异常 {}",
-            vm.history_completed, vm.history_interrupted, vm.history_failed
-        );
+        let transfer_detail = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_1()
+            .child(status_badge(
+                format!("完成 {}", vm.history_completed),
+                if vm.history_completed > 0 {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Neutral
+                },
+                cx,
+            ))
+            .child(status_badge(
+                format!("待重试 {}", vm.history_interrupted),
+                if vm.history_interrupted > 0 {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Neutral
+                },
+                cx,
+            ))
+            .child(status_badge(
+                format!("异常 {}", vm.history_failed),
+                if vm.history_failed > 0 {
+                    BadgeTone::Danger
+                } else {
+                    BadgeTone::Neutral
+                },
+                cx,
+            ))
+            .into_any_element();
 
         let kpis = h_flex()
             .w_full()
@@ -396,10 +446,26 @@ impl Render for HomeView {
             .child(Self::render_kpi_card(
                 "已连接存储",
                 format!("{} / {}", vm.connected_remotes, vm.total_remotes),
-                format!(
-                    "OAuth {} · 独占 {} · 导入 {}",
-                    vm.oauth_count, vm.app_owned_count, vm.imported_count
-                ),
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(status_badge(
+                        format!("OAuth {}", vm.oauth_count),
+                        BadgeTone::Neutral,
+                        cx,
+                    ))
+                    .child(status_badge(
+                        format!("独占 {}", vm.app_owned_count),
+                        BadgeTone::Accent,
+                        cx,
+                    ))
+                    .child(status_badge(
+                        format!("导入 {}", vm.imported_count),
+                        BadgeTone::Neutral,
+                        cx,
+                    ))
+                    .into_any_element(),
                 if vm.connected_remotes > 0 {
                     palette.success
                 } else {
@@ -410,14 +476,18 @@ impl Render for HomeView {
             .child(Self::render_kpi_card(
                 "已探明容量",
                 quota_value,
-                quota_subtitle,
+                div()
+                    .text_xs()
+                    .text_color(palette.text_subtle)
+                    .child(quota_subtitle)
+                    .into_any_element(),
                 palette.accent,
                 &palette,
             ))
             .child(Self::render_kpi_card(
                 "本地文件名索引",
                 index_value,
-                index_subtitle,
+                index_detail,
                 if vm.index_stale {
                     palette.amber
                 } else if vm.index_enabled {
@@ -430,7 +500,7 @@ impl Render for HomeView {
             .child(Self::render_kpi_card(
                 "近期传输",
                 transfer_value,
-                transfer_subtitle,
+                transfer_detail,
                 if vm.history_interrupted > 0 || vm.history_failed > 0 {
                     palette.amber
                 } else {

@@ -6,7 +6,8 @@
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
 use super::{
     HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match,
-    hover_dwell_ready, project_rows, release_rows_on_tab_change, selected_paths_text,
+    hover_dwell_ready, project_rows, release_rows_on_tab_change, rows_need_rebuild,
+    selected_paths_text,
 };
 use crate::infra::settings::RowDensity;
 use crate::session::TabId;
@@ -213,6 +214,15 @@ fn inactive_tabs_release_preformatted_rows_and_rebuild_without_losing_entries() 
     assert_eq!(rows.len(), entries.len());
     assert_eq!(display, Some(Rc::new(vec![0])));
     assert_eq!(rows[1].name.as_ref(), "notes.txt");
+}
+
+#[test]
+fn a_cleared_cache_rebuilds_even_when_the_snapshot_matches() {
+    assert!(rows_need_rebuild(false, 0, 0));
+    assert!(rows_need_rebuild(true, 0, 12));
+    assert!(rows_need_rebuild(false, 3, 3));
+    assert!(!rows_need_rebuild(true, 3, 3));
+    assert!(!rows_need_rebuild(true, 0, 0));
 }
 
 #[test]

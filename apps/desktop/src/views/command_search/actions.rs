@@ -1,6 +1,7 @@
 use super::CommandSearchOverlay;
 use crate::models::command_actions::{
     CommandAction, CommandMode, filter_commands, move_command_selection,
+    split_command_english_segments,
 };
 use crate::session::Command;
 use crate::theme::palette::{Palette, tabular_figures};
@@ -153,32 +154,29 @@ impl CommandSearchOverlay {
                             }),
                     )
                     .child(
-                        v_flex()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_0p5()
+                            .items_center()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_sm()
                                     .font_medium()
                                     .text_color(palette.text)
                                     .child(spec.title),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(spec.description),
-                            ),
+                            .child(self.render_command_english(spec.english_title, &palette)),
                     )
-                    .when(is_selected, |this| {
+                    .when_some(command_shortcut(action), |this, glyph| {
                         this.child(
                             div()
                                 .flex_shrink_0()
                                 .text_xs()
                                 .font_features(tabular_figures())
-                                .text_color(palette.accent_text)
-                                .child("Enter"),
+                                .text_color(palette.text_muted)
+                                .child(glyph),
                         )
                     }),
             );
@@ -186,32 +184,18 @@ impl CommandSearchOverlay {
         list
     }
 
-    pub(super) fn render_command_footer(&self, cx: &mut Context<Self>) -> Div {
-        let palette = Palette::current(cx);
-        let count = filter_commands(&self.command_query).len();
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_4()
-            .py_2p5()
-            .border_t_1()
-            .border_color(palette.border)
-            .bg(palette.card_bg)
-            .child(
-                div()
-                    .text_xs()
-                    .font_features(tabular_figures())
-                    .text_color(palette.text_muted)
-                    .child(format!("{count} 个已实现命令")),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_subtle)
-                    .child("↑↓ 选择 · Enter 执行 · Esc 关闭"),
-            )
+    fn render_command_english(&self, text: &str, palette: &Palette) -> Div {
+        let mut row = h_flex().min_w_0().items_center().overflow_hidden();
+        for (segment, is_match) in split_command_english_segments(text, &self.command_query) {
+            let mut span = div().text_xs().child(SharedString::from(segment));
+            span = if is_match {
+                span.font_medium().text_color(palette.accent_text)
+            } else {
+                span.text_color(palette.text_muted)
+            };
+            row = row.child(span);
+        }
+        row
     }
 
     fn command_icon(action: CommandAction, is_dark: bool) -> IconName {
@@ -237,5 +221,17 @@ impl CommandSearchOverlay {
             CommandAction::ExportDiagnostics => IconName::FileText,
             CommandAction::CompactIndex => IconName::Archive,
         }
+    }
+}
+
+/// Shortcuts shown beside a command only when a key binding actually exists.
+fn command_shortcut(action: CommandAction) -> Option<&'static str> {
+    let is_mac = cfg!(target_os = "macos");
+    match action {
+        CommandAction::NewTab => Some(if is_mac { "⌘T" } else { "Ctrl+T" }),
+        CommandAction::ReopenClosedTab => Some(if is_mac { "⇧⌘T" } else { "Ctrl+Shift+T" }),
+        CommandAction::GoToPath => Some(if is_mac { "⇧⌘G" } else { "Ctrl+Shift+G" }),
+        CommandAction::OpenSettings => Some(if is_mac { "⌘," } else { "Ctrl+," }),
+        _ => None,
     }
 }

@@ -290,12 +290,9 @@ impl HomeView {
                         )
                         .child(div().text_xs().text_color(palette.text_muted).child(
                             if vm.quota_reported_count > 0 {
-                                format!(
-                                    "仅统计已通过 rclone about 实测返回容量数据的 {} 个云盘",
-                                    vm.quota_reported_count
-                                )
+                                format!("{} 个云盘已实测", vm.quota_reported_count)
                             } else {
-                                "仅展示真实探测到的云盘容量，绝不猜测或凑数".to_owned()
+                                "尚无实测容量".to_owned()
                             },
                         )),
                 )
@@ -333,7 +330,7 @@ impl HomeView {
                         } else if vm.quota_unsupported_count == vm.total_remotes {
                             "当前所有云盘协议均未提供配额接口"
                         } else {
-                            "暂无可用配额数字，可点击探测当前存储容量"
+                            "暂无配额数据"
                         },
                     ))
                     .when(vm.total_remotes > 0, |box_div| {
@@ -456,9 +453,7 @@ impl HomeView {
                                     vm.file_type_total
                                 ))
                             } else {
-                                SharedString::from(
-                                    "按已用空间、索引文件数、文件类型或连通状态占比展示",
-                                )
+                                SharedString::from("按所选维度占比")
                             },
                         )),
                 )

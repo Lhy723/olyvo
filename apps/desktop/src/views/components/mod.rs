@@ -3,7 +3,9 @@ pub(crate) mod card;
 pub(crate) mod copyable_path;
 pub(crate) mod empty_state;
 pub(crate) mod fingerprint;
-pub(crate) use badge::{BadgeTone, colored_badge, filter_pill, status_badge};
+pub(crate) use badge::{
+    BadgeTone, colored_badge, filter_pill, status_badge, status_badge_with_icon, tone_icon,
+};
 pub(crate) use card::{
     NoticeTone, compact_section_card, notice_card, outlined_section_card, record_card,
     record_row_card, section_card, workspace_card,

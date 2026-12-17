@@ -174,7 +174,7 @@ impl IndexAccount {
         match self.status {
             AccountStatus::Never => "未索引",
             AccountStatus::Running => "索引中",
-            AccountStatus::Complete if self.stale => "完整（已过时）",
+            AccountStatus::Complete if self.stale => "快照过期",
             AccountStatus::Complete => "完整",
             AccountStatus::Partial => "部分",
             AccountStatus::Cancelled => "已取消",
@@ -184,8 +184,8 @@ impl IndexAccount {
 
     /// One status line for the account card. A persisted scan failure is
     /// appended when the catalog stored a known reason; an unknown token stays
-    /// a bare "出错" rather than inventing one. `status_label` already carries
-    /// "(已过时)" for a stale complete account, so the suffix is only added for
+    /// a bare "出错" rather than inventing one. `status_label` already marks a
+    /// stale complete account as "快照过期", so the suffix is only added for
     /// other statuses.
     pub fn detail_label(&self) -> String {
         let stale = if self.stale && self.status != AccountStatus::Complete {
@@ -505,8 +505,12 @@ mod tests {
         let mut stale = account("backup", true, AccountStatus::Complete, 10);
         stale.stale = true;
         let stale_detail = stale.detail_label();
-        assert!(stale_detail.contains("完整（已过时）"));
-        assert_eq!(stale_detail.matches("已过时").count(), 1, "{stale_detail}");
+        assert!(stale_detail.contains("快照过期"));
+        assert_eq!(
+            stale_detail.matches("快照过期").count(),
+            1,
+            "{stale_detail}"
+        );
 
         let mut stale_partial = account("partial", true, AccountStatus::Partial, 10);
         stale_partial.stale = true;

@@ -236,24 +236,17 @@ impl Render for RenameSheet {
                             )
                             .child(Input::new(&self.name_input).small().cleanable(true))
                             .when_some(validation_error.as_ref(), |col, msg| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.danger)
-                                        .child(msg.clone()),
-                                )
+                                col.child(div().text_xs().text_color(p.danger).child(msg.clone()))
                             }),
                     )
-                    .child(
-                        Alert::info(
-                            "rename-safety-note",
-                            if is_dir {
-                                "仅允许同目录安全改名；系统将在执行前实时检查重名冲突与目录原子移动支持度，并写入审计日志。"
-                            } else {
-                                "仅允许同目录安全改名；系统将在执行前实时检查同名冲突（含大小写规则），绝不静默覆盖。"
-                            },
-                        ),
-                    )
+                    .child(Alert::info(
+                        "rename-safety-note",
+                        if is_dir {
+                            "同目录改名；执行前检查重名冲突与目录原子移动支持度，并写入审计日志。"
+                        } else {
+                            "同目录改名；执行前检查同名冲突（含大小写规则），不静默覆盖。"
+                        },
+                    ))
                     .into_any_element()
             }
             RenamePhase::PreflightChecking => h_flex()

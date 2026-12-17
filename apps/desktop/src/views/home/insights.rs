@@ -292,6 +292,7 @@ impl HomeView {
     /// thumbnail store and download callbacks.
     fn render_insight_row(
         &self,
+        card: &'static str,
         row: &InsightFileRow,
         palette: &Palette,
         cx: &mut Context<Self>,
@@ -351,13 +352,16 @@ impl HomeView {
                     .gap_1()
                     .when_some(preview_from_hit(&preview), |this, (parent, entry)| {
                         this.child(
-                            Button::new(SharedString::from(format!("home-insight-preview-{key}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Eye)
-                                .label("预览")
-                                .accessibility_label(format!("预览 {}", row.name))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            Button::new(SharedString::from(format!(
+                                "home-insight-preview-{card}-{key}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Eye)
+                            .label("预览")
+                            .accessibility_label(format!("预览 {}", row.name))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.store.update(cx, |store, cx| {
                                         store.dispatch(
                                             Command::RequestPreview {
@@ -367,28 +371,33 @@ impl HomeView {
                                             cx,
                                         );
                                     });
-                                })),
+                                },
+                            )),
                         )
                     })
                     .child(
-                        Button::new(SharedString::from(format!("home-insight-reveal-{key}")))
-                            .ghost()
-                            .xsmall()
-                            .label("定位到目录")
-                            .accessibility_label(format!("在浏览中定位 {}", row.name))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.reveal_row(&reveal, cx);
-                            })),
+                        Button::new(SharedString::from(format!(
+                            "home-insight-reveal-{card}-{key}"
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label("定位到目录")
+                        .accessibility_label(format!("在浏览中定位 {}", row.name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.reveal_row(&reveal, cx);
+                        })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("home-insight-copy-{key}")))
-                            .ghost()
-                            .xsmall()
-                            .label("复制路径")
-                            .accessibility_label(format!("复制 {} 的云端路径", row.name))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.copy_row_path(&copy, cx);
-                            })),
+                        Button::new(SharedString::from(format!(
+                            "home-insight-copy-{card}-{key}"
+                        )))
+                        .ghost()
+                        .xsmall()
+                        .label("复制路径")
+                        .accessibility_label(format!("复制 {} 的云端路径", row.name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_row_path(&copy, cx);
+                        })),
                     ),
             )
     }
@@ -402,6 +411,7 @@ impl HomeView {
         &self,
         title: &'static str,
         subtitle: SharedString,
+        refresh_id: &'static str,
         vm: &HomeSummaryViewModel,
         palette: &Palette,
         cx: &mut Context<Self>,
@@ -439,7 +449,7 @@ impl HomeView {
                     })
                     .when(vm.insight_loading, |row| row.child(Spinner::new().small()))
                     .child(
-                        Button::new("home-insights-refresh")
+                        Button::new(refresh_id)
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
@@ -456,14 +466,13 @@ impl HomeView {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut card = section_card(palette).child(self.render_insights_header(
-                "全云盘最大文件 Top 20",
-                SharedString::from(
-                    "点选任意一行会在浏览中定位到所在目录并选中该文件，按空格即可预览；只列出本地索引中报告过大小的文件",
-                ),
-                vm,
-                palette,
-                cx,
-            ));
+            "全云盘最大文件 Top 20",
+            SharedString::from("点击行定位 · 空格预览 · 仅本地索引"),
+            "home-insights-refresh-top-files",
+            vm,
+            palette,
+            cx,
+        ));
 
         if let Some(error) = vm.insight_error {
             return card.child(Self::insight_empty_box(palette, error));
@@ -495,7 +504,7 @@ impl HomeView {
 
         let mut list = v_flex().w_full().pt_1();
         for row in &vm.top_files {
-            list = list.child(self.render_insight_row(row, palette, cx));
+            list = list.child(self.render_insight_row("top", row, palette, cx));
         }
         card.child(list)
             .child(div().text_xs().text_color(palette.text_subtle).child(
@@ -518,9 +527,8 @@ impl HomeView {
     ) -> Div {
         let mut card = section_card(palette).child(self.render_insights_header(
             "跨云同名同大小文件（只读检视）",
-            SharedString::from(
-                "按规范化文件名与大小聚合得到的候选副本；Olyvo 不提供删除或自动去重，请自行确认后再处理",
-            ),
+            SharedString::from("按文件名与大小聚合的候选副本 · 不自动删除"),
+            "home-insights-refresh-duplicates",
             vm,
             palette,
             cx,
@@ -675,7 +683,8 @@ impl HomeView {
                         .child(status),
                 );
             for copy in &group.copies {
-                group_card = group_card.child(self.render_insight_row(copy, palette, cx));
+                group_card =
+                    group_card.child(self.render_insight_row("duplicates", copy, palette, cx));
             }
             list = list.child(group_card);
         }

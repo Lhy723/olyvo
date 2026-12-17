@@ -227,7 +227,7 @@ impl RecentView {
         let mut flags = v_flex().w_full().gap_2();
         let mut chips = h_flex().w_full().flex_wrap().items_center().gap_2();
         if results.stale {
-            chips = chips.child(status_badge("索引已过时 (>7天)", BadgeTone::Warning, cx));
+            chips = chips.child(status_badge("快照过期", BadgeTone::Warning, cx));
         }
         if results.partial {
             chips = chips.child(status_badge("索引不完整", BadgeTone::Warning, cx));
@@ -240,24 +240,6 @@ impl RecentView {
             ));
         }
         flags = flags.child(chips);
-        if results.stale {
-            flags = flags.child(
-                Alert::warning(
-                    "recent-view-stale",
-                    "部分账号的索引已超过 7 天未完整更新，最近文件列表可能不完整；请重新扫描索引。",
-                )
-                .title("索引快照已过时"),
-            );
-        }
-        if results.partial {
-            flags = flags.child(
-                Alert::info(
-                    "recent-view-partial",
-                    "索引尚未完整（上次扫描部分完成、被取消或出错），最近文件列表可能遗漏文件。",
-                )
-                .title("索引快照不完整"),
-            );
-        }
         Some(flags)
     }
 
@@ -512,7 +494,7 @@ impl RecentView {
                                 .text_color(palette.text)
                                 .child("索引快照 · 最近修改的文件"),
                         )
-                        .child(status_badge("仅来自本地只读索引", BadgeTone::Neutral, cx)),
+                        .child(status_badge("本地只读索引", BadgeTone::Neutral, cx)),
                 )
                 .when(snapshot.enabled, |this| {
                     this.child(
@@ -534,24 +516,21 @@ impl RecentView {
                     div()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("本地文件名索引默认关闭，因此这里不伪造或拉取云端最近文件列表。开启本机索引后可按修改时间浏览快照；下方“本地复制记录”仍独立显示您的复制历史。"),
+                        .child("开启本地索引后按修改时间浏览快照；复制记录独立显示。"),
                 )
                 .child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .child(
-                            Button::new("recent-opt-in-indexing")
-                                .primary()
-                                .small()
-                                .icon(IconName::Database)
-                                .label("开启本地文件名索引")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.update(cx, |s, cx| {
-                                        s.set_indexing_enabled(true, cx);
-                                    });
-                                })),
-                        ),
+                    h_flex().w_full().justify_end().child(
+                        Button::new("recent-opt-in-indexing")
+                            .primary()
+                            .small()
+                            .icon(IconName::Database)
+                            .label("开启本地文件名索引")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |s, cx| {
+                                    s.set_indexing_enabled(true, cx);
+                                });
+                            })),
+                    ),
                 );
         }
 
@@ -618,9 +597,12 @@ impl RecentView {
             }
         }
 
-        card.child(div().text_xs().text_color(palette.text_subtle).child(
-            "索引快照仅反映上次本地扫描状态；点击“定位/打开/复制到…”前均会实时列举父目录核对。",
-        ))
+        card.child(
+            div()
+                .text_xs()
+                .text_color(palette.text_subtle)
+                .child("操作前会实时核对父目录。"),
+        )
     }
 
     fn render_journal_section(&self, cx: &mut Context<Self>) -> Div {
@@ -646,13 +628,9 @@ impl RecentView {
                                 .text_sm()
                                 .font_semibold()
                                 .text_color(palette.text)
-                                .child("本地复制记录 · transfers.jsonl"),
+                                .child("本地复制记录"),
                         )
-                        .child(status_badge(
-                            "独立来源 · 绝不与索引混合",
-                            BadgeTone::Neutral,
-                            cx,
-                        )),
+                        .child(status_badge("独立来源", BadgeTone::Neutral, cx)),
                 )
                 .child(
                     div()
@@ -681,7 +659,7 @@ impl RecentView {
                 IconName::ListChecks,
                 "还没有本地复制记录",
                 Some(SharedString::from(
-                    "每次经审批启动复制前都会写入本地日志；历史记录与上方索引快照严格分开展示。",
+                    "每次复制前写入本地日志，与索引快照独立。",
                 )),
                 cx,
             ));
@@ -840,9 +818,12 @@ impl Render for RecentView {
                                     .text_color(palette.text)
                                     .child("最近文件与本地复制记录"),
                             )
-                            .child(div().text_xs().text_color(palette.text_muted).child(
-                                "索引快照与本地日志来源相互独立，如实呈现可用范围与时效状态。",
-                            )),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("快照与复制记录相互独立。"),
+                            ),
                     )
                     .child(self.render_index_section(
                         &snapshot,

@@ -77,7 +77,7 @@ pub(crate) fn counts_label(record: &CopyRecord) -> String {
         if failed > 0 {
             label.push_str(&format!(" · 失败 {failed}"));
         }
-        label.push_str(&format!(" · 文件夹根 {folder_roots} 个（展开明细见回执）"));
+        label.push_str(&format!(" · 文件夹根 {folder_roots} 个"));
         return label;
     }
     let (copied, skipped, failed, pending) = record.counts();
@@ -600,7 +600,7 @@ impl TransfersView {
                         .xsmall()
                         .icon(IconName::RefreshCw)
                         .label("重试")
-                        .tooltip("重新打开复制审批并核对目标位置（绝不自动覆盖）")
+                        .tooltip("重新打开复制审批并核对目标位置（不自动覆盖）")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             (this.handlers.retry_task)(id, window, cx);
                         })),
@@ -837,7 +837,7 @@ impl TransfersView {
                             div()
                                 .text_xs()
                                 .text_color(palette.text_subtle)
-                                .child("来自 transfers.jsonl 摘要（历史会话不含逐文件内存回执）"),
+                                .child("日志摘要"),
                         ),
                 );
 
@@ -985,7 +985,7 @@ impl Render for TransfersView {
             unified_card = unified_card.child(
                 Alert::warning(
                     "transfers-history-corrupt-lines",
-                    format!("{}；其余记录仍可安全查看或重试。", details.join("，")),
+                    format!("{}；其余记录可查看或重试。", details.join("，")),
                 )
                 .title("部分日志行已跳过"),
             );
@@ -1112,7 +1112,7 @@ impl Render for TransfersView {
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_muted)
-                                    .child("只复制不覆盖、不删除；跨重启记录按任务编号自动去重合并展示，重试始终需重新确认。"),
+                                    .child("只复制不覆盖、不删除；重试需重新确认。"),
                             ),
                     )
                     .when_some(insights_bar, |this, bar| this.child(bar))

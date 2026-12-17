@@ -73,6 +73,17 @@ pub(crate) fn release_rows_on_tab_change(
     true
 }
 
+/// Whether the cached paint rows must be rebuilt even when the pane snapshot
+/// looks unchanged. A tab switch clears the preformatted rows, so a matching
+/// signature alone must never leave the view painting an empty cache.
+pub(crate) fn rows_need_rebuild(
+    signature_matches: bool,
+    row_count: usize,
+    visible_count: usize,
+) -> bool {
+    !signature_matches || (row_count == 0 && visible_count > 0)
+}
+
 /// Pure type-ahead matcher: finds the first row whose name starts with
 /// `query` (case-insensitive), falling back to a substring match.
 pub(crate) fn find_type_ahead_match(rows: &[RowDisplayData], query: &str) -> Option<usize> {

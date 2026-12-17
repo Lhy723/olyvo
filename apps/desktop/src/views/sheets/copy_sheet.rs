@@ -39,7 +39,7 @@ use std::rc::Rc;
 mod summary;
 
 /// Exact single-place non-destructive copy policy callout (spec §5.3.9).
-pub(crate) const SAFETY_POLICY_NOTICE: &str = "安全策略：默认跳过同名文件，绝不覆盖或删除原文件。";
+pub(crate) const SAFETY_POLICY_NOTICE: &str = "安全策略：同名文件默认跳过，不覆盖、不删除。";
 
 /// Cross-config copy rejection reason shown in Step 1.
 pub(crate) const CROSS_CONFIG_REASON: &str =

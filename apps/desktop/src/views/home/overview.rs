@@ -287,7 +287,7 @@ impl HomeSummaryViewModel {
         let mut connectivity_slices = Vec::new();
         if connected_remotes > 0 {
             connectivity_slices.push(PieSliceDatum {
-                label: SharedString::from("已连接（已实测）"),
+                label: SharedString::from("已连接"),
                 value: connected_remotes as f32,
                 detail: SharedString::from(format!("{connected_remotes} 个")),
                 color_slot: 1, // success green
@@ -296,7 +296,7 @@ impl HomeSummaryViewModel {
         }
         if unprobed_remotes > 0 {
             connectivity_slices.push(PieSliceDatum {
-                label: SharedString::from("尚未检测"),
+                label: SharedString::from("未检测"),
                 value: unprobed_remotes as f32,
                 detail: SharedString::from(format!("{unprobed_remotes} 个")),
                 color_slot: 4, // subtle/muted
@@ -305,7 +305,7 @@ impl HomeSummaryViewModel {
         }
         if failed_remotes > 0 {
             connectivity_slices.push(PieSliceDatum {
-                label: SharedString::from("连接失败 / 需认证"),
+                label: SharedString::from("连接失败"),
                 value: failed_remotes as f32,
                 detail: SharedString::from(format!("{failed_remotes} 个")),
                 color_slot: 3, // danger rose
@@ -490,7 +490,7 @@ impl HomeView {
     pub(super) fn render_kpi_card(
         title: &'static str,
         value: String,
-        subtitle: String,
+        subtitle: AnyElement,
         accent_color: Hsla,
         palette: &Palette,
     ) -> Div {
@@ -525,13 +525,7 @@ impl HomeView {
                     .truncate()
                     .child(value),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_subtle)
-                    .truncate()
-                    .child(subtitle),
-            )
+            .child(subtitle)
     }
 
     pub(super) fn render_onboarding_hero(
@@ -579,21 +573,18 @@ impl HomeView {
                                     .font_semibold()
                                     .text_color(palette.text)
                                     .child(if vm.missing_rclone {
-                                        "尚未检测到本机 rclone (>= 1.76.0)"
+                                        "未检测到本机 rclone（≥ 1.76）"
                                     } else {
                                         "欢迎使用 Olyvo · 连接你的多云盘空间"
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(if vm.missing_rclone {
-                                        "Olyvo 依赖本机 rclone 只读浏览云盘并在显式确认后安全复制。请先在「设置 → 存储配置与诊断」确认安装情况。"
-                                    } else {
-                                        "添加任意云存储后，首页将实时呈现各盘容量配额图表、连通状态、本机索引与近期传输记录。"
-                                    }),
-                            ),
+                            .child(div().text_xs().text_color(palette.text_muted).child(
+                                if vm.missing_rclone {
+                                    "需要本机 rclone；请到 设置 → 存储配置与诊断 检查安装。"
+                                } else {
+                                    "添加云存储后，这里显示配额、连通状态、索引与传输。"
+                                },
+                            )),
                     ),
             )
             .child(

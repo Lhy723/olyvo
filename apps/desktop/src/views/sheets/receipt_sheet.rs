@@ -630,7 +630,7 @@ pub(crate) fn open_receipt_sheet(
                                 .icon(IconName::Download)
                                 .label("导出收据")
                                 .tooltip(
-                                    "导出每条项目的相对路径、状态与原因；不含凭据与本机路径，绝不覆盖已有文件",
+                                    "导出相对路径、状态与原因；不含凭据与本机路径，不覆盖已有文件",
                                 )
                                 .accessibility_label("导出收据（CSV/Markdown）")
                                 .dropdown_menu(move |menu, _, _| {

@@ -369,12 +369,7 @@ impl Render for FileCompareSheet {
             ByteDiff::LeftLarger(_) | ByteDiff::RightLarger(_) => palette.accent_text,
         };
         let (hash_text, finished) = self.hash.state().map_or_else(
-            || {
-                (
-                    "点击后才会并行读取两侧云端哈希；不会自动探测，也不会修改任何文件。".to_owned(),
-                    false,
-                )
-            },
+            || ("点击后并行读取两侧哈希，不修改文件。".to_owned(), false),
             hash_message,
         );
         let hash_tone = match self.hash.state() {
@@ -427,7 +422,7 @@ impl Render for FileCompareSheet {
                 div()
                     .text_xs()
                     .text_color(palette.text_muted)
-                    .child("只读对比：不写入、不覆盖、不移动任何云端文件；两侧文件名不必相同。"),
+                    .child("只读对比 · 不修改云端文件 · 两侧文件名可不同"),
             )
             .child(
                 section_card(&palette)

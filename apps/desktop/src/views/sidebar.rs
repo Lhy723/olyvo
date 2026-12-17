@@ -34,9 +34,9 @@ use std::rc::Rc;
 /// live-probe status. Never maps `Unprobed` or `Failed` to a connected green dot.
 pub(crate) fn probe_indicator(status: ProbeStatus, palette: &Palette) -> (Hsla, &'static str) {
     match status {
-        ProbeStatus::Connected => (palette.success, "已连接（已实测）"),
-        ProbeStatus::Failed => (palette.danger, "连接失败或需重新认证"),
-        ProbeStatus::Unprobed => (palette.text_subtle, "尚未检测"),
+        ProbeStatus::Connected => (palette.success, "已连接"),
+        ProbeStatus::Failed => (palette.danger, "连接失败"),
+        ProbeStatus::Unprobed => (palette.text_subtle, "未检测"),
     }
 }
 

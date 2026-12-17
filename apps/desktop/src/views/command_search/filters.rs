@@ -6,9 +6,11 @@ use crate::theme::palette::Palette;
 use crate::views::components::filter_pill;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Sizable as _,
+    Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
 };
 use gpui_kit::*;
 use olyvo_catalog::{
@@ -449,17 +451,11 @@ impl CommandSearchOverlay {
                     cx.notify();
                 })),
         );
-        for (index, chip) in FilterChip::ROW.into_iter().enumerate() {
-            // A dot separates the kind group from the size and time presets.
-            if index == 8 || index == 10 {
-                chips = chips.child(
-                    div()
-                        .px_1()
-                        .text_xs()
-                        .text_color(palette.text_subtle)
-                        .child("|"),
-                );
-            }
+        // Only the four quick toggles stay inline; the remaining kinds and
+        // the size/time presets fold into one "更多" menu so the row never
+        // wraps into a wall of chips.
+        const QUICK_CHIPS: usize = 4;
+        for (index, chip) in FilterChip::ROW.into_iter().take(QUICK_CHIPS).enumerate() {
             let is_active = chip_is_active(chip, &tokens, self.folder_only);
             let button = if is_active {
                 Button::new(SharedString::from(format!("cmd-search-chip-{index}")))
@@ -476,6 +472,42 @@ impl CommandSearchOverlay {
                 this.toggle_chip(chip, window, cx);
             })));
         }
+        let hidden = &FilterChip::ROW[QUICK_CHIPS..];
+        let hidden_active: Vec<bool> = hidden
+            .iter()
+            .map(|chip| chip_is_active(*chip, &tokens, self.folder_only))
+            .collect();
+        let extra_active = hidden_active.iter().filter(|active| **active).count();
+        let view = cx.entity().downgrade();
+        let more = Button::new("cmd-search-more-filters")
+            .ghost()
+            .xsmall()
+            .icon(IconName::ListFilter)
+            .selected(extra_active > 0)
+            .label(if extra_active > 0 {
+                format!("更多 · {extra_active}")
+            } else {
+                "更多".to_owned()
+            })
+            .tooltip("更多筛选：音视频、压缩包、代码、大小与时间")
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for (chip, active) in hidden.iter().copied().zip(hidden_active.iter().copied()) {
+                    let label = if active {
+                        format!("✓ {}", chip.label())
+                    } else {
+                        chip.label().to_owned()
+                    };
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.toggle_chip(chip, window, cx);
+                        });
+                    }));
+                }
+                menu
+            });
+        chips = chips.child(more);
 
         let mut row = v_flex()
             .w_full()

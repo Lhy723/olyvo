@@ -7,10 +7,10 @@
 use crate::infra::settings::{RowDensity, TransferBandwidthLimit};
 use crate::models::index_model::IndexSnapshot;
 use crate::motion::micro_transition;
-use crate::session::PaneState;
+use crate::session::{PaneState, WorkspaceView};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, tabular_figures};
-use crate::views::components::{BadgeTone, status_badge};
+use crate::views::components::{BadgeTone, status_badge, status_badge_with_icon, tone_icon};
 use crate::views::format::selection_summary_label;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::transition;
@@ -134,7 +134,7 @@ fn account_index_status(
     match account.status {
         AccountStatus::Never => ("未索引", BadgeTone::Neutral),
         AccountStatus::Running => ("索引中", BadgeTone::Accent),
-        AccountStatus::Complete if account.stale => ("完整（已过时）", BadgeTone::Warning),
+        AccountStatus::Complete if account.stale => ("快照过期", BadgeTone::Warning),
         AccountStatus::Complete => ("完整", BadgeTone::Success),
         AccountStatus::Partial => ("部分", BadgeTone::Warning),
         AccountStatus::Cancelled => ("已取消", BadgeTone::Warning),
@@ -152,21 +152,36 @@ fn bandwidth_label(limit: TransferBandwidthLimit) -> Option<String> {
 impl Render for StatusBarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
-        let (summary, account_label, account_tone) = {
+        let (summary, account_name, account_label, account_tone) = {
             let state = self.store.read(cx).state();
-            let pane = state.active();
-            let remote = pane.location().map(|path| path.remote());
-            let scanning_remote = state.scanning().map(|scan| scan.remote.as_str());
-            let (status, tone) =
-                account_index_status(state.index_snapshot(), remote, scanning_remote);
-            let account_label = remote
-                .map(|remote| format!("{} · {status}", state.remote_display_name(remote)))
-                .unwrap_or_else(|| "未打开账号".to_owned());
-            (pane_summary(pane), account_label, tone)
+            if state.workspace_view() != WorkspaceView::Browse {
+                (
+                    SharedString::from("未打开目录"),
+                    None,
+                    "未打开账号".to_owned(),
+                    BadgeTone::Neutral,
+                )
+            } else {
+                let pane = state.active();
+                let remote = pane.location().map(|path| path.remote());
+                let scanning_remote = state.scanning().map(|scan| scan.remote.as_str());
+                let (status, tone) =
+                    account_index_status(state.index_snapshot(), remote, scanning_remote);
+                let account_name =
+                    remote.map(|remote| state.remote_display_name(remote).to_owned());
+                let account_label = match &account_name {
+                    Some(_) => status.to_owned(),
+                    None => "未打开账号".to_owned(),
+                };
+                (pane_summary(pane), account_name, account_label, tone)
+            }
         };
 
         let phase = transition(
-            SharedString::from(format!("status-bar-{summary}-{account_label}")),
+            SharedString::from(format!(
+                "status-bar-{summary}-{}-{account_label}",
+                account_name.as_deref().unwrap_or("")
+            )),
             1.0_f32,
             micro_transition(cx.reduce_motion()),
             window,
@@ -197,12 +212,24 @@ impl Render for StatusBarView {
                 });
             });
 
-        let mut right = h_flex().flex_shrink_0().items_center().gap_2().child(
-            div()
-                .min_w_0()
-                .max_w(px(180.))
-                .child(status_badge(account_label, account_tone, cx).truncate()),
-        );
+        let mut right = h_flex().flex_shrink_0().items_center().gap_2();
+        if let Some(name) = account_name {
+            right = right.child(
+                div()
+                    .min_w_0()
+                    .max_w(px(140.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(name),
+            );
+        }
+        right = right.child(status_badge_with_icon(
+            tone_icon(account_tone),
+            account_label,
+            account_tone,
+            cx,
+        ));
         if let Some(label) = bandwidth_label(self.transfer_bandwidth_limit) {
             right = right.child(status_badge(label, BadgeTone::Warning, cx));
         }
@@ -221,8 +248,8 @@ impl Render for StatusBarView {
             .flex_shrink_0()
             .py_0()
             .px_2()
-            .bg(palette.elevated_bg)
-            .border_color(palette.border)
+            .bg(gpui_kit::transparent_black())
+            .border_color(gpui_kit::transparent_black())
             .text_color(palette.text_muted)
             .opacity(phase)
             .mt(px((1.0 - phase) * 2.0))
@@ -328,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             account_index_status(&stale, Some("drive"), None),
-            ("完整（已过时）", BadgeTone::Warning)
+            ("快照过期", BadgeTone::Warning)
         );
         assert_eq!(
             account_index_status(&stale, None, None),
