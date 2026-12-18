@@ -397,6 +397,18 @@ if [[ "${OLYVO_BUILD_DMG:-0}" == "1" ]]; then
   note "dmg mount + drag-to-/Applications is a HUMAN step and is NOT verified by this script"
 fi
 
+# --- in-app update archive ------------------------------------------------
+# Build this after signing/notarization so the app inside the zip is the final
+# stapled bundle. The release manifest builder signs the zip's SHA-256.
+if [[ "${OLYVO_BUILD_UPDATE_ZIP:-0}" == "1" ]]; then
+  UPDATE_ZIP="$OUT_DIR/$APP_NAME-$VERSION-$ARCH-update.zip"
+  rm -f "$UPDATE_ZIP" "$UPDATE_ZIP.sha256"
+  ditto -c -k --keepParent "$APP" "$UPDATE_ZIP" || fail "could not build the update archive $UPDATE_ZIP"
+  shasum -a 256 "$UPDATE_ZIP" > "$UPDATE_ZIP.sha256" || fail "could not checksum $UPDATE_ZIP"
+  note "update zip: $UPDATE_ZIP"
+  note "update sha256: $(cut -d' ' -f1 "$UPDATE_ZIP.sha256")"
+fi
+
 print_size_summary
 
 note "GUI launch (double-click / multi-view / IME) is a HUMAN step and is NOT verified by this script"

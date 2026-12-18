@@ -1,11 +1,12 @@
-//! Full-page 4-category settings workspace (`WorkspaceView::Settings`).
+//! Full-page 5-category settings workspace (`WorkspaceView::Settings`).
 //!
 //! Uses GPUI Kit `Settings` (`SettingPage` / `SettingGroup` / `SettingItem` /
-//! `SettingField`) across 4 searchable categories:
+//! `SettingField`) across 5 searchable categories:
 //! 1. `外观与工作区` — theme, motion preference, row density, default pane layout, startup page
 //! 2. `浏览与传输安全` — hidden files visibility, default sort, capability probing & read-only guardrails
 //! 3. `本地索引与隐私` — opt-in SQLite FTS5 filename index, per-account toggles, scan/cancel/physical clear
 //! 4. `存储配置与诊断` — reclaimable download cache scan/confirm-delete, data dir breakdown, rclone & rollback diagnostics
+//! 5. `软件更新` — signed update checks, download progress, install-and-restart and result notices
 
 use crate::infra::diagnostics::{self, EXCLUDED_ITEMS, INCLUDED_ITEMS};
 use crate::infra::settings::{
@@ -15,6 +16,7 @@ use crate::infra::settings::{
 use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::ConfigCommand;
 use crate::services::thumbnail_service::ThumbnailStore;
+use crate::services::update_service::UpdateService;
 use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
 use crate::store::{SessionStore, StoreEvent, connection_label, connection_status_token};
 use crate::theme::palette::{Palette, tabular_figures};
@@ -49,6 +51,7 @@ mod appearance;
 mod indexing;
 mod storage_diag;
 mod transfer;
+mod updates;
 
 pub(crate) const DATA_DIR_DISPLAY_PATH: &str = "~/Library/Application Support/Olyvo";
 pub(crate) const INDEX_PRIVACY_SUMMARY: &str = "默认关闭（Opt-in）。启用后仅在本机 SQLite FTS5 数据库（目录 0700 / 文件 0600）记录文件名、相对路径、大小与修改时间；绝不读取文件内容、哈希、缩略图或 OCR，日志不记录任何查询词或路径。";
@@ -67,6 +70,7 @@ pub(crate) struct SettingsInitialPrefs {
     pub capability_timeout_ms: u64,
     pub transfer_bandwidth_limit: TransferBandwidthLimit,
     pub auto_index_refresh: AutoIndexRefreshInterval,
+    pub auto_update_check: bool,
 }
 
 pub(crate) type ThemePrefHandler = Rc<dyn Fn(ThemePreference, &mut App)>;
@@ -78,6 +82,7 @@ pub(crate) type BrowseDefaultsHandler = Rc<dyn Fn(&mut App)>;
 pub(crate) type CapabilityProbeHandler = Rc<dyn Fn(bool, u64, &mut App)>;
 pub(crate) type BandwidthPrefHandler = Rc<dyn Fn(TransferBandwidthLimit, &mut App)>;
 pub(crate) type AutoIndexPrefHandler = Rc<dyn Fn(AutoIndexRefreshInterval, &mut App)>;
+pub(crate) type AutoUpdatePrefHandler = Rc<dyn Fn(bool, &mut App)>;
 pub(crate) type ThumbnailBudgetHandler = Rc<dyn Fn(ThumbnailCacheBudget, &mut App)>;
 pub(crate) type ActiveDownloadDirsFn = Rc<dyn Fn(&App) -> BTreeSet<PathBuf>>;
 
@@ -94,6 +99,7 @@ pub(crate) struct SettingsCallbacks {
     pub on_change_bandwidth: BandwidthPrefHandler,
     pub on_change_auto_index: AutoIndexPrefHandler,
     pub on_change_thumbnail_budget: ThumbnailBudgetHandler,
+    pub on_change_auto_update_check: AutoUpdatePrefHandler,
     pub active_download_dirs: ActiveDownloadDirsFn,
 }
 
@@ -651,6 +657,7 @@ impl SettingsBridge {
 pub(crate) struct SettingsView {
     store: Entity<SessionStore>,
     bridge: Entity<SettingsBridge>,
+    update_service: Entity<UpdateService>,
     index_toast_host: Entity<ToastHost>,
     _subscriptions: Vec<Subscription>,
 }
@@ -659,6 +666,7 @@ impl SettingsView {
     pub(crate) fn new(
         store: Entity<SessionStore>,
         thumbnails: Entity<ThumbnailStore>,
+        update_service: Entity<UpdateService>,
         initial: SettingsInitialPrefs,
         callbacks: SettingsCallbacks,
         cx: &mut Context<Self>,
@@ -695,6 +703,9 @@ impl SettingsView {
             host.set_motion_pref(initial.motion_pref, cx);
         });
         let bridge_sub = cx.observe(&bridge, |_, _, cx| cx.notify());
+        // UpdateService owns the background check/download state; repaint the
+        // settings page whenever its phase or progress changes.
+        let update_sub = cx.observe(&update_service, |_, _, cx| cx.notify());
         // The storage page prints live thumbnail numbers, so a fetch completing
         // or a budget change must redraw them without leaving Settings.
         let thumbnails_sub = cx.observe(&thumbnails, |_, _, cx| cx.notify());
@@ -733,8 +744,9 @@ impl SettingsView {
         Self {
             store,
             bridge,
+            update_service,
             index_toast_host,
-            _subscriptions: vec![bridge_sub, thumbnails_sub, store_sub],
+            _subscriptions: vec![bridge_sub, update_sub, thumbnails_sub, store_sub],
         }
     }
 
@@ -800,6 +812,7 @@ impl Render for SettingsView {
                 self.browse_and_safety_page(probe_enabled),
                 self.index_and_privacy_page(),
                 self.storage_and_diagnostics_page(),
+                self.updates_page(),
             ]);
 
         div()

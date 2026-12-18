@@ -12,6 +12,7 @@ members = [
     "crates/oauth",
     "crates/rclone-adapter",
     "crates/transfer",
+    "crates/update",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ olyvo-journal = { path = "crates/journal" }
 olyvo-oauth = { path = "crates/oauth" }
 olyvo-rclone = { path = "crates/rclone-adapter" }
 olyvo-transfer = { path = "crates/transfer" }
+olyvo-update = { path = "crates/update" }
 base64 = "=0.23.1"
 core-foundation = "0.10"
 rand = "0.10"

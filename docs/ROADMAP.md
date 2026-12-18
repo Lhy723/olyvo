@@ -162,7 +162,7 @@ Rules: one task per branch/PR; no task may merge destructively or bypass a gate;
 - Upload, delete, move, rename, overwrite; sync/backup/mirror; mount/Finder extension; sharing/version history.
 - “Keep both” auto-rename conflict policy (needs naming/case rules and tests).
 - Local disk as a browsable location (v1.1 candidate; v1 only downloads to temp).
-- Multi-window/tabs; Windows/Linux release and OAuth; telemetry/crash reporting/auto-update.
+- Multi-window/tabs; Windows/Linux release and OAuth; telemetry/crash reporting. Auto-update was approved and implemented separately on 2026-12-18 (ADR-0016).
 - Indexing folder names, per-account path filters, simplified/traditional mapping, SQLCipher (each needs a decision/benchmark).
 - AI classification, duplicate detection, photo organization.
 

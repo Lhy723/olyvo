@@ -30,6 +30,7 @@ impl OlyvoApp {
         let motion_pref = prefs.motion_pref;
         let startup_page = prefs.startup_page;
         let default_layout = prefs.default_layout;
+        let auto_update_check = prefs.auto_update_check;
         let probe_capabilities = prefs.probe_capabilities;
         let capability_timeout_ms = normalize_capability_timeout_ms(prefs.capability_timeout_ms);
         let store = cx.new(|_| SessionStore::from_prefs(&prefs));
@@ -479,6 +480,7 @@ impl OlyvoApp {
         let home_view = cx.new(|cx| HomeView::new(store.clone(), cx));
         let add_cloud_view = cx.new(|cx| AddCloudView::new(store.clone(), window, cx));
         let active_download_dirs = Arc::new(Mutex::new(BTreeSet::new()));
+        let update_service = cx.new(|_| UpdateService::new());
         let settings_view = {
             let save_prefs = |app: &OlyvoApp, cx: &mut App| {
                 let prefs = app.snapshot_prefs(cx);
@@ -613,11 +615,27 @@ impl OlyvoApp {
                         dirs.lock().map(|g| g.clone()).unwrap_or_default()
                     })
                 },
+                on_change_auto_update_check: {
+                    let this = weak_app.clone();
+                    let update_service = update_service.clone();
+                    Rc::new(move |enabled: bool, cx: &mut App| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.auto_update_check = enabled;
+                            save_prefs(app, cx);
+                            cx.notify();
+                        });
+                        update_service.update(cx, |service, cx| {
+                            service.set_auto_check(enabled);
+                            cx.notify();
+                        });
+                    })
+                },
             };
             cx.new(|cx| {
                 let mut view = SettingsView::new(
                     store.clone(),
                     thumbnails.clone(),
+                    update_service.clone(),
                     SettingsInitialPrefs {
                         theme_pref,
                         row_density,
@@ -628,6 +646,7 @@ impl OlyvoApp {
                         capability_timeout_ms,
                         transfer_bandwidth_limit: prefs.transfer_bandwidth_limit,
                         auto_index_refresh: prefs.auto_index_refresh,
+                        auto_update_check,
                     },
                     callbacks,
                     cx,
@@ -844,6 +863,7 @@ impl OlyvoApp {
             transfers_view,
             add_cloud_view,
             settings_view,
+            update_service,
             transfer_pill,
             status_bar,
             toast_host,
@@ -866,6 +886,7 @@ impl OlyvoApp {
             capability_timeout_ms,
             transfer_bandwidth_limit: prefs.transfer_bandwidth_limit,
             auto_index_refresh: prefs.auto_index_refresh,
+            auto_update_check,
             saved_searches: Vec::new(),
             saved_searches_data_dir,
             saved_searches_ready: false,
@@ -904,6 +925,9 @@ impl OlyvoApp {
         app.load_workspaces(cx);
         app.store.update(cx, |store, cx| {
             store.configure_auto_index(prefs.auto_index_refresh, cx);
+        });
+        app.update_service.update(cx, |service, cx| {
+            service.auto_check_on_launch(auto_update_check, cx);
         });
         app.update_window_focus(window.is_window_active(), cx);
         app.refresh_history(cx);

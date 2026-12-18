@@ -10,3 +10,4 @@ pub(crate) mod onboarding_service;
 #[allow(dead_code)]
 pub(crate) mod thumbnail_service;
 pub(crate) mod transfer_service;
+pub(crate) mod update_service;

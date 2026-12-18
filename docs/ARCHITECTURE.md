@@ -268,7 +268,7 @@ Details that constrain the implementation:
 - Keep subprocess, SQLite and file IO off the UI thread; use request IDs/generation tokens.
 - Release builds use an absolute, bundled, signed rclone path and verify `>=1.76.0`; development may use `PATH` with a warning.
 - macOS is the release target; Linux/Windows stay at protocol level until a platform QA task exists. Non-macOS OAuth is disabled until a platform credential store is implemented (pending human approval).
-- Do not add telemetry, crash reporting or auto-update without approval.
+- Do not add telemetry or crash reporting without approval. Auto-update is limited to the signed-release flow in ADR-0016 / docs/UPDATES.md.
 
 ## Implemented versus planned
 

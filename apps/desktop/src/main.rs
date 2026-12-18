@@ -20,6 +20,9 @@ use gpui_kit::*;
 use infra::settings::load_theme_mode;
 use infra::{diagnostics, memory_reclaim, orphan_sweep, settings, temp_hygiene};
 use shell::OlyvoApp;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub(crate) const EXPLORER_CONTEXT: &str = "OlyvoExplorer";
 
@@ -81,7 +84,38 @@ actions!(
     ]
 );
 
+/// A one-shot path written after the new window has actually opened. The
+/// update helper polls for this file and rolls back if it does not appear.
+static UPDATE_CONFIRM_MARKER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 fn main() {
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    if args.next().as_deref() == Some(OsStr::new(olyvo_update::UPDATE_APPLY_ARG)) {
+        let Some(request) = args.next() else {
+            eprintln!("olyvo: update helper is missing its request path");
+            std::process::exit(2);
+        };
+        match olyvo_update::apply_update(Path::new(&request), olyvo_update::ApplyOptions::default())
+        {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("olyvo: update helper failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    if args.next().as_deref() == Some(OsStr::new(olyvo_update::UPDATE_CONFIRM_ARG))
+        && let Some(marker) = args.next()
+    {
+        *UPDATE_CONFIRM_MARKER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PathBuf::from(marker));
+    }
+
     diagnostics::mark_process_start();
     // A SIGKILL leaves the in-flight rclone child reparented to init; it keeps
     // writing until that file finishes. Terminate those leftovers before this
@@ -269,6 +303,7 @@ fn open_main_window(cx: &mut App) {
             diagnostics::record_window_open_ms(window_started.elapsed());
             LIVE_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             cx.update(|cx| cx.activate(true));
+            confirm_update_window_ready();
         }
         Err(error) => {
             // No window exists yet, so this failure has no in-app surface:
@@ -279,6 +314,18 @@ fn open_main_window(cx: &mut App) {
         }
     })
     .detach();
+}
+
+fn confirm_update_window_ready() {
+    let marker = UPDATE_CONFIRM_MARKER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(marker) = marker
+        && std::fs::write(&marker, b"ok").is_err()
+    {
+        eprintln!("olyvo: could not write the update confirmation marker");
+    }
 }
 
 /// Windows this process has open. Closed windows may linger briefly in

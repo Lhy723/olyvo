@@ -21,6 +21,7 @@ Status vocabulary: **accepted** = decided; **provisional** = temporary; **supers
 | 0013 | 2026-11-20 | accepted; implemented | Cross-platform app-owned `rclone authorize` OAuth & unified `0600` persistence |
 | 0014 | 2026-11-21 | accepted; implemented | Safe same-directory rename, optimistic-locking edit write-back, optional Google Drive writable scopes |
 | 0015 | 2026-11-23 | accepted; implemented | ADR-0013 is the only v1 desktop OAuth path; `keychain-oauth` becomes an opt-in feature |
+| 0016 | 2026-12-18 | accepted; implemented | Signed in-app auto-update for macOS: signed feed, staged verification and rollback |
 
 ## ADR-0001: Native Rust + GPUI Kit
 
@@ -104,7 +105,7 @@ Context: the 2026-11-15 product and UX audits (S1/S4) found the product identity
 Decision:
 
 - v1 is **B**: home/search, recent, single-window browse, cross-cloud copy, download/open, OAuth onboarding, transfer dock and receipts.
-- **Not in v1:** upload, delete, move, rename, overwrite, sync/backup, mount, sharing, AI/duplicate detection, local-disk location, multi-window, telemetry, auto-update, Windows/Linux release.
+- **Not in v1 (2026-11-15):** upload, delete, move, rename, overwrite, sync/backup, mount, sharing, AI/duplicate detection, local-disk location, multi-window, telemetry, auto-update, Windows/Linux release. **Update 2026-12-18:** owner requested in-app auto-update; ADR-0016 records the approved signed flow. Telemetry and crash reporting remain excluded.
 - The two-pane layout is an optional advanced mode, not the default information architecture.
 - Backend assets (`domain`, `journal`, `rclone-adapter`) and the safety invariants are retained; the desktop shell and orchestration are rewritten.
 
@@ -455,3 +456,26 @@ Remove `--features keychain-oauth` gating and the `DisabledAccountGateway`, rest
 - **Evidence rule:** `olyvo_domain::compare_hash_maps` uses only a common usable algorithm, ordered `SHA-256` > `MD5` > `QuickXorHash`, with ASCII case-insensitive algorithm/digest comparison. No common algorithm, an empty digest or a failed/timed-out probe is labeled unable to compare; it is never promoted to content equality.
 - **Process boundary:** each click starts the left and right V6-5B fingerprint probes in parallel through the desktop infra wrapper. The existing 15-second per-probe timeout, cancellation kill+reap and null stderr remain the only process behavior. Reload/close cancels outstanding reads and generation/token guards discard stale responses.
 - **Scope:** this adds read-only evidence to Folder Diff mismatch rows only. It does not change copy approval, conflict policy, receipts or `CopySheet`.
+
+## ADR-0016: Signed in-app auto-update for macOS
+
+Date: 2026-12-18. Status: accepted; implemented.
+
+Context: the owner asked for in-app auto-update. The earlier v1 scope excluded auto-update and Olyvo had only manual packaging. Shipping an updater creates a new trust boundary: a forged update must not be installable even if the transport is intercepted.
+
+Decision:
+
+1. **Feed and trust.** The production feed is `https://github.com/Lhy723/olyvo/releases/latest/download/olyvo-update.json`. It is a schema-1 signed envelope: base64 payload plus a base64 RSA-PKCS#1-v1.5/SHA-256 signature over the exact payload bytes. The RSA-3072 public key is `assets/update-signing-public.pem` and is embedded in the new `olyvo-update` crate; the private key stays outside the repository. Verification runs the OS `/usr/bin/openssl dgst -sha256 -verify` over files in a private temporary directory, so no new direct crypto dependency is introduced. A test-only `OLYVO_UPDATE_FEED_URL` may select https or loopback, but can never bypass signature verification.
+2. **Manifest.** `{schema, version, notes, targets:[{target,url,sha256,size}]}`. Versions are strict three-part numeric versions and must be greater than the running version. Targets are `macos-aarch64` and `macos-x86_64`. URLs must be https (loopback http allowed for tests). The download is rejected unless its exact size and SHA-256 match the signed manifest. Unknown fields, unsupported schema and duplicate/invalid targets fail closed.
+3. **Staging.** Downloads are streamed to `<data>/updates/staging/<version>-<generation>/update.zip` on the background executor, with a shared byte counter for UI progress and cancellation. `unzip -Z1` validates archive paths before `ditto` extracts; `plutil` via `inspect_app_bundle` checks `app.olyvo.desktop`, the signed version and the executable. Nothing is executed until these checks pass.
+4. **Transactional install and rollback.** The app writes a 0600 `apply-<token>.json` in the updates directory, spawns the same binary with `--olyvo-apply-update <request.json>` and quits. The helper waits for the old pid to exit, renames the old `Olyvo.app` to a sibling backup, moves the staged app into place, and launches it with `--olyvo-update-confirm <marker>`. The new app writes that marker only after its first main window has opened. If the child exits or does not confirm within 30 seconds, the helper kills it, restores the backup, relaunches the old app, and records a `rolled_back` notice. On success it removes the backup and staging directory. A failure before the swap leaves the old bundle untouched. Only a regular `.app` bundle enables installation (a development build can check but cannot install).
+5. **User control and privacy.** The Settings → 软件更新 page shows the running version, manual checking, update notes/size, real download progress with cancellation, install-and-restart, and the one-shot result notice. Auto-check on launch is on by default and persisted as `auto_update_check` in `window.txt`; it can be disabled. Auto-check makes a direct HTTPS request to the fixed GitHub feed (and update archive URLs from the signed manifest), with no proxy inherited, no account/file data, and only `User-Agent: Olyvo/<version>`.
+6. **Release tooling.** `scripts/package_macos.sh` with `OLYVO_BUILD_UPDATE_ZIP=1` creates `Olyvo-<version>-<arch>-update.zip` after signing/notarization. `scripts/make_update_manifest.py` hashes artifacts, builds the payload, signs it with the release private key, verifies with the committed public key, and writes `olyvo-update.json`. Release operators upload both archives and the manifest to the latest non-prerelease GitHub Release. Private key loss/rotation and full steps are in `docs/UPDATES.md`.
+
+Consequences and limits:
+
+- Only macOS is covered. Windows/Linux and other updater frameworks remain out of scope.
+- This is a full-zip updater: no delta packages, no silent install, no resume, no downgrade, and no automatic rollback after the new app has confirmed its window.
+- Application-level manifest verification is independent of macOS codesign/notarization; official releases should still use `scripts/package_macos.sh`'s signing and notarization credentials.
+- Updating `crates/update` is a new workspace member, not a new third-party dependency; transport uses the already approved `ureq`/`sha2` family.
+- This records an explicit scope change from the 2026-11-15 no-auto-update note; the older note is left in place with this cross-reference.

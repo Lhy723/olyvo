@@ -208,6 +208,18 @@ fn auto_index_refresh_defaults_off_and_round_trips_only_known_intervals() {
 }
 
 #[test]
+fn auto_update_check_defaults_on_and_round_trips_false() {
+    assert!(UiPrefs::default().auto_update_check);
+    let prefs = UiPrefs {
+        auto_update_check: false,
+        ..UiPrefs::default()
+    };
+    assert!(!parse_prefs(&format_prefs(&prefs)).auto_update_check);
+    assert!(parse_prefs("auto_update_check=maybe").auto_update_check);
+    assert!(!parse_prefs("auto_update_check=0").auto_update_check);
+}
+
+#[test]
 fn malformed_prefs_fall_back_to_defaults() {
     let prefs = parse_prefs("width=nope\nheight=12\nroute=unknown\njunk");
     let prefs = prefs.sanitized();

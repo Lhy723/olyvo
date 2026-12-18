@@ -74,7 +74,7 @@ These are **not** approved and must not appear as roadmap commitments without a 
 - **AI classification, duplicate detection, photo organization**.
 - **A browsable local-disk location** (local disk is a v1.1 candidate; v1 only uses a temp directory for download/open).
 - **Multiple windows/tabs**; **Windows/Linux release** (protocol-level support is retained, GUI QA is macOS only).
-- **Telemetry, crash reporting, auto-update, paid services**.
+- **Telemetry, crash reporting, paid services**. (Owner-approved auto-update added 2026-12-18; see ADR-0016 and docs/UPDATES.md.)
 - **Bidirectional rclone RC**; never enable the RC server.
 
 ## Release gate (v1)

@@ -32,6 +32,7 @@ use crate::services::transfer_service::{
     self, PollReport, TaskId, TaskSnapshot, TaskState, TransferCapabilities, TransferRequest,
     TransferService,
 };
+use crate::services::update_service::UpdateService;
 use crate::session::{
     ActiveSheet, Command, Connection, FileComparePair, FocusMovement, PaneId, PaneLayout, Route,
     SortColumn, TransferSnapshot, WorkspaceView,
@@ -194,6 +195,7 @@ pub(crate) struct OlyvoApp {
     transfers_view: Entity<TransfersView>,
     add_cloud_view: Entity<AddCloudView>,
     settings_view: Entity<SettingsView>,
+    update_service: Entity<UpdateService>,
     transfer_pill: Entity<TransferPillView>,
     status_bar: Entity<StatusBarView>,
     toast_host: Entity<ToastHost>,
@@ -218,6 +220,7 @@ pub(crate) struct OlyvoApp {
     capability_timeout_ms: u64,
     transfer_bandwidth_limit: TransferBandwidthLimit,
     auto_index_refresh: AutoIndexRefreshInterval,
+    auto_update_check: bool,
     saved_searches: Vec<SavedSearch>,
     saved_searches_data_dir: Option<PathBuf>,
     saved_searches_ready: bool,
@@ -379,6 +382,7 @@ impl OlyvoApp {
         prefs.capability_timeout_ms = self.capability_timeout_ms;
         prefs.transfer_bandwidth_limit = self.transfer_bandwidth_limit;
         prefs.auto_index_refresh = self.auto_index_refresh;
+        prefs.auto_update_check = self.auto_update_check;
         prefs
     }
 
@@ -399,6 +403,7 @@ impl OlyvoApp {
             capability_timeout_ms: self.capability_timeout_ms,
             transfer_bandwidth_limit: self.transfer_bandwidth_limit,
             auto_index_refresh: self.auto_index_refresh,
+            auto_update_check: self.auto_update_check,
         };
         self.settings_view
             .update(cx, |view, cx| view.sync_prefs(settings_prefs, cx));

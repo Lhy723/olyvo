@@ -13,6 +13,7 @@ Olyvo 是一个本地优先的 macOS 多云盘工作台：在同一个窗口里�
 - **跨云复制** — 预览 → 确认 → 后台执行 → 逐文件校验收据。默认跳过同名文件，不覆盖、不删除、不移动；未完成或未校验的状态会如实显示。
 - **账号接入** — 应用内 OAuth 引导、通用 rclone 后端配置表单，以及导入已有 remote。
 - **本地优先** — 设置、复制历史和可选索引放在本机应用数据目录；不收集遥测。
+- **应用内更新** — 默认启动时检查签名更新；在设置 →「软件更新」下载校验后安装并重启，失败自动回滚，也可关闭自动检查。
 - **只读 CLI** — `doctor` / `remotes` / `ls` / `plan-copy` / `transfers` / `catalog status`。
 
 ## 快速开始
@@ -52,6 +53,7 @@ Linux / Windows 保留部分代码路径，但当前只对 macOS 做发布与 QA
 | `crates/transfer/` | 无 UI 的传输引擎：manifest → approve → execute → verify → retry |
 | `crates/catalog/`、`crates/catalog-rclone/` | SQLite FTS5 文件名索引、扫描生命周期与 rclone 数据源 |
 | `crates/credentials/`、`crates/oauth/` | Keychain 存储，以及 PKCE / loopback / exchange / refresh 协议层 |
+| `crates/update/` | 签名更新清单、RSA 验证、更新包校验与安全安装 |
 | `fixtures/`、`scripts/`、`docs/` | 脱敏的 rclone 样本、工程检查脚本与项目文档 |
 
 更完整的分层与数据流见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -75,6 +77,7 @@ CI 配置在 `.github/workflows/`；工具链、测试范围与签名说明见 [
 - `catalog.sqlite3`：可选的本地文件名索引，默认关闭，只保存元数据。
 - `settings.txt`、`window.txt`：主题与窗口状态。
 - `rclone.conf`：仅供通用后端配置使用的应用独占配置。密钥会在本机明文保存；应用会在写入前明确警示。Olyvo 不直接读写用户自己的 `~/.config/rclone/rclone.conf` 或 `RCLONE_CONFIG` 指向的配置。
+- `updates/`：下载暂存的更新包与最近安装结果；不含账号信息。自动检查每次启动访问 GitHub 发布页，可在设置关闭。
 
 卸载应用不会自动删除 Keychain 条目，请先在应用内断开账号。删除应用数据目录不会影响任何云端文件。
 
@@ -85,6 +88,7 @@ CI 配置在 `.github/workflows/`；工具链、测试范围与签名说明见 [
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — crate 边界与生命周期
 - [docs/SECURITY.md](docs/SECURITY.md) — 凭据、索引隐私与 rclone 进程规则
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — 工具链、测试、签名与本地数据
+- [docs/UPDATES.md](docs/UPDATES.md) — 应用内更新的信任模型、发布流程与回滚
 - [docs/ROADMAP.md](docs/ROADMAP.md) — 路线图
 
 ## 许可

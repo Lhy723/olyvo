@@ -186,6 +186,7 @@ impl OlyvoApp {
             capability_timeout_ms: self.capability_timeout_ms,
             transfer_bandwidth_limit: self.transfer_bandwidth_limit,
             auto_index_refresh: self.auto_index_refresh,
+            auto_update_check: self.auto_update_check,
         }
     }
 }

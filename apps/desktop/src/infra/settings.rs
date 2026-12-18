@@ -560,6 +560,7 @@ pub(crate) struct UiPrefs {
     pub browse_view_mode: BrowseViewMode,
     pub transfer_bandwidth_limit: TransferBandwidthLimit,
     pub auto_index_refresh: AutoIndexRefreshInterval,
+    pub auto_update_check: bool,
 }
 
 impl Default for UiPrefs {
@@ -584,6 +585,7 @@ impl Default for UiPrefs {
             browse_view_mode: BrowseViewMode::List,
             transfer_bandwidth_limit: TransferBandwidthLimit::Unlimited,
             auto_index_refresh: AutoIndexRefreshInterval::Off,
+            auto_update_check: true,
         }
     }
 }
@@ -1011,6 +1013,13 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                     prefs.transfer_bandwidth_limit = limit;
                 }
             }
+            "auto_update_check" => {
+                prefs.auto_update_check = match value.trim() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => prefs.auto_update_check,
+                };
+            }
             // One persisted tab per line: `tabs.<index>.route=<route>` and,
             // only for a tab left on Browse, `tabs.<index>.path=<remote:path>`
             // plus `tabs.<index>.secondary_path=<remote:path>` when the right
@@ -1069,7 +1078,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
     let mut raw = format!(
         "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nrow_density={}\n\
          startup_page={}\ndefault_layout={}\ndefault_sort_col={}\ndefault_sort_dir={}\n\
-         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\ntransfer_bwlimit={}\nauto_index_refresh={}\n",
+         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\ntransfer_bwlimit={}\nauto_index_refresh={}\nauto_update_check={}\n",
         prefs.width.round() as i64,
         prefs.height.round() as i64,
         prefs.route.key(),
@@ -1087,6 +1096,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
         prefs.browse_view_mode.key(),
         prefs.transfer_bandwidth_limit.key(),
         prefs.auto_index_refresh.key(),
+        prefs.auto_update_check,
     );
     if let Some(last_remote) = &prefs.last_remote {
         raw.push_str(&format!("last_remote={last_remote}\n"));
