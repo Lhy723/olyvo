@@ -84,7 +84,7 @@ impl RcloneState {
     }
 }
 
-fn parse_version(raw: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn parse_version(raw: &str) -> Option<(u32, u32, u32)> {
     let token = raw.lines().next()?.split_whitespace().find_map(|token| {
         let rest = token.strip_prefix('v')?;
         rest.chars()

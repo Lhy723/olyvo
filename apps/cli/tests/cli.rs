@@ -83,6 +83,7 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("XDG_DATA_HOME", &self.data)
             .env("OLYVO_TEST_ARGS", &self.args_log)
+            .env("OLYVO_TEST_DISABLE_WELL_KNOWN_RCLONE", "1")
             .env("PATH", &self.bin);
         command
     }

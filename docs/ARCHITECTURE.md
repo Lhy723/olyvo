@@ -266,7 +266,7 @@ Details that constrain the implementation:
 - Never write the user's `rclone.conf` or call `rclone config create/update` on their behalf. ADR-0012 permits only the separately approved app-owned `~/Library/Application Support/Olyvo/rclone.conf` path under its confirmation/masking/backup rules; S7c/M46 implements that writer.
 - Never log argv/env containing tokens, request/response bodies, stderr or filenames by default.
 - Keep subprocess, SQLite and file IO off the UI thread; use request IDs/generation tokens.
-- Release builds use an absolute, bundled, signed rclone path and verify `>=1.76.0`; development may use `PATH` with a warning.
+- Release builds use the user's local rclone (PATH, then /opt/homebrew/bin/rclone and /usr/local/bin/rclone) and verify `>=1.76.0`; Olyvo does not bundle rclone (ADR-0017).
 - macOS is the release target; Linux/Windows stay at protocol level until a platform QA task exists. Non-macOS OAuth is disabled until a platform credential store is implemented (pending human approval).
 - Do not add telemetry or crash reporting without approval. Auto-update is limited to the signed-release flow in ADR-0016 / docs/UPDATES.md.
 

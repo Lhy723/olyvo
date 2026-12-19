@@ -12,7 +12,9 @@ mod managed;
 mod parse;
 mod process;
 
-pub use crate::discovery::{RcloneSource, ResolvedRclone, resolve_rclone_executable};
+pub use crate::discovery::{
+    RcloneSource, ResolvedRclone, reset_rclone_executable_cache, resolve_rclone_executable,
+};
 pub use about::{AboutProbeError, StorageAboutOutcome, StorageQuota};
 pub use app_owned::{
     APP_OWNED_CONFIG_FILE, AUTHORIZE_TIMEOUT, AppOwnedConfigError, AppOwnedConfigPath,

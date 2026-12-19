@@ -22,6 +22,7 @@ Status vocabulary: **accepted** = decided; **provisional** = temporary; **supers
 | 0014 | 2026-11-21 | accepted; implemented | Safe same-directory rename, optimistic-locking edit write-back, optional Google Drive writable scopes |
 | 0015 | 2026-11-23 | accepted; implemented | ADR-0013 is the only v1 desktop OAuth path; `keychain-oauth` becomes an opt-in feature |
 | 0016 | 2026-12-18 | accepted; implemented | Signed in-app auto-update for macOS: signed feed, staged verification and rollback |
+| 0017 | 2026-12-20 | accepted; implemented | Local rclone only: no bundling; Homebrew-managed install/update |
 
 ## ADR-0001: Native Rust + GPUI Kit
 
@@ -339,11 +340,11 @@ On 2026-11-15 the project owner recorded the approvals below. **Approved** items
 | 5 | **Biometrics** — none vs optional “require Touch ID on launch” | **Approved default:** none in v1. **Not approved:** enabling a Touch ID requirement; that is a future decision. | `kSecAccessControlUserPresence`, locked-screen refresh failures, extra UX and test matrix |
 | 6 | **Cross-platform OAuth** — disabled vs app-owned `0600` persistence | **Approved 2026-11-20 (ADR-0013):** interactive desktop OAuth (`Google Drive drive.readonly`, `OneDrive`, `Dropbox`) uses controlled `rclone --config= authorize` and persists in Olyvo's cross-platform app-owned `0600` `rclone.conf` (`~/Library/Application Support/Olyvo/rclone.conf` on macOS, `%APPDATA%\Olyvo\rclone.conf` on Windows) with no per-launch password prompt; `olyvo-credentials` keeps its Keychain-only crate invariant (`no plaintext fallback`). | User responsibility for FileVault / BitLocker disk encryption and OS account boundary |
 | 7 | **GPUI Kit 0.9.1 upgrade** (secondary, recorded by S3) | **Pending.** | Dependency security fix; separate task after release notes and test re-run; do not fold into a feature PR |
-| 8 | **rclone distribution** (secondary) | **Pending.** | Bundle/sign a fixed rclone ≥1.76.0 in release; `PATH` in development with a warning; prevents PATH hijacking |
+| 8 | **rclone distribution** (secondary) | **Decided 2026-12-20: no bundling (ADR-0017).** | Use the user's local rclone; Homebrew-mediated install/update is allowed; never edit Homebrew-managed files |
 | 9 | **Brand/privacy policy/domain** (secondary) | **Pending.** | Google/Dropbox verification requires public materials; ADR-0004 still provisional |
 | 10 | **Telemetry / conflict “keep both” / local-disk location** (secondary) | **Pending / not approved.** | Each needs its own product and safety review; local disk remains a v1.1 candidate |
 
-**Resolved by ADR-0014 (2026-11-21):** Safe same-directory cloud rename (`rclone moveto`), optimistic-locking edit write-back, and optional user-selected Google Drive writable scopes (`drive` / `drive.file`) are now approved. **Still unapproved, explicitly:** the MAS/App Sandbox distribution choice, SQLCipher, enabling launch biometrics, rclone bundling/signing, brand/privacy/domain, telemetry, “keep both”, a browsable local-disk location, and automatic rclone install/upgrade. None of these may be implemented by implication.
+**Resolved by ADR-0014 (2026-11-21):** Safe same-directory cloud rename (`rclone moveto`), optimistic-locking edit write-back, and optional user-selected Google Drive writable scopes (`drive` / `drive.file`) are now approved. **Still unapproved, explicitly:** the MAS/App Sandbox distribution choice, SQLCipher, enabling launch biometrics, brand/privacy/domain, telemetry, “keep both”, a browsable local-disk location. **Superseded 2026-12-20 by ADR-0017:** rclone is not bundled; Homebrew-mediated local rclone install/update is approved. None of these may be implemented by implication.
 
 ## ADR-0014: Safe same-directory cloud rename (`rclone moveto`), optimistic-locking edit write-back, and optional Google Drive writable scopes
 
@@ -479,3 +480,16 @@ Consequences and limits:
 - Application-level manifest verification is independent of macOS codesign/notarization; official releases should still use `scripts/package_macos.sh`'s signing and notarization credentials.
 - Updating `crates/update` is a new workspace member, not a new third-party dependency; transport uses the already approved `ureq`/`sha2` family.
 - This records an explicit scope change from the 2026-11-15 no-auto-update note; the older note is left in place with this cross-reference.
+
+## ADR-0017: Local rclone only; Homebrew-managed install/update
+
+Date: 2026-12-20. Status: accepted; implemented.
+
+Context: the owner recalled the original design: rclone must not be put in the app package. The 2026-11-15 approval record indeed marked `rclone distribution` Pending and explicitly left `rclone bundling/signing` and `automatic rclone install/upgrade` unapproved. A later full package nevertheless shipped a bundled rclone; this ADR reverses that default.
+
+Decision:
+1. Olyvo does not bundle rclone. `scripts/package_macos.sh` defaults `OLYVO_BUNDLE_RCLONE=0`; the old full/lite split is removed. The legacy `OLYVO_BUNDLE_RCLONE=1` switch is not for releases. The app uses the user's locally installed rclone and keeps the `>=1.76.0` floor.
+2. Discovery order is PATH, then the well-known macOS install directories (`/opt/homebrew/bin/rclone`, `/usr/local/bin/rclone`), then the bare name for an actionable error. Homebrew's symlink shims are accepted; the bundle-copy symlink rule remains for any legacy bundle. The resolver is re-settable so an install can be re-probed in the same process.
+3. Homebrew path: Settings → 存储配置与诊断 shows "通过 Homebrew 安装 rclone" when missing or "通过 Homebrew 升级 rclone" when a parsed version is below 1.76.0. Olyvo finds `/opt/homebrew/bin/brew` / `/usr/local/bin/brew`, runs `brew install rclone` or `brew upgrade rclone` with argv arrays and `HOMEBREW_NO_AUTO_UPDATE=1`, and never overwrites Homebrew-owned files. Upgrade is only attempted after `brew list --versions rclone` confirms Homebrew owns it. After success the resolver cache is reset and Command::Probe runs.
+4. This supersedes the 2026-11-15 `rclone distribution` pending item and the earlier "bundled signed rclone" notes in ARCHITECTURE/SECURITY/DEVELOPMENT. A no-Homebrew fallback is a follow-up, not part of this cut.
+5. A version string that cannot be parsed does not authorize a brew action (no false Outdated claim).

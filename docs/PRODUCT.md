@@ -88,7 +88,7 @@ This is the canonical release gate; `docs/ROADMAP.md` G5 must match it item for 
 5. **Verification honesty:** the receipt distinguishes “copied (unverified)”, “verified by size”, “verified by hash” and “skipped (same name)”, and explains when a provider cannot provide a hash.
 6. **Credential containment:** a sentinel token appears in no log, journal, settings file, UI string, argv or diagnostic export; the only bearer credential in the rclone child environment is a short-lived access token; no refresh token or Microsoft/Dropbox client secret is present; Google’s public desktop `client_secret` may be present because rclone requires it and is not treated as a bearer credential.
 7. **Index privacy:** indexing is off by default; the data directory is `0700` and database files `0600`; “clear index” leaves no recoverable filename rows in the database, WAL or SHM.
-8. **Packaging:** a signed, notarized app installs and launches on a clean macOS user account; the bundled rclone passes the `>=1.76.0` version check.
+8. **Packaging:** a signed, notarized app installs and launches on a clean macOS user account; it uses the user's local rclone and verifies `>=1.76.0` (ADR-0017).
 9. **Chinese input:** IME QA passes on the filter → results → copy preview → destination picker path; no stale Pinyin candidate window remains after focus transfer.
 10. **No unsupported destructive feature** ships under a different name.
 

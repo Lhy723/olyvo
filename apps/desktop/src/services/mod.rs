@@ -7,6 +7,7 @@ pub(crate) mod catalog;
 pub(crate) mod download_service;
 #[allow(dead_code)]
 pub(crate) mod onboarding_service;
+pub(crate) mod rclone_manager;
 #[allow(dead_code)]
 pub(crate) mod thumbnail_service;
 pub(crate) mod transfer_service;

@@ -1,23 +1,21 @@
 //! Where the `rclone` executable comes from.
 //!
-//! macOS launches a double-clicked `.app` with a minimal `PATH`
-//! (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `PathBuf::from("rclone")`
-//! cannot work on a clean account even though `scripts/package_macos.sh`
-//! ships a copy in `Contents/Resources`. Resolution therefore tries, in order:
+//! Olyvo does not ship rclone. macOS launches a double-clicked `.app` with a
+//! minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so resolution also
+//! checks the well-known macOS install directories:
 //!
-//! 1. the sibling `../Resources/rclone` of `Contents/MacOS/<binary>`,
-//! 2. `rclone` on `PATH` (terminal launches, development),
-//! 3. the well-known macOS install directories,
-//! 4. the bare name, so the existing `probe()` reports an actionable error.
+//! 1. `rclone` on `PATH` (terminal launches),
+//! 2. the well-known macOS install directories (Homebrew, /usr/local),
+//! 3. the bare name, so `probe()` reports an actionable error.
 //!
-//! Only regular, executable files are accepted and a symlinked bundle copy is
-//! rejected: the bundle is a trusted boundary and must not be redirected out
-//! of it. No environment variable or user setting may override the order.
+//! PATH and well-known candidates may be symlinks: Homebrew links its shims to
+//! versioned Cellar paths and must be accepted. A bundle copy is still never
+//! trusted when it is a symlink. No environment variable may override the order.
 
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 /// Where a resolved `rclone` was found. Closed vocabulary: it is shown in the
@@ -53,18 +51,32 @@ pub struct ResolvedRclone {
     pub source: RcloneSource,
 }
 
-/// Resolution is a few `stat` calls over a fixed candidate list; doing it once
-/// per process also keeps every client (catalog, backend, config sink) on the
-/// same executable.
-pub fn resolve_rclone_executable() -> &'static ResolvedRclone {
-    static RESOLVED: OnceLock<ResolvedRclone> = OnceLock::new();
-    RESOLVED.get_or_init(|| {
-        resolve_with(
-            std::env::current_exe().ok().as_deref(),
-            std::env::var_os("PATH").as_deref(),
-            well_known_paths(),
-        )
-    })
+static RESOLVED: OnceLock<Mutex<Option<ResolvedRclone>>> = OnceLock::new();
+
+/// Resolution is a few `stat` calls over a fixed candidate list. It is cached
+/// so every client (catalog, backend, config sink) sees the same executable,
+/// and can be reset after rclone is installed with Homebrew.
+pub fn resolve_rclone_executable() -> ResolvedRclone {
+    let cell = RESOLVED.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(resolved) = guard.as_ref() {
+        return resolved.clone();
+    }
+    let resolved = resolve_with(
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        well_known_paths(),
+    );
+    *guard = Some(resolved.clone());
+    resolved
+}
+
+/// Forget the resolved binary after a Homebrew install/upgrade so the next
+/// probe sees the new executable.
+pub fn reset_rclone_executable_cache() {
+    if let Ok(mut guard) = RESOLVED.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = None;
+    }
 }
 
 /// Test seam: the real resolver is `resolve_rclone_executable`.
@@ -94,7 +106,7 @@ fn resolve_with(
 
     if let Some(found) = well_known
         .iter()
-        .find(|candidate| is_trusted_executable(candidate))
+        .find(|candidate| is_executable_file(candidate))
     {
         return ResolvedRclone {
             path: found.clone(),
@@ -109,6 +121,12 @@ fn resolve_with(
 }
 
 fn well_known_paths() -> &'static [PathBuf] {
+    // Test-only isolation: CLI integration tests set a sentinel PATH to simulate
+    // a host with no rclone; otherwise a real Homebrew rclone leaks in.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("OLYVO_TEST_DISABLE_WELL_KNOWN_RCLONE").is_some() {
+        return &[];
+    }
     #[cfg(target_os = "macos")]
     {
         static WELL_KNOWN: OnceLock<Vec<PathBuf>> = OnceLock::new();
@@ -136,19 +154,17 @@ fn bundled_sibling(current_exe: &Path) -> Option<PathBuf> {
         return None;
     }
     let candidate = contents.join("Resources").join("rclone");
-    is_trusted_executable(&candidate).then_some(candidate)
+    if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| !meta.file_type().is_symlink())
+        && is_executable_file(&candidate)
+    {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
-/// A regular executable file. A symlink is rejected so a tampered bundle cannot
-/// point the copy outside itself; `is_executable_file` already rejects
-/// directories and non-executable files.
-fn is_trusted_executable(path: &Path) -> bool {
-    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if link_meta.file_type().is_symlink() {
-        return false;
-    }
+/// A real executable file, following symlinks (Homebrew paths are symlinks).
+fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -170,7 +186,7 @@ fn find_in(executable: &Path, directories: impl IntoIterator<Item = PathBuf>) ->
     let name = executable.file_name()?;
     for directory in directories {
         let candidate = directory.join(name);
-        if is_trusted_executable(&candidate) {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -280,6 +296,22 @@ mod tests {
         let resolved = resolve_with(Some(&exe), Some(OsStr::new("")), &[]);
         assert_eq!(resolved.source, RcloneSource::FallbackName);
         assert_eq!(resolved.path, PathBuf::from("rclone"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn symlink_in_path_is_accepted_like_a_homebrew_shim() {
+        let root = temp_dir("path-symlink");
+        let real = root.join("real-rclone");
+        write_executable(&real);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let link = bin.join("rclone");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let resolved = resolve_with(None, Some(OsStr::new(bin.to_str().unwrap())), &[]);
+        assert_eq!(resolved.source, RcloneSource::PathEnv);
+        assert_eq!(resolved.path, link);
         let _ = std::fs::remove_dir_all(root);
     }
 

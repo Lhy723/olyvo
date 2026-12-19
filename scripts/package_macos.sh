@@ -5,8 +5,9 @@
 # What it does, in order:
 #   1. verifies the toolchain and the installed rclone version (>= 1.76.0);
 #   2. builds `olyvo-desktop` in release mode;
-#   3. assembles `Olyvo.app` with Info.plist, the binary, an optional icon,
-#      an optional bundled rclone and an SBOM (crate licences);
+#   3. assembles `Olyvo.app` with Info.plist, the binary, an optional icon
+#      and an SBOM (crate licences). It does not bundle rclone: users bring
+#      their own local rclone (>= 1.76.0);
 #   4. signs / notarizes only when the caller supplies credentials;
 #   5. runs the structural + rclone self-checks and prints an honest summary.
 #
@@ -17,11 +18,8 @@
 #   OLYVO_ARCH           arm64 | x86_64                (default: uname -m)
 #   OLYVO_VERSION        CFBundleShortVersionString     (default: workspace version)
 #   OLYVO_BUNDLE_ID      CFBundleIdentifier             (default: app.olyvo.desktop)
-#   OLYVO_RCLONE_BIN     rclone to embed                (default: rclone on PATH)
-#   OLYVO_BUNDLE_RCLONE  1 to copy rclone into the app  (default: 1)
-#   OLYVO_VARIANT        full | lite  (default: full). "lite" omits the bundled
-#                        rclone and names the artefacts -lite, for users who
-#                        already have rclone on PATH
+#   OLYVO_RCLONE_BIN     rclone used for the self-check  (default: rclone on PATH)
+#   OLYVO_BUNDLE_RCLONE  1 = legacy opt-in bundling      (default: 0; releases must not bundle)
 #   OLYVO_ICON           .icns or 1024px .png           (default: none)
 #   OLYVO_CODESIGN_IDENTITY  Developer ID Application: … (default: unsigned)
 #   OLYVO_NOTARY_PROFILE     notarytool keychain profile (default: skip)
@@ -68,15 +66,6 @@ else
 fi
 note "architecture: $ARCH (rust target: $RUST_TARGET)"
 
-VARIANT="${OLYVO_VARIANT:-full}"
-case "$VARIANT" in
-  full | lite) ;;
-  *) fail "OLYVO_VARIANT must be full or lite (got '$VARIANT')" ;;
-esac
-if [[ "$VARIANT" == "lite" ]]; then
-  OLYVO_BUNDLE_RCLONE=0
-  note "lite variant: rclone will NOT be bundled; the app needs one on PATH"
-fi
 
 print_size_summary() {
   python3 - "$BINARY_SRC" "$APP" "${DMG:-}" "$APP/Contents/Resources/olyvo.icns" <<'PY'
@@ -130,7 +119,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required for version chec
 
 # --- rclone discovery + version floor ------------------------------------
 RCLONE_BIN="${OLYVO_RCLONE_BIN:-$(command -v rclone || true)}"
-if [[ "${OLYVO_BUNDLE_RCLONE:-1}" == "1" ]]; then
+if [[ "${OLYVO_BUNDLE_RCLONE:-0}" == "1" ]]; then
   [[ -n "$RCLONE_BIN" && -x "$RCLONE_BIN" ]] \
     || fail "rclone >= $MIN_RCLONE is required (set OLYVO_RCLONE_BIN or install rclone); use OLYVO_BUNDLE_RCLONE=0 to omit it"
   RCLONE_VERSION_LINE="$("$RCLONE_BIN" version 2>/dev/null | head -n 1 || true)"
@@ -247,7 +236,7 @@ ${ICON_KEY}
 PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null || fail "generated Info.plist is invalid"
 
-if [[ "${OLYVO_BUNDLE_RCLONE:-1}" == "1" ]]; then
+if [[ "${OLYVO_BUNDLE_RCLONE:-0}" == "1" ]]; then
   install -m 0755 "$RCLONE_BIN" "$APP/Contents/Resources/rclone"
   note "bundled rclone: $(basename "$RCLONE_BIN")"
 fi
@@ -294,7 +283,7 @@ for name, version, license_text, source in rows:
     print(f"{name} {version} | {license_text} | {source}")
 PY
 
-if [[ "${OLYVO_BUNDLE_RCLONE:-1}" == "1" ]]; then
+if [[ "${OLYVO_BUNDLE_RCLONE:-0}" == "1" ]]; then
   RCLONE_PREFIX="$(dirname "$(dirname "$RCLONE_BIN")")"
   # Homebrew keeps the licence in the Cellar, not next to the linked binary, so
   # a plain `dirname` walk never finds it.
@@ -357,7 +346,7 @@ PY
   note "bundled rclone self-check: $BUNDLED_VERSION"
 fi
 
-note "bundle: $APP ($VARIANT)"
+note "bundle: $APP (no bundled rclone by default)"
 note "size: $(du -sh "$APP" | cut -f1)"
 if [[ "$SIGNED" == "1" ]]; then
   note "signature: Developer ID (${OLYVO_CODESIGN_IDENTITY})"
@@ -366,11 +355,7 @@ else
 fi
 # --- optional disk image (R3 distribution) -------------------------------
 if [[ "${OLYVO_BUILD_DMG:-0}" == "1" ]]; then
-  if [[ "$VARIANT" == "lite" ]]; then
-    DMG="$OUT_DIR/$APP_NAME-$VERSION-$ARCH-lite.dmg"
-  else
-    DMG="$OUT_DIR/$APP_NAME-$VERSION-$ARCH.dmg"
-  fi
+  DMG="$OUT_DIR/$APP_NAME-$VERSION-$ARCH.dmg"
   STAGE="$(mktemp -d "${TMPDIR:-/tmp}/olyvo-dmg.XXXXXX")"
   trap 'rm -rf "$STAGE"' EXIT
   cp -R "$APP" "$STAGE/"

@@ -453,6 +453,19 @@ impl SettingsView {
             let s_rollback = store;
             let b_export = b_diag.clone();
             let export_state = b_diag.read(cx).diagnostics_export.clone();
+            let rclone_version = b_diag
+                .read(cx)
+                .store
+                .read(cx)
+                .state()
+                .rclone_version()
+                .map(str::to_owned);
+            let rclone_action =
+                crate::services::rclone_manager::action_for_version(rclone_version.as_deref());
+            let brew_available = crate::services::rclone_manager::find_homebrew().is_some();
+            let rclone_action_busy = b_diag.read(cx).rclone_action_busy;
+            let rclone_action_outcome = b_diag.read(cx).rclone_action_outcome.clone();
+            let b_rclone_action = b_diag.clone();
 
             v_flex()
                 .w_full()
@@ -471,6 +484,56 @@ impl SettingsView {
                     &mono,
                     &palette,
                 ))
+                .when_some(rclone_action, |this, action| {
+                    let button = Button::new("settings-rclone-homebrew")
+                        .small()
+                        .label(if rclone_action_busy {
+                            "正在通过 Homebrew 处理…"
+                        } else {
+                            action.label()
+                        })
+                        .disabled(rclone_action_busy)
+                        .on_click({
+                            let b = b_rclone_action.clone();
+                            move |_, _, cx| {
+                                SettingsBridge::start_homebrew_rclone_action(b.clone(), cx);
+                            }
+                        });
+                    if brew_available {
+                        this.child(
+                            record_card(&palette, SPACE_MD, SPACE_XS)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(palette.text)
+                                        .child("由 Homebrew 管理本机 rclone"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(action.label()),
+                                )
+                                .child(button),
+                        )
+                    } else {
+                        this.child(
+                            Alert::warning(
+                                "settings-rclone-no-brew",
+                                "未检测到 Homebrew。请安装 Homebrew，或从 rclone.org 手动安装 1.76.0 或更高版本。",
+                            )
+                            .title("需要本机 rclone"),
+                        )
+                    }
+                })
+                .when_some(rclone_action_outcome, |this, outcome| {
+                    if outcome.ok {
+                        this.child(Alert::success("settings-rclone-action-ok", outcome.message).title("rclone 更新"))
+                    } else {
+                        this.child(Alert::error("settings-rclone-action-err", outcome.message).title("rclone 更新失败"))
+                    }
+                })
                 .child(kv_row(
                     "应用独占配置回滚",
                     summary.rollback_status,

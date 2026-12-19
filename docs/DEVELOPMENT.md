@@ -171,9 +171,9 @@ Credentials are **not files**: `olyvo-credentials` stores the refresh token and 
 
 | Artefact | How | Notes |
 | --- | --- | --- |
-| `Olyvo.app` | `scripts/package_macos.sh` | ~120 MiB with the bundled rclone; `Info.plist`, optional icon, SBOM |
+| `Olyvo.app` | `scripts/package_macos.sh` | ~22 MiB; no bundled rclone (ADR-0017); `Info.plist`, optional icon, SBOM |
 | `Olyvo-<version>-<arch>.dmg` | `OLYVO_BUILD_DMG=1 scripts/package_macos.sh` | contains `Olyvo.app` and an `/Applications` symlink; a `.dmg.sha256` is written next to it |
-| lite bundle | `OLYVO_VARIANT=lite OLYVO_BUILD_DMG=1 scripts/package_macos.sh` | no bundled rclone; artefacts carry `-lite`; needs `rclone` on `PATH` |
+| bundled legacy (not for release) | `OLYVO_BUNDLE_RCLONE=1 scripts/package_macos.sh` | opt-in only; ADR-0017 says releases must not bundle rclone |
 | signed build | `OLYVO_CODESIGN_IDENTITY="Developer ID Application: …"` | app and DMG are signed; with `OLYVO_NOTARY_PROFILE` the DMG is notarized and stapled |
 | unsigned build | default | the script prints `signature: NONE` and says Gatekeeper will block a double-click; local testing only |
 
@@ -204,14 +204,14 @@ exceeds **22 MB** or the icon exceeds **400 KB**.
 `Cellar` copy; the script used to look only next to the linked binary, which is
 why the directory was empty.
 
-- The bundled `rclone` lives at `Contents/Resources/rclone` and is resolved first at runtime (`crates/rclone-adapter/src/discovery.rs`), so a Finder launch with the minimal `PATH` still works. The `>= 1.76.0` floor is checked both at packaging time and at startup.
+- Olyvo does not bundle rclone (ADR-0017). `crates/rclone-adapter/src/discovery.rs` resolves the user's local rclone from PATH, then `/opt/homebrew/bin/rclone` / `/usr/local/bin/rclone` (Homebrew symlinks accepted), and the `>= 1.76.0` floor is checked at startup. Settings → 存储配置与诊断 offers Homebrew install/upgrade when missing or outdated.
 - `hdiutil` prints deprecation warnings on recent macOS; the image is still created, mounts and contains the symlink. Re-verify after a macOS update.
 - Human approval is required before distributing a signed build (see `docs/DECISIONS.md`).
 
 ### Clean macOS account: install, first run, uninstall
 
 1. **Install** — copy the `.dmg` over, double-click it (signed build) or `hdiutil attach <file.dmg>` for a local test build, then drag `Olyvo.app` into `/Applications`. Never run it from the mounted volume: it disappears on eject.
-2. **First run** — the account has no Homebrew and no `rclone` on `PATH`. The app must still find its bundled copy: `诊断导出` should print `来源: 内置`, and adding an account must reach the live probe. This is the G5 #8 check.
+2. **First run** — a clean account has no rclone; the app shows the install guidance instead of a bundled copy. With a local rclone installed (PATH or `/opt/homebrew/bin`, `>=1.76.0`) the live probe should pass.
 3. **Smoke test** — connect one account, browse one folder, run `⌘K`, quit with `⌘Q`. `window.txt` in the data directory must record the last route.
 4. **Uninstall** — quit the app, then `disconnect` each account from inside the app *before* deleting it (Keychain items survive deleting the bundle), remove `/Applications/Olyvo.app`, then delete `~/Library/Application Support/olyvo` (journal, settings, index, app-owned `rclone.conf`).
 5. **Residue check** — `ls "~/Library/Application Support/olyvo"` must fail, and `security find-generic-password -s com.olyvo.credentials` (metadata only, no `-w`) must find nothing. Deleting any of this never touches a remote; it only forgets local history.

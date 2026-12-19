@@ -441,6 +441,8 @@ struct SettingsBridge {
     confirming_clear_index: bool,
     compacting_index: bool,
     diagnostics_export: Option<DiagnosticsExportState>,
+    rclone_action_busy: bool,
+    rclone_action_outcome: Option<RcloneActionOutcome>,
 }
 
 /// Result of the last "导出诊断摘要" action.
@@ -456,7 +458,68 @@ pub(crate) struct DiagnosticsExportState {
     pub failure: Option<&'static str>,
 }
 
+/// Result of the last "通过 Homebrew 安装/升级 rclone" action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RcloneActionOutcome {
+    pub ok: bool,
+    pub message: String,
+}
+
 impl SettingsBridge {
+    fn start_homebrew_rclone_action(bridge: Entity<Self>, cx: &mut App) {
+        let (busy, version) = {
+            let b = bridge.read(cx);
+            (
+                b.rclone_action_busy,
+                b.store.read(cx).state().rclone_version().map(str::to_owned),
+            )
+        };
+        if busy {
+            return;
+        }
+        let Some(action) = crate::services::rclone_manager::action_for_version(version.as_deref())
+        else {
+            return;
+        };
+        if crate::services::rclone_manager::find_homebrew().is_none() {
+            bridge.update(cx, |b, cx| {
+                b.rclone_action_outcome = Some(RcloneActionOutcome {
+                    ok: false,
+                    message: "未检测到 Homebrew。请先安装 Homebrew，或手动安装 rclone 1.76.0 或更高版本。".to_owned(),
+                });
+                cx.notify();
+            });
+            return;
+        }
+        bridge.update(cx, |b, cx| {
+            b.rclone_action_busy = true;
+            b.rclone_action_outcome = None;
+            cx.notify();
+        });
+        let store_for_probe = bridge.read(cx).store.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::services::rclone_manager::run_homebrew_action(action) });
+        cx.spawn(async move |cx| {
+            let outcome = work.await;
+            let ok = outcome.is_ok();
+            let message = match outcome {
+                Ok(()) => "Homebrew 操作完成，已重新检测 rclone。".to_owned(),
+                Err(message) => message,
+            };
+            bridge.update(cx, |b, cx| {
+                b.rclone_action_busy = false;
+                b.rclone_action_outcome = Some(RcloneActionOutcome { ok, message });
+                cx.notify();
+            });
+            if ok {
+                olyvo_rclone::reset_rclone_executable_cache();
+                store_for_probe.update(cx, |store, cx| store.dispatch(Command::Probe, cx));
+            }
+        })
+        .detach();
+    }
+
     fn start_index_compaction(bridge: Entity<Self>, cx: &mut App) {
         let (busy, available, scanning) = {
             let b = bridge.read(cx);
@@ -696,6 +759,8 @@ impl SettingsView {
             confirming_clear_index: false,
             compacting_index: false,
             diagnostics_export: None,
+            rclone_action_busy: false,
+            rclone_action_outcome: None,
         });
 
         let index_toast_host = cx.new(|_| ToastHost::with_scope("settings-index-toast"));

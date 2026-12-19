@@ -18,7 +18,7 @@ Olyvo 是一个本地优先的 macOS 多云盘工作台：在同一个窗口里�
 
 ## 快速开始
 
-需要 macOS、`rustup`（Rust 版本由 `rust-toolchain.toml` 固定）以及 **rclone 1.76.0 或更新版**。
+需要 macOS、`rustup`（Rust 版本由 `rust-toolchain.toml` 固定）以及 **本机安装的 rclone 1.76.0 或更新版**（Olyvo 不内置 rclone；可从 Homebrew 安装或在设置中通过 Homebrew 升级）。
 
 也可从 [GitHub Releases](https://github.com/Lhy723/olyvo/releases) 下载对应架构的 DMG（arm64 或 x86_64），挂载后把 Olyvo.app 拖入 Applications。
 
