@@ -704,9 +704,16 @@ impl HomeView {
                             .items_center()
                             .gap_2()
                             .child(
-                                Icon::new(remote_icon(remote))
-                                    .small()
-                                    .text_color(palette.accent_text),
+                                Icon::new(remote_icon(remote)).small().when(
+                                    remote
+                                        .backend
+                                        .as_deref()
+                                        .and_then(
+                                            crate::views::provider_icons::provider_for_backend,
+                                        )
+                                        .is_none(),
+                                    |icon| icon.text_color(palette.accent_text),
+                                ),
                             )
                             .child(
                                 div()

@@ -143,13 +143,10 @@ impl AddCloudView {
                                     .w_full()
                                     .items_center()
                                     .justify_between()
-                                    .child(Icon::new(IconName::Cloud).small().text_color(
-                                        if is_active {
-                                            palette.accent_text
-                                        } else {
-                                            palette.text_muted
-                                        },
-                                    ))
+                                    .child(
+                                        crate::views::provider_icons::provider_icon(provider)
+                                            .small(),
+                                    )
                                     .child(
                                         status_badge(badge_label, badge_tone, cx)
                                             .flex_shrink_0()

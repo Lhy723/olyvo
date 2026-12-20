@@ -8,6 +8,7 @@ pub(crate) mod format;
 pub(crate) mod header;
 pub(crate) mod home;
 pub(crate) mod inspector;
+pub(crate) mod provider_icons;
 pub(crate) mod recent;
 pub(crate) mod settings_page;
 pub(crate) mod sheets;

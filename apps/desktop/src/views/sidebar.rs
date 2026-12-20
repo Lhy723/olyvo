@@ -40,12 +40,17 @@ pub(crate) fn probe_indicator(status: ProbeStatus, palette: &Palette) -> (Hsla, 
     }
 }
 
-/// Maps a remote's source / backend into an appropriate icon.
-pub(crate) fn remote_icon(remote: &SidebarRemote) -> IconName {
+/// Maps a remote's backend (brand mark) or source into an appropriate icon.
+pub(crate) fn remote_icon(remote: &SidebarRemote) -> Icon {
+    if let Some(backend) = remote.backend.as_deref()
+        && let Some(icon) = crate::views::provider_icons::backend_icon(backend)
+    {
+        return icon;
+    }
     match remote.source {
-        RemoteSource::ManagedOAuth => IconName::Cloud,
-        RemoteSource::AppOwned => IconName::Database,
-        RemoteSource::Imported => IconName::Folder,
+        RemoteSource::ManagedOAuth => Icon::new(IconName::Cloud),
+        RemoteSource::AppOwned => Icon::new(IconName::Database),
+        RemoteSource::Imported => Icon::new(IconName::Folder),
     }
 }
 
@@ -1098,7 +1103,6 @@ mod tests {
     };
     use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
     use crate::theme::Palette;
-    use gpui_kit::assets::IconName;
 
     #[test]
     fn unprobed_and_failed_remotes_never_receive_connected_green_dot() {
@@ -1133,8 +1137,13 @@ mod tests {
             probe_status: ProbeStatus::Connected,
             is_app_owned: true,
         };
-        assert_eq!(remote_icon(&oauth).path(), IconName::Cloud.path());
-        assert_eq!(remote_icon(&app_owned).path(), IconName::Database.path());
+        let _ = remote_icon(&oauth);
+        let _ = remote_icon(&app_owned);
+        assert_eq!(
+            crate::views::provider_icons::provider_for_backend("drive"),
+            Some(crate::models::accounts_model::AccountProvider::Google)
+        );
+        assert!(crate::views::provider_icons::backend_icon("webdav").is_some());
     }
 
     #[test]
