@@ -657,23 +657,8 @@ impl OlyvoApp {
                 view
             })
         };
-        let status_bar = {
-            let on_change_density = {
-                let this = weak_app.clone();
-                Rc::new(move |density: RowDensity, cx: &mut App| {
-                    let _ = this.update(cx, |app, cx| app.apply_row_density(density, cx));
-                })
-            };
-            cx.new(|cx| {
-                StatusBarView::new(
-                    store.clone(),
-                    row_density,
-                    prefs.transfer_bandwidth_limit,
-                    on_change_density,
-                    cx,
-                )
-            })
-        };
+        let status_bar =
+            cx.new(|cx| StatusBarView::new(store.clone(), prefs.transfer_bandwidth_limit, cx));
         let help_sheet = cx.new(|cx| HelpSheet::new(store.clone(), window, cx));
 
         let store_sub = cx.subscribe_in(

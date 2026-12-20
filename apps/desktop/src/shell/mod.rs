@@ -391,8 +391,6 @@ impl OlyvoApp {
         for list in &self.file_lists {
             list.update(cx, |view, cx| view.set_row_density(density, cx));
         }
-        self.status_bar
-            .update(cx, |view, cx| view.set_row_density(density, cx));
         let settings_prefs = SettingsInitialPrefs {
             theme_pref: self.theme_pref,
             row_density: density,

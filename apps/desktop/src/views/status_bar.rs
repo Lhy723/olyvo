@@ -1,10 +1,9 @@
 //! Unified 28px workspace footer.
 //!
 //! Browse counts and multi-selection aggregates come from the active pane;
-//! account indexing follows that pane's remote. Density changes are deferred
-//! so the button never mutates its own entity during event dispatch.
+//! account indexing follows that pane's remote.
 
-use crate::infra::settings::{RowDensity, TransferBandwidthLimit};
+use crate::infra::settings::TransferBandwidthLimit;
 use crate::models::index_model::IndexSnapshot;
 use crate::motion::micro_transition;
 use crate::session::{PaneState, WorkspaceView};
@@ -12,48 +11,31 @@ use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, tabular_figures};
 use crate::views::components::{BadgeTone, status_badge, status_badge_with_icon, tone_icon};
 use crate::views::format::selection_summary_label;
-use gpui_kit::assets::IconName;
 use gpui_kit::base::transition;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::h_flex;
 use gpui_kit::component::status_bar::StatusBar as KitStatusBar;
-use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 use olyvo_catalog::AccountStatus;
-use std::rc::Rc;
 
 pub(crate) const STATUS_BAR_HEIGHT: Pixels = px(28.);
-pub(crate) type DensityChangeHandler = Rc<dyn Fn(RowDensity, &mut App)>;
 
 pub(crate) struct StatusBarView {
     store: Entity<SessionStore>,
-    row_density: RowDensity,
     transfer_bandwidth_limit: TransferBandwidthLimit,
-    on_change_density: DensityChangeHandler,
     _subscriptions: Vec<Subscription>,
 }
 
 impl StatusBarView {
     pub(crate) fn new(
         store: Entity<SessionStore>,
-        row_density: RowDensity,
         transfer_bandwidth_limit: TransferBandwidthLimit,
-        on_change_density: DensityChangeHandler,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.subscribe(&store, |_, _, _event: &StoreEvent, cx| cx.notify());
         Self {
             store,
-            row_density,
             transfer_bandwidth_limit,
-            on_change_density,
             _subscriptions: vec![subscription],
-        }
-    }
-
-    pub(crate) fn set_row_density(&mut self, density: RowDensity, cx: &mut Context<Self>) {
-        if self.row_density != density {
-            self.row_density = density;
-            cx.notify();
         }
     }
 
@@ -66,20 +48,6 @@ impl StatusBarView {
             self.transfer_bandwidth_limit = limit;
             cx.notify();
         }
-    }
-}
-
-fn toggled_density(current: RowDensity) -> RowDensity {
-    match current {
-        RowDensity::Comfortable => RowDensity::Compact,
-        RowDensity::Compact => RowDensity::Comfortable,
-    }
-}
-
-fn density_action_label(current: RowDensity) -> &'static str {
-    match current {
-        RowDensity::Comfortable => "切换为紧凑行高",
-        RowDensity::Compact => "切换为舒适行高",
     }
 }
 
@@ -187,31 +155,6 @@ impl Render for StatusBarView {
             window,
             cx,
         );
-        let next_density = toggled_density(self.row_density);
-        let density_label = density_action_label(self.row_density);
-        let density_icon = match self.row_density {
-            RowDensity::Comfortable => IconName::LayoutList,
-            RowDensity::Compact => IconName::ListChecks,
-        };
-        let status_entity = cx.entity().downgrade();
-        let on_change_density = self.on_change_density.clone();
-        let density_button = Button::new("status-bar-toggle-density")
-            .ghost()
-            .xsmall()
-            .icon(density_icon)
-            .tooltip(density_label)
-            .accessibility_label(density_label)
-            .on_click(move |_, _, cx| {
-                let status_entity = status_entity.clone();
-                let on_change_density = on_change_density.clone();
-                cx.defer(move |cx| {
-                    let _ = status_entity.update(cx, |view, cx| {
-                        view.set_row_density(next_density, cx);
-                    });
-                    on_change_density(next_density, cx);
-                });
-            });
-
         let mut right = h_flex().flex_shrink_0().items_center().gap_2();
         if let Some(name) = account_name {
             right = right.child(
@@ -242,7 +185,7 @@ impl Render for StatusBarView {
                     .font_features(tabular_figures())
                     .child(summary),
             )
-            .right(right.child(density_button))
+            .right(right)
             .h(STATUS_BAR_HEIGHT)
             .min_h(STATUS_BAR_HEIGHT)
             .flex_shrink_0()
@@ -259,11 +202,8 @@ impl Render for StatusBarView {
 #[cfg(test)]
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
-    use super::{
-        STATUS_BAR_HEIGHT, account_index_status, bandwidth_label, directory_count_label,
-        toggled_density,
-    };
-    use crate::infra::settings::{RowDensity, TransferBandwidthLimit};
+    use super::{STATUS_BAR_HEIGHT, account_index_status, bandwidth_label, directory_count_label};
+    use crate::infra::settings::TransferBandwidthLimit;
     use crate::models::index_model::{IndexAccount, IndexSnapshot};
     use crate::views::components::BadgeTone;
     use olyvo_catalog::AccountStatus;
@@ -290,16 +230,8 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_is_exactly_28px_and_density_toggles_both_ways() {
+    fn status_bar_is_exactly_28px() {
         assert_eq!(f32::from(STATUS_BAR_HEIGHT), 28.0);
-        assert_eq!(
-            toggled_density(RowDensity::Comfortable),
-            RowDensity::Compact
-        );
-        assert_eq!(
-            toggled_density(RowDensity::Compact),
-            RowDensity::Comfortable
-        );
     }
 
     #[test]
