@@ -125,7 +125,7 @@ pub(crate) fn build_diagnostics_summary(
     rollback_reason: Option<&str>,
 ) -> DiagnosticsSummary {
     let rollback_status = if rollback_available {
-        "可用（存在 0600 写前备份快照，可在「添加网盘 → 已连接与回滚」中恢复）".to_owned()
+        "可用（存在 0600 写前备份快照，可在「云盘连接 → 已连接」中恢复）".to_owned()
     } else if let Some(reason) = rollback_reason {
         format!("不可用（{reason}）")
     } else {

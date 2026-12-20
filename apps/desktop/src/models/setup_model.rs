@@ -182,7 +182,7 @@ impl ProbeFailure {
         match self {
             Self::RcloneUnavailable => "下一步：重新安装或升级 rclone 后重试检测。",
             Self::Authentication => {
-                "下一步：点击“添加云端（全部 rclone 后端）”检查或重新配置凭据，然后回来重试。"
+                "下一步：点击“云盘连接（全部协议）”检查或重新配置凭据，然后回来重试。"
             }
             Self::Network => "下一步：检查网络后重试；重复点击不会修改任何配置。",
             Self::Unknown => "下一步：重试 live listing；仍失败时换一个云盘或重新配置 rclone。",

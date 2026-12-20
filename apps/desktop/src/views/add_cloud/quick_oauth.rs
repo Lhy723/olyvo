@@ -21,90 +21,6 @@ impl AddCloudView {
             AccountProvider::Dropbox => ("可读写", BadgeTone::Accent, "支持读取与跨云复制写入"),
         };
 
-        let active_step: u8 = match &quick.phase {
-            QuickOAuthPhase::Authorizing { .. }
-            | QuickOAuthPhase::Connected { .. }
-            | QuickOAuthPhase::Failed { .. } => 3,
-            QuickOAuthPhase::Idle => 2,
-        };
-
-        let step_pill = |step_num: u8, title: &'static str| {
-            let is_current = active_step == step_num;
-            let is_done = active_step > step_num;
-            h_flex()
-                .items_center()
-                .gap_1p5()
-                .px_2p5()
-                .py_1()
-                .rounded(RADIUS_PILL)
-                .border_1()
-                .border_color(if is_current {
-                    palette.accent
-                } else {
-                    palette.border
-                })
-                .bg(if is_current {
-                    palette.accent_soft
-                } else {
-                    palette.elevated_bg
-                })
-                .child(
-                    div()
-                        .size(px(18.))
-                        .rounded(RADIUS_PILL)
-                        .bg(if is_current || is_done {
-                            palette.accent
-                        } else {
-                            palette.hover_bg
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.))
-                        .font_semibold()
-                        .text_color(if is_current || is_done {
-                            palette.accent_fg
-                        } else {
-                            palette.text_muted
-                        })
-                        .child(if is_done {
-                            "✓".to_owned()
-                        } else {
-                            step_num.to_string()
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(if is_current {
-                            palette.text
-                        } else {
-                            palette.text_muted
-                        })
-                        .child(title),
-                )
-        };
-
-        let step_bar = h_flex()
-            .w_full()
-            .items_center()
-            .gap_2()
-            .flex_wrap()
-            .child(step_pill(1, "选择云盘"))
-            .child(
-                Icon::new(IconName::ChevronRight)
-                    .xsmall()
-                    .text_color(palette.text_subtle),
-            )
-            .child(step_pill(2, "命名与授权"))
-            .child(
-                Icon::new(IconName::ChevronRight)
-                    .xsmall()
-                    .text_color(palette.text_subtle),
-            )
-            .child(step_pill(3, "验证并开始浏览"));
-
         let mut selector_row = h_flex().w_full().gap_2p5();
         for provider in AccountProvider::ALL {
             let is_active = provider == active_provider;
@@ -188,35 +104,92 @@ impl AddCloudView {
             && label_error.is_none()
             && !missing_client_id_for_secret;
 
-        let step1_card = compact_section_card(palette, SPACE_MD, SPACE_SM)
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(palette.text)
-                    .child("第 1 步 · 选择要连接的云盘服务"),
-            )
-            .child(selector_row);
+        let step1_card =
+            compact_section_card(palette, SPACE_MD, SPACE_SM)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(20.))
+                                .rounded(RADIUS_PILL)
+                                .bg(palette.accent_soft)
+                                .border_1()
+                                .border_color(palette.accent.opacity(0.35))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_semibold()
+                                .text_color(palette.accent_text)
+                                .child("1"),
+                        )
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_semibold()
+                                        .text_color(palette.text)
+                                        .child("选择云盘服务"),
+                                )
+                                .child(div().text_xs().text_color(palette.text_muted).child(
+                                    "三种常用网盘可直接使用 OAuth 授权，无需手动填写 token。",
+                                )),
+                        ),
+                )
+                .child(selector_row);
 
         let mut step2_card = compact_section_card(palette, SPACE_MD, SPACE_MD).child(
             h_flex()
                 .w_full()
                 .items_center()
-                .justify_between()
                 .gap_2()
                 .child(
                     div()
-                        .text_xs()
+                        .size(px(20.))
+                        .rounded(RADIUS_PILL)
+                        .bg(palette.accent_soft)
+                        .border_1()
+                        .border_color(palette.accent.opacity(0.35))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
                         .font_semibold()
-                        .text_color(palette.text)
-                        .child(if quick.reauth_remote.is_some() {
-                            format!("第 2 步 · 重新授权 {}", active_provider.label())
-                        } else {
-                            format!(
-                                "第 2 步 · 为 {} 起个名字并授权登录",
-                                active_provider.label()
-                            )
-                        }),
+                        .text_color(palette.accent_text)
+                        .child("2"),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child(if quick.reauth_remote.is_some() {
+                                    format!("重新授权 {}", active_provider.label())
+                                } else {
+                                    "命名并授权".to_owned()
+                                }),
+                        )
+                        .child(div().text_xs().text_color(palette.text_muted).child(
+                            if quick.reauth_remote.is_some() {
+                                "更新现有云盘的 OAuth 凭证，旧凭证会先备份。".to_owned()
+                            } else {
+                                format!(
+                                    "为 {} 设置可选显示名称，然后完成 OAuth 授权。",
+                                    active_provider.label()
+                                )
+                            },
+                        )),
                 )
                 .child(
                     Button::new("oauth-toggle-advanced")
@@ -571,7 +544,6 @@ impl AddCloudView {
         let mut body = v_flex()
             .w_full()
             .gap_3()
-            .child(step_bar)
             .child(step1_card)
             .child(step2_card);
 
@@ -603,7 +575,7 @@ impl AddCloudView {
                                     .child(Spinner::new().small())
                                     .child(div().min_w_0().text_xs().text_color(palette.text).child(
                                         format!(
-                                            "第 3 步 · 请在系统浏览器中完成 {} 授权{target_note}…",
+                                            "等待浏览器授权 · 请在系统浏览器中完成 {} 授权{target_note}…",
                                             provider.label(),
                                         ),
                                     )),

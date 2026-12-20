@@ -46,7 +46,23 @@ impl AddCloudView {
                     })),
             );
 
-        let mut body = v_flex().w_full().gap_3();
+        let intro = v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_semibold()
+                    .text_color(palette.text)
+                    .child("配置 rclone 协议"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("按本机 rclone schema 填写字段；配置只写入 Olyvo 应用独占文件。"),
+            );
+        let mut body = v_flex().w_full().gap_3().child(intro);
 
         match config.catalog.status() {
             ConfigStatus::Idle => {
@@ -387,7 +403,7 @@ impl AddCloudView {
                                 .text_xs()
                                 .text_color(palette.text)
                                 .child(format!(
-                                    "{} 支持通过「快捷连接 OAuth」直接打开浏览器获取并保存令牌，无需手动填写高级 token JSON。",
+                                    "{} 支持通过「快捷连接」直接打开浏览器获取并保存令牌，无需手动填写高级 token JSON。",
                                     oauth_provider.label()
                                 )),
                         )

@@ -418,7 +418,7 @@ impl SettingsView {
                             .ghost()
                             .small()
                             .icon(IconName::FolderOpen)
-                            .label("前往「已连接与回滚」")
+                            .label("前往「已连接」")
                             .on_click(move |_, _, cx| {
                                 s_go_rollback.update(cx, |st, cx| {
                                     st.dispatch(

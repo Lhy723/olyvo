@@ -1,7 +1,7 @@
 //! Full-page 3-tab workspace view (`WorkspaceView::AddCloud`) for connecting
 //! and managing cloud spaces:
 //!
-//! 1. `快捷连接 OAuth` — cross-platform (macOS / Windows) app-owned OAuth for
+//! 1. `快捷连接` — cross-platform (macOS / Windows) app-owned OAuth for
 //!    Google Drive (`drive.readonly`), OneDrive and Dropbox via controlled
 //!    `rclone --config= authorize`, `0600` pre-write backup/rollback, and live
 //!    root listing probe gating (ADR-0013).
@@ -9,7 +9,7 @@
 //!    required/advanced fields, remote-name validation, optional friendly display
 //!    label (persisted to `0600` `remotes_meta.json`), masked secret inputs, and
 //!    ADR-0012 pre-write exposure confirmation with opt-in full-command reveal/copy.
-//! 3. `已连接与回滚` — configured remotes from `SessionState::sidebar_remotes()`
+//! 3. `已连接` — configured remotes from `SessionState::sidebar_remotes()`
 //!    with honest `ProbeStatus` badges, OAuth re-auth/disconnect, app-owned remote
 //!    deletion, and user-confirmed `0600` config rollback (`RollbackState`).
 
@@ -30,7 +30,7 @@ use crate::session::{
 };
 use crate::store::SessionStore;
 use crate::theme::palette::{Palette, tabular_figures};
-use crate::theme::tokens::{RADIUS_MD, RADIUS_PILL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
+use crate::theme::tokens::{RADIUS_PILL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
 use crate::views::components::{
     BadgeTone, NoticeTone, colored_badge, compact_section_card, empty_or_error_panel,
     inline_empty_state, inline_status_panel, notice_card, record_card, record_row_card,
@@ -70,9 +70,17 @@ impl AddCloudTab {
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::QuickOAuth => "快捷连接 OAuth",
-            Self::UniversalRclone => "全部 71 种协议",
-            Self::ConnectedAndRollback => "已连接与回滚",
+            Self::QuickOAuth => "快捷连接",
+            Self::UniversalRclone => "全部协议",
+            Self::ConnectedAndRollback => "已连接",
+        }
+    }
+
+    const fn icon(self) -> IconName {
+        match self {
+            Self::QuickOAuth => IconName::Cloud,
+            Self::UniversalRclone => IconName::Boxes,
+            Self::ConnectedAndRollback => IconName::Plug,
         }
     }
 }
@@ -836,26 +844,48 @@ impl Render for AddCloudView {
 
         let hero_header = h_flex()
             .w_full()
-            .items_start()
+            .items_center()
             .justify_between()
             .gap_4()
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
+                    .items_center()
+                    .gap_3()
                     .child(
                         div()
-                            .text_size(px(20.))
-                            .font_semibold()
-                            .text_color(palette.text)
-                            .child("添加与管理云盘"),
+                            .size(px(38.))
+                            .rounded(px(11.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Cloud)
+                                    .small()
+                                    .text_color(palette.accent_text),
+                            ),
                     )
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.text_muted)
-                            .child("连接 OAuth 云盘或 rclone 支持的存储；只写入 Olyvo 应用配置。"),
+                        v_flex()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_semibold()
+                                    .text_color(palette.text)
+                                    .child("云盘连接"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(palette.text_muted)
+                                    .child("添加 OAuth 云盘、配置 rclone 协议，或管理已有连接。"),
+                            ),
                     ),
             )
             .child(
@@ -867,33 +897,42 @@ impl Render for AddCloudView {
                     .on_click(cx.listener(|this, _, _, cx| this.return_home(cx))),
             );
 
-        let mut tabs_bar = record_card(&palette, SPACE_XS, SPACE_XS);
+        // A quiet underline nav keeps the three destinations legible without
+        // turning them into three full-width cards above the actual work.
+        let mut tabs_bar = h_flex()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(palette.border);
         for tab in AddCloudTab::ALL {
             let active = self.active_tab == tab;
             tabs_bar = tabs_bar.child(
-                div()
+                h_flex()
                     .id(SharedString::from(format!("add-cloud-tab-{}", tab.label())))
-                    .flex_1()
-                    .h(px(34.))
+                    .h(px(38.))
                     .px_3()
-                    .rounded(RADIUS_MD)
-                    .flex()
+                    .gap_1p5()
                     .items_center()
-                    .justify_center()
                     .cursor_pointer()
-                    .text_sm()
-                    .when(active, |d| {
-                        d.bg(palette.card_bg)
-                            .border_1()
-                            .border_color(palette.border_strong)
-                            .font_semibold()
-                            .text_color(palette.text)
+                    .border_b_1()
+                    .border_color(if active {
+                        palette.accent
+                    } else {
+                        transparent_black()
                     })
+                    .text_sm()
+                    .when(active, |d| d.font_semibold().text_color(palette.text))
                     .when(!active, |d| {
                         d.font_medium()
                             .text_color(palette.text_muted)
-                            .hover(|s| s.bg(palette.hover_bg).text_color(palette.text))
+                            .hover(|s| s.text_color(palette.text).bg(palette.hover_bg))
                     })
+                    .child(Icon::new(tab.icon()).small().text_color(if active {
+                        palette.accent_text
+                    } else {
+                        palette.text_subtle
+                    }))
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_tab(tab, cx);
@@ -913,14 +952,31 @@ impl Render for AddCloudView {
             .w_full()
             .items_center()
             .justify_between()
+            .gap_4()
             .pt_3()
             .border_t_1()
             .border_color(palette.border)
             .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::ShieldCheck)
+                            .xsmall()
+                            .text_color(palette.text_subtle),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_subtle)
+                            .child("不读写你的个人 rclone 配置 · 外部导入云盘只读"),
+                    ),
+            )
+            .child(
                 div()
                     .text_xs()
                     .text_color(palette.text_subtle)
-                    .child("不读写你的个人 rclone 配置 · 外部导入云盘只读"),
+                    .child("应用独占配置 · 0600"),
             );
 
         div()
@@ -930,11 +986,11 @@ impl Render for AddCloudView {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(980.))
+                    .max_w(px(1040.))
                     .mx_auto()
                     .px_6()
                     .py_5()
-                    .gap_5()
+                    .gap_4()
                     .child(hero_header)
                     .child(tabs_bar)
                     .child(content)

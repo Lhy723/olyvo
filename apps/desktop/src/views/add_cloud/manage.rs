@@ -13,7 +13,23 @@ impl AddCloudView {
         let accounts = state.accounts();
         let sink = &state.config().sink;
 
-        let mut body = v_flex().w_full().gap_3();
+        let intro = v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_semibold()
+                    .text_color(palette.text)
+                    .child("管理已连接云盘"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("查看连接状态、重新授权、重命名，或在需要时回滚应用配置。"),
+            );
+        let mut body = v_flex().w_full().gap_3().child(intro);
 
         if let Some(disconnect_note) = &accounts.last_disconnect {
             body = body.child(
@@ -114,7 +130,7 @@ impl AddCloudView {
 
         if remotes.is_empty() {
             list_card = list_card.child(inline_empty_state(
-                "还没有任何已配置的云盘。请在「快捷连接 OAuth」或「全部 71 种协议」中添加，或在本机 rclone 中配置后刷新。",
+                "还没有任何已配置的云盘。请在「快捷连接」或「全部协议」中添加，或在本机 rclone 中配置后刷新。",
                 palette,
             ));
         } else {

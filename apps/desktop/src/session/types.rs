@@ -87,7 +87,7 @@ impl Route {
     pub fn label(self) -> &'static str {
         match self {
             Self::Setup => "配置向导",
-            Self::AddCloud => "添加云端",
+            Self::AddCloud => "云盘连接",
             Self::Home => "首页",
             Self::Search => "搜索",
             Self::Accounts => "账号",
