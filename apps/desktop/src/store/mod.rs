@@ -588,6 +588,23 @@ impl SessionStore {
                 }
                 Vec::new()
             }
+            Command::MoveTab { id, to } => {
+                let Some(from) = self.tab_index_by_id(id) else {
+                    return Vec::new();
+                };
+                let to = to.min(self.tabs.len().saturating_sub(1));
+                if from != to {
+                    let active_id = self.active_tab_id();
+                    let tab = self.tabs.remove(from);
+                    self.tabs.insert(to, tab);
+                    self.active_tab = self
+                        .tabs
+                        .iter()
+                        .position(|tab| tab.id() == active_id)
+                        .unwrap_or(to.min(self.tabs.len().saturating_sub(1)));
+                }
+                Vec::new()
+            }
             Command::SetupResult { owner, command } => {
                 let idx = self.tab_index_by_id(owner).unwrap_or(self.active_tab);
                 self.apply_command_in_tab(idx, Command::SetupResult { owner, command })

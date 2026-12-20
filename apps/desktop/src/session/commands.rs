@@ -44,6 +44,10 @@ pub enum Command {
     SelectTab {
         id: TabId,
     },
+    MoveTab {
+        id: TabId,
+        to: usize,
+    },
     SetPaneLayout(PaneLayout),
     SetActivePane(PaneId),
     Navigate {

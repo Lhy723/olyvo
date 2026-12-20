@@ -575,7 +575,8 @@ impl SessionState {
             | Command::CloseOtherTabs { .. }
             | Command::CloseTabsToRight { .. }
             | Command::ReopenClosedTab
-            | Command::SelectTab { .. } => Vec::new(),
+            | Command::SelectTab { .. }
+            | Command::MoveTab { .. } => Vec::new(),
             Command::SetupResult { command, .. } => self.apply_setup_command(command),
             Command::ConfigResult { command, .. } => self
                 .config

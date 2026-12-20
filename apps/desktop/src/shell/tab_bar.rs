@@ -21,7 +21,79 @@ fn dispatch_tab_menu_command(store: Entity<SessionStore>, command: Command, cx: 
     });
 }
 
+#[derive(Clone)]
+struct TabDrag {
+    id: crate::session::TabId,
+    title: SharedString,
+    icon: IconName,
+}
+
+struct TabDragPreview {
+    title: SharedString,
+    icon: IconName,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(cx);
+        h_flex()
+            .gap_1p5()
+            .max_w(px(184.))
+            .px_2p5()
+            .py_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.border_strong)
+            .bg(palette.card_bg)
+            .text_xs()
+            .text_color(palette.text)
+            .opacity(0.85)
+            .child(Icon::new(self.icon).xsmall().text_color(palette.text_muted))
+            .child(div().truncate().child(self.title.clone()))
+    }
+}
+
 impl OlyvoApp {
+    /// Record the one-shot reorder offsets, then move the tab in the store.
+    /// The animations run from the old visual slots to the new layout.
+    fn reorder_tab(&mut self, id: crate::session::TabId, to: usize, cx: &mut Context<Self>) {
+        let (from, ids) = {
+            let store = self.store.read(cx);
+            let ids: Vec<_> = store.tabs().iter().map(|tab| tab.id()).collect();
+            let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
+                return;
+            };
+            (from, ids)
+        };
+        let to = to.min(ids.len().saturating_sub(1));
+        if from == to {
+            return;
+        }
+        let mut shifts = Vec::new();
+        for (index, tab_id) in ids.iter().copied().enumerate() {
+            let new_index = if tab_id == id {
+                to
+            } else if from < to && index > from && index <= to {
+                index - 1
+            } else if to < from && index >= to && index < from {
+                index + 1
+            } else {
+                index
+            };
+            let delta = new_index as f32 - index as f32;
+            if delta != 0. {
+                shifts.push((tab_id, delta * 96.));
+            }
+        }
+        self.tab_reorder_shifts = shifts;
+        self.tab_reorder_generation = self.tab_reorder_generation.wrapping_add(1);
+        let store = self.store.clone();
+        store.update(cx, |store, cx| {
+            store.dispatch(Command::MoveTab { id, to }, cx);
+        });
+        cx.notify();
+    }
+
     pub(super) fn render_tab_bar(
         &self,
         sidebar_collapsed: bool,
@@ -75,6 +147,7 @@ impl OlyvoApp {
         );
         let store_sidebar = self.store.clone();
         let store_new = self.store.clone();
+        let drag_app = cx.entity().downgrade();
 
         h_flex()
             .id("workspace-tab-bar")
@@ -112,6 +185,14 @@ impl OlyvoApp {
                         let store_select = self.store.clone();
                         let store_close = self.store.clone();
                         let store_mid = self.store.clone();
+                        let drag_title = title.clone();
+                        let drag_app = drag_app.clone();
+                        let reorder_shift = self
+                            .tab_reorder_shifts
+                            .iter()
+                            .find_map(|(id, shift)| (*id == tab_id).then_some(*shift))
+                            .unwrap_or(0.);
+                        let reorder_generation = self.tab_reorder_generation;
                         // One `135ms` phase drives the whole active highlight, so moving
                         // the selection crossfades the pill instead of snapping it.
                         let highlight = transition(
@@ -147,6 +228,28 @@ impl OlyvoApp {
                             .on_click(move |_, _, cx| {
                                 store_select.update(cx, |s, cx| {
                                     s.dispatch(Command::SelectTab { id: tab_id }, cx);
+                                });
+                            })
+                            .on_drag(
+                                TabDrag {
+                                    id: tab_id,
+                                    title: drag_title,
+                                    icon,
+                                },
+                                move |drag, _, _, cx| {
+                                    cx.new(|_| TabDragPreview {
+                                        title: drag.title.clone(),
+                                        icon: drag.icon,
+                                    })
+                                },
+                            )
+                            .on_drop(move |drag: &TabDrag, _window, cx| {
+                                let app = drag_app.clone();
+                                let id = drag.id;
+                                cx.defer(move |cx| {
+                                    let _ = app.update(cx, |app, cx| {
+                                        app.reorder_tab(id, tab_index, cx);
+                                    });
                                 });
                             })
                             .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
@@ -234,7 +337,22 @@ impl OlyvoApp {
                                     }),
                             )
                         });
-                        if tab_anim_dur > Duration::ZERO {
+                        if tab_anim_dur > Duration::ZERO && reorder_shift != 0. {
+                            let easing = arc_ease_out();
+                            pill.with_animation(
+                                SharedString::from(format!(
+                                    "tab-reorder-{}-{}",
+                                    reorder_generation, tab_id.0
+                                )),
+                                gpui_kit::Animation::new(tab_anim_dur)
+                                    .with_easing(move |progress| easing.sample(progress)),
+                                move |el, d| {
+                                    let remain = 1.0 - d.clamp(0.0, 1.0);
+                                    el.relative().left(px(reorder_shift * remain))
+                                },
+                            )
+                            .into_any_element()
+                        } else if tab_anim_dur > Duration::ZERO {
                             let easing = arc_ease_out();
                             pill.with_animation(
                                 SharedString::from(format!("tab-enter-{}", tab_id.0)),

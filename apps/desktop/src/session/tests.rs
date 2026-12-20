@@ -2194,6 +2194,23 @@ fn reopen_closed_tab_respects_max_tabs_without_losing_the_snapshot() {
 }
 
 #[test]
+fn move_tab_reorders_without_changing_the_active_tab() {
+    let mut store = store_with_routes(&[Route::Home, Route::Browse, Route::Recent]);
+    let ids: Vec<_> = store.tabs().iter().map(|tab| tab.id()).collect();
+    let active = store.active_tab_id();
+
+    let _ = store.apply_store_command(Command::MoveTab { id: ids[0], to: 2 });
+    let after: Vec<_> = store.tabs().iter().map(|tab| tab.id()).collect();
+    assert_eq!(after, vec![ids[1], ids[2], ids[0]]);
+    assert_eq!(store.active_tab_id(), active);
+
+    let _ = store.apply_store_command(Command::MoveTab { id: ids[2], to: 99 });
+    let after: Vec<_> = store.tabs().iter().map(|tab| tab.id()).collect();
+    assert_eq!(after, vec![ids[1], ids[0], ids[2]]);
+    assert_eq!(store.active_tab_id(), active);
+}
+
+#[test]
 fn duplicate_tab_copies_route_and_directory_and_obeys_max_tabs() {
     let mut store = store_with_routes(&[Route::Browse, Route::Home]);
     let browse_id = store.tabs()[0].id();

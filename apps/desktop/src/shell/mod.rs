@@ -242,6 +242,9 @@ pub(crate) struct OlyvoApp {
     pill_expanded: bool,
     split_dragging: bool,
     sidebar_resizing: bool,
+    /// Horizontal offsets (in px) used for the one-shot tab reorder slide.
+    tab_reorder_shifts: Vec<(crate::session::TabId, f32)>,
+    tab_reorder_generation: u64,
     last_bounds: Bounds<Pixels>,
     last_persisted_route: Route,
     last_persisted_tabs_sig: (
