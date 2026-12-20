@@ -4,6 +4,7 @@
 pub(crate) mod palette;
 pub(crate) mod root_plugin;
 pub(crate) mod tokens;
+pub(crate) mod typography;
 
 pub(crate) use palette::{
     INSPECTOR_WIDTH, MIN_PANE_WIDTH, Palette, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH,

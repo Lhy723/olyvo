@@ -1,6 +1,7 @@
 //! WCAG-checked semantic color palette, GPUI Kit theme tuning, and shared
 //! layout/typography helpers for the Arc Floating Canvas desktop shell.
 
+use crate::theme::typography::UiTextContrast;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme, v_flex};
 use gpui_kit::*;
@@ -71,8 +72,10 @@ pub(crate) struct Palette {
     pub is_dark: bool,
 }
 
+type PaletteCacheKey = (bool, Hsla, UiTextContrast);
+
 thread_local! {
-    static PALETTE_CACHE: Cell<Option<((bool, Hsla), Palette)>> = const { Cell::new(None) };
+    static PALETTE_CACHE: Cell<Option<(PaletteCacheKey, Palette)>> = const { Cell::new(None) };
 }
 
 impl Palette {
@@ -96,8 +99,8 @@ impl Palette {
                 inset_highlight: Hsla::from(rgb(0xffffff)).opacity(0.06),
                 skeleton_bg: Hsla::from(rgb(0xffffff)).opacity(0.09),
                 text: rgb(0xf4f4f5).into(),
-                text_muted: rgb(0xa1a1aa).into(),
-                text_subtle: rgb(0x71717a).into(),
+                text_muted: rgb(0xb6b6bf).into(),
+                text_subtle: rgb(0x8c8c96).into(),
                 accent,
                 accent_fg: rgb(0x09090b).into(),
                 accent_soft: accent.opacity(0.16),
@@ -162,6 +165,7 @@ impl Palette {
     /// `(is_dark, accent)` so repeated reads inside views allocate zero heap
     /// memory.
     pub(crate) fn current(cx: &App) -> Self {
+        let contrast = crate::theme::typography::current(cx).text_contrast;
         let (is_dark, accent) = if cx.has_global::<Theme>() {
             let theme = cx.theme();
             (theme.mode.is_dark(), theme.colors.button_primary)
@@ -170,14 +174,48 @@ impl Palette {
         };
         PALETTE_CACHE.with(|cache| {
             if let Some((cached_key, palette)) = cache.get()
-                && cached_key == (is_dark, accent)
+                && cached_key == (is_dark, accent, contrast)
             {
                 return palette;
             }
-            let palette = Self::for_mode(is_dark);
-            cache.set(Some(((is_dark, accent), palette)));
+            let palette = Self::for_mode(is_dark).with_text_contrast(contrast);
+            cache.set(Some(((is_dark, accent, contrast), palette)));
             palette
         })
+    }
+
+    /// Re-tints only the secondary-copy tokens. Primary text keeps its
+    /// contrast so a user preference never weakens body copy below AA.
+    fn with_text_contrast(mut self, contrast: UiTextContrast) -> Self {
+        if contrast == UiTextContrast::Standard {
+            return self;
+        }
+        if self.is_dark {
+            match contrast {
+                UiTextContrast::Soft => {
+                    self.text_muted = rgb(0x8e8e99).into();
+                    self.text_subtle = rgb(0x6f6f79).into();
+                }
+                UiTextContrast::Strong => {
+                    self.text_muted = rgb(0xc4c4cc).into();
+                    self.text_subtle = rgb(0xa1a1aa).into();
+                }
+                UiTextContrast::Standard => {}
+            }
+        } else {
+            match contrast {
+                UiTextContrast::Soft => {
+                    self.text_muted = rgb(0x6b6b75).into();
+                    self.text_subtle = rgb(0x8a8a94).into();
+                }
+                UiTextContrast::Strong => {
+                    self.text_muted = rgb(0x3f3f46).into();
+                    self.text_subtle = rgb(0x52525b).into();
+                }
+                UiTextContrast::Standard => {}
+            }
+        }
+        self
     }
 
     /// WCAG 2.1 contrast ratio `(L_lighter + 0.05) / (L_darker + 0.05)` of `fg`
@@ -197,12 +235,17 @@ impl Palette {
 /// Applies the Arc Floating Canvas semantic palette and radii to a `Theme`
 /// instance so no `#0a0a0a` pitch-black cutouts or inverted `#262626` borders
 /// remain in dark mode.
+#[cfg(test)]
 pub(crate) fn tune_theme(theme: &mut Theme) {
+    tune_theme_with_contrast(theme, UiTextContrast::Standard);
+}
+
+fn tune_theme_with_contrast(theme: &mut Theme, contrast: UiTextContrast) {
     theme.radius = px(8.);
     theme.radius_lg = px(12.);
 
     let is_dark = theme.mode.is_dark();
-    let p = Palette::for_mode(is_dark);
+    let p = Palette::for_mode(is_dark).with_text_contrast(contrast);
     let brand_hover: Hsla = if is_dark {
         rgb(0x67e8f9).into()
     } else {
@@ -290,7 +333,12 @@ pub(crate) fn tune_theme(theme: &mut Theme) {
 /// Updates the global GPUI Kit `Theme` colors and tokens for the active mode.
 /// Call on startup and after every light/dark mode change.
 pub(crate) fn apply_theme_tuning(cx: &mut App) {
-    Theme::update(cx, tune_theme);
+    let typography = crate::theme::typography::current(cx);
+    Theme::update(cx, move |theme| {
+        tune_theme_with_contrast(theme, typography.text_contrast);
+        theme.font_size = typography.font_size.rem_px();
+        theme.mono_font_size = typography.font_size.mono_px();
+    });
 }
 
 /// Shared empty-state component using `Palette::current(cx)`.

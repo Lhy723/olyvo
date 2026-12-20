@@ -166,6 +166,23 @@ impl OlyvoApp {
         cx.notify();
     }
 
+    pub(super) fn apply_typography(
+        &mut self,
+        typography: crate::theme::typography::TypographyPrefs,
+        cx: &mut Context<Self>,
+    ) {
+        self.typography = typography;
+        crate::theme::typography::install(cx, typography);
+        crate::theme::apply_theme_tuning(cx);
+        let settings_prefs = self.settings_initial_prefs();
+        self.settings_view
+            .update(cx, |view, cx| view.sync_prefs(settings_prefs, cx));
+        let prefs = self.snapshot_prefs(cx);
+        settings::save_ui_prefs_async(prefs, cx.background_executor());
+        cx.refresh_windows();
+        cx.notify();
+    }
+
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         let prefs = self.settings_initial_prefs();
         self.settings_view.update(cx, |view, cx| {
@@ -180,6 +197,7 @@ impl OlyvoApp {
             theme_pref: self.theme_pref,
             row_density: self.row_density,
             motion_pref: self.motion_pref,
+            typography: self.typography,
             startup_page: self.startup_page,
             default_layout: self.default_layout,
             probe_capabilities: self.probe_capabilities,

@@ -9,6 +9,7 @@
 
 use crate::session::{MAX_TABS, PaneLayout, Route, Sort, SortColumn, SortDirection};
 use crate::theme::apply_theme_tuning;
+use crate::theme::typography::{TypographyPrefs, UiFontSize, UiFontWeight, UiTextContrast};
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode, button::Button, h_flex,
     v_flex,
@@ -556,6 +557,7 @@ pub(crate) struct UiPrefs {
     pub default_sort_dir: SortDirection,
     pub show_hidden: bool,
     pub motion_pref: MotionPreference,
+    pub typography: TypographyPrefs,
     pub probe_capabilities: bool,
     pub capability_timeout_ms: u64,
     pub browse_view_mode: BrowseViewMode,
@@ -582,6 +584,7 @@ impl Default for UiPrefs {
             default_sort_dir: SortDirection::Ascending,
             show_hidden: true,
             motion_pref: MotionPreference::System,
+            typography: TypographyPrefs::default(),
             probe_capabilities: true,
             capability_timeout_ms: DEFAULT_CAPABILITY_TIMEOUT_MS,
             browse_view_mode: BrowseViewMode::List,
@@ -999,6 +1002,21 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                     prefs.motion_pref = pref;
                 }
             }
+            "ui_font_size" => {
+                if let Some(size) = UiFontSize::from_key(value.trim()) {
+                    prefs.typography.font_size = size;
+                }
+            }
+            "ui_font_weight" => {
+                if let Some(weight) = UiFontWeight::from_key(value.trim()) {
+                    prefs.typography.font_weight = weight;
+                }
+            }
+            "ui_text_contrast" => {
+                if let Some(contrast) = UiTextContrast::from_key(value.trim()) {
+                    prefs.typography.text_contrast = contrast;
+                }
+            }
             "probe_capabilities" => {
                 prefs.probe_capabilities = match value.trim() {
                     "true" | "1" => true,
@@ -1091,7 +1109,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
     let mut raw = format!(
         "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nsidebar_width={}\nrow_density={}\n\
          startup_page={}\ndefault_layout={}\ndefault_sort_col={}\ndefault_sort_dir={}\n\
-         show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\ntransfer_bwlimit={}\nauto_index_refresh={}\nauto_update_check={}\n",
+         show_hidden={}\nmotion_pref={}\nui_font_size={}\nui_font_weight={}\nui_text_contrast={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\ntransfer_bwlimit={}\nauto_index_refresh={}\nauto_update_check={}\n",
         prefs.width.round() as i64,
         prefs.height.round() as i64,
         prefs.route.key(),
@@ -1105,6 +1123,9 @@ fn format_prefs(prefs: &UiPrefs) -> String {
         sort_direction_key(prefs.default_sort_dir),
         prefs.show_hidden,
         prefs.motion_pref.key(),
+        prefs.typography.font_size.key(),
+        prefs.typography.font_weight.key(),
+        prefs.typography.text_contrast.key(),
         prefs.probe_capabilities,
         normalize_capability_timeout_ms(prefs.capability_timeout_ms),
         prefs.browse_view_mode.key(),

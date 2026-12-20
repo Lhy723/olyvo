@@ -12,6 +12,7 @@ use super::{
     format_settings, parse_prefs, parse_settings, write_private_text_file,
 };
 use crate::session::{PaneLayout, Route, SortColumn, SortDirection};
+use crate::theme::typography::{TypographyPrefs, UiFontSize, UiFontWeight, UiTextContrast};
 use olyvo_domain::CloudPath;
 use std::fs;
 #[cfg(unix)]
@@ -230,6 +231,25 @@ fn sidebar_width_round_trips_and_invalid_values_fall_back() {
     assert_eq!(parse_prefs("sidebar_width=1").sidebar_width, 220.0);
     assert_eq!(parse_prefs("sidebar_width=9999").sidebar_width, 220.0);
     assert_eq!(parse_prefs("sidebar_width=NaN").sidebar_width, 220.0);
+}
+
+#[test]
+fn typography_prefs_round_trip_and_invalid_values_fall_back() {
+    let typography = TypographyPrefs {
+        font_size: UiFontSize::ExtraLarge,
+        font_weight: UiFontWeight::Semibold,
+        text_contrast: UiTextContrast::Strong,
+    };
+    let prefs = UiPrefs {
+        typography,
+        ..UiPrefs::default()
+    };
+    assert_eq!(parse_prefs(&format_prefs(&prefs)).typography, typography);
+
+    let fallback = UiPrefs::default().typography;
+    assert_eq!(parse_prefs("ui_font_size=huge").typography, fallback);
+    assert_eq!(parse_prefs("ui_font_weight=heavy").typography, fallback);
+    assert_eq!(parse_prefs("ui_text_contrast=faint").typography, fallback);
 }
 
 #[test]

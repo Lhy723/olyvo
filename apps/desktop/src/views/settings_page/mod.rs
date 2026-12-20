@@ -64,6 +64,7 @@ pub(crate) struct SettingsInitialPrefs {
     pub theme_pref: ThemePreference,
     pub row_density: RowDensity,
     pub motion_pref: MotionPreference,
+    pub typography: crate::theme::typography::TypographyPrefs,
     pub startup_page: StartupPage,
     pub default_layout: PaneLayout,
     pub probe_capabilities: bool,
@@ -75,6 +76,8 @@ pub(crate) struct SettingsInitialPrefs {
 
 pub(crate) type ThemePrefHandler = Rc<dyn Fn(ThemePreference, &mut App)>;
 pub(crate) type MotionPrefHandler = Rc<dyn Fn(MotionPreference, &mut App)>;
+pub(crate) type TypographyPrefHandler =
+    Rc<dyn Fn(crate::theme::typography::TypographyPrefs, &mut App)>;
 pub(crate) type DensityPrefHandler = Rc<dyn Fn(RowDensity, &mut App)>;
 pub(crate) type LayoutPrefHandler = Rc<dyn Fn(PaneLayout, &mut App)>;
 pub(crate) type StartupPageHandler = Rc<dyn Fn(StartupPage, &mut App)>;
@@ -91,6 +94,7 @@ pub(crate) type ActiveDownloadDirsFn = Rc<dyn Fn(&App) -> BTreeSet<PathBuf>>;
 pub(crate) struct SettingsCallbacks {
     pub on_change_theme: ThemePrefHandler,
     pub on_change_motion: MotionPrefHandler,
+    pub on_change_typography: TypographyPrefHandler,
     pub on_change_density: DensityPrefHandler,
     pub on_change_default_layout: LayoutPrefHandler,
     pub on_change_startup_page: StartupPageHandler,
@@ -424,6 +428,7 @@ struct SettingsBridge {
     theme_pref: ThemePreference,
     row_density: RowDensity,
     motion_pref: MotionPreference,
+    typography: crate::theme::typography::TypographyPrefs,
     startup_page: StartupPage,
     default_layout: PaneLayout,
     probe_capabilities: bool,
@@ -742,6 +747,7 @@ impl SettingsView {
             theme_pref: initial.theme_pref,
             row_density: initial.row_density,
             motion_pref: initial.motion_pref,
+            typography: initial.typography,
             startup_page: initial.startup_page,
             default_layout: initial.default_layout,
             probe_capabilities: initial.probe_capabilities,
@@ -824,6 +830,7 @@ impl SettingsView {
             let changed = b.theme_pref != prefs.theme_pref
                 || b.row_density != prefs.row_density
                 || b.motion_pref != prefs.motion_pref
+                || b.typography != prefs.typography
                 || b.startup_page != prefs.startup_page
                 || b.default_layout != prefs.default_layout
                 || b.probe_capabilities != prefs.probe_capabilities
@@ -833,6 +840,7 @@ impl SettingsView {
             b.theme_pref = prefs.theme_pref;
             b.row_density = prefs.row_density;
             b.motion_pref = prefs.motion_pref;
+            b.typography = prefs.typography;
             b.startup_page = prefs.startup_page;
             b.default_layout = prefs.default_layout;
             b.probe_capabilities = prefs.probe_capabilities;

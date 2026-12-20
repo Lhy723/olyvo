@@ -28,6 +28,10 @@ impl OlyvoApp {
         let initial_view = initial_route.to_arc_state().0;
         let row_density = prefs.row_density;
         let motion_pref = prefs.motion_pref;
+        let typography = prefs.typography;
+        crate::theme::typography::install(cx, typography);
+        sync_theme_for_window(theme_pref, window, cx);
+        crate::theme::apply_theme_tuning(cx);
         let startup_page = prefs.startup_page;
         let default_layout = prefs.default_layout;
         let auto_update_check = prefs.auto_update_check;
@@ -512,6 +516,17 @@ impl OlyvoApp {
                         });
                     })
                 },
+                on_change_typography: {
+                    let this = weak_app.clone();
+                    Rc::new(
+                        move |typography: crate::theme::typography::TypographyPrefs,
+                              cx: &mut App| {
+                            let _ = this.update(cx, |app, cx| {
+                                app.apply_typography(typography, cx);
+                            });
+                        },
+                    )
+                },
                 on_change_density: {
                     let this = weak_app.clone();
                     Rc::new(move |density: RowDensity, cx: &mut App| {
@@ -640,6 +655,7 @@ impl OlyvoApp {
                         theme_pref,
                         row_density,
                         motion_pref,
+                        typography,
                         startup_page,
                         default_layout,
                         probe_capabilities,
@@ -865,6 +881,7 @@ impl OlyvoApp {
             theme_pref,
             row_density,
             motion_pref,
+            typography,
             startup_page,
             default_layout,
             probe_capabilities,

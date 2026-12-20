@@ -3,6 +3,7 @@
 //! through, while locking line-height (`1.4`) and `PingFang SC` font fallback.
 
 use gpui_kit::base::{Root, RootPlugin};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
 /// Presentation plugin registered **after** `gpui_kit::init(cx)` so its `style`
@@ -31,13 +32,16 @@ impl Render for OlyvoRootPlugin {
 }
 
 impl RootPlugin for OlyvoRootPlugin {
-    fn prepare(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        window.set_rem_size(px(16.));
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_rem_size(cx.theme().font_size);
     }
 
-    fn style(&self, surface: &mut Stateful<Div>, _window: &mut Window, _cx: &mut App) {
+    fn style(&self, surface: &mut Stateful<Div>, _window: &mut Window, cx: &mut App) {
         use gpui_kit::Refineable as _;
-        surface.style().refine(&Self::root_style_refinement());
+        let mut refinement = Self::root_style_refinement();
+        refinement.text.font_weight =
+            Some(crate::theme::typography::current(cx).font_weight.weight());
+        surface.style().refine(&refinement);
     }
 }
 

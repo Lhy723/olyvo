@@ -214,6 +214,7 @@ pub(crate) struct OlyvoApp {
     theme_pref: ThemePreference,
     row_density: RowDensity,
     motion_pref: MotionPreference,
+    typography: crate::theme::typography::TypographyPrefs,
     startup_page: StartupPage,
     default_layout: PaneLayout,
     probe_capabilities: bool,
@@ -383,6 +384,7 @@ impl OlyvoApp {
         prefs.startup_page = self.startup_page;
         prefs.default_layout = self.default_layout;
         prefs.motion_pref = self.motion_pref;
+        prefs.typography = self.typography;
         prefs.probe_capabilities = self.probe_capabilities;
         prefs.capability_timeout_ms = self.capability_timeout_ms;
         prefs.transfer_bandwidth_limit = self.transfer_bandwidth_limit;
@@ -400,6 +402,7 @@ impl OlyvoApp {
             theme_pref: self.theme_pref,
             row_density: density,
             motion_pref: self.motion_pref,
+            typography: self.typography,
             startup_page: self.startup_page,
             default_layout: self.default_layout,
             probe_capabilities: self.probe_capabilities,
