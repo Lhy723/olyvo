@@ -911,6 +911,8 @@ impl OlyvoApp {
             sidebar_resizing: false,
             tab_reorder_shifts: Vec::new(),
             tab_reorder_generation: 0,
+            tab_bounds: Vec::new(),
+            tab_dragging: None,
             last_bounds: window.bounds(),
             last_persisted_route: initial_route,
             last_persisted_tabs_sig: (0, 1, None, prefs.browse_view_mode),

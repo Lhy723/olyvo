@@ -7,10 +7,14 @@
 
 use super::*;
 use crate::motion::{
-    MICRO_MS, arc_ease_out, effective_duration_ms, effective_reduce_motion, micro_transition,
+    MICRO_MS, TAB_REORDER_MS, arc_ease_out, effective_duration_ms, effective_reduce_motion,
+    micro_transition,
 };
 use gpui_kit::base::{Interpolate, transition};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+
+/// Gap between tabs, matching `gap_1p5()` on the tab bar.
+const TAB_GAP_PX: f32 = 6.0;
 
 /// Popup callbacks run outside the tab pill's listener. Defer the store write
 /// so its synchronous `Changed` subscription cannot refresh the same entity
@@ -54,8 +58,55 @@ impl Render for TabDragPreview {
 }
 
 impl OlyvoApp {
-    /// Record the one-shot reorder offsets, then move the tab in the store.
-    /// The animations run from the old visual slots to the new layout.
+    fn finish_tab_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tab_dragging.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Offsets each tab from its old visual x to its new flex slot. Using the
+    /// measured pre-reorder widths keeps the slide exact even when titles give
+    /// tabs very different widths.
+    fn tab_reorder_shifts(
+        &self,
+        ids: &[crate::session::TabId],
+        from: usize,
+        to: usize,
+    ) -> Option<Vec<(crate::session::TabId, f32)>> {
+        if ids.len() != self.tab_bounds.len() {
+            return None;
+        }
+        let mut layout = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (_, bounds) = self
+                .tab_bounds
+                .iter()
+                .find(|(candidate, _)| candidate == id)?;
+            let width = f32::from(bounds.size.width);
+            if width <= 0. {
+                return None;
+            }
+            layout.push((*id, f32::from(bounds.origin.x), width));
+        }
+        let start = layout.first()?.1;
+        let mut final_ids = ids.to_vec();
+        let moved = final_ids.remove(from);
+        final_ids.insert(to, moved);
+        let mut cursor = start;
+        let mut shifts = Vec::new();
+        for id in final_ids {
+            let (_, old_left, width) = layout.iter().find(|(candidate, _, _)| *candidate == id)?;
+            let shift = old_left - cursor;
+            if shift.abs() > 0.5 {
+                shifts.push((id, shift));
+            }
+            cursor += width + TAB_GAP_PX;
+        }
+        Some(shifts)
+    }
+
+    /// Move the tab and record exact displacement for neighbours. Called from
+    /// drag-move (so tabs yield under the pointer), not on drop.
     fn reorder_tab(&mut self, id: crate::session::TabId, to: usize, cx: &mut Context<Self>) {
         let (from, ids) = {
             let store = self.store.read(cx);
@@ -69,23 +120,7 @@ impl OlyvoApp {
         if from == to {
             return;
         }
-        let mut shifts = Vec::new();
-        for (index, tab_id) in ids.iter().copied().enumerate() {
-            let new_index = if tab_id == id {
-                to
-            } else if from < to && index > from && index <= to {
-                index - 1
-            } else if to < from && index >= to && index < from {
-                index + 1
-            } else {
-                index
-            };
-            let delta = new_index as f32 - index as f32;
-            if delta != 0. {
-                shifts.push((tab_id, delta * 96.));
-            }
-        }
-        self.tab_reorder_shifts = shifts;
+        self.tab_reorder_shifts = self.tab_reorder_shifts(&ids, from, to).unwrap_or_default();
         self.tab_reorder_generation = self.tab_reorder_generation.wrapping_add(1);
         let store = self.store.clone();
         store.update(cx, |store, cx| {
@@ -103,6 +138,7 @@ impl OlyvoApp {
         let palette = Palette::current(cx);
         let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
         let tab_anim_dur = effective_duration_ms(MICRO_MS, reduce_motion);
+        let tab_reorder_dur = effective_duration_ms(TAB_REORDER_MS, reduce_motion);
         let (tabs, active_id): (Vec<(crate::session::TabId, SharedString, IconName)>, _) = {
             let store = self.store.read(cx);
             let active_id = store.active_tab_id();
@@ -148,8 +184,27 @@ impl OlyvoApp {
         let store_sidebar = self.store.clone();
         let store_new = self.store.clone();
         let drag_app = cx.entity().downgrade();
+        let bounds_app = drag_app.clone();
+        let tab_ids: Vec<_> = tabs.iter().map(|(id, _, _)| *id).collect();
+        let tab_child_offset: usize = if sidebar_collapsed { 2 } else { 0 };
 
         h_flex()
+            .on_children_prepainted(move |children, _window, cx| {
+                let Some(measured) =
+                    children.get(tab_child_offset..tab_child_offset.saturating_add(tab_ids.len()))
+                else {
+                    return;
+                };
+                let next: Vec<_> = tab_ids
+                    .iter()
+                    .copied()
+                    .zip(measured.iter().copied())
+                    .collect();
+                let app = bounds_app.clone();
+                let _ = app.update(cx, |app, _cx| {
+                    app.tab_bounds = next;
+                });
+            })
             .id("workspace-tab-bar")
             .opacity(tab_bar_phase)
             .w_full()
@@ -157,6 +212,51 @@ impl OlyvoApp {
             .flex_shrink_0()
             .items_center()
             .gap_1p5()
+            .on_drag_move(
+                cx.listener(|this, ev: &DragMoveEvent<TabDrag>, _window, cx| {
+                    let drag_id = ev.drag(cx).id;
+                    if this.tab_dragging != Some(drag_id) {
+                        this.tab_dragging = Some(drag_id);
+                        this.tab_reorder_shifts.clear();
+                    }
+                    if !ev.bounds.contains(&ev.event.position) {
+                        return;
+                    }
+                    let (from, ids) = {
+                        let store = this.store.read(cx);
+                        let ids: Vec<_> = store.tabs().iter().map(|tab| tab.id()).collect();
+                        let Some(from) = ids.iter().position(|candidate| *candidate == drag_id)
+                        else {
+                            return;
+                        };
+                        (from, ids)
+                    };
+                    // Count tabs whose midpoint is left of the pointer. The
+                    // dragged tab's own slot subtracts one when moving right.
+                    let mut insertion = 0usize;
+                    for id in &ids {
+                        let Some((_, bounds)) = this
+                            .tab_bounds
+                            .iter()
+                            .find(|(candidate, _)| candidate == id)
+                        else {
+                            return;
+                        };
+                        if ev.event.position.x > bounds.center().x {
+                            insertion += 1;
+                        }
+                    }
+                    let to = if from < insertion {
+                        insertion.saturating_sub(1)
+                    } else {
+                        insertion
+                    };
+                    let to = to.min(ids.len().saturating_sub(1));
+                    if to != from {
+                        this.reorder_tab(drag_id, to, cx);
+                    }
+                }),
+            )
             .when(sidebar_collapsed, |this| {
                 this.child(
                     div()
@@ -187,6 +287,7 @@ impl OlyvoApp {
                         let store_mid = self.store.clone();
                         let drag_title = title.clone();
                         let drag_app = drag_app.clone();
+                        let dragging = cx.has_active_drag() && self.tab_dragging == Some(tab_id);
                         let reorder_shift = self
                             .tab_reorder_shifts
                             .iter()
@@ -230,6 +331,7 @@ impl OlyvoApp {
                                     s.dispatch(Command::SelectTab { id: tab_id }, cx);
                                 });
                             })
+                            .when(dragging, |pill| pill.opacity(0.35))
                             .on_drag(
                                 TabDrag {
                                     id: tab_id,
@@ -243,13 +345,10 @@ impl OlyvoApp {
                                     })
                                 },
                             )
-                            .on_drop(move |drag: &TabDrag, _window, cx| {
+                            .on_drop(move |_drag: &TabDrag, _window, cx| {
                                 let app = drag_app.clone();
-                                let id = drag.id;
                                 cx.defer(move |cx| {
-                                    let _ = app.update(cx, |app, cx| {
-                                        app.reorder_tab(id, tab_index, cx);
-                                    });
+                                    let _ = app.update(cx, |app, cx| app.finish_tab_drag(cx));
                                 });
                             })
                             .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
@@ -337,14 +436,14 @@ impl OlyvoApp {
                                     }),
                             )
                         });
-                        if tab_anim_dur > Duration::ZERO && reorder_shift != 0. {
+                        if tab_reorder_dur > Duration::ZERO && reorder_shift != 0. {
                             let easing = arc_ease_out();
                             pill.with_animation(
                                 SharedString::from(format!(
                                     "tab-reorder-{}-{}",
                                     reorder_generation, tab_id.0
                                 )),
-                                gpui_kit::Animation::new(tab_anim_dur)
+                                gpui_kit::Animation::new(tab_reorder_dur)
                                     .with_easing(move |progress| easing.sample(progress)),
                                 move |el, d| {
                                     let remain = 1.0 - d.clamp(0.0, 1.0);

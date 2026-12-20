@@ -20,6 +20,10 @@ pub(crate) const MICRO_MS: u64 = 135;
 /// Modal and Cmd-K search overlay entrance duration (`160ms`).
 pub(crate) const OVERLAY_MS: u64 = 160;
 
+/// Tab reorder displacement (`180ms`). Slower than a hover tint so the eye can
+/// follow tabs as they trade places.
+pub(crate) const TAB_REORDER_MS: u64 = 180;
+
 /// Hover dwell threshold (`250ms`) before revealing full-path tooltips.
 pub(crate) const HOVER_DWELL_MS: u64 = 250;
 
@@ -115,7 +119,7 @@ pub(crate) fn overlay_transition(reduce_motion: bool) -> Transition {
 #[cfg(test)]
 mod tests {
     use super::{
-        HOVER_DWELL_MS, MICRO_MS, OVERLAY_MS, SPINNER_DELAY_MS, arc_ease_out,
+        HOVER_DWELL_MS, MICRO_MS, OVERLAY_MS, SPINNER_DELAY_MS, TAB_REORDER_MS, arc_ease_out,
         effective_duration_ms, effective_reduce_motion, effective_spring, micro_duration,
         overlay_duration, panel_spring,
     };
@@ -173,6 +177,7 @@ mod tests {
             assert!(overlay_duration(reduce).is_zero());
             assert!(effective_duration_ms(MICRO_MS, reduce).is_zero());
             assert!(effective_duration_ms(OVERLAY_MS, reduce).is_zero());
+            assert!(effective_duration_ms(TAB_REORDER_MS, reduce).is_zero());
             assert!(effective_duration_ms(HOVER_DWELL_MS, reduce).is_zero());
             assert!(effective_duration_ms(SPINNER_DELAY_MS, reduce).is_zero());
             assert!(effective_spring(reduce).is_none());
@@ -183,6 +188,7 @@ mod tests {
     fn enabled_preference_yields_the_documented_durations() {
         assert_eq!(MICRO_MS, 135);
         assert_eq!(OVERLAY_MS, 160);
+        assert_eq!(TAB_REORDER_MS, 180);
         assert_eq!(HOVER_DWELL_MS, 250);
         assert_eq!(SPINNER_DELAY_MS, 300);
 
