@@ -250,14 +250,9 @@ impl SidebarView {
                     .icon(IconName::Info)
                     .disable(true),
             );
-        } else if self.workspaces.is_empty() {
-            let label = if self.workspaces_load_failed {
-                "工作区预设读取失败，当前显示为空；保存新预设可修复"
-            } else {
-                "暂无工作区预设，点击 + 保存当前标签与布局"
-            };
+        } else if self.workspaces.is_empty() && self.workspaces_load_failed {
             children.push(
-                SidebarMenuItem::new(label)
+                SidebarMenuItem::new("工作区预设读取失败，当前显示为空；保存新预设可修复")
                     .icon(IconName::Info)
                     .disable(true),
             );
@@ -416,14 +411,9 @@ impl SidebarView {
                     .icon(IconName::Info)
                     .disable(true),
             );
-        } else if self.saved_searches.is_empty() {
-            let label = if self.saved_searches_load_failed {
-                "智能视图读取失败，当前显示为空；保存新视图可修复"
-            } else {
-                "暂无智能视图，可在 ⌘K 点击“保存为智能视图”"
-            };
+        } else if self.saved_searches.is_empty() && self.saved_searches_load_failed {
             children.push(
-                SidebarMenuItem::new(label)
+                SidebarMenuItem::new("智能视图读取失败，当前显示为空；保存新视图可修复")
                     .icon(IconName::Info)
                     .disable(true),
             );
@@ -441,11 +431,8 @@ impl SidebarView {
     fn pinned_group(&mut self) -> Option<SidebarGroup<SidebarMenu>> {
         let handler_for_add = self.on_pin_intent.clone();
         let mut menu = SidebarMenu::new();
-        if self.pinned.is_empty() {
-            // The section stays visible while empty: its `+` is the only way to
-            // create the first pin, so hiding it would be a dead end.
-            menu = menu.child(SidebarMenuItem::new("点 + 置顶当前文件夹").icon(IconName::Pin));
-        }
+        // The section stays visible while empty: its `+` is the only way to
+        // create the first pin. No placeholder text is shown.
         for pin in &self.pinned {
             let label = SharedString::from(pin.label());
             let title_for_menu = pin.label();
