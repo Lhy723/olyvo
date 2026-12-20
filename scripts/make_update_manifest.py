@@ -9,7 +9,7 @@ Example:
   python3 scripts/make_update_manifest.py \
     --version 0.2.0 --notes-file release-notes.md \
     --url-base https://github.com/Lhy723/olyvo/releases/download/v0.2.0 \
-    --artifact macos-aarch64=target/package/Olyvo-0.2.0-arm64-update.zip \
+    --artifact macos-aarch64=target/package/Olyvo-0.2.0-arm64.zip \
     --private-key "$HOME/.config/olyvo/release/update-signing-key.pem" \
     --verify-key assets/update-signing-public.pem \
     --output target/package/olyvo-update.json

@@ -36,7 +36,7 @@
 
    发布资产分三类，名字不要混淆：
    - **Olyvo-X.Y.Z-arm64.dmg / Olyvo-X.Y.Z-x86_64.dmg**：首次手动安装用磁盘映像，挂载后把 Olyvo.app 拖入 Applications。文件名不带 update 后缀。
-   - **Olyvo-X.Y.Z-arm64-update.zip / Olyvo-X.Y.Z-x86_64-update.zip**：应用内更新器消费的完整 Olyvo.app 压缩包，不是差量补丁；也在签名/公证之后创建。首次安装者优先用 DMG，无需手动下载 update.zip。
+   - **Olyvo-X.Y.Z-arm64.zip / Olyvo-X.Y.Z-x86_64.zip**：应用内更新器消费的完整 Olyvo.app 压缩包，不是差量补丁；也在签名/公证之后创建。首次安装者优先用 DMG，无需手动下载 zip。
    - **olyvo-update.json**：更新清单，由应用内更新器自动读取。
 
    缺少签名凭据时脚本仍可以生成未签名的本地测试包。
@@ -45,13 +45,13 @@
        python3 scripts/make_update_manifest.py --version X.Y.Z \
          --notes-file release-notes.md \
          --url-base https://github.com/Lhy723/olyvo/releases/download/vX.Y.Z \
-         --artifact macos-aarch64=target/package/Olyvo-X.Y.Z-arm64-update.zip \
-         --artifact macos-x86_64=target/package/Olyvo-X.Y.Z-x86_64-update.zip \
+         --artifact macos-aarch64=target/package/Olyvo-X.Y.Z-arm64.zip \
+         --artifact macos-x86_64=target/package/Olyvo-X.Y.Z-x86_64.zip \
          --private-key "$HOME/.config/olyvo/release/update-signing-key.pem" \
          --verify-key assets/update-signing-public.pem \
          --output target/package/olyvo-update.json
 
-4. 把所有 DMG、*-update.zip、olyvo-update.json（以及按需生成的 SHA256SUMS）上传到同一个 **最新非预发布** GitHub Release，并确认 https://github.com/Lhy723/olyvo/releases/latest/download/olyvo-update.json 返回刚生成的清单。latest URL 只指向最新非预发布 release，所以不要用 prerelease 发布 feed；不要上传到旧 release 后就期待它被访问到。若清单里的 URL 使用了 tag 路径，目标 tag 必须与已上传一致。
+4. 把所有 DMG、*.zip、olyvo-update.json（以及按需生成的 SHA256SUMS）上传到同一个 **最新非预发布** GitHub Release，并确认 https://github.com/Lhy723/olyvo/releases/latest/download/olyvo-update.json 返回刚生成的清单。latest URL 只指向最新非预发布 release，所以不要用 prerelease 发布 feed；不要上传到旧 release 后就期待它被访问到。若清单里的 URL 使用了 tag 路径，目标 tag 必须与已上传一致。
 5. 验证 olyvo-update.json 的 payload 解码后 version、targets、sha256 与实际资产一致；用全新安装的旧版本手动走一次检查 → 下载 → 安装重启 → 再检查显示已是最新。
 
 私钥生成（仅发布者机器；不要提交）：
