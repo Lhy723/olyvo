@@ -35,6 +35,7 @@ pub struct SessionState {
     workspace_view: WorkspaceView,
     active_sheet: ActiveSheet,
     sidebar_collapsed: bool,
+    sidebar_width: f32,
     folder_filter_open: bool,
     pane_split_ratio: f32,
     pane_layout: PaneLayout,

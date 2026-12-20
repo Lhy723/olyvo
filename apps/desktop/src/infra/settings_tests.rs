@@ -220,6 +220,19 @@ fn auto_update_check_defaults_on_and_round_trips_false() {
 }
 
 #[test]
+fn sidebar_width_round_trips_and_invalid_values_fall_back() {
+    assert_eq!(UiPrefs::default().sidebar_width, 220.0);
+    let prefs = UiPrefs {
+        sidebar_width: 300.0,
+        ..UiPrefs::default()
+    };
+    assert_eq!(parse_prefs(&format_prefs(&prefs)).sidebar_width, 300.0);
+    assert_eq!(parse_prefs("sidebar_width=1").sidebar_width, 220.0);
+    assert_eq!(parse_prefs("sidebar_width=9999").sidebar_width, 220.0);
+    assert_eq!(parse_prefs("sidebar_width=NaN").sidebar_width, 220.0);
+}
+
+#[test]
 fn malformed_prefs_fall_back_to_defaults() {
     let prefs = parse_prefs("width=nope\nheight=12\nroute=unknown\njunk");
     let prefs = prefs.sanitized();

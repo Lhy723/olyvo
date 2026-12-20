@@ -13,7 +13,7 @@ use crate::session::{
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
-    INSPECTOR_WIDTH, SIDEBAR_WIDTH,
+    INSPECTOR_WIDTH,
     palette::{Palette, empty_state, tabular_figures},
 };
 use crate::views::file_list::miller_state::{MillerColumnRatios, MillerViewMemory};

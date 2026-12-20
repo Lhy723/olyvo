@@ -12,7 +12,7 @@ use crate::session::{
     ActiveSheet, Command, ProbeStatus, RemoteSource, SidebarRemote, WorkspaceView,
 };
 use crate::store::{SessionStore, StoreEvent};
-use crate::theme::{Palette, SIDEBAR_WIDTH, tabular_figures};
+use crate::theme::{Palette, tabular_figures};
 use crate::views::command_search::account_token;
 use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
@@ -662,6 +662,7 @@ impl Render for SidebarView {
         let palette = Palette::current(cx);
         let state = self.store.read(cx).state();
         let collapsed = state.sidebar_collapsed();
+        let sidebar_width = state.sidebar_width();
         let workspace_view = state.workspace_view();
         let active_sheet = state.active_sheet();
         let remotes = state.sidebar_remotes();
@@ -1039,7 +1040,7 @@ impl Render for SidebarView {
             );
 
         let sidebar = Sidebar::new("arc-sidebar")
-            .w(SIDEBAR_WIDTH)
+            .w(px(sidebar_width))
             .border_r_0()
             .bg(transparent_black())
             .collapsible(SidebarCollapsible::Offcanvas)
@@ -1083,7 +1084,7 @@ impl Render for SidebarView {
                     gpui_kit::SpringAnimation::new(spring).to(!collapsed),
                     move |el, expanded: gpui_kit::AnimationPhase| {
                         let phase = expanded.0.clamp(0.0, 1.0);
-                        el.w(px(f32::from(SIDEBAR_WIDTH) * phase))
+                        el.w(px(sidebar_width * phase))
                             // Clip only while the reveal is in flight, so the open
                             // sidebar keeps painting exactly as before.
                             .when(phase < 1.0, |this| this.overflow_hidden())
@@ -1093,7 +1094,7 @@ impl Render for SidebarView {
                 )
                 .into_any_element(),
             None => container
-                .w(if collapsed { px(0.) } else { SIDEBAR_WIDTH })
+                .w(if collapsed { px(0.) } else { px(sidebar_width) })
                 .when(collapsed, |this| this.overflow_hidden())
                 .child(sidebar)
                 .when(!collapsed, |this| this.child(top_edge_drag))

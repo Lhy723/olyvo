@@ -1836,6 +1836,17 @@ fn legacy_routes_map_cleanly_to_arc_workspace_and_sheets() {
     assert_eq!(session.pane_split_ratio(), 0.75);
     session.apply(Command::SetSplitRatio(0.6));
     assert_eq!(session.pane_split_ratio(), 0.6);
+
+    assert_eq!(
+        session.sidebar_width(),
+        f32::from(crate::theme::SIDEBAR_WIDTH)
+    );
+    session.apply(Command::SetSidebarWidth(100.0));
+    assert_eq!(session.sidebar_width(), crate::theme::SIDEBAR_MIN_WIDTH);
+    session.apply(Command::SetSidebarWidth(999.0));
+    assert_eq!(session.sidebar_width(), crate::theme::SIDEBAR_MAX_WIDTH);
+    session.apply(Command::SetSidebarWidth(280.0));
+    assert_eq!(session.sidebar_width(), 280.0);
 }
 
 #[test]

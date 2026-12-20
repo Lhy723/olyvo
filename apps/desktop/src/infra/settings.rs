@@ -547,6 +547,7 @@ pub(crate) struct UiPrefs {
     pub tabs: Vec<TabSnapshot>,
     pub active_tab: usize,
     pub sidebar_collapsed: bool,
+    pub sidebar_width: f32,
     pub row_density: RowDensity,
     pub last_remote: Option<String>,
     pub startup_page: StartupPage,
@@ -572,6 +573,7 @@ impl Default for UiPrefs {
             tabs: vec![TabSnapshot::from_route(Route::Browse)],
             active_tab: 0,
             sidebar_collapsed: false,
+            sidebar_width: 220.0,
             row_density: RowDensity::Comfortable,
             last_remote: None,
             startup_page: StartupPage::Home,
@@ -641,6 +643,12 @@ impl UiPrefs {
         }
         if !self.height.is_finite() || self.height < MIN_WINDOW_HEIGHT {
             self.height = DEFAULT_WINDOW_HEIGHT;
+        }
+        if !self.sidebar_width.is_finite()
+            || self.sidebar_width < crate::theme::SIDEBAR_MIN_WIDTH
+            || self.sidebar_width > crate::theme::SIDEBAR_MAX_WIDTH
+        {
+            self.sidebar_width = f32::from(crate::theme::SIDEBAR_WIDTH);
         }
         if self.tabs.is_empty() {
             self.tabs = vec![TabSnapshot::from_route(self.route)];
@@ -946,6 +954,11 @@ fn parse_prefs(raw: &str) -> UiPrefs {
                     _ => prefs.sidebar_collapsed,
                 };
             }
+            "sidebar_width" => {
+                if let Ok(width) = value.trim().parse::<f32>() {
+                    prefs.sidebar_width = width;
+                }
+            }
             "row_density" => {
                 if let Some(density) = RowDensity::from_key(value.trim()) {
                     prefs.row_density = density;
@@ -1076,7 +1089,7 @@ fn parse_prefs(raw: &str) -> UiPrefs {
 
 fn format_prefs(prefs: &UiPrefs) -> String {
     let mut raw = format!(
-        "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nrow_density={}\n\
+        "width={}\nheight={}\nroute={}\nactive_tab={}\nsidebar_collapsed={}\nsidebar_width={}\nrow_density={}\n\
          startup_page={}\ndefault_layout={}\ndefault_sort_col={}\ndefault_sort_dir={}\n\
          show_hidden={}\nmotion_pref={}\nprobe_capabilities={}\ncapability_timeout_ms={}\nbrowse_view_mode={}\ntransfer_bwlimit={}\nauto_index_refresh={}\nauto_update_check={}\n",
         prefs.width.round() as i64,
@@ -1084,6 +1097,7 @@ fn format_prefs(prefs: &UiPrefs) -> String {
         prefs.route.key(),
         prefs.active_tab,
         prefs.sidebar_collapsed,
+        prefs.sidebar_width.round() as i64,
         prefs.row_density.key(),
         prefs.startup_page.key(),
         pane_layout_key(prefs.default_layout),

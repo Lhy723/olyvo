@@ -23,6 +23,7 @@ pub enum Command {
     CloseSheet,
     SetWorkspaceView(WorkspaceView),
     SetSplitRatio(f32),
+    SetSidebarWidth(f32),
     SelectAccount(String),
     AppOwnedMetaLoaded(BTreeMap<String, RemoteMeta>),
     NewTab,

@@ -44,6 +44,7 @@ impl SessionState {
     /// or broadcasting global updates across open tabs.
     pub fn sync_shared_from(&mut self, other: &Self) {
         self.sidebar_collapsed = other.sidebar_collapsed;
+        self.sidebar_width = other.sidebar_width;
         self.connection = other.connection.clone();
         self.remotes = other.remotes.clone();
         self.rclone_version = other.rclone_version.clone();

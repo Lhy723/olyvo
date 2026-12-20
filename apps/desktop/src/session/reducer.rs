@@ -28,6 +28,7 @@ impl SessionState {
             workspace_view,
             active_sheet,
             sidebar_collapsed: false,
+            sidebar_width: f32::from(crate::theme::SIDEBAR_WIDTH),
             folder_filter_open: false,
             pane_split_ratio: 0.5,
             pane_layout: PaneLayout::Single,
@@ -135,6 +136,22 @@ impl SessionState {
 
     pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
         self.sidebar_collapsed = collapsed;
+    }
+
+    #[allow(dead_code)]
+    pub fn sidebar_width(&self) -> f32 {
+        self.sidebar_width
+    }
+
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_width = if width.is_finite() {
+            width.clamp(
+                crate::theme::SIDEBAR_MIN_WIDTH,
+                crate::theme::SIDEBAR_MAX_WIDTH,
+            )
+        } else {
+            f32::from(crate::theme::SIDEBAR_WIDTH)
+        };
     }
 
     #[allow(dead_code)]
@@ -677,6 +694,10 @@ impl SessionState {
                 } else {
                     0.5
                 };
+                Vec::new()
+            }
+            Command::SetSidebarWidth(width) => {
+                self.set_sidebar_width(width);
                 Vec::new()
             }
             Command::SelectAccount(raw_remote) => {

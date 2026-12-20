@@ -190,6 +190,7 @@ impl SessionStore {
 
     fn configure_tab_from_prefs(tab: &mut TabState, prefs: &crate::infra::settings::UiPrefs) {
         tab.state.set_sidebar_collapsed(prefs.sidebar_collapsed);
+        let _ = tab.apply(Command::SetSidebarWidth(prefs.sidebar_width));
         let _ = tab.apply(Command::SetPaneLayout(prefs.default_layout));
         let _ = tab.apply(Command::SetDefaultSort(prefs.default_sort()));
         let _ = tab.apply(Command::SetShowHidden(prefs.show_hidden));

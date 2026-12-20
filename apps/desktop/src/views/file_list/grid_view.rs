@@ -134,7 +134,7 @@ impl FileListView {
         let sidebar = if state.sidebar_collapsed() {
             0.0
         } else {
-            f32::from(SIDEBAR_WIDTH)
+            state.sidebar_width()
         };
         let inspector = if state.inspector_open() {
             f32::from(INSPECTOR_WIDTH)

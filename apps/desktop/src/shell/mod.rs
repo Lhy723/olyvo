@@ -241,6 +241,7 @@ pub(crate) struct OlyvoApp {
     focus_reclaim_generation: u64,
     pill_expanded: bool,
     split_dragging: bool,
+    sidebar_resizing: bool,
     last_bounds: Bounds<Pixels>,
     last_persisted_route: Route,
     last_persisted_tabs_sig: (
@@ -355,6 +356,7 @@ impl OlyvoApp {
             .collect();
         let mut prefs = UiPrefs::with_tabs(width, height, &tab_snaps, store.active_tab_index());
         prefs.sidebar_collapsed = state.sidebar_collapsed();
+        prefs.sidebar_width = state.sidebar_width();
         prefs.row_density = row_density;
         prefs.last_remote = state
             .pane(PaneId::Primary)
@@ -607,11 +609,11 @@ impl OlyvoApp {
         .detach();
     }
 
-    fn split_container_geometry(&self, sidebar_collapsed: bool) -> (f32, f32) {
+    fn split_container_geometry(&self, sidebar_collapsed: bool, sidebar_width: f32) -> (f32, f32) {
         let left = if sidebar_collapsed {
             CANVAS_PADDING_PX
         } else {
-            f32::from(SIDEBAR_WIDTH)
+            sidebar_width
         };
         let win_width = f32::from(self.last_bounds.size.width).max(760.0);
         let width = (win_width - left - CANVAS_PADDING_PX).max(1.0);
@@ -623,9 +625,11 @@ impl OlyvoApp {
         let state = self.store.read(cx).state();
         let active_pane = state.active_pane();
         let sidebar_collapsed = state.sidebar_collapsed();
+        let sidebar_width = state.sidebar_width();
         let split_ratio = state.pane_split_ratio();
         let inspector_open = state.inspector_open();
-        let (container_left, container_width) = self.split_container_geometry(sidebar_collapsed);
+        let (container_left, container_width) =
+            self.split_container_geometry(sidebar_collapsed, sidebar_width);
         let min_pane_f32 = f32::from(MIN_PANE_WIDTH);
         let usable_width = (container_width - PANE_GAP_PX).max(min_pane_f32 * 2.0);
         let left_width = (usable_width * split_ratio).max(min_pane_f32);
@@ -967,6 +971,21 @@ impl Render for OlyvoApp {
             .on_action(cx.listener(Self::on_action_refresh))
             .on_action(cx.listener(Self::on_action_toggle_inspector))
             .on_action(cx.listener(Self::on_action_toggle_sidebar))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                if this.sidebar_resizing {
+                    this.dispatch(Command::SetSidebarWidth(f32::from(ev.position.x)), cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.sidebar_resizing {
+                        this.sidebar_resizing = false;
+                        let prefs = this.snapshot_prefs(cx);
+                        settings::save_ui_prefs_async(prefs, cx.background_executor());
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::on_action_new_tab))
             .on_action(cx.listener(Self::on_action_close_tab))
             .on_action(cx.listener(Self::on_action_reopen_closed_tab))
@@ -1017,6 +1036,31 @@ impl Render for OlyvoApp {
                     .size_full()
                     .overflow_hidden()
                     .child(self.sidebar.clone())
+                    .when(!sidebar_collapsed, |row| {
+                        row.child(
+                            div()
+                                .id("arc-sidebar-resize-handle")
+                                .w(px(5.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor_col_resize()
+                                .hover(|style| style.bg(palette.border_strong))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                                        if ev.click_count == 2 {
+                                            this.sidebar_resizing = false;
+                                            this.dispatch(
+                                                Command::SetSidebarWidth(f32::from(SIDEBAR_WIDTH)),
+                                                cx,
+                                            );
+                                        } else {
+                                            this.sidebar_resizing = true;
+                                        }
+                                    }),
+                                ),
+                        )
+                    })
                     .child(
                         v_flex()
                             .relative()

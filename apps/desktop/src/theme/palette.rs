@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub(crate) const TOOLBAR_HEIGHT: Pixels = px(44.);
 /// Collapsible semi-transparent vibrant sidebar width (spec §5.3).
 pub(crate) const SIDEBAR_WIDTH: Pixels = px(220.);
+pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 180.;
+pub(crate) const SIDEBAR_MAX_WIDTH: f32 = 360.;
 /// Slide-in right inspector drawer width (spec §5.3).
 pub(crate) const INSPECTOR_WIDTH: Pixels = px(280.);
 /// Centered Cmd-K global cross-cloud search overlay width (spec §5.3).
