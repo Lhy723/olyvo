@@ -78,6 +78,24 @@ pub(crate) fn remote_icon(remote: &SidebarRemote) -> Icon {
     }
 }
 
+/// `(background, foreground)` for a selected sidebar footer button.
+///
+/// Mirrors `SidebarMenuItem::active`, which paints `theme.tokens.sidebar_accent`
+/// over `sidebar_accent_foreground`; `tune_theme` maps those from
+/// `Palette::sidebar_selected` and `Palette::text`.
+pub(crate) fn footer_selected_colors(palette: &Palette) -> (Hsla, Hsla) {
+    (palette.sidebar_selected, palette.text)
+}
+
+/// Overrides a ghost `Button`'s selected style (which defaults to the grey
+/// `secondary_active` token) with the sidebar item's active colors. The button
+/// replays the caller's `instance_style` inside its selected state, so these
+/// win only while selected and leave hover/unselected styling untouched.
+fn selected_footer_button(button: Button, palette: &Palette) -> Button {
+    let (bg, fg) = footer_selected_colors(palette);
+    button.bg(bg).text_color(fg)
+}
+
 fn saved_search_delete_label(title: &str) -> String {
     format!("删除智能视图 {title}")
 }
@@ -997,6 +1015,8 @@ impl Render for SidebarView {
         );
         let pinned_group = self.pinned_group();
 
+        let add_cloud_selected = workspace_view == WorkspaceView::AddCloud;
+        let settings_selected = workspace_view == WorkspaceView::Settings;
         let footer = h_flex()
             .w_full()
             .items_center()
@@ -1006,7 +1026,8 @@ impl Render for SidebarView {
                 Button::new("sidebar-footer-add-cloud")
                     .ghost()
                     .small()
-                    .selected(workspace_view == WorkspaceView::AddCloud)
+                    .selected(add_cloud_selected)
+                    .when(add_cloud_selected, |b| selected_footer_button(b, &palette))
                     .icon(IconName::Settings2)
                     .label("云盘管理")
                     .on_click(move |_, _, cx| {
@@ -1040,7 +1061,8 @@ impl Render for SidebarView {
                         Button::new("sidebar-footer-settings")
                             .ghost()
                             .small()
-                            .selected(workspace_view == WorkspaceView::Settings)
+                            .selected(settings_selected)
+                            .when(settings_selected, |b| selected_footer_button(b, &palette))
                             .icon(IconName::Settings)
                             .tooltip("设置")
                             .accessibility_label("打开设置")
@@ -1122,8 +1144,8 @@ impl Render for SidebarView {
 #[cfg(test)]
 mod tests {
     use super::{
-        probe_indicator, remote_icon, remote_root, saved_search_delete_label,
-        workspace_delete_label, workspace_open_label,
+        footer_selected_colors, probe_indicator, remote_icon, remote_root,
+        saved_search_delete_label, workspace_delete_label, workspace_open_label,
     };
     use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
     use crate::theme::Palette;
@@ -1141,6 +1163,48 @@ mod tests {
             assert_ne!(failed_color, p.success);
             assert_eq!(failed_color, p.danger);
         }
+    }
+
+    #[test]
+    fn footer_selected_colors_match_sidebar_item_active() {
+        use crate::theme::palette::tune_theme;
+        use gpui_kit::component::{Theme, ThemeColor, ThemeMode};
+
+        for (is_dark, mode, colors) in [
+            (true, ThemeMode::Dark, ThemeColor::dark()),
+            (false, ThemeMode::Light, ThemeColor::light()),
+        ] {
+            let mut theme = Theme::from(colors.as_ref());
+            theme.mode = mode;
+            tune_theme(&mut theme);
+            // `apply_theme_tuning` runs `tune_theme` through `Theme::update`,
+            // which reconciles the legacy token copy with the edited colors.
+            theme.tokens = (&theme.colors).into();
+            let palette = Palette::for_mode(is_dark);
+            let (bg, fg) = footer_selected_colors(&palette);
+            assert_eq!(bg, palette.sidebar_selected);
+            assert_eq!(fg, palette.text);
+            // `SidebarMenuItem::active` paints `theme.tokens.sidebar_accent`
+            // with `sidebar_accent_foreground`.
+            assert_eq!(bg, theme.colors.sidebar_accent);
+            assert_eq!(fg, theme.colors.sidebar_accent_foreground);
+            assert_eq!(bg, theme.tokens.sidebar_accent.color);
+            assert_eq!(fg, theme.tokens.sidebar_accent_foreground.color);
+            assert_ne!(
+                bg, theme.colors.secondary_active,
+                "selected footer override must not fall back to ghost secondary_active"
+            );
+        }
+
+        let source = include_str!("sidebar.rs");
+        let implementation = source.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            implementation
+                .matches("selected_footer_button(b, &palette)")
+                .count(),
+            2,
+            "both footer buttons must opt into the sidebar active surface"
+        );
     }
 
     #[test]
