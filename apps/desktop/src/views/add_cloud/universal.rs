@@ -145,46 +145,7 @@ impl AddCloudView {
             .unwrap_or(0);
         let rows = config.catalog.rows();
 
-        let mut container = v_flex().w_full().gap_4();
-
-        if self.search_value.trim().is_empty()
-            && let Some(catalog) = config.catalog.catalog()
-        {
-            let mut template_chips = h_flex().w_full().flex_wrap().gap_2();
-            let mut has_templates = false;
-            for template in COMMON_TEMPLATES {
-                if catalog.get(template.backend).is_some() {
-                    has_templates = true;
-                    let backend = template.backend.to_owned();
-                    template_chips = template_chips.child(
-                        Button::new(SharedString::from(format!(
-                            "template-chip-{}",
-                            template.backend
-                        )))
-                        .small()
-                        .label(format!("{} ({})", template.title, template.backend))
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.select_backend(backend.clone(), window, cx);
-                            },
-                        )),
-                    );
-                }
-            }
-            if has_templates {
-                container = container.child(
-                    section_card(palette)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text)
-                                .child("常用模板快捷入口"),
-                        )
-                        .child(template_chips),
-                );
-            }
-        }
+        let container = v_flex().w_full().gap_4();
 
         let header_row = h_flex()
             .w_full()
