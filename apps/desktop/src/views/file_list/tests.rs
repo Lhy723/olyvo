@@ -4,7 +4,7 @@
 // and shadow `#[test]`.
 
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
-use super::list_view::{list_divider_aria_label, list_divider_tooltip};
+use super::list_view::{list_divider_aria_label, list_divider_key_step, list_divider_tooltip};
 use super::{
     HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match,
     hover_dwell_ready, project_rows, release_rows_on_tab_change, rows_need_rebuild,
@@ -13,6 +13,7 @@ use super::{
 use crate::infra::settings::{ListColumn, ListColumnWidths, RowDensity};
 use crate::session::TabId;
 use crate::views::header::DocFilter;
+use gpui_kit::Modifiers;
 use gpui_kit::assets::IconName;
 use olyvo_domain::{CloudEntry, CloudPath};
 use std::rc::Rc;
@@ -298,4 +299,69 @@ fn keyboard_divider_steps_adjust_both_columns_in_the_pointer_direction() {
     let coarse_modified = defaults.resized(ListColumn::Modified, coarse);
     assert_eq!(coarse_modified.modified, 180.);
     assert_eq!(ListColumnWidths::keyboard_boundary_delta("up", false), None);
+}
+
+#[test]
+fn divider_key_dispatch_claims_arrows_only_while_a_divider_is_focused() {
+    let plain = Modifiers::none();
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+
+    // Focused divider: plain arrows move 8px, Shift moves 32px, and the
+    // step belongs to the divider that owns focus.
+    assert_eq!(
+        list_divider_key_step("left", &plain, Some(ListColumn::Size)),
+        Some((ListColumn::Size, -8.))
+    );
+    assert_eq!(
+        list_divider_key_step("right", &plain, Some(ListColumn::Modified)),
+        Some((ListColumn::Modified, 8.))
+    );
+    assert_eq!(
+        list_divider_key_step("left", &shift, Some(ListColumn::Modified)),
+        Some((ListColumn::Modified, -32.))
+    );
+    assert_eq!(
+        list_divider_key_step("right", &shift, Some(ListColumn::Size)),
+        Some((ListColumn::Size, 32.))
+    );
+
+    // No divider focused: Left/Right fall through to the explorer selection
+    // bindings instead of being consumed by the divider interceptor.
+    assert_eq!(list_divider_key_step("left", &plain, None), None);
+    assert_eq!(list_divider_key_step("right", &shift, None), None);
+
+    // Modifier chords and other keys stay with the list/shell bindings.
+    for chord in [
+        Modifiers {
+            platform: true,
+            ..Modifiers::none()
+        },
+        Modifiers {
+            control: true,
+            ..Modifiers::none()
+        },
+        Modifiers {
+            alt: true,
+            ..Modifiers::none()
+        },
+        Modifiers {
+            shift: true,
+            platform: true,
+            ..Modifiers::none()
+        },
+    ] {
+        assert_eq!(
+            list_divider_key_step("left", &chord, Some(ListColumn::Size)),
+            None
+        );
+    }
+    for key in ["up", "down", "enter", "space", "tab"] {
+        assert_eq!(
+            list_divider_key_step(key, &plain, Some(ListColumn::Size)),
+            None
+        );
+    }
 }

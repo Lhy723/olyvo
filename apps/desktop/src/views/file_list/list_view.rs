@@ -31,6 +31,25 @@ pub(super) fn list_divider_aria_label(column: ListColumn, width_px: f32) -> Shar
     ))
 }
 
+/// Decides whether a keystroke belongs to a focused list divider. Only plain
+/// Left/Right and Shift+Left/Right are claimed while a divider holds focus,
+/// so Cmd/Ctrl/Alt chords and arrow keys pressed on the list keep their
+/// explorer selection bindings. The view intercepts keystrokes before GPUI
+/// resolves those `EXPLORER_CONTEXT` actions, which would otherwise consume
+/// Left/Right before any divider handler ran.
+pub(super) fn list_divider_key_step(
+    key: &str,
+    modifiers: &Modifiers,
+    focused_column: Option<ListColumn>,
+) -> Option<(ListColumn, f32)> {
+    let column = focused_column?;
+    if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
+        return None;
+    }
+    let delta = ListColumnWidths::keyboard_boundary_delta(key, modifiers.shift)?;
+    Some((column, delta))
+}
+
 impl FileListView {
     /// Placeholder rows for a cold listing.
     ///
@@ -199,20 +218,6 @@ impl FileListView {
                         }
                     }),
                 )
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
-                    let modifiers = &event.keystroke.modifiers;
-                    if modifiers.platform || modifiers.control || modifiers.alt {
-                        return;
-                    }
-                    let Some(delta) = ListColumnWidths::keyboard_boundary_delta(
-                        event.keystroke.key.as_str(),
-                        modifiers.shift,
-                    ) else {
-                        return;
-                    };
-                    this.adjust_list_column_width(column, delta, cx);
-                    cx.stop_propagation();
-                }))
                 .child(
                     div()
                         .w(px(2.))
@@ -335,7 +340,7 @@ impl FileListView {
         true
     }
 
-    fn adjust_list_column_width(
+    pub(super) fn adjust_list_column_width(
         &mut self,
         column: ListColumn,
         boundary_delta: f32,

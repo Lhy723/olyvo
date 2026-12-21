@@ -231,6 +231,26 @@ impl FileListView {
             }
         });
         let list_width_sub = cx.observe(&list_column_widths, |_, _, cx| cx.notify());
+        // Runs before GPUI resolves key bindings: the focused divider owns
+        // plain/Shift Left/Right so resizing wins over EXPLORER_CONTEXT
+        // selection actions, which are bound on the enclosing pane.
+        let divider_view = cx.weak_entity();
+        let divider_keys_sub = cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(view) = divider_view.upgrade() else {
+                return;
+            };
+            let modifiers = &event.keystroke.modifiers;
+            let focused = view.read(cx).focused_list_divider(window);
+            let Some((column, delta)) =
+                list_view::list_divider_key_step(event.keystroke.key.as_str(), modifiers, focused)
+            else {
+                return;
+            };
+            view.update(cx, |this, cx| {
+                this.adjust_list_column_width(column, delta, cx);
+            });
+            cx.stop_propagation();
+        });
         let mut view = Self {
             pane,
             store,
@@ -261,7 +281,7 @@ impl FileListView {
             on_copy_selected,
             on_inspect_selected,
             on_paste_here,
-            _subscriptions: vec![subscription, thumb_sub, list_width_sub],
+            _subscriptions: vec![subscription, thumb_sub, list_width_sub, divider_keys_sub],
         };
         view.recompute_rows_if_needed(cx);
         view
@@ -281,6 +301,16 @@ impl FileListView {
         match column {
             ListColumn::Size => &self.size_divider_focus,
             ListColumn::Modified => &self.modified_divider_focus,
+        }
+    }
+
+    fn focused_list_divider(&self, window: &Window) -> Option<ListColumn> {
+        if self.size_divider_focus.is_focused(window) {
+            Some(ListColumn::Size)
+        } else if self.modified_divider_focus.is_focused(window) {
+            Some(ListColumn::Modified)
+        } else {
+            None
         }
     }
 
