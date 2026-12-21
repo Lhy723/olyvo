@@ -10,12 +10,13 @@
 //!    claiming in-memory per-file receipts for historical journal lines.
 
 use self::transfers_tree::{
-    TransferTree, TreeItemState, VisibleTreeRow, journal_record_tree, session_task_tree,
-    toggle_tree_node, visible_tree_rows,
+    TransferTree, TreeCache, TreeEntryKind, TreeItemState, VisibleTreeRow, journal_record_tree,
+    journal_tree_signature, session_task_tree, session_tree_signature, toggle_tree_node,
+    visible_tree_rows,
 };
 use crate::models::feedback::{cause_explanation, cause_label, receipt_failure, summary_label};
 use crate::services::transfer_service::{
-    TaskId, TaskItemSnapshot, TaskProgress, TaskSnapshot, TaskState,
+    TaskId, TaskItemsSnapshot, TaskProgress, TaskSnapshot, TaskState,
 };
 use crate::theme::palette::{Palette, empty_state, tabular_figures};
 use crate::views::components::{
@@ -36,6 +37,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState, now_unix_secs};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -601,15 +603,23 @@ fn active_progress_track(task: &TaskSnapshot, palette: &Palette, reduce_motion: 
     }
 }
 
-fn tree_state_badge(state: TreeItemState, label: &'static str, cx: &App) -> Div {
-    let (tone, icon) = match state {
-        TreeItemState::Pending => (BadgeTone::Neutral, IconName::Clock),
-        TreeItemState::CopiedUnverified => (BadgeTone::Warning, IconName::CircleDashed),
-        TreeItemState::VerifiedSize | TreeItemState::VerifiedSha256 => {
+fn tree_state_badge(
+    state: TreeItemState,
+    kind: TreeEntryKind,
+    label: &'static str,
+    cx: &App,
+) -> Div {
+    let (tone, icon) = match (kind, state) {
+        (TreeEntryKind::Unknown, TreeItemState::Failed) => (BadgeTone::Danger, IconName::CircleX),
+        (TreeEntryKind::Unknown, TreeItemState::Pending) => (BadgeTone::Neutral, IconName::Clock),
+        (TreeEntryKind::Unknown, _) => (BadgeTone::Neutral, IconName::CircleDashed),
+        (_, TreeItemState::Pending) => (BadgeTone::Neutral, IconName::Clock),
+        (_, TreeItemState::CopiedUnverified) => (BadgeTone::Warning, IconName::CircleDashed),
+        (_, TreeItemState::VerifiedSize | TreeItemState::VerifiedSha256) => {
             (BadgeTone::Success, IconName::CircleCheck)
         }
-        TreeItemState::SkippedSameName => (BadgeTone::Neutral, IconName::CircleMinus),
-        TreeItemState::Failed => (BadgeTone::Danger, IconName::CircleX),
+        (_, TreeItemState::SkippedSameName) => (BadgeTone::Neutral, IconName::CircleMinus),
+        (_, TreeItemState::Failed) => (BadgeTone::Danger, IconName::CircleX),
     };
     status_badge_with_icon(icon, label, tone, cx)
 }
@@ -689,11 +699,13 @@ pub(crate) struct TransferHandlers {
 pub(crate) struct TransfersView {
     tasks: Vec<TaskSnapshot>,
     history: TransferHistory,
-    /// Per-item evidence for live session tasks, keyed by task id.
-    task_items: HashMap<TaskId, Vec<TaskItemSnapshot>>,
+    /// Versioned per-item evidence for live session tasks, keyed by task id.
+    task_items: HashMap<TaskId, TaskItemsSnapshot>,
     /// Expanded folder-tree nodes, keyed stably by task/record id and path.
     /// Polls update snapshots without clearing this set.
     expanded_tree: HashSet<String>,
+    /// Built folder trees memoized per owner and evidence signature.
+    tree_cache: RefCell<TreeCache>,
     filter: TransferFilter,
     /// Current keyword filter text, mirroring the input's value.
     keyword: String,
@@ -725,6 +737,7 @@ impl TransfersView {
             history: TransferHistory::default(),
             task_items: HashMap::new(),
             expanded_tree: HashSet::new(),
+            tree_cache: RefCell::new(TreeCache::default()),
             filter: TransferFilter::All,
             keyword: String::new(),
             keyword_input,
@@ -741,9 +754,26 @@ impl TransfersView {
         &mut self,
         tasks: Vec<TaskSnapshot>,
         history: TransferHistory,
-        task_items: HashMap<TaskId, Vec<TaskItemSnapshot>>,
+        task_items: HashMap<TaskId, TaskItemsSnapshot>,
         cx: &mut Context<Self>,
     ) {
+        // Keep cached trees for owners that still exist; their evidence
+        // signatures decide whether a rebuild is actually needed.
+        let task_ids: HashSet<TaskId> = tasks.iter().map(|task| task.id).collect();
+        let record_ids: HashSet<&str> = history
+            .records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect();
+        self.tree_cache.get_mut().retain(|owner| {
+            if let Some(id) = owner.strip_prefix("task-") {
+                id.parse::<TaskId>().is_ok_and(|id| task_ids.contains(&id))
+            } else if let Some(id) = owner.strip_prefix("record-") {
+                record_ids.contains(id)
+            } else {
+                false
+            }
+        });
         self.tasks = tasks;
         self.history = history;
         self.task_items = task_items;
@@ -862,6 +892,19 @@ impl TransfersView {
             ));
         }
         block
+    }
+
+    fn render_cached_tree(
+        &self,
+        owner: &str,
+        signature: u64,
+        build: impl FnOnce() -> Option<TransferTree>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let mut cache = self.tree_cache.borrow_mut();
+        let tree = cache.get_or_build(owner, signature, build)?;
+        Some(self.render_tree_section(tree, owner, palette, cx))
     }
 
     fn render_tree_section(
@@ -998,10 +1041,10 @@ impl TransfersView {
                 .into_any_element();
         }
 
-        let (icon, icon_color) = if node.is_dir {
-            (IconName::Folder, palette.accent_text)
-        } else {
-            (IconName::File, palette.text_muted)
+        let (icon, icon_color) = match node.kind {
+            TreeEntryKind::Directory => (IconName::Folder, palette.accent_text),
+            TreeEntryKind::File => (IconName::File, palette.text_muted),
+            TreeEntryKind::Unknown => (IconName::FileQuestionMark, palette.text_subtle),
         };
         let mut content = h_flex()
             .w_full()
@@ -1021,7 +1064,7 @@ impl TransfersView {
                     .text_color(palette.text)
                     .child(SharedString::from(node.name.clone())),
             );
-        if node.is_dir {
+        if node.kind == TreeEntryKind::Directory {
             content = content.child(
                 div()
                     .flex_shrink_0()
@@ -1031,13 +1074,8 @@ impl TransfersView {
                     .child(SharedString::from(node.summary.label())),
             );
         }
-        if let Some(state) = node.state {
-            let label = if node.is_dir {
-                state.dir_label()
-            } else {
-                state.label()
-            };
-            content = content.child(tree_state_badge(state, label, cx));
+        if let (Some(state), Some(label)) = (node.state, node.status_label()) {
+            content = content.child(tree_state_badge(state, node.kind, label, cx));
         }
         content.into_any_element()
     }
@@ -1377,13 +1415,23 @@ impl TransfersView {
                     ))),
             );
         }
-        let live_items = self
-            .task_items
-            .get(&task.id)
-            .map(Vec::as_slice)
+        let items_snapshot = self.task_items.get(&task.id);
+        let live_items = items_snapshot
+            .map(|snapshot| snapshot.items.as_slice())
             .unwrap_or(&[]);
-        if let Some(tree) = session_task_tree(task, live_items) {
-            row = row.child(self.render_tree_section(&tree, &format!("task-{id}"), &palette, cx));
+        let signature = session_tree_signature(
+            task,
+            items_snapshot.map(|snapshot| snapshot.generation),
+            live_items,
+        );
+        if let Some(tree_section) = self.render_cached_tree(
+            &format!("task-{id}"),
+            signature,
+            || session_task_tree(task, live_items),
+            &palette,
+            cx,
+        ) {
+            row = row.child(tree_section);
         }
         row
     }
@@ -1485,13 +1533,15 @@ impl TransfersView {
             );
         }
 
-        if let Some(tree) = journal_record_tree(record) {
-            row = row.child(self.render_tree_section(
-                &tree,
-                &format!("record-{}", record.id),
-                &palette,
-                cx,
-            ));
+        let signature = journal_tree_signature(record);
+        if let Some(tree_section) = self.render_cached_tree(
+            &format!("record-{}", record.id),
+            signature,
+            || journal_record_tree(record),
+            &palette,
+            cx,
+        ) {
+            row = row.child(tree_section);
         }
 
         row

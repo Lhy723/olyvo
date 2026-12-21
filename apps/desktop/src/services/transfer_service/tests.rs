@@ -1694,6 +1694,7 @@ fn item_snapshots_expose_planned_and_finished_items_in_path_order() {
     assert_eq!(planned[0].relative_path, "folder/b.txt");
     assert_eq!(planned[1].relative_path, "folder/sub/a.txt");
     assert!(planned.iter().all(|item| !item.is_dir));
+    let generation_before = record.items_generation();
 
     record.apply(
         TaskEvent::ItemFinished {
@@ -1701,6 +1702,10 @@ fn item_snapshots_expose_planned_and_finished_items_in_path_order() {
             status: CopyItemStatus::Copied,
         },
         Instant::now(),
+    );
+    assert!(
+        record.items_generation() > generation_before,
+        "a real item status change bumps the item generation"
     );
     let updated = record.item_snapshots();
     let finished = updated
@@ -1733,12 +1738,22 @@ fn service_item_snapshots_are_keyed_by_task_id() {
         .approve();
     let id = service.start(approved, backend).unwrap();
     let snapshots = service.item_snapshots();
-    let items = snapshots
+    let cached = snapshots
         .get(&id)
         .expect("task evidence is keyed by its id");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].relative_path, "folder/a.txt");
-    assert_eq!(items[0].status, CopyItemStatus::Pending);
+    assert_eq!(cached.items.len(), 1);
+    assert_eq!(cached.items[0].relative_path, "folder/a.txt");
+    assert_eq!(cached.items[0].status, CopyItemStatus::Pending);
+    let again = service.item_snapshots();
+    assert!(
+        Arc::ptr_eq(&cached.items, &again.get(&id).unwrap().items),
+        "unchanged items reuse the shared snapshot instead of re-cloning paths"
+    );
+    assert_eq!(
+        cached.generation,
+        again.get(&id).unwrap().generation,
+        "generation stays stable while no item status changes"
+    );
     let _ = service.cancel(id);
     let _ = fs::remove_dir_all(&dir);
 }
