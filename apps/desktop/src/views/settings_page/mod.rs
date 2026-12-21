@@ -58,6 +58,23 @@ pub(crate) const INDEX_PRIVACY_SUMMARY: &str = "默认关闭（Opt-in）。启�
 
 const DOWNLOAD_RUN_DIR_PREFIX: &str = "olyvo-download-";
 
+/// Shared settings-page header treatment: a larger title (1.5rem, 24px at the
+/// standard scale) with tighter leading than the library default. rem-based
+/// so it follows the user's interface font-size preference.
+pub(super) fn settings_page_header_style() -> StyleRefinement {
+    StyleRefinement::default()
+        .text_size(rems(1.5))
+        .font_weight(FontWeight::MEDIUM)
+        .line_height(relative(1.3))
+}
+
+/// Section headings are quiet 0.8125rem labels (13px at the standard scale);
+/// item titles/descriptions keep their own 0.875rem size and color hierarchy
+/// inside the card.
+pub(super) fn styled_setting_group() -> SettingGroup {
+    SettingGroup::new().text_size(rems(0.8125))
+}
+
 /// Initial preference snapshot passed into `SettingsView` from `OlyvoApp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettingsInitialPrefs {
@@ -879,7 +896,7 @@ impl Render for SettingsView {
             .sidebar_width(px(228.))
             .sidebar_size_range(px(184.)..px(280.))
             .sidebar_style(&sidebar_style)
-            .with_group_variant(GroupBoxVariant::Outline)
+            .with_group_variant(GroupBoxVariant::Fill)
             .pages([
                 self.appearance_page(),
                 self.browse_and_safety_page(probe_enabled),

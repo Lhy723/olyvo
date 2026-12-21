@@ -258,9 +258,10 @@ impl SettingsView {
 
         SettingPage::new("软件更新")
             .icon(IconName::RefreshCw)
+            .header_style(&settings_page_header_style())
             .description("检查并安装 Olyvo 的签名更新：下载校验后替换 Olyvo.app 并重启")
             .default_open(true)
-            .group(SettingGroup::new().title("自动检查").item(auto_item))
-            .group(SettingGroup::new().title("版本与安装").item(panel_item))
+            .group(styled_setting_group().title("自动检查").item(auto_item))
+            .group(styled_setting_group().title("版本与安装").item(panel_item))
     }
 }

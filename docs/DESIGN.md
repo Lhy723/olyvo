@@ -129,6 +129,7 @@ These counts are design targets; they must be validated by usability testing, no
 - Sidebar 220 px; main content min 480 px; inspector 300 px only when open; two-pane min 320 px per pane.
 - Row heights 28/36 px; header 28 px; toolbar 44 px; status bar 24 px; dock 36 collapsed / 200–320 expanded.
 - Type: 13 px body, 11 px metadata, two sizes per row at most; tabular figures for sizes and times; monospace only for diagnostic paths.
+- Settings hierarchy: page title 1.5 rem / 1.3 / medium, section labels 0.8125 rem muted, item titles/descriptions 0.875 rem on filled group cards; all three scale with the interface font-size preference. Chinese fallback is PingFang SC first on macOS, Noto Sans SC / Source Han Sans SC where installed, and Microsoft YaHei UI / Microsoft YaHei on Windows.
 - Sizes: one decimal + unit; times: `MM-DD HH:mm` this year, `YYYY-MM-DD` otherwise; folders show “—” for size.
 - Every surface has one primary button. Accent color only for primary actions, focus and progress. Amber for conflicts, red for failure/cancel, green only for verified.
 - Follow the system appearance by default (light/dark), with a manual override. Use semantic theme tokens from `cx.theme()`; no hardcoded hex values in UI code. A teal accent token is the brand action color; it must not be used for status.

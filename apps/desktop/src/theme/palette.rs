@@ -136,9 +136,9 @@ impl Palette {
                 border_strong: Hsla::from(rgb(0x0f172a)).opacity(0.16),
                 inset_highlight: Hsla::from(rgb(0xffffff)).opacity(0.85),
                 skeleton_bg: Hsla::from(rgb(0x0f172a)).opacity(0.12),
-                text: rgb(0x18181b).into(),
-                text_muted: rgb(0x52525b).into(),
-                text_subtle: rgb(0x71717a).into(),
+                text: rgb(0x1f2329).into(),
+                text_muted: rgb(0x5b6472).into(),
+                text_subtle: rgb(0x697280).into(),
                 accent,
                 accent_fg: rgb(0xffffff).into(),
                 accent_soft: accent.opacity(0.12),
@@ -205,12 +205,12 @@ impl Palette {
         } else {
             match contrast {
                 UiTextContrast::Soft => {
-                    self.text_muted = rgb(0x6b6b75).into();
-                    self.text_subtle = rgb(0x8a8a94).into();
+                    self.text_muted = rgb(0x6b7584).into();
+                    self.text_subtle = rgb(0x8b94a1).into();
                 }
                 UiTextContrast::Strong => {
-                    self.text_muted = rgb(0x3f3f46).into();
-                    self.text_subtle = rgb(0x52525b).into();
+                    self.text_muted = rgb(0x424c5b).into();
+                    self.text_subtle = rgb(0x596472).into();
                 }
                 UiTextContrast::Standard => {}
             }

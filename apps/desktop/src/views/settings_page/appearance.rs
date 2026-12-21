@@ -257,25 +257,26 @@ impl SettingsView {
 
         SettingPage::new("外观与工作区")
             .icon(IconName::Palette)
+            .header_style(&settings_page_header_style())
             .description(
                 "配置界面主题、字号字重、文字对比度、动效偏好、列表行高及工作区默认打开方式",
             )
             .default_open(true)
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("主题与动效")
                     .item(theme_item)
                     .item(motion_item),
             )
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("高级外观")
                     .item(font_size_item)
                     .item(font_weight_item)
                     .item(text_contrast_item),
             )
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("列表与工作区布局")
                     .item(density_item)
                     .item(layout_item)

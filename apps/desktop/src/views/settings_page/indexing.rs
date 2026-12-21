@@ -445,20 +445,21 @@ impl SettingsView {
 
         SettingPage::new("本地索引与隐私")
             .icon(IconName::Database)
+            .header_style(&settings_page_header_style())
             .description("管理 Cmd+K 本机文件名索引开关、分账号索引范围、孤儿账号清理、VACUUM 压缩及彻底清除机制")
             .default_open(true)
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("索引总开关与维护")
                     .item(global_switch_item)
                     .item(auto_refresh_item)
                     .item(index_status_item),
             )
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("按云盘控制索引范围")
                     .item(per_account_item),
             )
-            .group(SettingGroup::new().title("隐私边界说明").item(privacy_item))
+            .group(styled_setting_group().title("隐私边界说明").item(privacy_item))
     }
 }

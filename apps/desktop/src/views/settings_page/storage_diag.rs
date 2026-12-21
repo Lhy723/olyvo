@@ -660,26 +660,27 @@ impl SettingsView {
 
         SettingPage::new("存储配置与诊断")
             .icon(IconName::HardDrive)
+            .header_style(&settings_page_header_style())
             .description("管理下载查看缓存、缩略图磁盘预算、本机数据目录统计及 rclone 运行诊断")
             .default_open(true)
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("临时下载与查看缓存")
                     .item(cache_item),
             )
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("缩略图缓存（Grid / 画廊）")
                     .item(budget_item)
                     .item(thumb_stats_item),
             )
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("应用数据目录与权限隔离")
                     .item(data_dir_item),
             )
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("rclone 与运行环境")
                     .item(diag_item),
             )

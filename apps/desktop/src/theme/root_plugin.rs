@@ -6,6 +6,17 @@ use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
+/// Platform-aware CJK fallback stack. The first installed family wins; the
+/// primary Latin face still comes from the GPUI theme's system UI font.
+pub(crate) const FONT_FALLBACKS: [&str; 6] = [
+    "PingFang SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Hiragino Sans GB",
+];
+
 /// Presentation plugin registered **after** `gpui_kit::init(cx)` so its `style`
 /// hook runs after `gpui_component`'s `WindowState` plugin.
 pub(crate) struct OlyvoRootPlugin;
@@ -19,8 +30,9 @@ impl OlyvoRootPlugin {
         let mut refinement = StyleRefinement::default()
             .bg(transparent_black())
             .line_height(relative(1.4));
-        refinement.text.font_fallbacks =
-            Some(FontFallbacks::from_fonts(vec!["PingFang SC".to_string()]));
+        refinement.text.font_fallbacks = Some(FontFallbacks::from_fonts(
+            FONT_FALLBACKS.into_iter().map(str::to_owned).collect(),
+        ));
         refinement
     }
 }
@@ -57,7 +69,7 @@ mod tests {
     use gpui_kit::{DefiniteLength, Fill, transparent_black};
 
     #[test]
-    fn root_style_refinement_enables_transparency_line_height_and_pingfang_fallback() {
+    fn root_style_refinement_enables_transparency_line_height_and_cjk_fallback_stack() {
         let style = OlyvoRootPlugin::root_style_refinement();
         assert_eq!(
             style.background,
@@ -69,6 +81,10 @@ mod tests {
             .font_fallbacks
             .as_ref()
             .expect("font_fallbacks must be configured");
-        assert_eq!(fallbacks.fallback_list(), &["PingFang SC".to_string()]);
+        let expected: Vec<String> = super::FONT_FALLBACKS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(fallbacks.fallback_list(), expected.as_slice());
     }
 }

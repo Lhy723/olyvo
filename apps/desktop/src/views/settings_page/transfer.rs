@@ -261,17 +261,18 @@ impl SettingsView {
 
         SettingPage::new("浏览与传输安全")
             .icon(IconName::Settings2)
+            .header_style(&settings_page_header_style())
             .description("管理浏览过滤、默认排序、远端校验能力探测与不覆盖传输保障")
             .default_open(true)
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("文件浏览默认行为")
                     .item(hidden_item)
                     .item(sort_col_item)
                     .item(sort_dir_item),
             )
             .group(
-                SettingGroup::new()
+                styled_setting_group()
                     .title("传输校验与安全策略")
                     .item(bandwidth_item)
                     .item(probe_cap_item)
