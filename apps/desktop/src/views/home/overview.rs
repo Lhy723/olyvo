@@ -4,7 +4,7 @@ use super::charts::{
     quota_usage,
 };
 use super::insights::{DuplicateGroupRow, HomeInsightsState, InsightFileRow, InsightsFailure};
-use crate::models::index_model::index_phase;
+use crate::models::index_model::{IndexPhase, index_phase};
 use crate::motion::micro_transition;
 use crate::services::transfer_service::TransferHistory;
 use crate::session::{
@@ -12,6 +12,7 @@ use crate::session::{
     WorkspaceView,
 };
 use crate::theme::palette::{Palette, tabular_figures};
+use crate::views::components::BadgeTone;
 use crate::views::format::human_bytes;
 use crate::views::sidebar::remote_icon;
 use gpui_kit::assets::IconName;
@@ -25,6 +26,111 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_catalog::StorageInsights;
 use olyvo_domain::CopyRecordState;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KpiChip {
+    pub label: String,
+    pub tone: BadgeTone,
+}
+
+/// Source-count chips for the "已连接存储" KPI card: only sources with a
+/// nonzero count take row space, so `导入 0` never appears.
+pub(crate) fn source_count_chips(
+    oauth_count: usize,
+    app_owned_count: usize,
+    imported_count: usize,
+) -> Vec<KpiChip> {
+    [
+        ("OAuth", oauth_count, BadgeTone::Neutral),
+        ("独占", app_owned_count, BadgeTone::Accent),
+        ("导入", imported_count, BadgeTone::Neutral),
+    ]
+    .into_iter()
+    .filter(|(_, count, _)| *count > 0)
+    .map(|(label, count, tone)| KpiChip {
+        label: format!("{label} {count}"),
+        tone,
+    })
+    .collect()
+}
+
+/// Transfer chips for the "近期传输" KPI card: zero counts are hidden instead of
+/// rendering `完成 0` / `待重试 0` / `异常 0`.
+pub(crate) fn transfer_count_chips(
+    completed: usize,
+    interrupted: usize,
+    failed: usize,
+) -> Vec<KpiChip> {
+    [
+        ("完成", completed, BadgeTone::Success),
+        ("待重试", interrupted, BadgeTone::Warning),
+        ("异常", failed, BadgeTone::Danger),
+    ]
+    .into_iter()
+    .filter(|(_, count, _)| *count > 0)
+    .map(|(label, count, tone)| KpiChip {
+        label: format!("{label} {count}"),
+        tone,
+    })
+    .collect()
+}
+
+/// The index KPI row keeps only the enabled-accounts chip while indexing is on;
+/// partial/stale/error detail lives on the card dot and its tooltip instead of
+/// noisy warning chips.
+pub(crate) fn index_kpi_chips(index_enabled: bool, enabled_accounts: usize) -> Vec<KpiChip> {
+    if !index_enabled {
+        return Vec::new();
+    }
+    vec![KpiChip {
+        label: format!("{enabled_accounts} 个盘启用"),
+        tone: BadgeTone::Neutral,
+    }]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexKpiTone {
+    Success,
+    Warning,
+    Danger,
+    Neutral,
+}
+
+/// Honest card-dot state for the index KPI: amber while the snapshot is partial
+/// or stale, danger on error, green only when indexing is healthy.
+pub(crate) fn index_kpi_tone(index_enabled: bool, phase: IndexPhase, stale: bool) -> IndexKpiTone {
+    if !index_enabled {
+        IndexKpiTone::Neutral
+    } else if phase == IndexPhase::Error {
+        IndexKpiTone::Danger
+    } else if stale || phase == IndexPhase::Partial {
+        IndexKpiTone::Warning
+    } else {
+        IndexKpiTone::Success
+    }
+}
+
+/// Plain-Chinese hover/accessibility explanation for an index card that is
+/// partial, stale, or errored. `None` means the healthy or disabled state has
+/// nothing extra to disclose.
+pub(crate) fn index_status_tooltip(
+    index_enabled: bool,
+    phase: IndexPhase,
+    stale: bool,
+) -> Option<SharedString> {
+    if !index_enabled {
+        return None;
+    }
+    let text = match (phase, stale) {
+        (IndexPhase::Partial, true) => "索引部分完成，含过期快照；请到设置 → 索引 查看或重建",
+        (IndexPhase::Partial, false) => "索引部分完成；请到设置 → 索引 查看或重建",
+        (IndexPhase::Error, true) => "索引出错，含过期快照；请到设置 → 索引 查看或重建",
+        (IndexPhase::Error, false) => "索引出错；请到设置 → 索引 查看或重建",
+        (_, true) => "索引含过期快照；请到设置 → 索引 重建",
+        _ => return None,
+    };
+    Some(SharedString::from(text))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StorageCardModel {
@@ -58,7 +164,7 @@ pub(crate) struct HomeSummaryViewModel {
     pub index_entries: u64,
     pub index_enabled_accounts: usize,
     pub index_stale: bool,
-    pub index_phase_label: &'static str,
+    pub index_phase: IndexPhase,
     pub active_transfers: usize,
     pub history_total: usize,
     pub history_completed: usize,
@@ -99,7 +205,7 @@ impl HomeSummaryViewModel {
         let remotes = state.sidebar_remotes();
         let snapshot = state.index_snapshot();
         let scanning = state.scanning().is_some();
-        let index_phase_label = index_phase(snapshot, scanning).label();
+        let index_phase = index_phase(snapshot, scanning);
 
         let total_remotes = remotes.len();
         let mut connected_remotes = 0usize;
@@ -412,7 +518,7 @@ impl HomeSummaryViewModel {
             index_entries: snapshot.entries,
             index_enabled_accounts: snapshot.enabled_count(),
             index_stale: snapshot.any_stale(),
-            index_phase_label,
+            index_phase,
             active_transfers,
             history_total: history.records.len(),
             history_completed,
@@ -487,14 +593,18 @@ impl HomeSummaryViewModel {
 }
 
 impl HomeView {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_kpi_card(
+        id: &'static str,
         title: &'static str,
         value: String,
         subtitle: AnyElement,
         accent_color: Hsla,
         palette: &Palette,
-    ) -> Div {
-        v_flex()
+        tooltip: Option<SharedString>,
+    ) -> AnyElement {
+        let card = v_flex()
+            .id(id)
             .flex_1()
             .min_w(px(180.))
             .gap_1p5()
@@ -525,7 +635,24 @@ impl HomeView {
                     .truncate()
                     .child(value),
             )
-            .child(subtitle)
+            .child(subtitle);
+        match tooltip {
+            Some(text) => {
+                let aria = text.clone();
+                card.aria_label(aria)
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(text.clone())
+                            .text_xs()
+                            .line_height(relative(1.35))
+                            .whitespace_normal()
+                            .max_w(px(320.))
+                            .py_1()
+                            .build(window, cx)
+                    })
+                    .into_any_element()
+            }
+            None => card.into_any_element(),
+        }
     }
 
     pub(super) fn render_onboarding_hero(
