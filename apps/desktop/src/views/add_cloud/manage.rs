@@ -187,7 +187,8 @@ impl AddCloudView {
                             .ghost()
                             .small()
                             .icon(IconName::RefreshCw)
-                            .label("全部重新检测")
+                            .tooltip("全部重新检测")
+                            .accessibility_label("全部重新检测")
                             .disabled(self.store.read(cx).health_check_running())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.store.update(cx, |store, cx| {
@@ -382,7 +383,8 @@ impl AddCloudView {
                 .ghost()
                 .small()
                 .icon(IconName::FolderOpen)
-                .label("浏览")
+                .tooltip("浏览")
+                .accessibility_label(format!("浏览 {}", remote.display_name))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.clear_sensitive_transient_state();
                     this.store.update(cx, |store, cx| {
@@ -401,7 +403,9 @@ impl AddCloudView {
                         Button::new(SharedString::from(format!("connected-reauth-{row_id}")))
                             .ghost()
                             .small()
-                            .label("重新授权")
+                            .icon(IconName::KeyRound)
+                            .tooltip("重新授权")
+                            .accessibility_label(format!("重新授权 {}", remote.display_name))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dispatch_accounts(
                                     AccountsCommand::Reauth {
@@ -453,7 +457,9 @@ impl AddCloudView {
                     Button::new(SharedString::from(format!("connected-rename-{row_id}")))
                         .ghost()
                         .small()
-                        .label("改名")
+                        .icon(IconName::Pencil)
+                        .tooltip("改名")
+                        .accessibility_label(format!("改名 {}", remote.display_name))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.editing_label_remote =
                                 Some((rename_remote.clone(), rename_backend.clone()));
@@ -475,7 +481,9 @@ impl AddCloudView {
                         Button::new(SharedString::from(format!("connected-reauth-{row_id}")))
                             .ghost()
                             .small()
-                            .label("重新授权")
+                            .icon(IconName::KeyRound)
+                            .tooltip("重新授权")
+                            .accessibility_label(format!("重新授权 {}", remote.display_name))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dispatch_config(
                                     ConfigCommand::BeginQuickOAuthReauth {
@@ -493,7 +501,8 @@ impl AddCloudView {
                         .ghost()
                         .small()
                         .icon(IconName::Trash)
-                        .label("删除")
+                        .tooltip("删除")
+                        .accessibility_label(format!("删除 {}", remote.display_name))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch_config(
                                 ConfigCommand::AskDeleteRemote(short_name.clone()),
