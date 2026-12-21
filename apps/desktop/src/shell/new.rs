@@ -511,6 +511,8 @@ impl OlyvoApp {
                                 .update(cx, |t, cx| t.set_motion_pref(pref, cx));
                             app.command_search
                                 .update(cx, |s, cx| s.set_motion_pref(pref, cx));
+                            app.settings_view
+                                .update(cx, |view, cx| view.set_motion_pref(pref, cx));
                             save_prefs(app, cx);
                             cx.notify();
                         });

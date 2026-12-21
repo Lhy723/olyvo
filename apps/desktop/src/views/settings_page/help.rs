@@ -4,21 +4,21 @@
 //! choices, what each option changes. The copy lives in one module so the
 //! coverage test can verify every item has non-empty guidance.
 
-pub(super) const THEME: &str = "决定界面使用浅色、深色还是随 macOS 系统外观自动切换：跟随系统会随系统深浅色即时变化；浅色与深色会固定当前外观并立即生效，无需重启。";
+pub(super) const THEME: &str = "决定界面使用浅色、深色还是随 macOS 系统外观自动切换（默认跟随系统）：跟随系统会随系统深浅色即时变化，并在选项下方显示当前系统解析结果；浅色与深色会固定当前外观并立即生效，无需重启。";
 
-pub(super) const MOTION: &str = "控制页面切换、侧栏、弹层与过渡动画。跟随系统尊重 macOS 的「减弱动态效果」；始终开启保留完整过渡；始终减弱会取消或缩短动画，界面响应更直接，适合对运动敏感时使用。";
+pub(super) const MOTION: &str = "控制页面切换、侧栏、弹层与过渡动画（默认跟随系统）。跟随系统尊重 macOS 的「减弱动态效果」；始终开启保留完整过渡；始终减弱会取消或缩短动画，界面响应更直接，适合对运动敏感时使用。";
 
-pub(super) const ROW_DENSITY: &str = "调整文件列表每行高度。舒适模式行距宽松易读；紧凑模式在同一屏显示更多条目、减少滚动，适合浏览大文件夹。";
+pub(super) const ROW_DENSITY: &str = "调整文件列表每行高度（默认舒适）。舒适模式行距宽松易读；紧凑模式在同一屏显示更多条目、减少滚动，适合浏览大文件夹。";
 
-pub(super) const FONT_SIZE: &str = "调整整个界面文字与控件的基础字号。紧凑 14px、标准 16px、较大 17px、特大 18px；字号越大越易读，但同屏内容更少，修改后立即生效。";
+pub(super) const FONT_SIZE: &str = "调整整个界面文字与控件的基础字号（默认标准 16px）。紧凑 14px、标准 16px、较大 17px、特大 18px；字号越大越易读，但同屏内容更少，修改后立即生效。";
 
-pub(super) const FONT_WEIGHT: &str = "设置界面文字的基础字重。常规最均衡；中等与半粗更醒目，适合大字号或希望更清晰时使用，但密集列表会显得更厚重。";
+pub(super) const FONT_WEIGHT: &str = "设置界面文字的基础字重（默认常规）。常规最均衡；中等与半粗更醒目，适合大字号或希望更清晰时使用，但密集列表会显得更厚重。";
 
-pub(super) const TEXT_CONTRAST: &str = "调整说明文字、时间戳等次要信息的对比度。柔和更低调但较淡；标准适合大多数场景；清晰会加深次要文字以便阅读，但主次层次更接近。";
+pub(super) const TEXT_CONTRAST: &str = "调整说明文字、时间戳等次要信息的对比度（默认标准）。柔和更低调但较淡；标准适合大多数场景；清晰会加深次要文字以便阅读，但主次层次更接近。";
 
-pub(super) const DEFAULT_LAYOUT: &str = "设置进入文件浏览时默认使用单栏还是双栏分屏。单栏视野更宽、操作简单；双栏可并排查看两个位置，便于跨位置对照，也可随时在顶部切换。";
+pub(super) const DEFAULT_LAYOUT: &str = "设置进入文件浏览时默认使用单栏还是双栏分屏（默认单栏）。单栏视野更宽、操作简单；双栏可并排查看两个位置，便于跨位置对照，也可随时在顶部切换。修改后会立即切换当前浏览布局，并保存为下次启动的默认值。";
 
-pub(super) const STARTUP_PAGE: &str = "选择每次打开 Olyvo 时首先显示的页面。首页概览汇总最近文件与状态；恢复上次页面回到上次的浏览位置；文件浏览直接进入文件列表。";
+pub(super) const STARTUP_PAGE: &str = "选择每次打开 Olyvo 时首先显示的页面（默认首页概览）。首页概览汇总最近文件与状态；恢复上次页面回到上次的浏览位置；文件浏览直接进入文件列表。修改后会在下次打开 Olyvo 时生效，不会立即切换当前页面。";
 
 pub(super) const SHOW_HIDDEN: &str = "控制文件列表是否显示文件名以「.」开头的隐藏文件与文件夹（如 .git、.DS_Store）。开启后会显示但不会自动选中；关闭后列表更整洁。只影响浏览显示，不会修改云端文件。";
 
@@ -118,10 +118,30 @@ mod tests {
 
     #[test]
     fn option_tooltips_name_the_available_choices() {
+        use crate::theme::typography::{UiFontSize, UiFontWeight, UiTextContrast};
         assert!(THEME.contains("浅色") && THEME.contains("深色") && THEME.contains("跟随系统"));
         assert!(MOTION.contains("减弱") && MOTION.contains("动画"));
-        assert!(FONT_SIZE.contains("14px") && FONT_SIZE.contains("18px"));
-        assert!(TEXT_CONTRAST.contains("柔和") && TEXT_CONTRAST.contains("清晰"));
+        for size in UiFontSize::ALL {
+            assert!(
+                FONT_SIZE.contains(size.label()),
+                "missing size {}",
+                size.label()
+            );
+        }
+        for weight in UiFontWeight::ALL {
+            assert!(
+                FONT_WEIGHT.contains(weight.label()),
+                "missing weight {}",
+                weight.label()
+            );
+        }
+        for contrast in UiTextContrast::ALL {
+            assert!(
+                TEXT_CONTRAST.contains(contrast.label()),
+                "missing contrast {}",
+                contrast.label()
+            );
+        }
         assert!(DEFAULT_LAYOUT.contains("单栏") && DEFAULT_LAYOUT.contains("双栏"));
         assert!(STARTUP_PAGE.contains("首页概览") && STARTUP_PAGE.contains("文件浏览"));
         assert!(SORT_COLUMN.contains("名称") && SORT_COLUMN.contains("大小"));
@@ -130,5 +150,28 @@ mod tests {
         assert!(PROXY_MODE.contains("使用系统代理") && PROXY_MODE.contains("关闭（直连）"));
         assert!(AUTO_INDEX_REFRESH.contains("6") && AUTO_INDEX_REFRESH.contains("24"));
         assert!(THUMBNAIL_BUDGET.contains("32 MiB") && THUMBNAIL_BUDGET.contains("128 MiB"));
+    }
+
+    #[test]
+    fn appearance_help_copy_states_defaults_and_effective_timing() {
+        for text in [
+            THEME,
+            MOTION,
+            ROW_DENSITY,
+            FONT_SIZE,
+            FONT_WEIGHT,
+            TEXT_CONTRAST,
+            DEFAULT_LAYOUT,
+            STARTUP_PAGE,
+        ] {
+            assert!(
+                text.contains("默认"),
+                "appearance help must name its default: {text}"
+            );
+        }
+        assert!(DEFAULT_LAYOUT.contains("立即切换当前浏览布局"));
+        assert!(DEFAULT_LAYOUT.contains("下次启动"));
+        assert!(STARTUP_PAGE.contains("下次打开 Olyvo 时生效"));
+        assert!(STARTUP_PAGE.contains("不会立即切换当前页面"));
     }
 }
