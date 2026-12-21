@@ -58,9 +58,9 @@ pub(super) const DATA_DIR: &str = "显示 Olyvo 私有数据目录、本机解�
 
 pub(super) const DIAGNOSTICS: &str = "显示 rclone 检测状态与版本、配置备份与恢复状态，并可导出仅含版本、连接状态与计数的排障摘要（不含账号、路径、令牌或查询）。检测到 rclone 时可通过本机 Homebrew 检查更新；检测到 Homebrew 时可安装或升级 rclone，未检测到 Homebrew 时会在面板中直接说明。重新检测会刷新 rclone 状态，刷新备份状态会重新读取配置备份信息。";
 
-pub(super) const AUTO_UPDATE_CHECK: &str = "开启后，Olyvo 启动时会在后台检查是否有新版本，发现新版本只提示，不会自动下载或安装；关闭后仅在你点击「检查更新」时联网检查。检查只读取更新清单，不上传任何本地或云端数据。";
+pub(super) const AUTO_UPDATE_CHECK: &str = "开启后，Olyvo 启动时会在后台检查是否有新版本，发现新版本后会在「应用设置 → 更新」中提示，不会自动下载或安装；关闭后仅在你点击「检查更新」时联网检查。检查只读取更新清单，不上传任何本地或云端数据。";
 
-pub(super) const UPDATE_PANEL: &str = "查看当前版本并手动检查、下载或安装签名更新。检查只读取经内嵌公钥验证的更新清单；下载后核对 SHA-256；安装会短暂替换 Olyvo.app 并重启，启动确认失败会自动恢复旧版本。非 Olyvo.app 开发构建只允许检查，不执行应用内安装。";
+pub(super) const UPDATE_PANEL: &str = "查看当前版本并手动检查、下载或安装签名更新。检查只读取经内嵌公钥验证的更新清单；下载后核对 SHA-256；点击「安装并重启」后会先显示确认，确认后才退出并重启，安装会短暂替换 Olyvo.app，启动确认失败会自动恢复旧版本。非 Olyvo.app 开发构建仅支持检查更新，下载与安装已禁用。";
 
 #[cfg(test)]
 mod tests {
@@ -165,6 +165,11 @@ mod tests {
         assert!(INDEX_ACCOUNTS.contains("未纳入索引"));
         assert!(INDEX_ACCOUNTS.contains("说明原因"));
         assert!(THUMBNAIL_BUDGET.contains("32 MiB") && THUMBNAIL_BUDGET.contains("128 MiB"));
+        assert!(AUTO_UPDATE_CHECK.contains("不会自动下载或安装"));
+        assert!(AUTO_UPDATE_CHECK.contains("应用设置 → 更新"));
+        assert!(UPDATE_PANEL.contains("开发构建仅支持检查更新"));
+        assert!(UPDATE_PANEL.contains("下载与安装已禁用"));
+        assert!(UPDATE_PANEL.contains("先显示确认"));
         assert!(DATA_DIR.contains("设置、更新暂存、备份"));
         assert!(!DATA_DIR.contains("缩略图缓存"));
         assert!(DATA_DIR.contains("配置备份与恢复"));
