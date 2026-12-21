@@ -460,6 +460,28 @@ impl TaskProgress {
     }
 }
 
+/// Lightweight per-item evidence for one task, safe to render.
+///
+/// Mirrors the planned manifest entries and the live `ItemFinished` updates
+/// the worker already tracks, without exposing the worker's internal map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskItemSnapshot {
+    pub(crate) relative_path: String,
+    pub(crate) is_dir: bool,
+    pub(crate) status: CopyItemStatus,
+}
+
+/// Versioned per-task item snapshot reused across polls until item state moves.
+///
+/// `items` is an immutable shared list built only when the worker's item
+/// generation changes, so a 1 Hz poll no longer clones every path on the UI
+/// thread for unchanged tasks.
+#[derive(Debug, Clone)]
+pub(crate) struct TaskItemsSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) items: Arc<Vec<TaskItemSnapshot>>,
+}
+
 /// Read-only view of one task, safe to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskSnapshot {
@@ -707,6 +729,8 @@ pub(crate) struct TransferService {
     events: Receiver<ServiceEvent>,
     sender: NotifySender<ServiceEvent>,
     next_task: TaskId,
+    /// Cached per-task item lists keyed by the worker's item generation.
+    item_cache: HashMap<TaskId, TaskItemsSnapshot>,
 }
 
 fn spawn_queued_run(
@@ -744,6 +768,7 @@ impl TransferService {
             events,
             sender: NotifySender::new(sender),
             next_task: 1,
+            item_cache: HashMap::new(),
         }
     }
 
@@ -951,6 +976,33 @@ impl TransferService {
 
     pub(crate) fn tasks(&self) -> impl Iterator<Item = &TaskSnapshot> {
         self.tasks.iter().map(|record| &record.snapshot)
+    }
+
+    /// Versioned per-item evidence for every task in memory, keyed by task id.
+    ///
+    /// Each task's list is rebuilt and sorted only when its item generation
+    /// changes; unchanged tasks return the same shared `Arc` so the 1 Hz poll
+    /// does not re-clone every planned path on the UI thread.
+    pub(crate) fn item_snapshots(&mut self) -> HashMap<TaskId, TaskItemsSnapshot> {
+        let mut snapshots = HashMap::with_capacity(self.tasks.len());
+        for record in &self.tasks {
+            let id = record.snapshot.id;
+            let generation = record.items_generation();
+            let entry = match self.item_cache.get(&id) {
+                Some(cached) if cached.generation == generation => cached.clone(),
+                _ => {
+                    let entry = TaskItemsSnapshot {
+                        generation,
+                        items: Arc::new(record.item_snapshots()),
+                    };
+                    self.item_cache.insert(id, entry.clone());
+                    entry
+                }
+            };
+            snapshots.insert(id, entry);
+        }
+        self.item_cache.retain(|id, _| snapshots.contains_key(id));
+        snapshots
     }
 
     #[cfg(test)]

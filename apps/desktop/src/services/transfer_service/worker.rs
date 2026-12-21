@@ -35,9 +35,27 @@ pub(super) struct TaskRecord {
     pub(super) cancel_requested_at: Option<Instant>,
     #[cfg(test)]
     pub(super) aggregate_recomputations: usize,
+    /// Bumped whenever the item map or one item status actually changes.
+    items_generation: u64,
 }
 
 impl TaskRecord {
+    /// Copies the current per-item states for the read-only view snapshot.
+    pub(super) fn item_snapshots(&self) -> Vec<TaskItemSnapshot> {
+        self.items
+            .iter()
+            .map(|(relative_path, item)| TaskItemSnapshot {
+                relative_path: relative_path.clone(),
+                is_dir: item.is_dir,
+                status: item.status,
+            })
+            .collect()
+    }
+
+    pub(super) fn items_generation(&self) -> u64 {
+        self.items_generation
+    }
+
     pub(super) fn begin(
         id: TaskId,
         approved: &ApprovedTransfer,
@@ -95,12 +113,14 @@ impl TaskRecord {
             cancel_requested_at: None,
             #[cfg(test)]
             aggregate_recomputations: 0,
+            items_generation: 0,
         };
         record.rebuild_items(approved.manifest());
         record
     }
 
     fn rebuild_items(&mut self, manifest: &TransferManifest) {
+        self.items_generation = self.items_generation.wrapping_add(1);
         self.items.clear();
         for file in &manifest.files {
             self.items.insert(
@@ -186,6 +206,7 @@ impl TaskRecord {
         if old == status {
             return;
         }
+        self.items_generation = self.items_generation.wrapping_add(1);
         let (is_dir, bytes) = (item.is_dir, item.bytes);
         bump_status(&mut self.snapshot, old, false);
         bump_status(&mut self.snapshot, status, true);

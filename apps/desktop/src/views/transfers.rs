@@ -9,12 +9,21 @@
 //!    verification/issue paths, and `重试` reopening `CopySheet` — never
 //!    claiming in-memory per-file receipts for historical journal lines.
 
+use self::transfers_tree::{
+    TransferTree, TreeCache, TreeEntryKind, TreeItemState, VisibleTreeRow, journal_record_tree,
+    journal_tree_signature, session_task_tree, session_tree_signature, toggle_tree_node,
+    visible_tree_rows,
+};
 use crate::models::feedback::{cause_explanation, cause_label, receipt_failure, summary_label};
-use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};
+use crate::services::transfer_service::{
+    TaskId, TaskItemsSnapshot, TaskProgress, TaskSnapshot, TaskState,
+};
 use crate::theme::palette::{Palette, empty_state, tabular_figures};
 use crate::views::components::{
     BadgeTone, outlined_section_card, record_card, record_row_card, status_badge,
+    status_badge_with_icon,
 };
+use crate::views::format::{transfer_bytes_label, transfer_eta_label, transfer_speed_label};
 use crate::views::transfers_insights::{TransferInsights, fold_transfer_insights};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -28,7 +37,13 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState, now_unix_secs};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
+
+#[path = "transfers_tree.rs"]
+pub(crate) mod transfers_tree;
 
 pub(crate) use crate::services::transfer_service::TransferHistory;
 
@@ -169,9 +184,161 @@ impl TransferFilter {
     }
 }
 
+/// Default page sections, in fixed display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferSection {
+    Ongoing,
+    Completed,
+    FailedOrInterrupted,
+}
+
+impl TransferSection {
+    pub(crate) const ALL: [Self; 3] = [Self::Ongoing, Self::Completed, Self::FailedOrInterrupted];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Ongoing => "进行中",
+            Self::Completed => "已完成",
+            Self::FailedOrInterrupted => "失败·中断",
+        }
+    }
+
+    pub(crate) const fn empty_label(self) -> &'static str {
+        match self {
+            Self::Ongoing => "暂无进行中的传输",
+            Self::Completed => "暂无已完成的传输",
+            Self::FailedOrInterrupted => "暂无失败或中断的记录",
+        }
+    }
+}
+
 pub(crate) enum UnifiedTransferItem<'a> {
     Session(&'a TaskSnapshot),
     Journal(&'a CopyRecord),
+}
+
+/// One timeline row's default section, derived only from its recorded state.
+pub(crate) fn section_for_item(item: &UnifiedTransferItem<'_>) -> TransferSection {
+    match item {
+        UnifiedTransferItem::Session(task) => {
+            if task.is_running() || task.is_queued() {
+                TransferSection::Ongoing
+            } else if task.state == TaskState::Completed {
+                TransferSection::Completed
+            } else {
+                TransferSection::FailedOrInterrupted
+            }
+        }
+        UnifiedTransferItem::Journal(record) => match record.state {
+            CopyRecordState::Completed => TransferSection::Completed,
+            CopyRecordState::Failed | CopyRecordState::Cancelled | CopyRecordState::Interrupted => {
+                TransferSection::FailedOrInterrupted
+            }
+        },
+    }
+}
+
+/// Timeline rows bucketed into the default 进行中 / 已完成 / 失败·中断 sections.
+///
+/// Order inside each section is the merged newest-first order, so sections
+/// change grouping without scrambling timestamps.
+pub(crate) struct TransferSections<'a> {
+    pub(crate) ongoing: Vec<UnifiedTransferItem<'a>>,
+    pub(crate) completed: Vec<UnifiedTransferItem<'a>>,
+    pub(crate) failed_or_interrupted: Vec<UnifiedTransferItem<'a>>,
+}
+
+impl<'a> TransferSections<'a> {
+    pub(crate) fn get(&self, section: TransferSection) -> &[UnifiedTransferItem<'a>] {
+        match section {
+            TransferSection::Ongoing => &self.ongoing,
+            TransferSection::Completed => &self.completed,
+            TransferSection::FailedOrInterrupted => &self.failed_or_interrupted,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self, section: TransferSection) -> usize {
+        self.get(section).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.ongoing.len() + self.completed.len() + self.failed_or_interrupted.len()
+    }
+}
+
+/// Splits an already-filtered timeline into the three default sections.
+pub(crate) fn group_transfer_sections<'a>(
+    timeline: Vec<UnifiedTransferItem<'a>>,
+) -> TransferSections<'a> {
+    let mut sections = TransferSections {
+        ongoing: Vec::new(),
+        completed: Vec::new(),
+        failed_or_interrupted: Vec::new(),
+    };
+    for item in timeline {
+        match section_for_item(&item) {
+            TransferSection::Ongoing => sections.ongoing.push(item),
+            TransferSection::Completed => sections.completed.push(item),
+            TransferSection::FailedOrInterrupted => sections.failed_or_interrupted.push(item),
+        }
+    }
+    sections
+}
+
+/// Live speed line derived only from measured `TaskProgress` values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveSpeedPresentation {
+    pub(crate) bytes: String,
+    pub(crate) speed: String,
+    pub(crate) eta: Option<String>,
+    pub(crate) measured: bool,
+    pub(crate) animate: bool,
+}
+
+/// Formats the live progress line without inventing a rate or ETA.
+///
+/// A zero rate reads `计算中` and never animates as if a speed were known;
+/// Reduce Motion keeps the measured numbers while disabling motion.
+pub(crate) fn live_speed_presentation(
+    progress: &TaskProgress,
+    reduce_motion: bool,
+) -> LiveSpeedPresentation {
+    let measured = progress.speed_bps > 0;
+    LiveSpeedPresentation {
+        bytes: transfer_bytes_label(progress).to_string(),
+        speed: transfer_speed_label(progress.speed_bps).to_string(),
+        eta: transfer_eta_label(progress.eta_secs).map(|eta| eta.to_string()),
+        measured,
+        animate: measured && !reduce_motion,
+    }
+}
+
+/// Honest progress fraction for an active task, capped at `0.99`.
+///
+/// Uses the copy child's measured byte fraction when available, otherwise
+/// the resolved-item fraction from the manifest. `None` means indeterminate
+/// (queued, no total, or terminal), never a made-up percentage.
+pub(crate) fn active_progress_fraction(task: &TaskSnapshot) -> Option<f32> {
+    if task.is_queued() || !task.is_running() {
+        return None;
+    }
+    if let Some(progress) = task.progress
+        && let Some(fraction) = progress.progress_fraction
+    {
+        return Some(fraction.clamp(0.0, 0.99) as f32);
+    }
+    let total = task.total();
+    if total == 0 {
+        return None;
+    }
+    Some((task.done() as f32 / total as f32).clamp(0.0, 0.99))
+}
+
+/// Whether an active row should animate under the current Reduce Motion state.
+pub(crate) fn active_row_animates(task: &TaskSnapshot, reduce_motion: bool) -> bool {
+    (task.is_running() || task.is_queued()) && !reduce_motion
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +487,143 @@ fn transfer_ratio_bar(item: &UnifiedTransferItem<'_>, palette: &Palette) -> Div 
         .child(div().w(relative(segments[2])).h_full().bg(palette.danger))
 }
 
+/// Applies a looping opacity pulse only when motion is allowed.
+fn pulse_wrapper(element: Div, id: SharedString, period_ms: u64, animate: bool) -> AnyElement {
+    if animate {
+        element
+            .with_animation(
+                id,
+                Animation::new(Duration::from_millis(period_ms)).repeat_synced(),
+                |element, delta| {
+                    let wave = (delta * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                    element.opacity(0.55 + 0.45 * wave)
+                },
+            )
+            .into_any_element()
+    } else {
+        element.into_any_element()
+    }
+}
+
+/// A thin moving segment for measurements that have no known maximum.
+///
+/// The animation never encodes a percentage: for an indeterminate active task
+/// or a measured speed it only shows flow, while the adjacent text carries the
+/// honest number.
+fn flow_track(
+    color: Hsla,
+    id: SharedString,
+    animate: bool,
+    period_ms: u64,
+    width_fraction: f32,
+    height: Pixels,
+) -> Div {
+    let track = div()
+        .relative()
+        .w_full()
+        .h(height)
+        .rounded_full()
+        .overflow_hidden()
+        .bg(color.opacity(0.16));
+    let segment = div()
+        .absolute()
+        .top_0()
+        .h_full()
+        .w(relative(width_fraction))
+        .rounded_full()
+        .bg(color);
+    if animate {
+        track.child(segment.with_animation(
+            id,
+            Animation::new(Duration::from_millis(period_ms)).repeat_synced(),
+            move |element, delta| {
+                let phase = 1.0 - (2.0 * delta - 1.0).abs();
+                element
+                    .left(relative((1.0 - width_fraction) * phase))
+                    .opacity(0.55 + 0.45 * (1.0 - phase))
+            },
+        ))
+    } else {
+        track.child(segment.left(relative(0.0)).opacity(0.65))
+    }
+}
+
+/// Animated progress bar for a live task; never claims 100% while active.
+fn active_progress_track(task: &TaskSnapshot, palette: &Palette, reduce_motion: bool) -> Div {
+    let animate = active_row_animates(task, reduce_motion);
+    let color = if task.cancelling || task.is_queued() {
+        palette.amber
+    } else {
+        palette.accent
+    };
+    match active_progress_fraction(task) {
+        Some(fraction) => {
+            let track = div()
+                .relative()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(palette.border)
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(fraction))
+                        .rounded_full()
+                        .bg(color),
+                );
+            if animate {
+                track.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .w(relative(0.22))
+                        .rounded_full()
+                        .bg(palette.text.opacity(0.35))
+                        .with_animation(
+                            SharedString::from(format!("transfers-active-sheen-{}", task.id)),
+                            Animation::new(Duration::from_millis(1200)).repeat_synced(),
+                            |element, delta| element.left(relative(delta * 0.78)),
+                        ),
+                )
+            } else {
+                track
+            }
+        }
+        None => flow_track(
+            color,
+            SharedString::from(format!("transfers-active-indeterminate-{}", task.id)),
+            animate,
+            1300,
+            0.34,
+            px(4.),
+        )
+        .bg(color.opacity(0.16)),
+    }
+}
+
+fn tree_state_badge(
+    state: TreeItemState,
+    kind: TreeEntryKind,
+    label: &'static str,
+    cx: &App,
+) -> Div {
+    let (tone, icon) = match (kind, state) {
+        (TreeEntryKind::Unknown, TreeItemState::Failed) => (BadgeTone::Danger, IconName::CircleX),
+        (TreeEntryKind::Unknown, TreeItemState::Pending) => (BadgeTone::Neutral, IconName::Clock),
+        (TreeEntryKind::Unknown, _) => (BadgeTone::Neutral, IconName::CircleDashed),
+        (_, TreeItemState::Pending) => (BadgeTone::Neutral, IconName::Clock),
+        (_, TreeItemState::CopiedUnverified) => (BadgeTone::Warning, IconName::CircleDashed),
+        (_, TreeItemState::VerifiedSize | TreeItemState::VerifiedSha256) => {
+            (BadgeTone::Success, IconName::CircleCheck)
+        }
+        (_, TreeItemState::SkippedSameName) => (BadgeTone::Neutral, IconName::CircleMinus),
+        (_, TreeItemState::Failed) => (BadgeTone::Danger, IconName::CircleX),
+    };
+    status_badge_with_icon(icon, label, tone, cx)
+}
+
 /// Merges live session runs and durable journal records into one newest-first
 /// timeline, keeping only rows that satisfy `filter` and `keyword`.
 ///
@@ -343,7 +647,7 @@ pub(crate) fn merge_transfer_timeline<'a>(
         seen_run_ids.insert(task.run_id.as_str());
         let include = match filter {
             TransferFilter::All => true,
-            TransferFilter::Active => task.is_running(),
+            TransferFilter::Active => task.is_running() || task.is_queued(),
             TransferFilter::FailedOrInterrupted => {
                 matches!(task.state, TaskState::Failed | TaskState::Cancelled)
             }
@@ -391,10 +695,17 @@ pub(crate) struct TransferHandlers {
 }
 
 /// Cached workspace view combining live session transfer runs and durable
-/// `transfers.jsonl` history into one chronological timeline.
+/// `transfers.jsonl` history, grouped into 进行中 / 已完成 / 失败·中断 sections.
 pub(crate) struct TransfersView {
     tasks: Vec<TaskSnapshot>,
     history: TransferHistory,
+    /// Versioned per-item evidence for live session tasks, keyed by task id.
+    task_items: HashMap<TaskId, TaskItemsSnapshot>,
+    /// Expanded folder-tree nodes, keyed stably by task/record id and path.
+    /// Polls update snapshots without clearing this set.
+    expanded_tree: HashSet<String>,
+    /// Built folder trees memoized per owner and evidence signature.
+    tree_cache: RefCell<TreeCache>,
     filter: TransferFilter,
     /// Current keyword filter text, mirroring the input's value.
     keyword: String,
@@ -424,6 +735,9 @@ impl TransfersView {
         Self {
             tasks: Vec::new(),
             history: TransferHistory::default(),
+            task_items: HashMap::new(),
+            expanded_tree: HashSet::new(),
+            tree_cache: RefCell::new(TreeCache::default()),
             filter: TransferFilter::All,
             keyword: String::new(),
             keyword_input,
@@ -432,16 +746,37 @@ impl TransfersView {
         }
     }
 
-    /// Replaces the displayed in-session task snapshots and durable journal
-    /// history, notifying GPUI to re-render only this cached view.
+    /// Replaces the displayed in-session task snapshots, per-item evidence and
+    /// durable journal history, notifying GPUI to re-render only this cached
+    /// view. Folder-tree expansion state is intentionally preserved across
+    /// polls.
     pub(crate) fn set_snapshots(
         &mut self,
         tasks: Vec<TaskSnapshot>,
         history: TransferHistory,
+        task_items: HashMap<TaskId, TaskItemsSnapshot>,
         cx: &mut Context<Self>,
     ) {
+        // Keep cached trees for owners that still exist; their evidence
+        // signatures decide whether a rebuild is actually needed.
+        let task_ids: HashSet<TaskId> = tasks.iter().map(|task| task.id).collect();
+        let record_ids: HashSet<&str> = history
+            .records
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect();
+        self.tree_cache.get_mut().retain(|owner| {
+            if let Some(id) = owner.strip_prefix("task-") {
+                id.parse::<TaskId>().is_ok_and(|id| task_ids.contains(&id))
+            } else if let Some(id) = owner.strip_prefix("record-") {
+                record_ids.contains(id)
+            } else {
+                false
+            }
+        });
         self.tasks = tasks;
         self.history = history;
+        self.task_items = task_items;
         cx.notify();
     }
 
@@ -493,18 +828,357 @@ impl TransfersView {
             .child(problems_button)
     }
 
+    fn render_live_speed(
+        &self,
+        task_id: TaskId,
+        progress: &TaskProgress,
+        palette: &Palette,
+        reduce_motion: bool,
+    ) -> Div {
+        let presentation = live_speed_presentation(progress, reduce_motion);
+        let speed_text = div()
+            .text_xs()
+            .font_features(tabular_figures())
+            .text_color(if presentation.measured {
+                palette.accent_text
+            } else {
+                palette.text_muted
+            })
+            .child(SharedString::from(presentation.speed.clone()));
+        let speed_element = if presentation.animate {
+            speed_text
+                .with_animation(
+                    SharedString::from(format!("transfers-speed-pulse-{task_id}")),
+                    Animation::new(Duration::from_millis(900)).repeat_synced(),
+                    |element, delta| {
+                        let wave = (delta * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                        element.opacity(0.62 + 0.38 * wave)
+                    },
+                )
+                .into_any_element()
+        } else {
+            speed_text.into_any_element()
+        };
+        let mut line = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .text_color(palette.text_muted)
+            .child(
+                div()
+                    .font_features(tabular_figures())
+                    .child(SharedString::from(presentation.bytes)),
+            )
+            .child("·")
+            .child(speed_element);
+        if let Some(eta) = presentation.eta {
+            line = line.child("·").child(
+                div()
+                    .font_features(tabular_figures())
+                    .child(SharedString::from(eta)),
+            );
+        }
+        let mut block = v_flex().w_full().gap_1().child(line);
+        if presentation.measured {
+            block = block.child(flow_track(
+                palette.accent,
+                SharedString::from(format!("transfers-speed-flow-{task_id}")),
+                presentation.animate,
+                1200,
+                0.32,
+                px(2.),
+            ));
+        }
+        block
+    }
+
+    fn render_cached_tree(
+        &self,
+        owner: &str,
+        signature: u64,
+        build: impl FnOnce() -> Option<TransferTree>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let mut cache = self.tree_cache.borrow_mut();
+        let tree = cache.get_or_build(owner, signature, build)?;
+        Some(self.render_tree_section(tree, owner, palette, cx))
+    }
+
+    fn render_tree_section(
+        &self,
+        tree: &TransferTree,
+        owner: &str,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let rows = visible_tree_rows(tree, &self.expanded_tree, owner);
+        let mut list = v_flex().w_full().gap_0p5();
+        for row in rows {
+            list = list.child(self.render_tree_row(row, owner, palette, cx));
+        }
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .mt_1()
+            .pt_1p5()
+            .pl_2()
+            .border_l_1()
+            .border_color(palette.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::FolderTree)
+                            .xsmall()
+                            .text_color(palette.accent_text),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(palette.text_muted)
+                            .child("文件夹内容"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_features(tabular_figures())
+                            .text_color(palette.text_subtle)
+                            .child(SharedString::from(tree.summary.label())),
+                    ),
+            )
+            .child(list)
+    }
+
+    fn render_tree_row(
+        &self,
+        row: VisibleTreeRow<'_>,
+        owner: &str,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let node = row.node;
+        let indent = px(6.0 + row.depth as f32 * 14.0);
+        let mono_font_family = cx.theme().mono_font_family.clone();
+        if node.is_expandable() {
+            let key_owner = owner.to_owned();
+            let path = node.path.clone();
+            let expanded = row.expanded;
+            let summary = node.summary.label();
+            let name = node.name.clone();
+            let toggle_id =
+                SharedString::from(format!("transfers-tree-toggle-{owner}-{}", node.path));
+            let accessibility = format!(
+                "{}文件夹 {}，{}",
+                if expanded { "折叠" } else { "展开" },
+                node.path,
+                summary
+            );
+            return Button::new(toggle_id)
+                .ghost()
+                .xsmall()
+                .w_full()
+                .accessibility_label(accessibility)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    toggle_tree_node(&mut this.expanded_tree, &key_owner, &path);
+                    cx.notify();
+                }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .pl(indent)
+                        .child(
+                            Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall()
+                            .text_color(palette.text_muted),
+                        )
+                        .child(
+                            Icon::new(if expanded {
+                                IconName::FolderOpen
+                            } else {
+                                IconName::Folder
+                            })
+                            .xsmall()
+                            .text_color(palette.accent_text),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono_font_family)
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(SharedString::from(name)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_features(tabular_figures())
+                                .text_color(palette.text_muted)
+                                .child(SharedString::from(summary)),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let (icon, icon_color) = match node.kind {
+            TreeEntryKind::Directory => (IconName::Folder, palette.accent_text),
+            TreeEntryKind::File => (IconName::File, palette.text_muted),
+            TreeEntryKind::Unknown => (IconName::FileQuestionMark, palette.text_subtle),
+        };
+        let mut content = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .pl(indent)
+            .child(div().w(px(14.)).flex_shrink_0())
+            .child(Icon::new(icon).xsmall().text_color(icon_color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(mono_font_family)
+                    .text_xs()
+                    .text_color(palette.text)
+                    .child(SharedString::from(node.name.clone())),
+            );
+        if node.kind == TreeEntryKind::Directory {
+            content = content.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(palette.text_muted)
+                    .child(SharedString::from(node.summary.label())),
+            );
+        }
+        if let (Some(state), Some(label)) = (node.state, node.status_label()) {
+            content = content.child(tree_state_badge(state, node.kind, label, cx));
+        }
+        content.into_any_element()
+    }
+
+    fn render_transfer_section(
+        &self,
+        section: TransferSection,
+        items: &[UnifiedTransferItem<'_>],
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let count = items.len();
+        let (icon, color, tone) = match section {
+            TransferSection::Ongoing => (IconName::Loader, palette.accent_text, BadgeTone::Accent),
+            TransferSection::Completed => {
+                (IconName::CircleCheck, palette.success, BadgeTone::Success)
+            }
+            TransferSection::FailedOrInterrupted => {
+                (IconName::TriangleAlert, palette.danger, BadgeTone::Danger)
+            }
+        };
+        let heading_color = if count == 0 {
+            palette.text_subtle
+        } else {
+            color
+        };
+        let badge_tone = if count == 0 { BadgeTone::Neutral } else { tone };
+        let mut body = v_flex().w_full().gap_2();
+        if items.is_empty() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px_1()
+                    .py_1()
+                    .text_xs()
+                    .text_color(palette.text_subtle)
+                    .child(section.empty_label()),
+            );
+        } else {
+            let now = now_unix_secs();
+            let mut last_day = None;
+            for item in items {
+                let day = transfer_day(item.started_at(now), now);
+                if last_day != Some(day) {
+                    body = body.child(transfer_day_header(day, palette));
+                    last_day = Some(day);
+                }
+                let row = match item {
+                    UnifiedTransferItem::Session(task) => self.render_session_task(task, cx),
+                    UnifiedTransferItem::Journal(record) => self.render_journal_record(record, cx),
+                };
+                let active = matches!(
+                    item,
+                    UnifiedTransferItem::Session(task)
+                        if task.is_running() || task.is_queued()
+                );
+                body = body.child(v_flex().w_full().gap_1().child(row).when(!active, |this| {
+                    this.child(transfer_ratio_bar(item, palette))
+                }));
+            }
+        }
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(Icon::new(icon).small().text_color(heading_color))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text)
+                            .child(section.label()),
+                    )
+                    .child(status_badge(format!("{count} 条"), badge_tone, cx)),
+            )
+            .child(body)
+    }
+
     fn render_session_task(&self, task: &TaskSnapshot, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let mono_font_family = cx.theme().mono_font_family.clone();
         let (icon, color, state_label) = task_state_presentation(task, &palette);
         let id = task.id;
+        let reduce_motion = cx.reduce_motion();
+        let animate_active = active_row_animates(task, reduce_motion);
 
         let mut header = h_flex()
             .w_full()
             .min_w_0()
             .items_center()
             .gap_2()
-            .child(Icon::new(icon).small().text_color(color))
+            .child(pulse_wrapper(
+                div().child(Icon::new(icon).small().text_color(color)),
+                SharedString::from(format!("transfers-state-pulse-{id}")),
+                1200,
+                animate_active,
+            ))
             .child(
                 div()
                     .flex_shrink_0()
@@ -620,14 +1294,6 @@ impl TransfersView {
             );
         }
 
-        // Live byte line for the running copy, built only from numbers the rclone
-        // child printed: no rate or ETA is ever derived from elapsed time.
-        let live_progress = task
-            .is_running()
-            .then_some(task.progress)
-            .flatten()
-            .map(|progress| crate::views::format::transfer_progress_label(&progress));
-
         let summary_counts = task
             .receipt()
             .map(|r| summary_label(r.summary()))
@@ -674,20 +1340,16 @@ impl TransfersView {
                         )
                     }),
             )
-            .when_some(live_progress, |this, line| {
-                // Tabular figures keep the numbers from shifting as they tick;
-                // the visible text is the accessible name, like the buttons here
-                // that carry an explicit `accessibility_label` because they are
-                // interactive.
-                this.child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_xs()
-                        .font_features(tabular_figures())
-                        .text_color(palette.text_muted)
-                        .child(line),
-                )
+            .when_some(
+                task.is_running().then_some(task.progress).flatten(),
+                |this, progress| {
+                    // Live bytes/speed/ETA come only from numbers the rclone
+                    // child printed; a missing rate stays "计算中".
+                    this.child(self.render_live_speed(id, &progress, &palette, reduce_motion))
+                },
+            )
+            .when(task.is_running() || task.is_queued(), |this| {
+                this.child(active_progress_track(task, &palette, reduce_motion))
             })
             .child(
                 div()
@@ -752,6 +1414,24 @@ impl TransfersView {
                         issue.path, issue.message
                     ))),
             );
+        }
+        let items_snapshot = self.task_items.get(&task.id);
+        let live_items = items_snapshot
+            .map(|snapshot| snapshot.items.as_slice())
+            .unwrap_or(&[]);
+        let signature = session_tree_signature(
+            task,
+            items_snapshot.map(|snapshot| snapshot.generation),
+            live_items,
+        );
+        if let Some(tree_section) = self.render_cached_tree(
+            &format!("task-{id}"),
+            signature,
+            || session_task_tree(task, live_items),
+            &palette,
+            cx,
+        ) {
+            row = row.child(tree_section);
         }
         row
     }
@@ -853,6 +1533,17 @@ impl TransfersView {
             );
         }
 
+        let signature = journal_tree_signature(record);
+        if let Some(tree_section) = self.render_cached_tree(
+            &format!("record-{}", record.id),
+            signature,
+            || journal_record_tree(record),
+            &palette,
+            cx,
+        ) {
+            row = row.child(tree_section);
+        }
+
         row
     }
 }
@@ -867,6 +1558,7 @@ impl Render for TransfersView {
         let keyword = self.keyword.clone();
         let timeline =
             merge_transfer_timeline(&self.tasks, &self.history.records, self.filter, &keyword);
+        let timeline_len = timeline.len();
         // V9-3B: cumulative summary of every run this view already holds. Folded
         // here, from memory only, so the bar never adds a journal or backend read.
         let insights = fold_transfer_insights(&self.tasks, &self.history.records);
@@ -953,13 +1645,9 @@ impl Render for TransfersView {
                                 .font_features(tabular_figures())
                                 .text_color(palette.text_muted)
                                 .child(SharedString::from(if resumable_count > 0 {
-                                    format!(
-                                        "共 {} 条 · {} 条可重试",
-                                        timeline.len(),
-                                        resumable_count
-                                    )
+                                    format!("共 {} 条 · {} 条可重试", timeline_len, resumable_count)
                                 } else {
-                                    format!("共 {} 条", timeline.len())
+                                    format!("共 {} 条", timeline_len)
                                 })),
                         ),
                 ),
@@ -1027,28 +1715,14 @@ impl Render for TransfersView {
                 cx,
             ));
         } else {
-            let mut rows = v_flex().w_full().gap_2();
-            let now = now_unix_secs();
-            let mut last_day = None;
-            for item in &timeline {
-                let day = transfer_day(item.started_at(now), now);
-                if last_day != Some(day) {
-                    rows = rows.child(transfer_day_header(day, &palette));
-                    last_day = Some(day);
-                }
-                let row = match item {
-                    UnifiedTransferItem::Session(task) => self.render_session_task(task, cx),
-                    UnifiedTransferItem::Journal(record) => self.render_journal_record(record, cx),
-                };
-                rows = rows.child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .child(row)
-                        .child(transfer_ratio_bar(item, &palette)),
-                );
+            let sections = group_transfer_sections(timeline);
+            let mut section_rows = v_flex().w_full().gap_4();
+            for section in TransferSection::ALL {
+                let items = sections.get(section);
+                section_rows =
+                    section_rows.child(self.render_transfer_section(section, items, &palette, cx));
             }
-            unified_card = unified_card.child(rows);
+            unified_card = unified_card.child(section_rows);
             // The cap note only describes the unfiltered timeline: a keyword
             // match list is already what the user asked for.
             if self.filter == TransferFilter::All

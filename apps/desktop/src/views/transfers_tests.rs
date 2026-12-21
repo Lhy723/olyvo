@@ -1,11 +1,15 @@
 // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
 // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
 use super::{
-    TransferDay, TransferFilter, TransferHistory, UnifiedTransferItem, counts_label,
-    merge_transfer_timeline, paths_label, progress_segments, record_age_label, record_state_label,
-    retry_preview_items, transfer_day, transfer_item_matches,
+    TransferDay, TransferFilter, TransferHistory, TransferSection, UnifiedTransferItem,
+    active_progress_fraction, active_row_animates, counts_label, group_transfer_sections,
+    live_speed_presentation, merge_transfer_timeline, paths_label, progress_segments,
+    record_age_label, record_state_label, retry_preview_items, section_for_item, transfer_day,
+    transfer_item_matches,
 };
-use crate::services::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
+use crate::services::transfer_service::{
+    TaskProgress, TaskSnapshot, TaskState, TransferCapabilities,
+};
 use crate::views::transfers_insights::{TransferInsights, fold_transfer_insights};
 use gpui_kit::SharedString;
 use olyvo_domain::{
@@ -617,4 +621,245 @@ fn insights_problem_count_matches_the_failure_filter_it_opens() {
     assert!(
         matches!(problem_rows[0], UnifiedTransferItem::Session(task) if task.run_id == "run-bad")
     );
+}
+
+fn item_run_id<'a>(item: &UnifiedTransferItem<'a>) -> &'a str {
+    match item {
+        UnifiedTransferItem::Session(task) => task.run_id.as_str(),
+        UnifiedTransferItem::Journal(record) => record.id.as_str(),
+    }
+}
+
+#[test]
+fn default_sections_group_live_and_journal_rows_by_outcome() {
+    let mut queued = session_task("run-queued", "drive:q", "backup:q", TaskState::Queued);
+    queued.queue_position = Some(1);
+    let running = session_task("run-running", "drive:r", "backup:r", TaskState::Running);
+    let mut cancelling = session_task("run-cancelling", "drive:c", "backup:c", TaskState::Running);
+    cancelling.cancelling = true;
+    let completed_task = session_task(
+        "run-live-completed",
+        "drive:ok",
+        "backup:ok",
+        TaskState::Completed,
+    );
+    let failed_task = session_task(
+        "run-live-failed",
+        "drive:no",
+        "backup:no",
+        TaskState::Failed,
+    );
+    let cancelled_task = session_task(
+        "run-live-cancelled",
+        "drive:x",
+        "backup:x",
+        TaskState::Cancelled,
+    );
+
+    let mut completed_record = record_with(
+        TransferState::Completed,
+        &[CopyItemStatus::Copied],
+        Vec::new(),
+    );
+    completed_record.id = "rec-completed".to_owned();
+    let mut failed_record =
+        record_with(TransferState::Failed, &[CopyItemStatus::Failed], Vec::new());
+    failed_record.id = "rec-failed".to_owned();
+    let mut cancelled_record = record_with(
+        TransferState::Cancelled,
+        &[CopyItemStatus::Skipped],
+        Vec::new(),
+    );
+    cancelled_record.id = "rec-cancelled".to_owned();
+    let interrupted_record = folder_record("rec-interrupted", None, "folder", &[]);
+
+    let tasks = [
+        queued,
+        running,
+        cancelling,
+        completed_task,
+        failed_task,
+        cancelled_task,
+    ];
+    let records = [
+        completed_record,
+        failed_record,
+        cancelled_record,
+        interrupted_record,
+    ];
+    let timeline = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "");
+    let sections = group_transfer_sections(timeline);
+
+    assert_eq!(sections.count(TransferSection::Ongoing), 3);
+    assert_eq!(sections.count(TransferSection::Completed), 2);
+    assert_eq!(sections.count(TransferSection::FailedOrInterrupted), 5);
+    assert_eq!(sections.total(), 10);
+
+    let ongoing: Vec<&str> = sections.ongoing.iter().map(item_run_id).collect();
+    assert!(ongoing.contains(&"run-queued"));
+    assert!(ongoing.contains(&"run-running"));
+    assert!(ongoing.contains(&"run-cancelling"));
+    let completed: Vec<&str> = sections.completed.iter().map(item_run_id).collect();
+    assert!(completed.contains(&"run-live-completed"));
+    assert!(completed.contains(&"rec-completed"));
+    let failed: Vec<&str> = sections
+        .failed_or_interrupted
+        .iter()
+        .map(item_run_id)
+        .collect();
+    assert!(failed.contains(&"run-live-failed"));
+    assert!(failed.contains(&"run-live-cancelled"));
+    assert!(failed.contains(&"rec-failed"));
+    assert!(failed.contains(&"rec-cancelled"));
+    assert!(failed.contains(&"rec-interrupted"));
+
+    assert_eq!(TransferSection::Ongoing.label(), "进行中");
+    assert_eq!(TransferSection::Completed.label(), "已完成");
+    assert_eq!(TransferSection::FailedOrInterrupted.label(), "失败·中断");
+    assert_eq!(
+        TransferSection::ALL,
+        [
+            TransferSection::Ongoing,
+            TransferSection::Completed,
+            TransferSection::FailedOrInterrupted,
+        ]
+    );
+}
+
+#[test]
+fn section_helpers_agree_with_the_merged_filtered_timeline() {
+    let queued = session_task("run-q", "drive:财务", "backup:基金", TaskState::Queued);
+    let running = session_task("run-r", "drive:财务", "backup:基金", TaskState::Running);
+    let done = session_task("run-d", "drive:财务", "backup:归档", TaskState::Completed);
+    let tasks = [queued, running, done];
+
+    let active = merge_transfer_timeline(&tasks, &[], TransferFilter::Active, "");
+    assert_eq!(active.len(), 2, "queued and running both count as active");
+    let active_sections = group_transfer_sections(active);
+    assert_eq!(active_sections.count(TransferSection::Ongoing), 2);
+    assert_eq!(active_sections.count(TransferSection::Completed), 0);
+
+    let keyword = merge_transfer_timeline(&tasks, &[], TransferFilter::All, "归档");
+    let keyword_sections = group_transfer_sections(keyword);
+    assert_eq!(keyword_sections.total(), 1);
+    assert_eq!(keyword_sections.count(TransferSection::Completed), 1);
+    assert_eq!(
+        section_for_item(&keyword_sections.completed[0]),
+        TransferSection::Completed
+    );
+
+    let failed = record_with(TransferState::Failed, &[CopyItemStatus::Failed], Vec::new());
+    assert_eq!(
+        section_for_item(&UnifiedTransferItem::Journal(&failed)),
+        TransferSection::FailedOrInterrupted
+    );
+}
+
+#[test]
+fn live_speed_presentation_uses_only_measured_values_and_honors_reduce_motion() {
+    let unmeasured = TaskProgress {
+        bytes_done: 1024,
+        bytes_total: 4096,
+        speed_bps: 0,
+        eta_secs: None,
+        progress_fraction: Some(0.25),
+    };
+    let presentation = live_speed_presentation(&unmeasured, false);
+    assert_eq!(presentation.speed, "计算中");
+    assert_eq!(presentation.bytes, "1.0 KB / 4.0 KB");
+    assert!(!presentation.measured);
+    assert!(!presentation.animate, "no rate means no speed animation");
+    assert!(presentation.eta.is_none());
+
+    let measured = TaskProgress {
+        bytes_done: 12_400_000,
+        bytes_total: 50_200_000,
+        speed_bps: 4_404_019,
+        eta_secs: Some(9),
+        progress_fraction: Some(12_400_000.0 / 50_200_000.0),
+    };
+    let presentation = live_speed_presentation(&measured, false);
+    assert_eq!(presentation.speed, "4.2 MB/s");
+    assert_eq!(presentation.bytes, "11.8 MB / 47.9 MB");
+    assert_eq!(presentation.eta.as_deref(), Some("剩余约 9s"));
+    assert!(presentation.measured);
+    assert!(presentation.animate);
+
+    let reduced = live_speed_presentation(&measured, true);
+    assert_eq!(reduced.speed, "4.2 MB/s");
+    assert_eq!(reduced.eta.as_deref(), Some("剩余约 9s"));
+    assert!(reduced.measured);
+    assert!(
+        !reduced.animate,
+        "reduce motion keeps numbers but stops motion"
+    );
+}
+
+#[test]
+fn active_progress_fraction_is_measured_and_never_claims_completion() {
+    let mut queued = session_task("run-q", "drive:a", "backup:a", TaskState::Queued);
+    queued.files_total = 4;
+    queued.copied = 2;
+    queued.progress = Some(TaskProgress {
+        bytes_done: 5,
+        bytes_total: 10,
+        speed_bps: 100,
+        eta_secs: Some(1),
+        progress_fraction: Some(0.5),
+    });
+    assert_eq!(active_progress_fraction(&queued), None);
+
+    let mut running = session_task("run-r", "drive:a", "backup:a", TaskState::Running);
+    running.files_total = 4;
+    running.copied = 1;
+    running.pending = 3;
+    assert_eq!(active_progress_fraction(&running), Some(0.25));
+    running.copied = 4;
+    running.pending = 0;
+    assert_eq!(
+        active_progress_fraction(&running),
+        Some(0.99),
+        "a running task never shows 100% before verification settles"
+    );
+    running.progress = Some(TaskProgress {
+        bytes_done: 5,
+        bytes_total: 10,
+        speed_bps: 100,
+        eta_secs: Some(1),
+        progress_fraction: Some(0.5),
+    });
+    assert_eq!(active_progress_fraction(&running), Some(0.5));
+    running.progress = Some(TaskProgress {
+        bytes_done: 10,
+        bytes_total: 10,
+        speed_bps: 100,
+        eta_secs: Some(0),
+        progress_fraction: Some(1.0),
+    });
+    assert_eq!(active_progress_fraction(&running), Some(0.99));
+
+    let mut unknown_total = session_task("run-u", "drive:a", "backup:a", TaskState::Running);
+    unknown_total.files_total = 0;
+    unknown_total.dirs_total = 0;
+    assert_eq!(active_progress_fraction(&unknown_total), None);
+
+    let mut completed = session_task("run-d", "drive:a", "backup:a", TaskState::Completed);
+    completed.files_total = 1;
+    completed.copied = 1;
+    assert_eq!(active_progress_fraction(&completed), None);
+}
+
+#[test]
+fn active_rows_animate_only_while_active_and_motion_is_allowed() {
+    let running = session_task("run-r", "drive:a", "backup:a", TaskState::Running);
+    let queued = session_task("run-q", "drive:a", "backup:a", TaskState::Queued);
+    let completed = session_task("run-d", "drive:a", "backup:a", TaskState::Completed);
+    let failed = session_task("run-f", "drive:a", "backup:a", TaskState::Failed);
+
+    assert!(active_row_animates(&running, false));
+    assert!(active_row_animates(&queued, false));
+    assert!(!active_row_animates(&completed, false));
+    assert!(!active_row_animates(&failed, false));
+    assert!(!active_row_animates(&running, true));
+    assert!(!active_row_animates(&queued, true));
 }
