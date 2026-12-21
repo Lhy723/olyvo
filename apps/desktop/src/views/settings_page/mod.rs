@@ -251,9 +251,8 @@ fn register_key_reset(
     resets: &SettingsPageReset,
     get: SharedStringGetter,
     set: SharedStringSetter,
-    default_key: &'static str,
+    default_value: SharedString,
 ) {
-    let default_value = SharedString::from(default_key);
     let dirty_default = default_value.clone();
     resets.register(
         Rc::new(move |cx: &App| get(cx) != dirty_default),
@@ -273,6 +272,36 @@ pub(super) fn settings_dropdown_item<G, S>(
     get: G,
     set: S,
     default_value: Option<&'static str>,
+    resets: &SettingsPageReset,
+) -> SettingItem
+where
+    G: Fn(&App) -> SharedString + 'static,
+    S: Fn(SharedString, &mut App) + 'static,
+{
+    settings_dropdown_item_inner(
+        key,
+        title,
+        tooltip,
+        keywords,
+        options,
+        get,
+        set,
+        default_value.map(SharedString::from),
+        None,
+        resets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settings_dropdown_item_owned<G, S>(
+    key: &'static str,
+    title: &'static str,
+    tooltip: &'static str,
+    keywords: &'static [&'static str],
+    options: Vec<(SharedString, SharedString)>,
+    get: G,
+    set: S,
+    default_value: Option<SharedString>,
     resets: &SettingsPageReset,
 ) -> SettingItem
 where
@@ -319,7 +348,7 @@ where
         options,
         get,
         set,
-        default_value,
+        default_value.map(SharedString::from),
         Some(Rc::new(caption)),
         resets,
     )
@@ -334,7 +363,7 @@ fn settings_dropdown_item_inner<G, S>(
     options: Vec<(SharedString, SharedString)>,
     get: G,
     set: S,
-    default_value: Option<&'static str>,
+    default_value: Option<SharedString>,
     caption: Option<RowCaptionFn>,
     resets: &SettingsPageReset,
 ) -> SettingItem
@@ -344,8 +373,8 @@ where
 {
     let get: SharedStringGetter = Rc::new(get);
     let set: SharedStringSetter = Rc::new(set);
-    if let Some(default_key) = default_value {
-        register_key_reset(resets, get.clone(), set.clone(), default_key);
+    if let Some(default_value) = default_value {
+        register_key_reset(resets, get.clone(), set.clone(), default_value);
     }
     let item_keywords = setting_keywords(Some(title), keywords);
     SettingItem::render(move |render_options, _window, cx| {
@@ -447,77 +476,6 @@ where
 struct SettingsInputState {
     input: Entity<InputState>,
     _subscription: Subscription,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn settings_input_item<G, S>(
-    key: &'static str,
-    title: &'static str,
-    tooltip: &'static str,
-    keywords: &'static [&'static str],
-    get: G,
-    set: S,
-    default_value: Option<&'static str>,
-    resets: &SettingsPageReset,
-) -> SettingItem
-where
-    G: Fn(&App) -> SharedString + 'static,
-    S: Fn(SharedString, &mut App) + 'static,
-{
-    let get: SharedStringGetter = Rc::new(get);
-    let set: SharedStringSetter = Rc::new(set);
-    if let Some(default_key) = default_value {
-        register_key_reset(resets, get.clone(), set.clone(), default_key);
-    }
-    let item_keywords = setting_keywords(Some(title), keywords);
-    SettingItem::render(move |render_options, window, cx| {
-        let current = get(cx);
-        let state_entity = window.use_keyed_state(
-            SharedString::from(format!(
-                "settings-input-{}-{}-{}",
-                render_options.page_ix(),
-                render_options.group_ix(),
-                render_options.item_ix()
-            )),
-            cx,
-            {
-                let current = current.clone();
-                let set = set.clone();
-                move |window, cx| {
-                    let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
-                    let _subscription =
-                        cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
-                            if matches!(event, InputEvent::Change) {
-                                set(input.read(cx).value(), cx);
-                            }
-                        });
-                    SettingsInputState {
-                        input,
-                        _subscription,
-                    }
-                }
-            },
-        );
-        state_entity.update(cx, |state, cx| {
-            if state.input.read(cx).value() != current {
-                state.input.update(cx, |input, cx| {
-                    input.set_value(current.clone(), window, cx);
-                });
-            }
-        });
-        let input = state_entity.read(cx).input.clone();
-        let horizontal = render_options.layout().is_horizontal();
-        let control = Input::new(&input)
-            .aria_label(settings_control_accessibility_label(title, None, tooltip))
-            .disabled(render_options.is_disabled())
-            .with_size(render_options.size())
-            .when(horizontal, |this| this.w_64())
-            .when(!horizontal, |this| this.w_full())
-            .into_any_element();
-        settings_item_row(key, title, tooltip, render_options, control, None, cx)
-    })
-    .id(key)
-    .keywords(item_keywords)
 }
 
 pub(super) fn settings_panel_item<R>(
@@ -1110,6 +1068,7 @@ struct SettingsBridge {
     confirming_clear_index: bool,
     compacting_index: bool,
     diagnostics_export: Option<DiagnosticsExportState>,
+    proxy: transfer::ProxyUiState,
     rclone_action_busy: bool,
     rclone_action_outcome: Option<RcloneActionOutcome>,
     rclone_check_busy: bool,
@@ -1486,11 +1445,14 @@ impl SettingsView {
             confirming_clear_index: false,
             compacting_index: false,
             diagnostics_export: None,
+            proxy: transfer::ProxyUiState::load(),
             rclone_action_busy: false,
             rclone_action_outcome: None,
             rclone_check_busy: false,
             rclone_check_outcome: None,
         });
+
+        transfer::start_system_proxy_probe(bridge.clone(), cx);
 
         let index_toast_host = cx.new(|_| ToastHost::with_scope("settings-index-toast"));
         index_toast_host.update(cx, |host, cx| {

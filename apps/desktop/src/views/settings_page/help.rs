@@ -26,17 +26,19 @@ pub(super) const SORT_COLUMN: &str = "选择文件列表默认按名称、大小
 
 pub(super) const SORT_DIRECTION: &str = "决定排序字段的排列方向。升序按 A → Z 或由小到大；降序按 Z → A 或由新到旧（按修改时间时最新项在前）。与排序字段配合生效。";
 
-pub(super) const BANDWIDTH_LIMIT: &str = "限制 Olyvo 发起的跨云复制/下载占用的网络带宽，避免占满连接。不限速最快；选择具体上限会降低传输速度但为其他应用留出带宽，只影响本机 Olyvo 传输，不改变云端账号设置。";
+pub(super) const BANDWIDTH_LIMIT: &str = "限制 Olyvo 发起的复制任务（跨云复制与同账号复制）占用的网络带宽，避免占满连接；「下载查看」暂不受此限制。不限速最快；选择具体上限会降低复制速度但为其他应用留出带宽，只影响本机 Olyvo 发起的传输，不改变云端账号设置。";
 
 pub(super) const CAPABILITY_PROBE: &str = "开启后，复制前会读取远端服务端能力与哈希支持情况，用于在回执中给出更准确的校验说明。开启更透明但会多一次远端探测、稍慢；关闭可跳过探测直接复制。无论开关如何，Olyvo 都不会覆盖同名文件。";
 
 pub(super) const CAPABILITY_TIMEOUT: &str = "限制单次远端能力与哈希探测的最长等待时间。2 秒更快，但慢速网络可能超时；3 秒（推荐）较均衡；5 秒适合高延迟云盘。超时后按能力未知保守处理，不会放宽安全防线。仅在上方探测开关开启时可用。";
 
-pub(super) const SAFETY_GUARDRAIL: &str = "说明 Olyvo 不可绕过的只读与不覆盖防线：只执行 copy / copyto --ignore-existing 和创建计划内空目录，不提供 sync、delete、move、purge 或覆盖写入；任何跨云写入都必须经过逐文件预览确认并先写入本机日志，本页设置无法关闭这些限制。";
+pub(super) const SAFETY_GUARDRAIL: &str = "说明 Olyvo 的写入保护边界（含经批准的受保护例外）：普通复制始终使用 --ignore-existing，仅创建计划内空目录；单层改名只允许同云端同目录且先做实时冲突检查，目录改名在非原子后端会提示风险；编辑写回只允许小文本/代码，先保存本机备份并确认远端基线未变化，失败时保留原文件与备份。所有写入前先记录本机日志；sync、delete、purge、跨云端 move、静默覆盖与 rclone RC 永久禁用，本页设置无法关闭这些限制。";
 
-pub(super) const PROXY_MODE: &str = "控制 Olyvo 调用 rclone 时使用的网络代理方式。使用系统代理会读取 macOS 系统代理设置；手动填写会对 HTTP/HTTPS 使用下方填写的代理地址；关闭（直连）会清除继承的代理变量、始终直连。切换后新发起的 rclone 操作立即按新模式连接。";
+pub(super) const PROXY_MODE: &str = "控制 Olyvo 调用 rclone 时使用的网络代理方式。使用系统代理会读取 macOS 系统代理设置与例外，未检测到系统代理时自动直连；手动填写会对 HTTP/HTTPS 使用下方填写的代理地址，地址无效时不会保存并按直连处理；关闭（直连）会清除继承的代理变量、始终直连，并在「云盘管理」中停用每个云盘的「使用代理」开关。切换后新发起的 rclone 操作立即按新模式连接。";
 
-pub(super) const PROXY_URL: &str = "填写手动代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890）。仅当代理模式选择「手动填写代理地址」时生效；地址会保存到本机设置并用于后续 rclone 连接，留空表示不使用手动代理。";
+pub(super) const PROXY_URL: &str = "填写手动代理地址，需以 http://、https://、socks5:// 或 socks5h:// 开头且不含空格（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890）。仅当代理模式选择「手动填写代理地址」时可编辑并生效；按回车或离开输入框后才保存到本机设置并用于后续 rclone 连接，格式无效时不会保存；留空表示不使用手动代理。";
+
+pub(super) const PROXY_STATUS: &str = "显示当前实际生效的代理状态与保存结果：使用系统代理时列出检测到的系统代理地址，未检测到则说明将直连；手动模式说明地址是否有效（无效时不保存并按直连处理）；直连模式说明「云盘管理」中每个云盘的「使用代理」开关已停用。保存进行中时在此单独标出待保存的目标（保存完成后才生效），保存失败时会提示并恢复为上次保存的设置。";
 
 pub(super) const ENABLE_INDEX: &str = "总开关：默认关闭。开启后只在本机 SQLite 索引库记录已启用云盘的文件名、相对路径、大小与修改时间，供 Cmd+K 快速搜索；绝不读取文件内容、哈希、缩略图或 OCR，不上传任何数据，日志不记录任何查询词或路径，索引库仅当前电脑账户可读写。关闭会立即停止当前扫描并停止更新索引；已建立的索引库可在下方另行清除。";
 
@@ -85,6 +87,7 @@ mod tests {
             ("transfer.safety_guardrail", SAFETY_GUARDRAIL),
             ("transfer.proxy_mode", PROXY_MODE),
             ("transfer.proxy_url", PROXY_URL),
+            ("transfer.proxy_status", PROXY_STATUS),
             ("indexing.enable", ENABLE_INDEX),
             ("indexing.auto_refresh", AUTO_INDEX_REFRESH),
             ("indexing.status", INDEX_STATUS),
@@ -97,7 +100,7 @@ mod tests {
             ("updates.auto_check", AUTO_UPDATE_CHECK),
             ("updates.panel", UPDATE_PANEL),
         ];
-        assert_eq!(entries.len(), 28);
+        assert_eq!(entries.len(), 29);
         let mut seen = BTreeSet::new();
         for (key, text) in entries {
             assert!(seen.insert(key), "duplicate tooltip key: {key}");
@@ -146,8 +149,16 @@ mod tests {
         assert!(STARTUP_PAGE.contains("首页概览") && STARTUP_PAGE.contains("文件浏览"));
         assert!(SORT_COLUMN.contains("名称") && SORT_COLUMN.contains("大小"));
         assert!(BANDWIDTH_LIMIT.contains("不限速") && BANDWIDTH_LIMIT.contains("带宽"));
+        assert!(BANDWIDTH_LIMIT.contains("复制"));
+        assert!(BANDWIDTH_LIMIT.contains("下载查看"));
+        assert!(BANDWIDTH_LIMIT.contains("不受"));
         assert!(CAPABILITY_TIMEOUT.contains("2 秒") && CAPABILITY_TIMEOUT.contains("5 秒"));
         assert!(PROXY_MODE.contains("使用系统代理") && PROXY_MODE.contains("关闭（直连）"));
+        assert!(PROXY_URL.contains("http://"));
+        assert!(PROXY_URL.contains("socks5://"));
+        assert!(PROXY_URL.contains("回车"));
+        assert!(PROXY_STATUS.contains("保存失败"));
+        assert!(PROXY_STATUS.contains("保存完成后才生效"));
         assert!(AUTO_INDEX_REFRESH.contains("6") && AUTO_INDEX_REFRESH.contains("24"));
         assert!(THUMBNAIL_BUDGET.contains("32 MiB") && THUMBNAIL_BUDGET.contains("128 MiB"));
     }
@@ -173,5 +184,30 @@ mod tests {
         assert!(DEFAULT_LAYOUT.contains("下次启动"));
         assert!(STARTUP_PAGE.contains("下次打开 Olyvo 时生效"));
         assert!(STARTUP_PAGE.contains("不会立即切换当前页面"));
+    }
+    #[test]
+    fn safety_guardrail_copy_matches_approved_exceptions_and_permanent_bans() {
+        let text = SAFETY_GUARDRAIL;
+        assert!(text.contains("经批准的受保护例外"));
+        assert!(!text.contains("ADR-0014"));
+        assert!(text.contains("改名"));
+        assert!(text.contains("写回"));
+        assert!(text.contains("备份"));
+        assert!(text.contains("本机日志"));
+        assert!(text.contains("--ignore-existing"));
+        assert!(text.contains("同云端同目录"));
+        assert!(text.contains("基线未变化"));
+        for banned in [
+            "sync",
+            "delete",
+            "purge",
+            "跨云端 move",
+            "静默覆盖",
+            "rclone RC",
+        ] {
+            assert!(text.contains(banned), "missing permanent ban: {banned}");
+        }
+        assert!(!text.contains("不提供"));
+        assert!(!text.contains("只读与不覆盖"));
     }
 }
