@@ -232,6 +232,8 @@ impl AddCloudView {
                 }
                 let backend = row.name.clone();
                 let title = backend_title(&backend);
+                let icon = crate::views::provider_icons::backend_icon(&backend)
+                    .unwrap_or_else(|| Icon::new(IconName::Cloud));
                 list = list.child(
                     record_row_card(palette, px(6.))
                         .justify_between()
@@ -245,6 +247,12 @@ impl AddCloudView {
                                     h_flex()
                                         .items_center()
                                         .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(palette.text_muted)
+                                                .child(icon.with_size(px(16.))),
+                                        )
                                         .child(
                                             div()
                                                 .text_size(px(13.))
