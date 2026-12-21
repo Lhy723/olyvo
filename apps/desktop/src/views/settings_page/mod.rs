@@ -16,7 +16,7 @@ use crate::infra::settings::{
 };
 use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::ConfigCommand;
-use crate::services::rclone_manager::RcloneUpdateCheck;
+use crate::services::rclone_manager::{RcloneAction, RcloneUpdateCheck};
 use crate::services::thumbnail_service::ThumbnailStore;
 use crate::services::update_service::UpdateService;
 use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
@@ -760,6 +760,70 @@ pub(crate) struct DataDirUsage {
     pub total_bytes: u64,
 }
 
+/// Typed result of a data-directory scan. An unresolvable or unreadable
+/// directory is reported as [`Self::Unavailable`] instead of a fake `0 B`
+/// snapshot; a directory that does not exist yet is a genuine empty `Ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DataDirUsageScan {
+    Ready(DataDirUsage),
+    Unavailable,
+}
+
+/// Tone for the download-cache deletion result alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TempDeleteOutcomeTone {
+    Complete,
+    Partial,
+    Failed,
+}
+
+/// Picks the alert tone from real deletion counts: any failed directory is
+/// never presented as an unqualified success.
+pub(crate) fn temp_delete_outcome_tone(
+    outcome: &DeleteReclaimableOutcome,
+) -> TempDeleteOutcomeTone {
+    if outcome.failed_dirs == 0 {
+        TempDeleteOutcomeTone::Complete
+    } else if outcome.deleted_dirs == 0 {
+        TempDeleteOutcomeTone::Failed
+    } else {
+        TempDeleteOutcomeTone::Partial
+    }
+}
+
+/// Title and body for the download-cache deletion result. Zero-failure clauses
+/// are omitted so a clean run never shows "未成功 0 个".
+pub(crate) fn temp_delete_outcome_copy(
+    outcome: &DeleteReclaimableOutcome,
+) -> (&'static str, String) {
+    match temp_delete_outcome_tone(outcome) {
+        TempDeleteOutcomeTone::Complete => (
+            "缓存清理完成",
+            format!(
+                "已安全清理 {} 个临时目录，释放 {}。",
+                outcome.deleted_dirs,
+                human_bytes(outcome.freed_bytes)
+            ),
+        ),
+        TempDeleteOutcomeTone::Partial => (
+            "部分缓存未能清理",
+            format!(
+                "有 {} 个临时目录未能清理；已清理 {} 个，释放 {}，可稍后重试。",
+                outcome.failed_dirs,
+                outcome.deleted_dirs,
+                human_bytes(outcome.freed_bytes)
+            ),
+        ),
+        TempDeleteOutcomeTone::Failed => (
+            "缓存清理未完成",
+            format!(
+                "有 {} 个临时目录未能清理，未释放空间；请检查权限后重试。",
+                outcome.failed_dirs
+            ),
+        ),
+    }
+}
+
 /// Category for one slice of the Storage → 数据目录 usage bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DataDirUsageKind {
@@ -784,7 +848,7 @@ impl DataDirUsageKind {
             Self::Journal => "传输历史日志",
             Self::Catalog => "本机文件名索引",
             Self::ConfigAndMeta => "配置与元数据",
-            Self::Other => "其他文件（缩略图缓存、设置等）",
+            Self::Other => "其他文件（设置、更新暂存、备份等）",
         }
     }
 }
@@ -800,9 +864,22 @@ pub(crate) struct DataDirUsageSegment {
     pub fraction: f32,
 }
 
+impl DataDirUsageSegment {
+    /// Human label for the legend: a non-zero slice that rounds below one
+    /// percent shows `<1%` instead of a misleading `0%`.
+    pub(crate) fn percent_label(&self) -> String {
+        if self.bytes > 0 && self.percent == 0 {
+            "<1%".to_owned()
+        } else {
+            format!("{}%", self.percent)
+        }
+    }
+}
+
 /// Splits real scanned bytes into the four usage-bar segments. A zero total
 /// yields zero bytes, percentages and fractions for every segment instead of
-/// fabricated shares.
+/// fabricated shares. Integer percentages use largest-remainder rounding so
+/// non-zero slices sum to exactly 100%.
 pub(crate) fn data_dir_usage_segments(usage: &DataDirUsage) -> [DataDirUsageSegment; 4] {
     let categorized = usage
         .journal_bytes
@@ -810,25 +887,43 @@ pub(crate) fn data_dir_usage_segments(usage: &DataDirUsage) -> [DataDirUsageSegm
         .saturating_add(usage.config_and_meta_bytes);
     let other = usage.total_bytes.saturating_sub(categorized);
     let total = usage.total_bytes;
-    let segment = |kind: DataDirUsageKind, bytes: u64| {
-        let fraction = if total == 0 {
-            0.0
+    let raw = [
+        (DataDirUsageKind::Journal, usage.journal_bytes),
+        (DataDirUsageKind::Catalog, usage.catalog_bytes),
+        (DataDirUsageKind::ConfigAndMeta, usage.config_and_meta_bytes),
+        (DataDirUsageKind::Other, other),
+    ];
+    let fractions = raw.map(|(_, bytes)| {
+        if total == 0 {
+            0.0_f64
         } else {
-            bytes as f32 / total as f32
-        };
-        DataDirUsageSegment {
-            kind,
-            bytes,
-            percent: (fraction * 100.0).round() as u32,
-            fraction,
+            bytes as f64 / total as f64
         }
-    };
-    [
-        segment(DataDirUsageKind::Journal, usage.journal_bytes),
-        segment(DataDirUsageKind::Catalog, usage.catalog_bytes),
-        segment(DataDirUsageKind::ConfigAndMeta, usage.config_and_meta_bytes),
-        segment(DataDirUsageKind::Other, other),
-    ]
+    });
+    let exact = fractions.map(|fraction| fraction * 100.0);
+    let mut percents: [u32; 4] = std::array::from_fn(|ix| exact[ix].floor() as u32);
+    if total > 0 {
+        let assigned: u32 = percents.iter().sum();
+        let remaining = 100u32.saturating_sub(assigned) as usize;
+        let mut order: Vec<usize> = (0..4).filter(|&ix| raw[ix].1 > 0).collect();
+        order.sort_by(|&a, &b| {
+            let rem_a = exact[a] - exact[a].floor();
+            let rem_b = exact[b] - exact[b].floor();
+            rem_b
+                .partial_cmp(&rem_a)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        for &ix in order.iter().take(remaining) {
+            percents[ix] += 1;
+        }
+    }
+    std::array::from_fn(|ix| DataDirUsageSegment {
+        kind: raw[ix].0,
+        bytes: raw[ix].1,
+        percent: percents[ix],
+        fraction: fractions[ix] as f32,
+    })
 }
 
 /// Extracts the creator PID from `olyvo-download-{millis}-{pid}-run-{seq}`.
@@ -862,24 +957,29 @@ fn is_other_pid_alive(pid: u32) -> bool {
 
 /// Computes total regular-file bytes under `root` without following symlinks.
 fn dir_regular_bytes(root: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(root) else {
-        return 0;
-    };
+    dir_regular_bytes_checked(root).unwrap_or(0)
+}
+
+/// Fallible variant used by the data-directory scan: an unreadable nested
+/// directory yields `None` so the scan reports `Unavailable` instead of an
+/// undercounted total.
+fn dir_regular_bytes_checked(root: &Path) -> Option<u64> {
+    let entries = fs::read_dir(root).ok()?;
     let mut sum = 0u64;
-    for entry in entries.flatten() {
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
+    for entry in entries {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).ok()?;
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_file() {
             sum = sum.saturating_add(meta.len());
         } else if meta.is_dir() {
-            sum = sum.saturating_add(dir_regular_bytes(&entry.path()));
+            sum = sum.saturating_add(dir_regular_bytes_checked(&path)?);
         }
     }
-    sum
+    Some(sum)
 }
 
 /// Scans `base` for `olyvo-download-*` directories that are safe to reclaim.
@@ -996,16 +1096,24 @@ where
     outcome
 }
 
-/// Summarizes on-disk usage inside `data_dir` by file role.
-pub(crate) fn compute_data_dir_usage(data_dir: &Path) -> DataDirUsage {
-    let mut usage = DataDirUsage::default();
-    let Ok(entries) = fs::read_dir(data_dir) else {
-        return usage;
+/// Summarizes on-disk usage inside `data_dir` by file role. A missing
+/// directory is a genuine empty snapshot; any read error is `Unavailable`.
+pub(crate) fn scan_data_dir_usage(data_dir: &Path) -> DataDirUsageScan {
+    let entries = match fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return DataDirUsageScan::Ready(DataDirUsage::default());
+        }
+        Err(_) => return DataDirUsageScan::Unavailable,
     };
-    for entry in entries.flatten() {
+    let mut usage = DataDirUsage::default();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return DataDirUsageScan::Unavailable;
+        };
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+            return DataDirUsageScan::Unavailable;
         };
         if meta.file_type().is_symlink() {
             continue;
@@ -1013,7 +1121,10 @@ pub(crate) fn compute_data_dir_usage(data_dir: &Path) -> DataDirUsage {
         let bytes = if meta.is_file() {
             meta.len()
         } else if meta.is_dir() {
-            dir_regular_bytes(&path)
+            let Some(bytes) = dir_regular_bytes_checked(&path) else {
+                return DataDirUsageScan::Unavailable;
+            };
+            bytes
         } else {
             0
         };
@@ -1029,7 +1140,7 @@ pub(crate) fn compute_data_dir_usage(data_dir: &Path) -> DataDirUsage {
             usage.config_and_meta_bytes = usage.config_and_meta_bytes.saturating_add(bytes);
         }
     }
-    usage
+    DataDirUsageScan::Ready(usage)
 }
 
 fn pane_layout_key(layout: PaneLayout) -> &'static str {
@@ -1105,17 +1216,27 @@ struct SettingsBridge {
     temp_deleting: bool,
     confirming_temp_delete: bool,
     last_delete_outcome: Option<DeleteReclaimableOutcome>,
-    data_dir_usage: Option<DataDirUsage>,
+    data_dir_usage: Option<DataDirUsageScan>,
     data_dir_scanning: bool,
+    resolved_data_dir: Option<String>,
     confirming_clear_index: bool,
     compacting_index: bool,
     index_scan_active: bool,
     diagnostics_export: Option<DiagnosticsExportState>,
     proxy: transfer::ProxyUiState,
+    homebrew_probe: HomebrewProbe,
     rclone_action_busy: bool,
     rclone_action_outcome: Option<RcloneActionOutcome>,
     rclone_check_busy: bool,
     rclone_check_outcome: Option<RcloneUpdateCheck>,
+}
+
+/// Background-resolved Homebrew availability, so rendering never walks PATH.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HomebrewProbe {
+    Pending,
+    Found(PathBuf),
+    Missing,
 }
 
 /// Result of the last "导出诊断摘要" action.
@@ -1134,11 +1255,97 @@ pub(crate) struct DiagnosticsExportState {
 /// Result of the last "通过 Homebrew 安装/升级 rclone" action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RcloneActionOutcome {
+    pub action: RcloneAction,
     pub ok: bool,
     pub message: String,
 }
 
+impl RcloneActionOutcome {
+    pub(crate) fn completed(action: RcloneAction) -> Self {
+        Self {
+            action,
+            ok: true,
+            message: match action {
+                RcloneAction::Install => "已通过 Homebrew 安装 rclone，并重新检测版本。".to_owned(),
+                RcloneAction::Upgrade => "已通过 Homebrew 升级 rclone，并重新检测版本。".to_owned(),
+            },
+        }
+    }
+
+    pub(crate) fn failed(action: RcloneAction, message: String) -> Self {
+        Self {
+            action,
+            ok: false,
+            message,
+        }
+    }
+
+    /// Titles the outcome by the action that ran, so a first install is never
+    /// labelled as an update.
+    pub(crate) const fn title(&self) -> &'static str {
+        match (self.action, self.ok) {
+            (RcloneAction::Install, true) => "rclone 已安装",
+            (RcloneAction::Install, false) => "rclone 安装失败",
+            (RcloneAction::Upgrade, true) => "rclone 已升级",
+            (RcloneAction::Upgrade, false) => "rclone 升级失败",
+        }
+    }
+}
+
 impl SettingsBridge {
+    /// Resolves Homebrew on the background executor and stores the result, so
+    /// render and click handlers never walk PATH on the GPUI thread.
+    fn refresh_homebrew_probe(bridge: Entity<Self>, cx: &mut App) {
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::services::rclone_manager::find_homebrew() });
+        cx.spawn(async move |cx| {
+            let found = work.await;
+            bridge.update(cx, |b, cx| {
+                if b.apply_homebrew_probe(found) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_homebrew_probe(&mut self, found: Option<PathBuf>) -> bool {
+        let next = match found {
+            Some(path) => HomebrewProbe::Found(path),
+            None => HomebrewProbe::Missing,
+        };
+        if self.homebrew_probe == next {
+            false
+        } else {
+            self.homebrew_probe = next;
+            true
+        }
+    }
+
+    /// Clears one-shot outcomes (clean results, rclone results, export status,
+    /// pending confirmation) when Settings is entered again so stale results
+    /// from an earlier visit are not shown as current.
+    fn clear_transient_outcomes(&mut self) -> bool {
+        let mut changed = false;
+        if self.last_delete_outcome.take().is_some() {
+            changed = true;
+        }
+        if self.rclone_action_outcome.take().is_some() {
+            changed = true;
+        }
+        if self.rclone_check_outcome.take().is_some() {
+            changed = true;
+        }
+        if self.diagnostics_export.take().is_some() {
+            changed = true;
+        }
+        if std::mem::take(&mut self.confirming_temp_delete) {
+            changed = true;
+        }
+        changed
+    }
+
     fn start_rclone_update_check(bridge: Entity<Self>, cx: &mut App) {
         let busy = {
             let b = bridge.read(cx);
@@ -1152,15 +1359,29 @@ impl SettingsBridge {
             b.rclone_check_outcome = None;
             cx.notify();
         });
+        let bridge_for_probe = bridge.clone();
         let work = cx
             .background_executor()
             .spawn(async move { crate::services::rclone_manager::check_rclone_update() });
         cx.spawn(async move |cx| {
             let outcome = work.await;
+            let homebrew_missing = matches!(outcome, RcloneUpdateCheck::HomebrewMissing);
             bridge.update(cx, |b, cx| {
                 b.rclone_check_busy = false;
+                if homebrew_missing {
+                    b.homebrew_probe = HomebrewProbe::Missing;
+                }
                 b.rclone_check_outcome = Some(outcome);
                 cx.notify();
+            });
+            let found = cx
+                .background_executor()
+                .spawn(async move { crate::services::rclone_manager::find_homebrew() })
+                .await;
+            bridge_for_probe.update(cx, |b, cx| {
+                if b.apply_homebrew_probe(found) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1194,47 +1415,40 @@ impl SettingsBridge {
         if busy {
             return;
         }
-        Self::run_homebrew_rclone_action(
-            crate::services::rclone_manager::RcloneAction::Upgrade,
-            bridge,
-            cx,
-        );
+        Self::run_homebrew_rclone_action(RcloneAction::Upgrade, bridge, cx);
     }
 
-    fn run_homebrew_rclone_action(
-        action: crate::services::rclone_manager::RcloneAction,
-        bridge: Entity<Self>,
-        cx: &mut App,
-    ) {
-        if crate::services::rclone_manager::find_homebrew().is_none() {
-            bridge.update(cx, |b, cx| {
-                b.rclone_action_outcome = Some(RcloneActionOutcome {
-                    ok: false,
-                    message: "未检测到 Homebrew。请先安装 Homebrew，或手动安装 rclone 1.76.0 或更高版本。".to_owned(),
-                });
-                cx.notify();
-            });
-            return;
-        }
+    fn run_homebrew_rclone_action(action: RcloneAction, bridge: Entity<Self>, cx: &mut App) {
+        let probe = bridge.read(cx).homebrew_probe.clone();
         bridge.update(cx, |b, cx| {
             b.rclone_action_busy = true;
             b.rclone_action_outcome = None;
             cx.notify();
         });
         let store_for_probe = bridge.read(cx).store.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { crate::services::rclone_manager::run_homebrew_action(action) });
+        let bridge_for_probe = bridge.clone();
+        let work = cx.background_executor().spawn(async move {
+            match probe {
+                HomebrewProbe::Found(brew) => {
+                    crate::services::rclone_manager::run_homebrew_action_at(&brew, action)
+                }
+                // Pending/Missing probes resolve Homebrew inside the background
+                // task instead of on the GPUI thread.
+                HomebrewProbe::Pending | HomebrewProbe::Missing => {
+                    crate::services::rclone_manager::run_homebrew_action(action)
+                }
+            }
+        });
         cx.spawn(async move |cx| {
             let outcome = work.await;
             let ok = outcome.is_ok();
-            let message = match outcome {
-                Ok(()) => "Homebrew 操作完成，已重新检测 rclone。".to_owned(),
-                Err(message) => message,
+            let record = match outcome {
+                Ok(()) => RcloneActionOutcome::completed(action),
+                Err(message) => RcloneActionOutcome::failed(action, message),
             };
             bridge.update(cx, |b, cx| {
                 b.rclone_action_busy = false;
-                b.rclone_action_outcome = Some(RcloneActionOutcome { ok, message });
+                b.rclone_action_outcome = Some(record);
                 if ok {
                     b.rclone_check_outcome = None;
                 }
@@ -1244,6 +1458,15 @@ impl SettingsBridge {
                 olyvo_rclone::reset_rclone_executable_cache();
                 store_for_probe.update(cx, |store, cx| store.dispatch(Command::Probe, cx));
             }
+            let found = cx
+                .background_executor()
+                .spawn(async move { crate::services::rclone_manager::find_homebrew() })
+                .await;
+            bridge_for_probe.update(cx, |b, cx| {
+                if b.apply_homebrew_probe(found) {
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1283,10 +1506,10 @@ impl SettingsBridge {
             b.last_delete_outcome = None;
             cx.notify();
         });
-        let base = std::env::temp_dir();
-        let work = cx
-            .background_executor()
-            .spawn(async move { scan_reclaimable_download_dirs(&base, &active_dirs) });
+        let work = cx.background_executor().spawn(async move {
+            let base = std::env::temp_dir();
+            scan_reclaimable_download_dirs(&base, &active_dirs)
+        });
         cx.spawn(async move |cx| {
             let report = work.await;
             bridge.update(cx, |b, cx| {
@@ -1321,8 +1544,8 @@ impl SettingsBridge {
             b.confirming_temp_delete = false;
             cx.notify();
         });
-        let base = std::env::temp_dir();
         let work = cx.background_executor().spawn(async move {
+            let base = std::env::temp_dir();
             let outcome = delete_reclaimable_download_dirs(&base, &targets, &active_dirs);
             let refreshed = scan_reclaimable_download_dirs(&base, &active_dirs);
             (outcome, refreshed)
@@ -1343,24 +1566,22 @@ impl SettingsBridge {
         if bridge.read(cx).data_dir_scanning {
             return;
         }
-        let Some(dir) = olyvo_journal::default_data_dir() else {
-            bridge.update(cx, |b, cx| {
-                b.data_dir_usage = Some(DataDirUsage::default());
-                cx.notify();
-            });
-            return;
-        };
         bridge.update(cx, |b, cx| {
             b.data_dir_scanning = true;
             cx.notify();
         });
-        let work = cx
-            .background_executor()
-            .spawn(async move { compute_data_dir_usage(&dir) });
+        let work = cx.background_executor().spawn(async move {
+            let Some(dir) = olyvo_journal::default_data_dir() else {
+                return (None, DataDirUsageScan::Unavailable);
+            };
+            let resolved = dir.display().to_string();
+            (Some(resolved), scan_data_dir_usage(&dir))
+        });
         cx.spawn(async move |cx| {
-            let usage = work.await;
+            let (resolved, scan) = work.await;
             bridge.update(cx, |b, cx| {
-                b.data_dir_usage = Some(usage);
+                b.resolved_data_dir = resolved;
+                b.data_dir_usage = Some(scan);
                 b.data_dir_scanning = false;
                 cx.notify();
             });
@@ -1396,14 +1617,13 @@ impl SettingsBridge {
                 },
             )
         };
-        let data_dir = olyvo_journal::default_data_dir();
         let uptime = diagnostics::process_uptime();
         bridge.update(cx, |b, cx| {
             b.diagnostics_export = None;
             cx.notify();
         });
         let work = cx.background_executor().spawn(async move {
-            let Some(data_dir) = data_dir else {
+            let Some(data_dir) = olyvo_journal::default_data_dir() else {
                 return Err("no_data_dir");
             };
             let text = diagnostics::build_export_with_runtime(
@@ -1487,11 +1707,13 @@ impl SettingsView {
             last_delete_outcome: None,
             data_dir_usage: None,
             data_dir_scanning: false,
+            resolved_data_dir: None,
             confirming_clear_index: false,
             compacting_index: false,
             index_scan_active: initial_scan_active,
             diagnostics_export: None,
             proxy: transfer::ProxyUiState::load(),
+            homebrew_probe: HomebrewProbe::Pending,
             rclone_action_busy: false,
             rclone_action_outcome: None,
             rclone_check_busy: false,
@@ -1624,6 +1846,12 @@ impl SettingsView {
 
     pub(crate) fn refresh_storage_stats(&mut self, cx: &mut Context<Self>) {
         let bridge = self.bridge.clone();
+        bridge.update(cx, |b, cx| {
+            if b.clear_transient_outcomes() {
+                cx.notify();
+            }
+        });
+        SettingsBridge::refresh_homebrew_probe(bridge.clone(), cx);
         SettingsBridge::start_data_dir_scan(bridge.clone(), cx);
         if bridge.read(cx).temp_scan.is_none() {
             SettingsBridge::start_temp_scan(bridge, cx);
@@ -1667,13 +1895,16 @@ fn kv_row(
     mono_font: &SharedString,
     palette: &Palette,
 ) -> Div {
+    let full_value = value.clone();
     let mut val = div()
+        .id(SharedString::from(format!("settings-kv-row-{label}")))
         .min_w_0()
         .truncate()
         .text_right()
         .text_xs()
         .text_color(palette.text)
-        .font_features(tabular_figures());
+        .font_features(tabular_figures())
+        .tooltip(move |window, cx| settings_item_tooltip(full_value.clone()).build(window, cx));
     if use_mono {
         val = val.font_family(mono_font.clone());
     }
@@ -1697,16 +1928,21 @@ fn kv_row(
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
-        DATA_DIR_DISPLAY_PATH, DataDirUsage, DataDirUsageKind, SETTINGS_TOOLTIP_LINE_HEIGHT,
-        SETTINGS_TOOLTIP_MAX_WIDTH, build_diagnostics_summary, compute_data_dir_usage,
+        DATA_DIR_DISPLAY_PATH, DataDirUsage, DataDirUsageKind, DataDirUsageScan,
+        DeleteReclaimableOutcome, RcloneActionOutcome, SETTINGS_TOOLTIP_LINE_HEIGHT,
+        SETTINGS_TOOLTIP_MAX_WIDTH, TempDeleteOutcomeTone, build_diagnostics_summary,
         data_dir_usage_segments, delete_reclaimable_download_dirs_with, diagnostics_detail_tooltip,
         help, pane_layout_from_key, pane_layout_key, pane_layout_label, parse_download_run_pid,
-        scan_reclaimable_download_dirs_with, settings_control_accessibility_label,
-        settings_help_accessible_label, settings_item_tooltip,
+        scan_data_dir_usage, scan_reclaimable_download_dirs_with,
+        settings_control_accessibility_label, settings_help_accessible_label,
+        settings_item_tooltip, storage_diag::data_dir_segment_color, temp_delete_outcome_copy,
+        temp_delete_outcome_tone,
     };
     use crate::infra::diagnostics::{EXCLUDED_ITEMS, INCLUDED_ITEMS};
     use crate::infra::settings::MotionPreference;
+    use crate::services::rclone_manager::RcloneAction;
     use crate::session::PaneLayout;
+    use crate::theme::palette::Palette;
     use gpui_kit::{SharedString, Styled as _, px, relative, rems};
     use std::collections::BTreeSet;
     use std::fs;
@@ -1734,6 +1970,8 @@ mod tests {
         assert!(available.rollback_available);
         assert!(available.rollback_status.contains("修改前自动备份"));
         assert!(!available.rollback_status.contains("0600"));
+        assert!(!available.rollback_status.contains("回滚"));
+        assert!(!available.rollback_status.contains("应用独占"));
         assert!(!available.data_dir_path.contains("0600"));
         assert!(!available.data_dir_path.contains("0700"));
 
@@ -1756,6 +1994,7 @@ mod tests {
         assert!(no_backup.rollback_status.contains("暂无备份"));
         assert!(!no_backup.rollback_status.contains("0600"));
         assert!(!no_backup.rollback_status.contains("应用独占"));
+        assert!(!no_backup.rollback_status.contains("回滚"));
     }
 
     #[test]
@@ -1841,13 +2080,107 @@ mod tests {
         fs::write(dir.join("remotes_meta.json"), vec![4u8; 40]).unwrap();
         fs::write(dir.join("window.txt"), vec![5u8; 10]).unwrap();
 
-        let usage = compute_data_dir_usage(&dir);
+        let DataDirUsageScan::Ready(usage) = scan_data_dir_usage(&dir) else {
+            panic!("readable directory must produce a ready scan");
+        };
         assert_eq!(usage.journal_bytes, 100);
         assert_eq!(usage.catalog_bytes, 350);
         assert_eq!(usage.config_and_meta_bytes, 240);
         assert_eq!(usage.total_bytes, 700);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_dir_scan_distinguishes_missing_empty_and_unreadable_paths() {
+        let missing = std::env::temp_dir().join(format!(
+            "olyvo-settings-page-missing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        assert_eq!(
+            scan_data_dir_usage(&missing),
+            DataDirUsageScan::Ready(DataDirUsage::default())
+        );
+
+        let file_as_dir = unique_test_dir("unreadable");
+        let file_path = file_as_dir.join("not-a-directory");
+        fs::write(&file_path, b"x").unwrap();
+        assert_eq!(
+            scan_data_dir_usage(&file_path),
+            DataDirUsageScan::Unavailable
+        );
+
+        let _ = fs::remove_dir_all(&file_as_dir);
+    }
+
+    #[test]
+    fn temp_delete_outcome_tone_and_copy_follow_failure_counts() {
+        let complete = DeleteReclaimableOutcome {
+            deleted_dirs: 2,
+            freed_bytes: 2048,
+            failed_dirs: 0,
+        };
+        assert_eq!(
+            temp_delete_outcome_tone(&complete),
+            TempDeleteOutcomeTone::Complete
+        );
+        let (title, message) = temp_delete_outcome_copy(&complete);
+        assert_eq!(title, "缓存清理完成");
+        assert!(message.contains("2 个临时目录"));
+        assert!(!message.contains("未成功"));
+
+        let partial = DeleteReclaimableOutcome {
+            deleted_dirs: 1,
+            freed_bytes: 1024,
+            failed_dirs: 3,
+        };
+        assert_eq!(
+            temp_delete_outcome_tone(&partial),
+            TempDeleteOutcomeTone::Partial
+        );
+        let (title, message) = temp_delete_outcome_copy(&partial);
+        assert_eq!(title, "部分缓存未能清理");
+        assert!(message.starts_with("有 3 个临时目录未能清理"));
+
+        let failed = DeleteReclaimableOutcome {
+            deleted_dirs: 0,
+            freed_bytes: 0,
+            failed_dirs: 1,
+        };
+        assert_eq!(
+            temp_delete_outcome_tone(&failed),
+            TempDeleteOutcomeTone::Failed
+        );
+        let (title, message) = temp_delete_outcome_copy(&failed);
+        assert_eq!(title, "缓存清理未完成");
+        assert!(message.contains("1 个临时目录未能清理"));
+    }
+
+    #[test]
+    fn rclone_action_outcome_titles_match_install_and_upgrade() {
+        assert_eq!(
+            RcloneActionOutcome::completed(RcloneAction::Install).title(),
+            "rclone 已安装"
+        );
+        assert_eq!(
+            RcloneActionOutcome::completed(RcloneAction::Upgrade).title(),
+            "rclone 已升级"
+        );
+        assert_eq!(
+            RcloneActionOutcome::failed(RcloneAction::Install, "失败".to_owned()).title(),
+            "rclone 安装失败"
+        );
+        assert_eq!(
+            RcloneActionOutcome::failed(RcloneAction::Upgrade, "失败".to_owned()).title(),
+            "rclone 升级失败"
+        );
+        let completed = RcloneActionOutcome::completed(RcloneAction::Install);
+        assert!(completed.ok);
+        assert!(completed.message.contains("安装"));
     }
 
     #[test]
@@ -1870,6 +2203,7 @@ mod tests {
         for segment in segments {
             assert_eq!(segment.bytes, 0);
             assert_eq!(segment.percent, 0);
+            assert_eq!(segment.percent_label(), "0%");
             assert_eq!(segment.fraction, 0.0);
         }
         let kinds: Vec<_> = segments.iter().map(|segment| segment.kind).collect();
@@ -1909,8 +2243,10 @@ mod tests {
         assert_eq!(by_kind(DataDirUsageKind::Other).percent, 40);
         let byte_sum: u64 = segments.iter().map(|segment| segment.bytes).sum();
         let fraction_sum: f32 = segments.iter().map(|segment| segment.fraction).sum();
+        let percent_sum: u32 = segments.iter().map(|segment| segment.percent).sum();
         assert_eq!(byte_sum, usage.total_bytes);
         assert!((fraction_sum - 1.0).abs() < 1e-6);
+        assert_eq!(percent_sum, 100);
 
         // A malformed snapshot where categories exceed total saturates `other`
         // at zero instead of underflowing or inventing negative bytes.
@@ -1925,8 +2261,63 @@ mod tests {
         assert_eq!(malformed_segments[3].percent, 0);
         assert_eq!(
             DataDirUsageKind::Other.label(),
-            "其他文件（缩略图缓存、设置等）"
+            "其他文件（设置、更新暂存、备份等）"
         );
+    }
+
+    #[test]
+    fn data_dir_usage_segments_round_with_largest_remainder_and_show_sub_percent() {
+        // Three equal thirds used to round to 33 + 33 + 33 = 99%.
+        let thirds = DataDirUsage {
+            journal_bytes: 1,
+            catalog_bytes: 1,
+            config_and_meta_bytes: 1,
+            total_bytes: 3,
+        };
+        let segments = data_dir_usage_segments(&thirds);
+        let percent_sum: u32 = segments.iter().map(|segment| segment.percent).sum();
+        assert_eq!(percent_sum, 100);
+        assert_eq!(segments[0].percent, 34);
+
+        // A tiny non-zero slice never renders as a bare 0%.
+        let tiny = DataDirUsage {
+            journal_bytes: 1,
+            catalog_bytes: 999_999,
+            config_and_meta_bytes: 0,
+            total_bytes: 1_000_000,
+        };
+        let segments = data_dir_usage_segments(&tiny);
+        assert_eq!(segments[0].bytes, 1);
+        assert_eq!(segments[0].percent, 0);
+        assert_eq!(segments[0].percent_label(), "<1%");
+        assert_eq!(segments[1].percent_label(), "100%");
+        let percent_sum: u32 = segments.iter().map(|segment| segment.percent).sum();
+        assert_eq!(percent_sum, 100);
+    }
+
+    #[test]
+    fn data_dir_segment_colors_use_contrast_safe_palette_tokens() {
+        for is_dark in [false, true] {
+            let palette = Palette::for_mode(is_dark);
+            assert_eq!(
+                data_dir_segment_color(DataDirUsageKind::Other, &palette),
+                palette.text_muted
+            );
+            let surface = palette.elevated_bg;
+            for kind in [
+                DataDirUsageKind::Journal,
+                DataDirUsageKind::Catalog,
+                DataDirUsageKind::ConfigAndMeta,
+                DataDirUsageKind::Other,
+            ] {
+                let color = data_dir_segment_color(kind, &palette);
+                let ratio = Palette::contrast_ratio(color, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "segment {kind:?} color contrast too low on dark={is_dark}: {ratio}"
+                );
+            }
+        }
     }
 
     #[test]
