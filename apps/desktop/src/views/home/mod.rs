@@ -28,6 +28,10 @@ pub(crate) use insights::{
 };
 #[allow(unused_imports)]
 pub(crate) use overview::{HomeSummaryViewModel, StorageCardModel};
+use overview::{
+    IndexKpiTone, index_kpi_chips, index_kpi_tone, index_status_tooltip, source_count_chips,
+    transfer_count_chips,
+};
 
 use crate::infra::saved_searches::SavedSearch;
 use crate::infra::workspaces::Workspace;
@@ -37,7 +41,7 @@ use crate::session::{Command, WorkspaceView};
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::palette::Palette;
 use crate::theme::tokens::RADIUS_PILL;
-use crate::views::components::{BadgeTone, status_badge};
+use crate::views::components::status_badge;
 use crate::views::format::human_bytes;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -372,25 +376,9 @@ impl Render for HomeView {
             "未开启".to_owned()
         };
         let index_detail: AnyElement = if vm.index_enabled {
-            let phase_tone = match vm.index_phase_label {
-                "索引完整" => BadgeTone::Success,
-                "索引部分完成" => BadgeTone::Warning,
-                "索引出错" => BadgeTone::Danger,
-                "正在索引" => BadgeTone::Accent,
-                _ => BadgeTone::Neutral,
-            };
-            let mut detail = h_flex().w_full().flex_wrap().gap_1().child(status_badge(
-                vm.index_phase_label.trim_start_matches("索引"),
-                phase_tone,
-                cx,
-            ));
-            detail = detail.child(status_badge(
-                format!("{} 个盘启用", vm.index_enabled_accounts),
-                BadgeTone::Neutral,
-                cx,
-            ));
-            if vm.index_stale {
-                detail = detail.child(status_badge("含过期", BadgeTone::Warning, cx));
+            let mut detail = h_flex().w_full().flex_wrap().gap_1();
+            for chip in index_kpi_chips(vm.index_enabled, vm.index_enabled_accounts) {
+                detail = detail.child(status_badge(chip.label, chip.tone, cx));
             }
             detail.into_any_element()
         } else {
@@ -400,80 +388,56 @@ impl Render for HomeView {
                 .child("默认关闭 · 在设置启用")
                 .into_any_element()
         };
+        let index_tooltip = index_status_tooltip(vm.index_enabled, vm.index_phase, vm.index_stale);
+        let index_dot_color = match index_kpi_tone(vm.index_enabled, vm.index_phase, vm.index_stale)
+        {
+            IndexKpiTone::Success => palette.success,
+            IndexKpiTone::Warning => palette.amber,
+            IndexKpiTone::Danger => palette.danger,
+            IndexKpiTone::Neutral => palette.text_subtle,
+        };
 
         let transfer_value = if vm.active_transfers > 0 {
             format!("{} 进行中", vm.active_transfers)
         } else {
             format!("{} 条记录", vm.history_total)
         };
-        let transfer_detail = h_flex()
-            .w_full()
-            .flex_wrap()
-            .gap_1()
-            .child(status_badge(
-                format!("完成 {}", vm.history_completed),
-                if vm.history_completed > 0 {
-                    BadgeTone::Success
-                } else {
-                    BadgeTone::Neutral
-                },
-                cx,
-            ))
-            .child(status_badge(
-                format!("待重试 {}", vm.history_interrupted),
-                if vm.history_interrupted > 0 {
-                    BadgeTone::Warning
-                } else {
-                    BadgeTone::Neutral
-                },
-                cx,
-            ))
-            .child(status_badge(
-                format!("异常 {}", vm.history_failed),
-                if vm.history_failed > 0 {
-                    BadgeTone::Danger
-                } else {
-                    BadgeTone::Neutral
-                },
-                cx,
-            ))
-            .into_any_element();
+        let mut transfer_detail_row = h_flex().w_full().flex_wrap().gap_1();
+        for chip in transfer_count_chips(
+            vm.history_completed,
+            vm.history_interrupted,
+            vm.history_failed,
+        ) {
+            transfer_detail_row =
+                transfer_detail_row.child(status_badge(chip.label, chip.tone, cx));
+        }
+        let transfer_detail = transfer_detail_row.into_any_element();
+
+        let mut storage_detail_row = h_flex().w_full().flex_wrap().gap_1();
+        for chip in source_count_chips(vm.oauth_count, vm.app_owned_count, vm.imported_count) {
+            storage_detail_row = storage_detail_row.child(status_badge(chip.label, chip.tone, cx));
+        }
+        let storage_detail = storage_detail_row.into_any_element();
 
         let kpis = h_flex()
             .w_full()
             .flex_wrap()
             .gap_3()
             .child(Self::render_kpi_card(
+                "home-kpi-storage",
                 "已连接存储",
                 format!("{} / {}", vm.connected_remotes, vm.total_remotes),
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(status_badge(
-                        format!("OAuth {}", vm.oauth_count),
-                        BadgeTone::Neutral,
-                        cx,
-                    ))
-                    .child(status_badge(
-                        format!("独占 {}", vm.app_owned_count),
-                        BadgeTone::Accent,
-                        cx,
-                    ))
-                    .child(status_badge(
-                        format!("导入 {}", vm.imported_count),
-                        BadgeTone::Neutral,
-                        cx,
-                    ))
-                    .into_any_element(),
+                storage_detail,
                 if vm.connected_remotes > 0 {
                     palette.success
                 } else {
                     palette.text_subtle
                 },
                 &palette,
+                None,
             ))
             .child(Self::render_kpi_card(
+                "home-kpi-quota",
                 "已探明容量",
                 quota_value,
                 div()
@@ -483,21 +447,19 @@ impl Render for HomeView {
                     .into_any_element(),
                 palette.accent,
                 &palette,
+                None,
             ))
             .child(Self::render_kpi_card(
+                "home-kpi-index",
                 "本地文件名索引",
                 index_value,
                 index_detail,
-                if vm.index_stale {
-                    palette.amber
-                } else if vm.index_enabled {
-                    palette.success
-                } else {
-                    palette.text_subtle
-                },
+                index_dot_color,
                 &palette,
+                index_tooltip,
             ))
             .child(Self::render_kpi_card(
+                "home-kpi-transfers",
                 "近期传输",
                 transfer_value,
                 transfer_detail,
@@ -507,6 +469,7 @@ impl Render for HomeView {
                     palette.accent
                 },
                 &palette,
+                None,
             ));
 
         let mut content = v_flex().w_full().max_w(px(1160.)).mx_auto().gap_4();

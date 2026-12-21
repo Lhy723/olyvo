@@ -1,11 +1,16 @@
 // Explicit imports only: parent `gpui_kit::*` glob shadows `#[test]`.
 use super::charts::{QuotaWarningLevel, quota_bar_color, quota_tooltip, quota_usage};
+use super::overview::{
+    IndexKpiTone, index_kpi_chips, index_kpi_tone, index_status_tooltip, source_count_chips,
+    transfer_count_chips,
+};
 use super::{
     DuplicateGroupRow, HomePieMetric, HomeSummaryViewModel, QuickContinueKind, QuotaBarDatum,
     duplicate_export_rows, quick_continue_items,
 };
 use crate::infra::saved_searches::SavedSearch;
 use crate::infra::workspaces::Workspace;
+use crate::models::index_model::IndexPhase;
 use crate::services::transfer_service::TransferHistory;
 use crate::session::ActiveSheet;
 use crate::session::{
@@ -564,5 +569,102 @@ fn duplicate_export_rows_keep_group_order_and_never_carry_the_account() {
         rows.iter()
             .all(|row| !row.relative_path.starts_with('/') && !row.relative_path.contains(':')),
         "relative paths never carry a local root or a remote qualifier"
+    );
+}
+
+fn chip_labels(chips: &[super::overview::KpiChip]) -> Vec<&str> {
+    chips.iter().map(|chip| chip.label.as_str()).collect()
+}
+
+#[test]
+fn source_count_chips_hide_zero_counts_and_keep_nonzero() {
+    let app_owned_only = source_count_chips(0, 2, 0);
+    assert_eq!(chip_labels(&app_owned_only), ["独占 2"]);
+    assert_eq!(
+        app_owned_only[0].tone,
+        crate::views::components::BadgeTone::Accent
+    );
+
+    let mixed = source_count_chips(1, 0, 3);
+    assert_eq!(chip_labels(&mixed), ["OAuth 1", "导入 3"]);
+
+    assert!(source_count_chips(0, 0, 0).is_empty());
+}
+
+#[test]
+fn transfer_count_chips_hide_zero_counts_and_keep_nonzero() {
+    let mixed = transfer_count_chips(6, 6, 0);
+    assert_eq!(chip_labels(&mixed), ["完成 6", "待重试 6"]);
+    assert!(
+        mixed.iter().all(|chip| !chip.label.contains("异常")),
+        "zero failed count is hidden"
+    );
+
+    let partial_zero = transfer_count_chips(0, 0, 2);
+    assert_eq!(chip_labels(&partial_zero), ["异常 2"]);
+
+    assert!(transfer_count_chips(0, 0, 0).is_empty());
+}
+
+#[test]
+fn index_kpi_chips_keep_only_enabled_accounts_and_drop_warning_chips() {
+    let enabled = index_kpi_chips(true, 2);
+    assert_eq!(chip_labels(&enabled), ["2 个盘启用"]);
+    for chip in &enabled {
+        for noisy in ["部分完成", "含过期", "过期"] {
+            assert!(!chip.label.contains(noisy), "{}", chip.label);
+        }
+    }
+
+    assert!(index_kpi_chips(false, 2).is_empty());
+}
+
+#[test]
+fn index_status_tooltip_explains_partial_and_stale_in_plain_chinese() {
+    let partial = index_status_tooltip(true, IndexPhase::Partial, false)
+        .expect("partial index has a tooltip");
+    assert!(partial.contains("部分完成"), "{partial}");
+    assert!(partial.contains("设置 → 索引"), "{partial}");
+
+    let partial_stale = index_status_tooltip(true, IndexPhase::Partial, true)
+        .expect("partial stale index has a tooltip");
+    assert!(partial_stale.contains("部分完成"), "{partial_stale}");
+    assert!(partial_stale.contains("过期"), "{partial_stale}");
+    assert!(partial_stale.contains("设置 → 索引"), "{partial_stale}");
+
+    let stale_only =
+        index_status_tooltip(true, IndexPhase::Complete, true).expect("stale index has a tooltip");
+    assert!(stale_only.contains("过期"), "{stale_only}");
+    assert!(!stale_only.contains("部分完成"), "{stale_only}");
+
+    let error =
+        index_status_tooltip(true, IndexPhase::Error, false).expect("errored index has a tooltip");
+    assert!(error.contains("出错"), "{error}");
+
+    assert!(index_status_tooltip(true, IndexPhase::Complete, false).is_none());
+    assert!(index_status_tooltip(false, IndexPhase::Partial, true).is_none());
+}
+
+#[test]
+fn index_kpi_tone_warns_for_partial_or_stale_and_keeps_success_when_healthy() {
+    assert_eq!(
+        index_kpi_tone(true, IndexPhase::Complete, false),
+        IndexKpiTone::Success
+    );
+    assert_eq!(
+        index_kpi_tone(true, IndexPhase::Partial, false),
+        IndexKpiTone::Warning
+    );
+    assert_eq!(
+        index_kpi_tone(true, IndexPhase::Complete, true),
+        IndexKpiTone::Warning
+    );
+    assert_eq!(
+        index_kpi_tone(true, IndexPhase::Error, false),
+        IndexKpiTone::Danger
+    );
+    assert_eq!(
+        index_kpi_tone(false, IndexPhase::Partial, true),
+        IndexKpiTone::Neutral
     );
 }
