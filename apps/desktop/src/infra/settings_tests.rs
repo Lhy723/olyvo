@@ -42,40 +42,93 @@ fn prefs_round_trip_keeps_geometry_and_route() {
 }
 
 #[test]
-fn list_column_widths_default_drag_clamp_and_reject_non_finite_input() {
+fn list_column_widths_drag_follows_the_pointer_for_both_columns() {
     let defaults = ListColumnWidths::default();
     assert_eq!(defaults.size, DEFAULT_LIST_SIZE_COLUMN_WIDTH);
     assert_eq!(defaults.size, 104.);
     assert_eq!(defaults.modified, DEFAULT_LIST_MODIFIED_COLUMN_WIDTH);
     assert_eq!(defaults.modified, 148.);
 
-    let narrowed = defaults.resized(ListColumn::Size, -10_000.);
-    assert_eq!(narrowed.size, MIN_LIST_SIZE_COLUMN_WIDTH);
-    assert_eq!(narrowed.modified, defaults.modified);
+    // Both dividers sit on the left edge of their trailing column, so
+    // dragging right moves the boundary right and narrows that column.
+    let size_right = defaults.resized(ListColumn::Size, 20.);
+    assert_eq!(size_right.size, 84.);
+    assert_eq!(size_right.modified, defaults.modified);
 
-    let widened = defaults.resized(ListColumn::Modified, 10_000.);
-    assert_eq!(widened.size, defaults.size);
-    assert_eq!(widened.modified, MAX_LIST_MODIFIED_COLUMN_WIDTH);
+    let size_left = defaults.resized(ListColumn::Size, -20.);
+    assert_eq!(size_left.size, 124.);
+    assert_eq!(size_left.modified, defaults.modified);
+
+    let modified_right = defaults.resized(ListColumn::Modified, 20.);
+    assert_eq!(modified_right.size, defaults.size);
+    assert_eq!(modified_right.modified, 128.);
+
+    let modified_left = defaults.resized(ListColumn::Modified, -20.);
+    assert_eq!(modified_left.size, defaults.size);
+    assert_eq!(modified_left.modified, 168.);
+
+    // Current-width accessor mirrors the pair.
+    assert_eq!(size_left.width(ListColumn::Size), 124.);
+    assert_eq!(modified_left.width(ListColumn::Modified), 168.);
+}
+
+#[test]
+fn list_column_widths_drag_clamps_and_rejects_non_finite_input() {
+    let defaults = ListColumnWidths::default();
+
+    // Dragging far right narrows to the minimum; far left widens to the max.
     assert_eq!(
-        defaults.resized(ListColumn::Size, 10_000.).size,
-        MAX_LIST_SIZE_COLUMN_WIDTH
+        defaults.resized(ListColumn::Size, 10_000.),
+        ListColumnWidths {
+            size: MIN_LIST_SIZE_COLUMN_WIDTH,
+            modified: defaults.modified,
+        }
     );
     assert_eq!(
-        defaults.resized(ListColumn::Modified, -10_000.).modified,
-        MIN_LIST_MODIFIED_COLUMN_WIDTH
+        defaults.resized(ListColumn::Size, -10_000.),
+        ListColumnWidths {
+            size: MAX_LIST_SIZE_COLUMN_WIDTH,
+            modified: defaults.modified,
+        }
+    );
+    assert_eq!(
+        defaults.resized(ListColumn::Modified, 10_000.),
+        ListColumnWidths {
+            size: defaults.size,
+            modified: MIN_LIST_MODIFIED_COLUMN_WIDTH,
+        }
+    );
+    assert_eq!(
+        defaults.resized(ListColumn::Modified, -10_000.),
+        ListColumnWidths {
+            size: defaults.size,
+            modified: MAX_LIST_MODIFIED_COLUMN_WIDTH,
+        }
     );
     assert_eq!(
         defaults.resized(ListColumn::Size, f32::MAX).size,
+        MIN_LIST_SIZE_COLUMN_WIDTH
+    );
+    assert_eq!(
+        defaults.resized(ListColumn::Size, f32::MIN).size,
         MAX_LIST_SIZE_COLUMN_WIDTH
     );
     assert_eq!(
-        defaults.resized(ListColumn::Modified, f32::MIN).modified,
+        defaults.resized(ListColumn::Modified, f32::MAX).modified,
         MIN_LIST_MODIFIED_COLUMN_WIDTH
+    );
+    assert_eq!(
+        defaults.resized(ListColumn::Modified, f32::MIN).modified,
+        MAX_LIST_MODIFIED_COLUMN_WIDTH
     );
 
     assert_eq!(defaults.resized(ListColumn::Size, f32::NAN), defaults);
     assert_eq!(
         defaults.resized(ListColumn::Modified, f32::INFINITY),
+        defaults
+    );
+    assert_eq!(
+        defaults.resized(ListColumn::Size, f32::NEG_INFINITY),
         defaults
     );
     assert_eq!(ListColumnWidths::new(f32::NAN, f32::NEG_INFINITY), defaults);
@@ -86,6 +139,86 @@ fn list_column_widths_default_drag_clamp_and_reject_non_finite_input() {
             modified: MAX_LIST_MODIFIED_COLUMN_WIDTH,
         }
     );
+}
+
+#[test]
+fn resetting_one_column_keeps_the_other_columns_custom_width() {
+    let custom = ListColumnWidths::new(136., 212.);
+
+    let size_reset = custom.reset_column(ListColumn::Size);
+    assert_eq!(size_reset.size, DEFAULT_LIST_SIZE_COLUMN_WIDTH);
+    assert_eq!(size_reset.modified, 212.);
+
+    let modified_reset = custom.reset_column(ListColumn::Modified);
+    assert_eq!(modified_reset.size, 136.);
+    assert_eq!(modified_reset.modified, DEFAULT_LIST_MODIFIED_COLUMN_WIDTH);
+
+    // Resetting an already-default column changes nothing and still clamps.
+    assert_eq!(size_reset.reset_column(ListColumn::Size), size_reset);
+}
+
+#[test]
+fn keyboard_arrows_move_the_boundary_left_and_right_in_steps() {
+    assert_eq!(
+        ListColumnWidths::keyboard_boundary_delta("left", false),
+        Some(-8.)
+    );
+    assert_eq!(
+        ListColumnWidths::keyboard_boundary_delta("right", false),
+        Some(8.)
+    );
+    assert_eq!(
+        ListColumnWidths::keyboard_boundary_delta("left", true),
+        Some(-32.)
+    );
+    assert_eq!(
+        ListColumnWidths::keyboard_boundary_delta("right", true),
+        Some(32.)
+    );
+    for key in ["up", "down", "a", "", "left-right"] {
+        assert_eq!(ListColumnWidths::keyboard_boundary_delta(key, false), None);
+        assert_eq!(ListColumnWidths::keyboard_boundary_delta(key, true), None);
+    }
+
+    let defaults = ListColumnWidths::default();
+    // Left widens the trailing column, Right narrows it, Shift moves 4x.
+    let left = defaults.resized(
+        ListColumn::Size,
+        ListColumnWidths::keyboard_boundary_delta("left", false).unwrap(),
+    );
+    assert_eq!(left.size, 112.);
+    let right = defaults.resized(
+        ListColumn::Modified,
+        ListColumnWidths::keyboard_boundary_delta("right", false).unwrap(),
+    );
+    assert_eq!(right.modified, 140.);
+    let coarse_left = defaults.resized(
+        ListColumn::Size,
+        ListColumnWidths::keyboard_boundary_delta("left", true).unwrap(),
+    );
+    assert_eq!(coarse_left.size, 136.);
+    let coarse_right = defaults.resized(
+        ListColumn::Modified,
+        ListColumnWidths::keyboard_boundary_delta("right", true).unwrap(),
+    );
+    assert_eq!(coarse_right.modified, 116.);
+
+    // Repeated steps stop at the same clamps as dragging.
+    let mut stepped = defaults;
+    for _ in 0..20 {
+        stepped = stepped.resized(
+            ListColumn::Size,
+            ListColumnWidths::keyboard_boundary_delta("right", false).unwrap(),
+        );
+    }
+    assert_eq!(stepped.size, MIN_LIST_SIZE_COLUMN_WIDTH);
+    for _ in 0..20 {
+        stepped = stepped.resized(
+            ListColumn::Modified,
+            ListColumnWidths::keyboard_boundary_delta("left", true).unwrap(),
+        );
+    }
+    assert_eq!(stepped.modified, MAX_LIST_MODIFIED_COLUMN_WIDTH);
 }
 
 #[test]

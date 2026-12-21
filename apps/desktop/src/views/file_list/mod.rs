@@ -166,6 +166,10 @@ pub(crate) struct FileListView {
     thumbnails: Entity<ThumbnailStore>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
+    /// Keyboard focus for the Size and Modified column dividers, so arrow
+    /// keys can resize a divider without touching the list's shortcuts.
+    size_divider_focus: FocusHandle,
+    modified_divider_focus: FocusHandle,
     row_density: RowDensity,
     /// Shared by both panes and by every List surface (header, rows, skeleton).
     list_column_widths: Entity<ListColumnWidths>,
@@ -215,6 +219,8 @@ impl FileListView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let size_divider_focus = cx.focus_handle();
+        let modified_divider_focus = cx.focus_handle();
         let subscription = cx.subscribe(&store, |this, _store, _event: &StoreEvent, cx| {
             this.sync_from_store(cx);
         });
@@ -225,12 +231,34 @@ impl FileListView {
             }
         });
         let list_width_sub = cx.observe(&list_column_widths, |_, _, cx| cx.notify());
+        // Runs before GPUI resolves key bindings: the focused divider owns
+        // plain/Shift Left/Right so resizing wins over EXPLORER_CONTEXT
+        // selection actions, which are bound on the enclosing pane.
+        let divider_view = cx.weak_entity();
+        let divider_keys_sub = cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(view) = divider_view.upgrade() else {
+                return;
+            };
+            let modifiers = &event.keystroke.modifiers;
+            let focused = view.read(cx).focused_list_divider(window);
+            let Some((column, delta)) =
+                list_view::list_divider_key_step(event.keystroke.key.as_str(), modifiers, focused)
+            else {
+                return;
+            };
+            view.update(cx, |this, cx| {
+                this.adjust_list_column_width(column, delta, cx);
+            });
+            cx.stop_propagation();
+        });
         let mut view = Self {
             pane,
             store,
             thumbnails,
             scroll_handle: UniformListScrollHandle::default(),
             focus_handle,
+            size_divider_focus,
+            modified_divider_focus,
             row_density,
             list_column_widths,
             list_divider_drag: None,
@@ -253,7 +281,7 @@ impl FileListView {
             on_copy_selected,
             on_inspect_selected,
             on_paste_here,
-            _subscriptions: vec![subscription, thumb_sub, list_width_sub],
+            _subscriptions: vec![subscription, thumb_sub, list_width_sub, divider_keys_sub],
         };
         view.recompute_rows_if_needed(cx);
         view
@@ -267,6 +295,23 @@ impl FileListView {
     #[allow(dead_code)]
     pub(crate) fn is_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
+    }
+
+    fn list_divider_focus(&self, column: ListColumn) -> &FocusHandle {
+        match column {
+            ListColumn::Size => &self.size_divider_focus,
+            ListColumn::Modified => &self.modified_divider_focus,
+        }
+    }
+
+    fn focused_list_divider(&self, window: &Window) -> Option<ListColumn> {
+        if self.size_divider_focus.is_focused(window) {
+            Some(ListColumn::Size)
+        } else if self.modified_divider_focus.is_focused(window) {
+            Some(ListColumn::Modified)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn set_row_density(&mut self, density: RowDensity, cx: &mut Context<Self>) {

@@ -11,6 +11,45 @@ const SKELETON_TIME_WIDTHS: [f32; 3] = [72., 96., 60.];
 /// The visible mark is thin, but the pointer target stays easy to grab.
 const LIST_DIVIDER_HIT_WIDTH: f32 = 9.;
 
+/// Hover tooltip for a column divider: names the column, reports its current
+/// width in whole pixels and explains both adjustment gestures.
+pub(super) fn list_divider_tooltip(column: ListColumn, width_px: f32) -> SharedString {
+    SharedString::from(format!(
+        "{}列宽 {:.0}px · 拖动或方向键调整，双击恢复默认",
+        column.label(),
+        width_px.round()
+    ))
+}
+
+/// Accessible name for a column divider, mirroring the tooltip's column,
+/// current width and interaction hints for screen readers.
+pub(super) fn list_divider_aria_label(column: ListColumn, width_px: f32) -> SharedString {
+    SharedString::from(format!(
+        "调整{}列宽，当前 {:.0}px；拖动或按左右方向键调整，双击恢复默认",
+        column.label(),
+        width_px.round()
+    ))
+}
+
+/// Decides whether a keystroke belongs to a focused list divider. Only plain
+/// Left/Right and Shift+Left/Right are claimed while a divider holds focus,
+/// so Cmd/Ctrl/Alt chords and arrow keys pressed on the list keep their
+/// explorer selection bindings. The view intercepts keystrokes before GPUI
+/// resolves those `EXPLORER_CONTEXT` actions, which would otherwise consume
+/// Left/Right before any divider handler ran.
+pub(super) fn list_divider_key_step(
+    key: &str,
+    modifiers: &Modifiers,
+    focused_column: Option<ListColumn>,
+) -> Option<(ListColumn, f32)> {
+    let column = focused_column?;
+    if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
+        return None;
+    }
+    let delta = ListColumnWidths::keyboard_boundary_delta(key, modifiers.shift)?;
+    Some((column, delta))
+}
+
 impl FileListView {
     /// Placeholder rows for a cold listing.
     ///
@@ -136,11 +175,13 @@ impl FileListView {
                 .child(text)
         };
 
-        let divider = |column: ListColumn,
-                       id: &'static str,
-                       label: &'static str,
-                       cx: &mut Context<Self>| {
+        let divider = |column: ListColumn, id: &'static str, cx: &mut Context<Self>| {
             let dragging = dragging_column == Some(column);
+            let width = widths.width(column);
+            let tooltip = list_divider_tooltip(column, width);
+            let aria_label = list_divider_aria_label(column, width);
+            let focus = self.list_divider_focus(column).clone();
+            let focus_for_click = focus.clone();
             div()
                 .id(SharedString::from(format!(
                     "list-divider-{}-{id}",
@@ -156,13 +197,22 @@ impl FileListView {
                 .items_center()
                 .justify_center()
                 .cursor_col_resize()
+                .rounded(px(3.))
+                .track_focus(&focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .focus(|s| s.bg(p.accent_soft).border_1().border_color(p.accent))
                 .role(Role::Splitter)
-                .aria_label(label)
+                .aria_label(aria_label)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        focus_for_click.focus(window, cx);
                         if event.click_count >= 2 {
-                            this.reset_list_column_widths(cx);
+                            this.reset_list_column_width(column, cx);
                         } else {
                             this.begin_list_divider_drag(column, f32::from(event.position.x), cx);
                         }
@@ -217,12 +267,7 @@ impl FileListView {
                     .w(px(widths.size))
                     .flex_shrink_0()
                     .child(header_cell("size", "大小", SortColumn::Size, true, cx))
-                    .child(divider(
-                        ListColumn::Size,
-                        "size",
-                        "调整大小列宽，双击复位",
-                        cx,
-                    )),
+                    .child(divider(ListColumn::Size, "size", cx)),
             )
             .child(
                 div()
@@ -236,12 +281,7 @@ impl FileListView {
                         true,
                         cx,
                     ))
-                    .child(divider(
-                        ListColumn::Modified,
-                        "modified",
-                        "调整修改时间列宽，双击复位",
-                        cx,
-                    )),
+                    .child(divider(ListColumn::Modified, "modified", cx)),
             )
             .into_any_element()
     }
@@ -274,15 +314,45 @@ impl FileListView {
         let next = drag
             .start_widths
             .resized(drag.column, cursor_x - drag.start_x);
-        if *self.list_column_widths.read(cx) == next {
-            return;
+        if self.set_list_column_widths(next, false, cx) {
+            // The shared entity is updated only from input callbacks, never from
+            // render. Both panes observe it and repaint from the same width pair.
+            cx.notify();
         }
-        // The shared entity is updated only from input callbacks, never from
-        // render. Both panes observe it and repaint from the same width pair.
+    }
+
+    fn set_list_column_widths(
+        &mut self,
+        next: ListColumnWidths,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if *self.list_column_widths.read(cx) == next {
+            return false;
+        }
         self.list_column_widths.update(cx, |widths, cx| {
             *widths = next;
             cx.notify();
         });
+        if persist {
+            crate::infra::settings::save_list_column_widths_async(next, cx.background_executor());
+        }
+        true
+    }
+
+    pub(super) fn adjust_list_column_width(
+        &mut self,
+        column: ListColumn,
+        boundary_delta: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let next = self
+            .list_column_widths
+            .read(cx)
+            .resized(column, boundary_delta);
+        if self.set_list_column_widths(next, true, cx) {
+            cx.notify();
+        }
     }
 
     fn end_list_divider_drag(&mut self, cx: &mut Context<Self>) {
@@ -296,19 +366,12 @@ impl FileListView {
         cx.notify();
     }
 
-    fn reset_list_column_widths(&mut self, cx: &mut Context<Self>) {
+    /// Double-click resets only the divider's own column; the other column
+    /// keeps whatever custom width it has.
+    fn reset_list_column_width(&mut self, column: ListColumn, cx: &mut Context<Self>) {
         self.list_divider_drag = None;
-        let defaults = ListColumnWidths::default();
-        if *self.list_column_widths.read(cx) != defaults {
-            self.list_column_widths.update(cx, |widths, cx| {
-                *widths = defaults;
-                cx.notify();
-            });
-            crate::infra::settings::save_list_column_widths_async(
-                defaults,
-                cx.background_executor(),
-            );
-        }
+        let next = self.list_column_widths.read(cx).reset_column(column);
+        self.set_list_column_widths(next, true, cx);
         cx.stop_propagation();
         cx.notify();
     }
