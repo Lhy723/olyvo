@@ -197,7 +197,7 @@ impl Render for WorkspaceHeaderView {
                     .child(
                         Icon::new(match workspace_view {
                             WorkspaceView::Home => IconName::LayoutDashboard,
-                            WorkspaceView::AddCloud => IconName::Plus,
+                            WorkspaceView::AddCloud => IconName::Cloud,
                             WorkspaceView::Settings => IconName::Settings,
                             _ => IconName::Info,
                         })
@@ -211,7 +211,7 @@ impl Render for WorkspaceHeaderView {
                             .text_color(palette.text)
                             .child(match workspace_view {
                                 WorkspaceView::Home => "首页概览",
-                                WorkspaceView::AddCloud => "添加与管理云盘",
+                                WorkspaceView::AddCloud => "云盘管理",
                                 WorkspaceView::Settings => "应用设置",
                                 _ => "",
                             }),

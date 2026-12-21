@@ -158,7 +158,7 @@ impl OlyvoApp {
                         }
                         WorkspaceView::Recent => IconName::Clock,
                         WorkspaceView::Transfers => IconName::ListChecks,
-                        WorkspaceView::AddCloud => IconName::Plus,
+                        WorkspaceView::AddCloud => IconName::Cloud,
                         WorkspaceView::Settings => IconName::Settings,
                     };
                     (tab.id(), SharedString::from(tab.title()), icon)

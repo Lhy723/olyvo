@@ -2,11 +2,11 @@
 //!
 //! Uses GPUI Kit `Settings` (`SettingPage` / `SettingGroup` / `SettingItem` /
 //! `SettingField`) across 5 searchable categories:
-//! 1. `外观与工作区` — theme, motion preference, row density, default pane layout, startup page
-//! 2. `浏览与传输安全` — hidden files visibility, default sort, capability probing & read-only guardrails
-//! 3. `本地索引与隐私` — opt-in SQLite FTS5 filename index, per-account toggles, scan/cancel/physical clear
-//! 4. `存储配置与诊断` — reclaimable download cache scan/confirm-delete, data dir breakdown, rclone & rollback diagnostics
-//! 5. `软件更新` — signed update checks, download progress, install-and-restart and result notices
+//! 1. `外观` — theme, motion preference, row density, default pane layout, startup page
+//! 2. `浏览与安全` — hidden files visibility, default sort, capability probing & read-only guardrails
+//! 3. `索引` — opt-in SQLite FTS5 filename index, per-account toggles, scan/cancel/physical clear
+//! 4. `存储` — reclaimable download cache scan/confirm-delete, data dir breakdown, rclone & rollback diagnostics
+//! 5. `更新` — signed update checks, download progress, install-and-restart and result notices
 
 use crate::infra::diagnostics::{self, EXCLUDED_ITEMS, INCLUDED_ITEMS};
 use crate::infra::settings::{
@@ -73,6 +73,17 @@ pub(super) fn settings_page_header_style() -> StyleRefinement {
 /// inside the card.
 pub(super) fn styled_setting_group() -> SettingGroup {
     SettingGroup::new().text_size(rems(0.8125))
+}
+
+/// A small page-level help affordance. Detailed copy stays hidden until hover,
+/// so the page body can stay compact.
+pub(super) fn settings_help_button(id: &'static str, text: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(IconName::Info)
+        .tooltip(text)
+        .accessibility_label("本页设置说明")
 }
 
 /// Initial preference snapshot passed into `SettingsView` from `OlyvoApp`.
@@ -142,7 +153,7 @@ pub(crate) fn build_diagnostics_summary(
     rollback_reason: Option<&str>,
 ) -> DiagnosticsSummary {
     let rollback_status = if rollback_available {
-        "可用（存在 0600 写前备份快照，可在「云盘连接 → 已连接」中恢复）".to_owned()
+        "可用（存在 0600 写前备份快照，可在「云盘管理 → 已连接」中恢复）".to_owned()
     } else if let Some(reason) = rollback_reason {
         format!("不可用（{reason}）")
     } else {

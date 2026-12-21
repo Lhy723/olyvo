@@ -1,7 +1,7 @@
 //! Full-page 3-tab workspace view (`WorkspaceView::AddCloud`) for connecting
 //! and managing cloud spaces:
 //!
-//! 1. `快捷连接` — cross-platform (macOS / Windows) app-owned OAuth for
+//! 1. `添加云盘` — cross-platform (macOS / Windows) app-owned OAuth for
 //!    Google Drive (`drive.readonly`), OneDrive and Dropbox via controlled
 //!    `rclone --config= authorize`, `0600` pre-write backup/rollback, and live
 //!    root listing probe gating (ADR-0013).
@@ -9,7 +9,7 @@
 //!    required/advanced fields, remote-name validation, optional friendly display
 //!    label (persisted to `0600` `remotes_meta.json`), masked secret inputs, and
 //!    ADR-0012 pre-write exposure confirmation with opt-in full-command reveal/copy.
-//! 3. `已连接` — configured remotes from `SessionState::sidebar_remotes()`
+//! 3. `已连接` — default management tab; configured remotes from `SessionState::sidebar_remotes()`
 //!    with honest `ProbeStatus` badges, OAuth re-auth/disconnect, app-owned remote
 //!    deletion, and user-confirmed `0600` config rollback (`RollbackState`).
 
@@ -56,22 +56,22 @@ const MAX_FRIENDLY_LABEL_LEN: usize = 128;
 /// Three segments of `AddCloudView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum AddCloudTab {
-    #[default]
     QuickOAuth,
     UniversalRclone,
+    #[default]
     ConnectedAndRollback,
 }
 
 impl AddCloudTab {
     pub(crate) const ALL: [Self; 3] = [
+        Self::ConnectedAndRollback,
         Self::QuickOAuth,
         Self::UniversalRclone,
-        Self::ConnectedAndRollback,
     ];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::QuickOAuth => "快捷连接",
+            Self::QuickOAuth => "添加云盘",
             Self::UniversalRclone => "全部协议",
             Self::ConnectedAndRollback => "已连接",
         }
@@ -441,7 +441,8 @@ impl AddCloudView {
 
         Self {
             store,
-            active_tab: AddCloudTab::QuickOAuth,
+            // The page is the cloud manager first; adding is an explicit tab.
+            active_tab: AddCloudTab::ConnectedAndRollback,
             expanded_scope_provider: None,
             show_oauth_advanced: false,
             show_custom_oauth_client: false,
@@ -879,13 +880,13 @@ impl Render for AddCloudView {
                                     .text_size(px(22.))
                                     .font_semibold()
                                     .text_color(palette.text)
-                                    .child("云盘连接"),
+                                    .child("云盘管理"),
                             )
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(palette.text_muted)
-                                    .child("添加 OAuth 云盘、配置 rclone 协议，或管理已有连接。"),
+                                    .child("管理已有连接，或添加新的 OAuth 云盘与 rclone 协议。"),
                             ),
                     ),
             )

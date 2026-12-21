@@ -488,7 +488,7 @@ impl HomeView {
         if !vm.insight_indexed {
             return card.child(Self::insight_empty_box(
                 palette,
-                "本地索引未开启，Olyvo 不读取任何文件信息。可在「设置 → 存储配置与诊断」开启本地索引后重建快照。",
+                "本地索引未开启，Olyvo 不读取任何文件信息。可在「设置 → 索引」开启本地索引后重建快照。",
             ));
         }
         if vm.top_files.is_empty() {

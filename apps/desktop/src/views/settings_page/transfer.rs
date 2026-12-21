@@ -1,4 +1,4 @@
-//! `浏览与传输安全` settings page (`SettingsView::browse_and_safety_page`).
+//! `浏览与安全` settings page (`SettingsView::browse_and_safety_page`).
 
 use super::*;
 use crate::infra::proxy::{ProxyMode, load_proxy_prefs, reload_rclone_proxy, save_proxy_prefs};
@@ -33,7 +33,6 @@ impl SettingsView {
             )
             .default_value(true),
         )
-        .description("关闭后浏览面板将过滤所有点号开头的隐藏文件与隐藏文件夹")
         .keywords(["隐藏", "dotfile", "hidden", "浏览"]);
 
         let sort_col_options = vec![
@@ -79,7 +78,6 @@ impl SettingsView {
             )
             .default_value("name"),
         )
-        .description("文件夹始终优先于文件显示，该设置决定组内排序依据")
         .keywords(["排序", "名称", "大小", "修改时间", "sort"]);
 
         let sort_dir_options = vec![
@@ -129,7 +127,6 @@ impl SettingsView {
             )
             .default_value("asc"),
         )
-        .description("选择新建浏览标签页与默认列表的排列顺序")
         .keywords(["升序", "降序", "方向", "sort"]);
 
         let bandwidth_options = TransferBandwidthLimit::PRESETS
@@ -162,7 +159,6 @@ impl SettingsView {
             )
             .default_value("unlimited"),
         )
-        .description("仅限制新启动的跨云复制任务；不限速时不会向 rclone 传递 --bwlimit")
         .keywords(["限速", "带宽", "bwlimit", "传输"]);
 
         let b_probe_get = bridge.clone();
@@ -185,7 +181,6 @@ impl SettingsView {
             )
             .default_value(true),
         )
-        .description("开启后在执行跨云复制前探测目标协议是否支持 SHA-256 与服务端复制，以便在回执中如实标注校验级别")
         .keywords(["hash", "校验", "能力", "探测", "capability", "sha256"]);
 
         let timeout_options = vec![
@@ -220,7 +215,6 @@ impl SettingsView {
             .default_value("3000"),
         )
         .disabled(!probe_enabled)
-        .description("超过时限未返回能力描述时，回退至保守默认校验级别并继续安全复制")
         .keywords(["超时", "timeout", "探测"]);
 
         let safety_guardrail = SettingItem::render(|_options, _window, cx| {
@@ -283,7 +277,6 @@ impl SettingsView {
                 },
             ),
         )
-        .description("系统代理读取 macOS 的 HTTP / HTTPS / SOCKS 代理设置（不支持 PAC 自动配置，请改用手动地址）；手动模式使用下方地址；直连会忽略继承的代理环境变量。每个网盘是否走代理，在「已连接」页对应云盘条目里单独开关。")
         .keywords(["代理", "proxy", "网络", "系统代理", "直连"]);
 
         let proxy_url_item = SettingItem::new(
@@ -299,26 +292,24 @@ impl SettingsView {
                 },
             ),
         )
-        .description(
-            "仅「手动填写代理地址」模式使用，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080",
-        )
         .keywords(["代理", "proxy", "地址", "端口"]);
 
-        SettingPage::new("浏览与传输安全")
+        SettingPage::new("浏览与安全")
             .icon(IconName::Settings2)
+            .title_suffix(|_, _| settings_help_button("settings-help-transfer", "浏览隐藏文件、默认排序、带宽限制、Hash 与复制能力探测、超时、只读防线和网络代理。"))
             .header_style(&settings_page_header_style())
-            .description("管理浏览过滤、默认排序、远端校验能力探测与不覆盖传输保障")
+            .description("浏览、传输与网络安全")
             .default_open(true)
             .group(
                 styled_setting_group()
-                    .title("文件浏览默认行为")
+                    .title("浏览")
                     .item(hidden_item)
                     .item(sort_col_item)
                     .item(sort_dir_item),
             )
             .group(
                 styled_setting_group()
-                    .title("传输校验与安全策略")
+                    .title("传输")
                     .item(bandwidth_item)
                     .item(probe_cap_item)
                     .item(timeout_item)
@@ -326,7 +317,7 @@ impl SettingsView {
             )
             .group(
                 styled_setting_group()
-                    .title("网络与代理")
+                    .title("网络")
                     .item(proxy_mode_item)
                     .item(proxy_url_item),
             )

@@ -29,7 +29,6 @@ impl SettingsView {
             )
             .default_value(true),
         )
-        .description("启动后匿名请求 GitHub 上的 Olyvo 发布清单；不发送账号、文件名或使用数据。手动检查始终可用")
         .keywords(["更新", "升级", "自动", "update", "upgrade"]);
 
         let panel_service = update_service.clone();
@@ -256,10 +255,16 @@ impl SettingsView {
         })
         .keywords(["更新", "升级", "版本", "update", "upgrade", "version"]);
 
-        SettingPage::new("软件更新")
+        SettingPage::new("更新")
             .icon(IconName::RefreshCw)
+            .title_suffix(|_, _| {
+                settings_help_button(
+                    "settings-help-updates",
+                    "检查 GitHub 签名更新；开发构建只检查不安装。",
+                )
+            })
             .header_style(&settings_page_header_style())
-            .description("检查并安装 Olyvo 的签名更新：下载校验后替换 Olyvo.app 并重启")
+            .description("签名更新与自动检查")
             .default_open(true)
             .group(styled_setting_group().title("自动检查").item(auto_item))
             .group(styled_setting_group().title("版本与安装").item(panel_item))

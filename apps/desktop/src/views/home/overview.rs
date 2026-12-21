@@ -580,7 +580,7 @@ impl HomeView {
                             )
                             .child(div().text_xs().text_color(palette.text_muted).child(
                                 if vm.missing_rclone {
-                                    "需要本机 rclone；请到 设置 → 存储配置与诊断 检查安装。"
+                                    "需要本机 rclone；请到 设置 → 存储 检查安装。"
                                 } else {
                                     "添加云存储后，这里显示配额、连通状态、索引与传输。"
                                 },

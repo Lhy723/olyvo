@@ -155,8 +155,8 @@ const COMMAND_ACTION_SPECS: [CommandActionSpec; 14] = [
     },
     CommandActionSpec {
         action: CommandAction::OpenAddCloud,
-        title: "打开添加云盘",
-        description: "连接新的云端账号或网盘",
+        title: "打开云盘管理",
+        description: "管理已连接云盘，或添加新的云端账号",
         english_title: "Add Cloud Storage",
         english: "open add cloud drive connect",
         aliases: "添加网盘 连接账号 dktjyp dtj typ tjyp tj wp lj zh",

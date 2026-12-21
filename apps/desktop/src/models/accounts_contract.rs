@@ -204,9 +204,9 @@ pub trait AccountGateway: Send + Sync {
 }
 
 /// User-facing text for a build compiled without `keychain-oauth`.
-pub const FEATURE_DISABLED_MESSAGE: &str = "当前构建未启用 Keychain OAuth（ADR-0015）；桌面端 OAuth 由 ADR-0013 的「应用独占配置 + 快捷连接」提供，此入口不会打开浏览器，也不会保存任何凭据。";
+pub const FEATURE_DISABLED_MESSAGE: &str = "当前构建未启用 Keychain OAuth（ADR-0015）；桌面端 OAuth 由 ADR-0013 的「应用独占配置 + 添加云盘」提供，此入口不会打开浏览器，也不会保存任何凭据。";
 /// Next step for a build compiled without `keychain-oauth`.
-pub const FEATURE_DISABLED_NEXT: &str = "下一步：使用「添加网盘 → 快捷连接」完成 OAuth；只有带 provisioning profile 的签名构建才需要启用 `keychain-oauth` feature。";
+pub const FEATURE_DISABLED_NEXT: &str = "下一步：使用「云盘管理 → 添加云盘」完成 OAuth；只有带 provisioning profile 的签名构建才需要启用 `keychain-oauth` feature。";
 
 /// The gateway this build uses.
 ///

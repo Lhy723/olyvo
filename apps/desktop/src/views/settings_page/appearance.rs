@@ -1,4 +1,4 @@
-//! `外观与工作区` settings page (`SettingsView::appearance_page`).
+//! `外观` settings page (`SettingsView::appearance_page`).
 
 use super::*;
 use crate::theme::typography::{UiFontSize, UiFontWeight, UiTextContrast};
@@ -31,7 +31,6 @@ impl SettingsView {
             )
             .default_value("system"),
         )
-        .description("切换浅色、深色主题，或随 macOS 系统外观自动变化")
         .keywords(["主题", "外观", "深色", "浅色", "theme", "dark", "light"]);
 
         let motion_options = vec![
@@ -64,7 +63,6 @@ impl SettingsView {
             )
             .default_value("system"),
         )
-        .description("控制界面微交互、状态切换与加载动画的柔和程度")
         .keywords(["动效", "动画", "减弱", "motion", "reduce"]);
 
         let density_options = vec![
@@ -96,7 +94,6 @@ impl SettingsView {
             )
             .default_value("comfortable"),
         )
-        .description("调整文件列表行间距；紧凑模式可在单屏内显示更多条目")
         .keywords(["行高", "密度", "列表", "compact", "comfortable"]);
 
         let font_size_options = UiFontSize::ALL
@@ -127,7 +124,6 @@ impl SettingsView {
             )
             .default_value(UiFontSize::Standard.key()),
         )
-        .description("整体缩放界面文字与图标；由 16px 根字号统一换算，布局随之伸缩")
         .keywords(["字号", "字体", "大小", "font", "size", "zoom"]);
 
         let font_weight_options = UiFontWeight::ALL
@@ -160,7 +156,6 @@ impl SettingsView {
             )
             .default_value(UiFontWeight::Regular.key()),
         )
-        .description("调整正文的基础字重；标题与强调文字仍按各自层级加深")
         .keywords(["字重", "粗细", "weight", "bold"]);
 
         let text_contrast_options = UiTextContrast::ALL
@@ -193,7 +188,6 @@ impl SettingsView {
             )
             .default_value(UiTextContrast::Standard.key()),
         )
-        .description("只调整说明、时间戳等次要文字的深浅；主文字始终保持可读对比度")
         .keywords(["颜色", "对比度", "文字", "contrast", "muted"]);
 
         let layout_options = vec![
@@ -222,7 +216,6 @@ impl SettingsView {
             )
             .default_value("single"),
         )
-        .description("控制「文件浏览」初始采用单栏或左右双栏分屏视图")
         .keywords(["分屏", "双栏", "单栏", "layout", "pane"]);
 
         let startup_options = vec![
@@ -252,32 +245,35 @@ impl SettingsView {
             )
             .default_value("home"),
         )
-        .description("下次打开 Olyvo 时进入首页空间概览、文件浏览或恢复上次工作路由")
         .keywords(["启动", "默认页", "首页", "startup", "home"]);
 
-        SettingPage::new("外观与工作区")
+        SettingPage::new("外观")
             .icon(IconName::Palette)
+            .title_suffix(|_, _| {
+                settings_help_button(
+                    "settings-help-appearance",
+                    "外观模式、动效、字体、行高、默认布局与启动页均在此页；修改即时生效并保存。",
+                )
+            })
             .header_style(&settings_page_header_style())
-            .description(
-                "配置界面主题、字号字重、文字对比度、动效偏好、列表行高及工作区默认打开方式",
-            )
+            .description("主题、字体、动效与默认布局")
             .default_open(true)
             .group(
                 styled_setting_group()
-                    .title("主题与动效")
+                    .title("主题")
                     .item(theme_item)
                     .item(motion_item),
             )
             .group(
                 styled_setting_group()
-                    .title("高级外观")
+                    .title("字体")
                     .item(font_size_item)
                     .item(font_weight_item)
                     .item(text_contrast_item),
             )
             .group(
                 styled_setting_group()
-                    .title("列表与工作区布局")
+                    .title("布局")
                     .item(density_item)
                     .item(layout_item)
                     .item(startup_item),

@@ -1,4 +1,4 @@
-//! `存储配置与诊断` settings page (`SettingsView::storage_and_diagnostics_page`).
+//! `存储` settings page (`SettingsView::storage_and_diagnostics_page`).
 
 use super::*;
 
@@ -180,7 +180,9 @@ impl SettingsView {
             "缩略图缓存磁盘预算",
             SettingField::dropdown(
                 budget_options,
-                move |cx| SharedString::from(b_budget_get.read(cx).thumbnails.read(cx).budget().key()),
+                move |cx| {
+                    SharedString::from(b_budget_get.read(cx).thumbnails.read(cx).budget().key())
+                },
                 move |key, cx| {
                     let Some(budget) = ThumbnailCacheBudget::from_key(key.as_ref()) else {
                         return;
@@ -199,7 +201,6 @@ impl SettingsView {
             )
             .default_value("64"),
         )
-        .description("Grid 与画廊视图按需生成的缩略图存放在系统临时目录的私有缓存中；调小预算会立即淘汰最久未使用的缩略图，绝不重新下载或修改云端文件")
         .keywords([
             "缩略图",
             "缓存",
@@ -658,31 +659,25 @@ impl SettingsView {
             "分享",
         ]);
 
-        SettingPage::new("存储配置与诊断")
+        SettingPage::new("存储")
             .icon(IconName::HardDrive)
+            .title_suffix(|_, _| {
+                settings_help_button(
+                    "settings-help-storage",
+                    "下载缓存、缩略图预算、数据目录统计、rclone 安装/更新与配置回退。",
+                )
+            })
             .header_style(&settings_page_header_style())
-            .description("管理下载查看缓存、缩略图磁盘预算、本机数据目录统计及 rclone 运行诊断")
+            .description("缓存、数据目录与 rclone 诊断")
             .default_open(true)
+            .group(styled_setting_group().title("缓存").item(cache_item))
             .group(
                 styled_setting_group()
-                    .title("临时下载与查看缓存")
-                    .item(cache_item),
-            )
-            .group(
-                styled_setting_group()
-                    .title("缩略图缓存（Grid / 画廊）")
+                    .title("缩略图")
                     .item(budget_item)
                     .item(thumb_stats_item),
             )
-            .group(
-                styled_setting_group()
-                    .title("应用数据目录与权限隔离")
-                    .item(data_dir_item),
-            )
-            .group(
-                styled_setting_group()
-                    .title("rclone 与运行环境")
-                    .item(diag_item),
-            )
+            .group(styled_setting_group().title("数据目录").item(data_dir_item))
+            .group(styled_setting_group().title("rclone").item(diag_item))
     }
 }

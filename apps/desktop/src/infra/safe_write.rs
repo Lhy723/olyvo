@@ -527,7 +527,7 @@ fn format_mutation_failure(prefix: &str, parent: &CloudPath, failure: &RcloneFai
                 || parent.remote_name().contains("drive") =>
         {
             format!(
-                "{prefix} 若该 Google Drive 使用的是只读（drive.readonly）授权，请前往「云盘连接 → 已连接 → 重新授权」升级为可写权限（drive 或 drive.file）。"
+                "{prefix} 若该 Google Drive 使用的是只读（drive.readonly）授权，请前往「云盘管理 → 已连接 → 重新授权」升级为可写权限（drive 或 drive.file）。"
             )
         }
         _ => format_rclone_failure(prefix, failure),

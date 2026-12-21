@@ -172,7 +172,7 @@ cargo test --workspace
      ```text
      apps/desktop/src/views/add_cloud/
        mod.rs          # AddCloudView 主容器与 Tab 路由（退出时清空内存敏感态）
-       quick_oauth.rs  # Tab 1：3 步快捷连接 OAuth 向导
+       quick_oauth.rs  # Tab 2：3 步「添加云盘」OAuth 向导
        universal.rs    # Tab 2：71 后端列表、搜索过滤、schema 表单与写前确认页
        manage.rs       # Tab 3：已配置 remote 管理、改名、重新授权与回滚
      ```
@@ -191,7 +191,7 @@ cargo test --workspace
 - **目标**：满足 `docs/PRODUCT.md` 与 `docs/TASKS.md` 的 R5 发布门禁，让用户在遇到异常时能一键导出安全可分享的排障摘要。
 - **涉及文件**：
   - 新增 `apps/desktop/src/diagnostics.rs`（或先在纯逻辑模块中实现，供 CLI 与 Desktop 共用）
-  - `apps/desktop/src/views/settings_page.rs`（接入“存储配置与诊断”页的导出按钮与包含项明示文案）
+  - `apps/desktop/src/views/settings_page.rs`（接入“存储”页的导出按钮与包含项明示文案）
 - **实现要点**：
   1. 导出内容仅包含：Olyvo 版本、OS 架构、rclone 版本与探测状态、已配置 remote **数量与后端类型分布**（不含名称）、catalog 聚合统计（沿用 `olyvo_catalog::read_status`，零文件名/路径）、传输日志聚合计数与错误类型分布（零路径/项目名）、各关键阶段耗时统计。
   2. **绝对禁止包含**：任何文件名、路径、remote 名称、搜索词、邮箱、token、`client_secret`、rclone stderr 或本地用户绝对路径（如 `/Users/<name>`）。

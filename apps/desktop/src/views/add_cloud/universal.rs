@@ -403,14 +403,14 @@ impl AddCloudView {
                                 .text_xs()
                                 .text_color(palette.text)
                                 .child(format!(
-                                    "{} 支持通过「快捷连接」直接打开浏览器获取并保存令牌，无需手动填写高级 token JSON。",
+                                    "{} 支持通过「添加云盘」直接打开浏览器获取并保存令牌，无需手动填写高级 token JSON。",
                                     oauth_provider.label()
                                 )),
                         )
                         .child(
                             Button::new("universal-jump-quick-oauth")
                                 .small()
-                                .label("切换到快捷连接")
+                                .label("切换到添加云盘")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.back_to_backend_list(window, cx);
                                     this.select_oauth_provider(oauth_provider, cx);

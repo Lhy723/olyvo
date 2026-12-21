@@ -98,7 +98,7 @@ Name, human-readable type (“PDF document”, “Folder”, “Image”), size,
 
 ### Onboarding (`AddCloudView` / Quick OAuth)
 
-1. On the 云盘连接 page choose `快捷连接` and a provider: Google Drive (default `drive`, with explicit `drive.file` / `drive.readonly` choices), OneDrive, or Dropbox; or configure any installed backend under “全部协议” / manage existing rclone remotes under “已连接”.
+1. On the 云盘管理 page choose `添加云盘` and a provider: Google Drive (default `drive`, with explicit `drive.file` / `drive.readonly` choices), OneDrive, or Dropbox; or configure any installed backend under “全部协议” / manage existing rclone remotes under “已连接”.
 2. Explain before the browser opens (ADR-0013): what Olyvo will read, copy-only write boundaries (`copy`/`copyto --ignore-existing`, `mkdir` only; no delete/move/overwrite/`sync`), optional custom remote/label/client ID, and that credentials persist in Olyvo's cross-platform `0600` app-owned `rclone.conf` (macOS `Application Support` / Windows `%APPDATA%`, FileVault / BitLocker recommended, never touching user `~/.config/rclone/rclone.conf`, zero per-launch password prompts).
 3. Run controlled `rclone --config= authorize` (system browser); show a waiting state with “取消授权” (kills & reaps child immediately).
 4. On return: backup existing `0600` config, write/update non-interactively, verify via live `lsjson` probe (`ProbeStatus`), and surface an immediate “立即浏览该云盘” action or rollback cleanly on failure.
@@ -129,7 +129,7 @@ These counts are design targets; they must be validated by usability testing, no
 - Sidebar 220 px; main content min 480 px; inspector 300 px only when open; two-pane min 320 px per pane.
 - Row heights 28/36 px; header 28 px; toolbar 44 px; status bar 24 px; dock 36 collapsed / 200–320 expanded.
 - Type: 13 px body, 11 px metadata, two sizes per row at most; tabular figures for sizes and times; monospace only for diagnostic paths.
-- Settings hierarchy: page title 1.5 rem / 1.3 / medium, section labels 0.8125 rem muted, item titles/descriptions 0.875 rem on filled group cards; all three scale with the interface font-size preference. Chinese fallback is PingFang SC first on macOS, Noto Sans SC / Source Han Sans SC where installed, and Microsoft YaHei UI / Microsoft YaHei on Windows.
+- Settings hierarchy: page title 1.5 rem / 1.3 / medium, section labels 0.8125 rem muted, item titles 0.875 rem on filled group cards; all three scale with the interface font-size preference. Long per-item explanations stay hidden in the page help tooltip; sidebar categories use short labels. Chinese fallback is PingFang SC first on macOS, Noto Sans SC / Source Han Sans SC where installed, and Microsoft YaHei UI / Microsoft YaHei on Windows.
 - Sizes: one decimal + unit; times: `MM-DD HH:mm` this year, `YYYY-MM-DD` otherwise; folders show “—” for size.
 - Every surface has one primary button. Accent color only for primary actions, focus and progress. Amber for conflicts, red for failure/cancel, green only for verified.
 - Follow the system appearance by default (light/dark), with a manual override. Use semantic theme tokens from `cx.theme()`; no hardcoded hex values in UI code. A teal accent token is the brand action color; it must not be used for status.

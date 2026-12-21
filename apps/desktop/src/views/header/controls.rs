@@ -819,8 +819,8 @@ impl WorkspaceHeaderView {
             Button::new("hdr-home-add-cloud")
                 .primary()
                 .small()
-                .icon(IconName::Plus)
-                .label("添加网盘")
+                .icon(IconName::Settings2)
+                .label("云盘管理")
                 .on_click(move |_, _, cx| {
                     store_home_add.update(cx, |s, cx| {
                         s.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);

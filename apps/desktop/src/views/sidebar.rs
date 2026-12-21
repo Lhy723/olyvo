@@ -895,11 +895,11 @@ impl Render for SidebarView {
             .suffix(move |_window, _cx| {
                 let store = store_for_add_group.clone();
                 Button::new("sidebar-add-remote")
-                    .icon(IconName::Plus)
+                    .icon(IconName::Settings2)
                     .ghost()
                     .xsmall()
-                    .tooltip("添加网盘")
-                    .accessibility_label("添加网盘")
+                    .tooltip("云盘管理")
+                    .accessibility_label("云盘管理")
                     .on_click(move |_, _, cx| {
                         store.update(cx, |s, cx| {
                             s.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);
@@ -983,8 +983,8 @@ impl Render for SidebarView {
                     .ghost()
                     .small()
                     .selected(workspace_view == WorkspaceView::AddCloud)
-                    .icon(IconName::Plus)
-                    .label("添加网盘")
+                    .icon(IconName::Settings2)
+                    .label("云盘管理")
                     .on_click(move |_, _, cx| {
                         store_for_footer_add.update(cx, |s, cx| {
                             s.dispatch(Command::SetWorkspaceView(WorkspaceView::AddCloud), cx);

@@ -130,7 +130,7 @@ impl AddCloudView {
 
         if remotes.is_empty() {
             list_card = list_card.child(inline_empty_state(
-                "还没有任何已配置的云盘。请在「快捷连接」或「全部协议」中添加，或在本机 rclone 中配置后刷新。",
+                "还没有任何已配置的云盘。请在「添加云盘」或「全部协议」中添加，或在本机 rclone 中配置后刷新。",
                 palette,
             ));
         } else {

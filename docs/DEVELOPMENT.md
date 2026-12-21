@@ -204,7 +204,7 @@ exceeds **22 MB** or the icon exceeds **400 KB**.
 `Cellar` copy; the script used to look only next to the linked binary, which is
 why the directory was empty.
 
-- Olyvo does not bundle rclone (ADR-0017). `crates/rclone-adapter/src/discovery.rs` resolves the user's local rclone from PATH, then `/opt/homebrew/bin/rclone` / `/usr/local/bin/rclone` (Homebrew symlinks accepted), and the `>= 1.76.0` floor is checked at startup. Settings → 存储配置与诊断 offers Homebrew install/upgrade when missing or outdated.
+- Olyvo does not bundle rclone (ADR-0017). `crates/rclone-adapter/src/discovery.rs` resolves the user's local rclone from PATH, then `/opt/homebrew/bin/rclone` / `/usr/local/bin/rclone` (Homebrew symlinks accepted), and the `>= 1.76.0` floor is checked at startup. Settings → 存储 offers Homebrew install/upgrade when missing or outdated.
 - `hdiutil` prints deprecation warnings on recent macOS; the image is still created, mounts and contains the symlink. Re-verify after a macOS update.
 - Human approval is required before distributing a signed build (see `docs/DECISIONS.md`).
 

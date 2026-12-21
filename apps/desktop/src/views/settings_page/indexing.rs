@@ -1,4 +1,4 @@
-//! `本地索引与隐私` settings page (`SettingsView::index_and_privacy_page`).
+//! `索引` settings page (`SettingsView::index_and_privacy_page`).
 
 use super::*;
 
@@ -24,9 +24,6 @@ impl SettingsView {
                 },
             )
             .default_value(false),
-        )
-        .description(
-            "默认关闭（Opt-in）。仅在启用后扫描已勾选云盘的目录树并建立本机 FTS5 文件名索引",
         )
         .keywords(["索引", "搜索", "Cmd+K", "fts5", "index"]);
 
@@ -59,9 +56,6 @@ impl SettingsView {
                 },
             )
             .default_value("off"),
-        )
-        .description(
-            "默认关闭。仅当全局索引已开启、没有传输/下载/扫描，且已勾选账号的成功扫描时间超过间隔时触发；关闭后立即取消",
         )
         .keywords(["定时", "增量", "刷新", "索引", "隐私", "auto"]);
 
@@ -342,7 +336,7 @@ impl SettingsView {
             let mut list = v_flex().w_full().gap_2();
             if sidebar_remotes.is_empty() {
                 list = list.child(inline_empty_state(
-                    "尚未配置任何云盘；在「添加网盘」中连接云盘后，可在此按账号独立开关索引。",
+                    "尚未配置任何云盘；在「云盘管理」中连接云盘后，可在此按账号独立开关索引。",
                     &palette,
                 ));
             } else {
@@ -443,23 +437,25 @@ impl SettingsView {
         })
         .keywords(["隐私", "0700", "0600", "FTS5", "privacy"]);
 
-        SettingPage::new("本地索引与隐私")
+        SettingPage::new("索引")
             .icon(IconName::Database)
+            .title_suffix(|_, _| {
+                settings_help_button(
+                    "settings-help-indexing",
+                    "索引默认关闭；开启后只扫描本机文件名，可按云盘限定范围，并支持清理与压缩。",
+                )
+            })
             .header_style(&settings_page_header_style())
-            .description("管理 Cmd+K 本机文件名索引开关、分账号索引范围、孤儿账号清理、VACUUM 压缩及彻底清除机制")
+            .description("本机文件名索引与隐私范围")
             .default_open(true)
             .group(
                 styled_setting_group()
-                    .title("索引总开关与维护")
+                    .title("索引")
                     .item(global_switch_item)
                     .item(auto_refresh_item)
                     .item(index_status_item),
             )
-            .group(
-                styled_setting_group()
-                    .title("按云盘控制索引范围")
-                    .item(per_account_item),
-            )
-            .group(styled_setting_group().title("隐私边界说明").item(privacy_item))
+            .group(styled_setting_group().title("云盘").item(per_account_item))
+            .group(styled_setting_group().title("隐私").item(privacy_item))
     }
 }
