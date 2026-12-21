@@ -2,6 +2,75 @@
 
 use super::*;
 
+/// Which icon a connected-cloud row shows before its display name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteRowIconSource {
+    Backend,
+    CloudFallback,
+    FolderFallback,
+}
+
+/// Resolves the backend of a connected-cloud row. Managed and imported rows
+/// carry it on `remote.backend`; an app-owned row falls back to the
+/// `remotes_meta` entry when the snapshot has no backend yet.
+pub(crate) fn remote_row_backend(
+    remote: &SidebarRemote,
+    app_owned_meta: &BTreeMap<String, RemoteMeta>,
+) -> Option<String> {
+    if let Some(backend) = remote
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|backend| !backend.is_empty())
+    {
+        return Some(backend.to_owned());
+    }
+    if matches!(remote.source, RemoteSource::AppOwned) {
+        let short_name = remote
+            .raw_name
+            .strip_prefix("app/")
+            .unwrap_or(&remote.raw_name);
+        return app_owned_meta
+            .get(short_name)
+            .map(|meta| meta.backend.trim().to_owned())
+            .filter(|backend| !backend.is_empty());
+    }
+    None
+}
+
+pub(crate) fn remote_row_icon_source(
+    remote: &SidebarRemote,
+    app_owned_meta: &BTreeMap<String, RemoteMeta>,
+) -> RemoteRowIconSource {
+    if remote_row_backend(remote, app_owned_meta)
+        .is_some_and(|backend| crate::views::provider_icons::backend_icon(&backend).is_some())
+    {
+        return RemoteRowIconSource::Backend;
+    }
+    match remote.source {
+        RemoteSource::ManagedOAuth | RemoteSource::AppOwned => RemoteRowIconSource::CloudFallback,
+        RemoteSource::Imported => RemoteRowIconSource::FolderFallback,
+    }
+}
+
+pub(crate) fn remote_row_icon(
+    remote: &SidebarRemote,
+    app_owned_meta: &BTreeMap<String, RemoteMeta>,
+    palette: &Palette,
+) -> Icon {
+    match remote_row_icon_source(remote, app_owned_meta) {
+        RemoteRowIconSource::Backend => remote_row_backend(remote, app_owned_meta)
+            .and_then(|backend| crate::views::provider_icons::backend_icon(&backend))
+            .unwrap_or_else(|| Icon::new(IconName::Cloud).text_color(palette.text_muted)),
+        RemoteRowIconSource::CloudFallback => {
+            Icon::new(IconName::Cloud).text_color(palette.text_muted)
+        }
+        RemoteRowIconSource::FolderFallback => {
+            Icon::new(IconName::Folder).text_color(palette.text_muted)
+        }
+    }
+}
+
 impl AddCloudView {
     pub(super) fn render_connected_and_rollback_tab(
         &self,
@@ -454,6 +523,7 @@ impl AddCloudView {
             None => format!("{source_label} · {}", remote.raw_name),
         };
 
+        let row_icon = remote_row_icon(remote, state.app_owned_meta(), palette);
         let mut card = record_card(palette, SPACE_SM, SPACE_SM).child(
             h_flex()
                 .w_full()
@@ -469,6 +539,7 @@ impl AddCloudView {
                             h_flex()
                                 .items_center()
                                 .gap_2()
+                                .child(row_icon.with_size(px(16.)).flex_shrink_0())
                                 .child(
                                     div()
                                         .min_w_0()

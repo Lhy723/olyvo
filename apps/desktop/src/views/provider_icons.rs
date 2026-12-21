@@ -61,7 +61,9 @@ pub(crate) fn provider_icon(provider: AccountProvider) -> Icon {
 /// Maps an rclone backend name to its managed OAuth provider, if any.
 pub(crate) fn provider_for_backend(backend: &str) -> Option<AccountProvider> {
     match backend.trim().to_ascii_lowercase().as_str() {
-        "drive" | "googledrive" | "google_drive" | "google-drive" => Some(AccountProvider::Google),
+        "drive" | "googledrive" | "google_drive" | "google-drive" | "google" => {
+            Some(AccountProvider::Google)
+        }
         "onedrive" => Some(AccountProvider::OneDrive),
         "dropbox" => Some(AccountProvider::Dropbox),
         _ => None,
@@ -210,6 +212,30 @@ mod tests {
             Some(AccountProvider::Dropbox)
         );
         assert_eq!(provider_for_backend("webdav"), None);
+    }
+
+    #[test]
+    fn managed_google_provider_name_maps_to_google_drive_mark() {
+        // `SidebarRemote.backend` for managed accounts is `AccountProvider::as_str()`.
+        assert_eq!(
+            provider_for_backend(AccountProvider::Google.as_str()),
+            Some(AccountProvider::Google)
+        );
+        assert_eq!(
+            provider_for_backend(" Google "),
+            Some(AccountProvider::Google)
+        );
+        assert!(backend_icon("google").is_some());
+        assert_eq!(
+            provider_for_backend("onedrive"),
+            Some(AccountProvider::OneDrive)
+        );
+        assert_eq!(
+            provider_for_backend("dropbox"),
+            Some(AccountProvider::Dropbox)
+        );
+        assert!(backend_icon("onedrive").is_some());
+        assert!(backend_icon("dropbox").is_some());
     }
 
     #[test]
