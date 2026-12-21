@@ -200,7 +200,7 @@ impl AddCloudView {
                         )
                         .child(div().text_xs().text_color(palette.text_muted).child(
                             if quick.reauth_remote.is_some() {
-                                "更新现有云盘的 OAuth 凭证，旧凭证会先备份。".to_owned()
+                                "更新现有云盘的登录凭证，旧凭证会先自动备份。".to_owned()
                             } else {
                                 format!(
                                     "为 {} 设置可选显示名称，然后完成 OAuth 授权。",
@@ -237,33 +237,31 @@ impl AddCloudView {
         );
 
         if let Some(target_remote) = &quick.reauth_remote {
-            step2_card = step2_card.child(
-                notice_card(palette, NoticeTone::Accent).child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text)
-                                .child(format!("重授权目标：{target_remote}（先备份再更新凭证）")),
-                        )
-                        .child(
-                            Button::new("oauth-cancel-reauth-target")
-                                .ghost()
-                                .small()
-                                .label("改为新增连接")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dispatch_config(
-                                        ConfigCommand::CancelQuickOAuthReauthTarget,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                ),
-            );
+            step2_card =
+                step2_card.child(
+                    notice_card(palette, NoticeTone::Accent).child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_xs().text_color(palette.text).child(format!(
+                                "重新授权目标：{target_remote}（先备份再更新凭证）"
+                            )))
+                            .child(
+                                Button::new("oauth-cancel-reauth-target")
+                                    .ghost()
+                                    .small()
+                                    .label("改为新增连接")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dispatch_config(
+                                            ConfigCommand::CancelQuickOAuthReauthTarget,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+                );
         } else {
             step2_card = step2_card.child(
                 v_flex()
@@ -552,7 +550,7 @@ impl AddCloudView {
                     div()
                         .text_xs()
                         .text_color(palette.text_subtle)
-                        .child("凭证仅保存于应用配置。"),
+                        .child("凭证仅保存在 Olyvo 的云盘配置中。"),
                 )
                 .child(
                     Button::new(SharedString::from(format!(
@@ -669,7 +667,7 @@ impl AddCloudView {
                             Alert::info(
                                 "add-cloud-oauth-connected",
                                 format!(
-                                    "{}（标识：{remote}）已通过在线探测，随时可在文件浏览或跨云粘贴中使用。",
+                                    "{}（标识：{remote}）已通过连接检测，随时可在文件浏览或跨云粘贴中使用。",
                                     provider.label(),
                                 ),
                             )

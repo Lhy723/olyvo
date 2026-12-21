@@ -27,7 +27,7 @@ impl AddCloudView {
                 div()
                     .text_sm()
                     .text_color(palette.text_muted)
-                    .child("查看连接状态、重新授权、重命名，或在需要时回滚应用配置。"),
+                    .child("查看连接状态、重新授权、重命名，或在需要时恢复 Olyvo 的云盘配置。"),
             );
         let mut body = v_flex().w_full().gap_3().child(intro);
 
@@ -49,7 +49,7 @@ impl AddCloudView {
                     .child(
                         div().flex_1().min_w_0().child(
                             Alert::error("connected-sink-failure", failure.message())
-                                .title("应用独占配置操作未成功"),
+                                .title("Olyvo 云盘配置操作未成功"),
                         ),
                     )
                     .child(
@@ -64,9 +64,9 @@ impl AddCloudView {
             );
         } else if let Some(success) = sink.success() {
             let msg = if success.is_empty() {
-                "应用独占配置操作已完成。".to_owned()
+                "Olyvo 云盘配置操作已完成。".to_owned()
             } else {
-                format!("应用独占配置操作已完成：{success}")
+                format!("Olyvo 云盘配置操作已完成：{success}")
             };
             body = body.child(
                 h_flex()
@@ -148,13 +148,13 @@ impl AddCloudView {
                             .text_xs()
                             .font_semibold()
                             .text_color(palette.text)
-                            .child(format!("确认从应用独占配置删除「{pending_delete}」？")),
+                            .child(format!("确认从 Olyvo 云盘配置删除「{pending_delete}」？")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(palette.text_muted)
-                            .child("删除前会生成 0600 备份快照；只会移除应用独占 rclone.conf 中的该条目，不会删除云端文件或用户个人的 rclone.conf。"),
+                            .child("删除前会自动生成备份；只会从 Olyvo 的云盘配置中移除该云盘，不会删除云端文件，也不会修改你个人 rclone 的配置。"),
                     )
                     .child(
                         h_flex()
@@ -191,10 +191,10 @@ impl AddCloudView {
         let rollback_available = sink.rollback_available();
         let rollback_reason = sink.rollback_reason();
         let rollback_status_text = if rollback_available {
-            "检测到可用的 0600 不可变写前备份快照。确认回滚将把 ~/Library/Application Support/Olyvo/rclone.conf 恢复至最近一次变更前的状态。"
+            "检测到上次修改前自动保存的备份。确认恢复会把 Olyvo 的云盘配置还原到最近一次修改前的状态。"
         } else {
             rollback_reason
-                .unwrap_or("暂无可恢复的 0600 备份快照（仅在应用独占配置被写入或删除前自动生成）。")
+                .unwrap_or("暂无可恢复的备份（仅在写入或删除 Olyvo 云盘配置前自动生成）。")
         };
 
         let mut rollback_card = compact_section_card(palette, SPACE_MD, SPACE_SM)
@@ -203,7 +203,7 @@ impl AddCloudView {
                     .text_size(px(13.))
                     .font_semibold()
                     .text_color(palette.text)
-                    .child("应用独占配置 0600 备份与回滚"),
+                    .child("配置备份与恢复"),
             )
             .child(
                 div()
@@ -219,7 +219,7 @@ impl AddCloudView {
                 h_flex().gap_2().child(
                     Button::new("connected-rollback-ask")
                         .small()
-                        .label("从 0600 备份回滚…")
+                        .label("从备份恢复…")
                         .disabled(!rollback_available || sink.is_writing())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dispatch_config(ConfigCommand::AskRollback, cx);
@@ -235,13 +235,13 @@ impl AddCloudView {
                             .text_xs()
                             .font_semibold()
                             .text_color(palette.text)
-                            .child("确认用最新 0600 备份覆盖当前应用独占 rclone.conf？"),
+                            .child("确认用最新备份覆盖当前的 Olyvo 云盘配置？"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(palette.text_muted)
-                            .child("此操作仅还原 ~/Library/Application Support/Olyvo/rclone.conf，不会修改你的个人 ~/.config/rclone/rclone.conf 或任何云端数据。"),
+                            .child("此操作仅还原 Olyvo 的云盘配置，不会修改你个人 rclone 的配置或任何云端数据。"),
                     )
                     .child(
                         h_flex()
@@ -250,7 +250,7 @@ impl AddCloudView {
                                 Button::new("connected-rollback-confirm")
                                     .primary()
                                     .small()
-                                    .label("确认回滚")
+                                    .label("确认恢复")
                                     .disabled(sink.is_writing())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dispatch_config(ConfigCommand::ConfirmRollback, cx);
@@ -287,22 +287,22 @@ impl AddCloudView {
         let needs_reauth = managed.is_some_and(|a| a.needs_reauth);
 
         let (probe_label, probe_tone) = match remote.probe_status {
-            ProbeStatus::Connected => ("已连接 (live probe)", BadgeTone::Success),
+            ProbeStatus::Connected => ("已连接", BadgeTone::Success),
             ProbeStatus::Failed => (
                 if needs_reauth {
                     "需要重新授权"
                 } else {
-                    "探测失败"
+                    "连接失败"
                 },
                 BadgeTone::Danger,
             ),
-            ProbeStatus::Unprobed => ("未探测", BadgeTone::Neutral),
+            ProbeStatus::Unprobed => ("未检测", BadgeTone::Neutral),
         };
 
         let source_label = match remote.source {
-            RemoteSource::ManagedOAuth => "OAuth 托管 (Keychain)",
-            RemoteSource::AppOwned => "应用独占配置 (0600)",
-            RemoteSource::Imported => "已导入 rclone 远端 (只读)",
+            RemoteSource::ManagedOAuth => "OAuth 登录",
+            RemoteSource::AppOwned => "Olyvo 配置",
+            RemoteSource::Imported => "已导入 rclone 云盘（只读）",
         };
 
         let browse_raw = remote.raw_name.clone();

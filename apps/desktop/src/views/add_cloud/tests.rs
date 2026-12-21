@@ -4,11 +4,15 @@
 
 // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
 use super::{
-    ConfirmationViewModel, next_expanded_scope_provider, valid_app_owned_remote_input,
-    validate_friendly_label,
+    ADD_CLOUD_FOOTER_PRIVACY, ConfirmationViewModel, next_expanded_scope_provider,
+    valid_app_owned_remote_input, validate_friendly_label,
 };
 use crate::models::accounts_model::AccountProvider;
-use crate::models::backend_config_model::{CatalogView, ConfigDraft, OptionId};
+use crate::models::backend_config_model::{
+    CONFIG_PATH_NOTICE, CONFIG_SAFETY_NOTICE, CatalogView, ConfigDraft, ConfigSinkFailure,
+    EXPOSURE_STORAGE_NOTICE, EXPOSURE_WARNING, OAUTH_APP_OWNED_NOTICE, OptionId,
+    WRITE_ACTION_NOTICE,
+};
 use olyvo_rclone::{BackendOption, BackendOptionType, BackendSpec};
 use std::collections::BTreeMap;
 
@@ -95,7 +99,8 @@ fn add_cloud_confirmation_masks_secrets_and_redacts_sentinel() {
     let summary = vm.summary_lines().join("\n");
     assert!(summary.contains("已设置"));
     assert!(summary.contains("未设置"));
-    assert!(summary.contains("~/Library/Application Support/Olyvo/rclone.conf"));
+    assert!(summary.contains("Olyvo 自己的云盘配置"));
+    assert!(summary.contains("不会修改你个人 rclone 的配置"));
     assert!(summary.contains("家用 NAS"));
     assert!(!summary.contains(SENTINEL_PASS));
     assert!(!summary.contains(SENTINEL_TOKEN));
@@ -150,4 +155,86 @@ fn scope_preview_toggle_switches_between_collapsed_and_expanded_providers() {
 
     let switched = next_expanded_scope_provider(opened, AccountProvider::OneDrive);
     assert_eq!(switched, Some(AccountProvider::OneDrive));
+}
+
+#[test]
+fn plain_language_copy_keeps_honest_disclosures_without_jargon() {
+    let banned = [
+        "0600",
+        "0700",
+        "live probe",
+        "应用独占",
+        "回滚",
+        "ps ",
+        "Keychain",
+    ];
+    let notices = [
+        CONFIG_PATH_NOTICE,
+        EXPOSURE_STORAGE_NOTICE,
+        EXPOSURE_WARNING,
+        WRITE_ACTION_NOTICE,
+        CONFIG_SAFETY_NOTICE,
+        OAUTH_APP_OWNED_NOTICE,
+    ];
+    for notice in notices {
+        for word in banned {
+            assert!(!notice.contains(word), "{word:?} leaked into {notice:?}");
+        }
+    }
+    let failures = [
+        ConfigSinkFailure::InvalidDraft,
+        ConfigSinkFailure::RemoteConflict,
+        ConfigSinkFailure::MissingSecret,
+        ConfigSinkFailure::RcloneMissing,
+        ConfigSinkFailure::OldRcloneVersion,
+        ConfigSinkFailure::AuthorizeFailed,
+        ConfigSinkFailure::AuthorizeTimedOut,
+        ConfigSinkFailure::AuthorizeCancelled,
+        ConfigSinkFailure::BackupFailed,
+        ConfigSinkFailure::WriteFailed,
+        ConfigSinkFailure::RollbackFailed,
+        ConfigSinkFailure::PermissionDenied,
+        ConfigSinkFailure::UnexpectedChange,
+        ConfigSinkFailure::ProbeFailed,
+    ];
+    for failure in failures {
+        let message = failure.message();
+        for word in banned {
+            assert!(!message.contains(word), "{word:?} leaked into {message:?}");
+        }
+    }
+
+    assert!(CONFIG_PATH_NOTICE.contains("Olyvo 自己的云盘配置"));
+    assert!(CONFIG_PATH_NOTICE.contains("修改前会自动备份"));
+    assert!(CONFIG_PATH_NOTICE.contains("不会修改你个人 rclone 的配置"));
+    assert!(CONFIG_PATH_NOTICE.contains("导入的外部 rclone 云盘只读"));
+    assert!(EXPOSURE_STORAGE_NOTICE.contains("明文"));
+    assert!(EXPOSURE_STORAGE_NOTICE.contains("全盘加密"));
+    assert!(CONFIG_SAFETY_NOTICE.contains("不会同步、删除、移动或覆盖"));
+    assert!(CONFIG_SAFETY_NOTICE.contains("导入的外部 rclone 云盘只读"));
+    for notice in [
+        ADD_CLOUD_FOOTER_PRIVACY,
+        CONFIG_PATH_NOTICE,
+        CONFIG_SAFETY_NOTICE,
+        OAUTH_APP_OWNED_NOTICE,
+    ] {
+        assert!(!notice.contains("不会读取或修改你个人"));
+        assert!(!notice.contains("不读写你的个人"));
+        assert!(notice.contains("不会修改") || notice.contains("只读"));
+    }
+    assert!(ADD_CLOUD_FOOTER_PRIVACY.contains("外部导入的 rclone 云盘只读"));
+    assert!(ADD_CLOUD_FOOTER_PRIVACY.contains("不会修改你的 rclone 配置"));
+    assert!(OAUTH_APP_OWNED_NOTICE.contains("Olyvo 自己的云盘配置"));
+    assert!(OAUTH_APP_OWNED_NOTICE.contains("绝不会修改你个人 rclone 的配置"));
+    assert!(WRITE_ACTION_NOTICE.contains("连接检测"));
+    assert!(
+        ConfigSinkFailure::ProbeFailed
+            .message()
+            .contains("连接检测")
+    );
+    assert!(
+        ConfigSinkFailure::BackupFailed
+            .message()
+            .contains("自动备份")
+    );
 }

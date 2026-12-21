@@ -88,14 +88,14 @@ pub const COMMON_TEMPLATES: [CommonTemplate; 7] = [
     },
 ];
 
-pub const EXPOSURE_WARNING: &str = "完整命令包含明文密钥，可能留在屏幕、剪贴板历史或其他进程的 ps 输出中。只有在确认周围无人观看、且之后会清空剪贴板时再显示或复制。";
-pub const CONFIG_PATH_NOTICE: &str = "写入目标：应用独占的 ~/Library/Application Support/Olyvo/rclone.conf（Windows 为 %APPDATA%\\Olyvo\\rclone.conf；目录 0700、文件 0600，写前备份 0600）。不会读取或修改你自己的 rclone 配置。";
-pub const EXPOSURE_STORAGE_NOTICE: &str = "此操作会把密钥以明文存入应用独占配置，启动后无需再输密码，也建议开启系统全盘加密（FileVault / BitLocker）。rclone 参数可能被同用户进程通过 ps 看到；旧密钥可能留在备份中。";
+pub const EXPOSURE_WARNING: &str = "完整命令包含明文密钥，可能留在屏幕、剪贴板历史中，或被本机其他程序看到。只有在确认周围无人观看、且之后会清空剪贴板时再显示或复制。";
+pub const CONFIG_PATH_NOTICE: &str = "写入目标：Olyvo 自己的云盘配置（保存在本机应用数据目录，仅当前电脑账户可读）。修改前会自动备份；不会修改你个人 rclone 的配置，导入的外部 rclone 云盘只读。";
+pub const EXPOSURE_STORAGE_NOTICE: &str = "此操作会把密钥以明文保存在 Olyvo 的云盘配置中，之后启动无需再输密码；建议开启系统全盘加密（macOS FileVault / Windows BitLocker）。运行参数可能被本机其他程序看到；旧密钥可能保留在自动备份中。";
 pub const WRITE_ACTION_NOTICE: &str =
-    "写入后只有 live probe 成功才会显示已连接并进入浏览；失败会分类说明已保留的状态和下一步。";
-pub const CONFIG_SAFETY_NOTICE: &str = "不会读取或修改你自己的 rclone 配置；不会启用 RC、sync、delete、move 或覆盖。OAuth 仅通过受控的 --config= rclone authorize 写入应用独占 0600 配置。";
-pub const OAUTH_APP_OWNED_NOTICE: &str = "与 rclone 一致的跨平台免密方案：OAuth 令牌以受限权限（0600）保存在 Olyvo 应用独占配置（macOS Application Support / Windows AppData）中，之后启动无需再输入密码，也绝不修改你自己的 ~/.config/rclone/rclone.conf。";
-pub const OAUTH_DISK_ENCRYPTION_NOTICE: &str = "安全建议：建议开启系统全盘加密（macOS FileVault / Windows BitLocker）；令牌与 client_secret 绝不写入日志、索引或诊断导出。";
+    "写入后只有连接检测成功才会显示为已连接并进入浏览；失败会说明当前保留的状态和下一步。";
+pub const CONFIG_SAFETY_NOTICE: &str = "不会修改你个人 rclone 的配置，导入的外部 rclone 云盘只读；不会开启远程控制服务，不会同步、删除、移动或覆盖云端文件。OAuth 登录凭证只写入 Olyvo 自己的云盘配置。";
+pub const OAUTH_APP_OWNED_NOTICE: &str = "OAuth 登录令牌仅保存在 Olyvo 自己的云盘配置中（仅当前电脑账户可读），之后启动无需再输入密码；绝不会修改你个人 rclone 的配置。";
+pub const OAUTH_DISK_ENCRYPTION_NOTICE: &str = "安全建议：建议开启系统全盘加密（macOS FileVault / Windows BitLocker）；登录令牌与客户端密钥绝不写入日志、索引或诊断导出。";
 
 pub fn oauth_backend_for_provider(provider: AccountProvider) -> &'static str {
     match provider {
@@ -1068,10 +1068,10 @@ impl ConfigSinkFailure {
     pub fn message(self) -> &'static str {
         match self {
             Self::InvalidDraft => {
-                "配置无效或 remote 名冲突检查失败。请返回修改后重试；没有写入任何文件。"
+                "配置无效或云盘名称检查失败。请返回修改后重试；没有写入任何文件。"
             }
             Self::RemoteConflict => {
-                "同名 remote 已存在于应用独占配置中，Olyvo 不会覆盖。请换个名字，或先在账号页删除旧 remote。"
+                "Olyvo 的云盘配置中已经有同名云盘，Olyvo 不会覆盖。请换个名字，或先在账号页删除旧云盘。"
             }
             Self::MissingSecret => {
                 "密钥值缺失。请重新填写标记为已设置的字段后重试；没有写入任何文件。"
@@ -1086,24 +1086,22 @@ impl ConfigSinkFailure {
                 "浏览器 OAuth 授权失败或未返回有效令牌，已取消写入；原配置保持不变。请检查网络、账号权限或自定义 Client ID 后重试。"
             }
             Self::AuthorizeTimedOut => {
-                "等待浏览器完成授权超时，已停止回调监听；没有写入任何文件，可点击重试。"
+                "等待浏览器完成授权超时，已停止等待；没有写入任何文件，可点击重试。"
             }
-            Self::AuthorizeCancelled => "已取消浏览器授权并停止本地回调监听；原配置未改动。",
+            Self::AuthorizeCancelled => "已取消浏览器授权；原配置未改动。",
             Self::BackupFailed => {
-                "写前备份失败，已停止写入。原配置保持不变；请检查目录权限与磁盘空间。"
+                "修改前自动备份失败，已停止写入。原配置保持不变；请检查数据目录权限与磁盘空间。"
             }
             Self::WriteFailed => "rclone 拒绝写入，原配置已从备份恢复。请检查字段后重试。",
             Self::RollbackFailed => {
-                "写入失败且自动恢复也失败了。请保留应用数据目录并联系支持，不要删除备份文件。"
+                "写入失败，自动恢复备份也失败了。请保留应用数据目录并联系支持，不要删除备份文件。"
             }
-            Self::PermissionDenied => {
-                "没有权限访问应用独占配置目录（macOS ~/Library/Application Support/Olyvo 或 Windows %APPDATA%\\Olyvo）；原配置保持不变。"
-            }
+            Self::PermissionDenied => "没有权限访问 Olyvo 的数据目录；原配置保持不变。",
             Self::UnexpectedChange => {
-                "配置在写入期间发生变化，已停止操作。请重试；如反复出现请检查其他程序是否同时修改文件。"
+                "配置在写入期间发生变化，已停止操作。请重试；如反复出现请检查其他程序是否同时修改配置。"
             }
             Self::ProbeFailed => {
-                "配置写入后 live probe 未通过，已回滚原配置，因此不会显示为已连接。请检查网络与凭据后重试。"
+                "配置写入后连接检测未通过，已自动恢复原配置，因此不会显示为已连接。请检查网络与凭据后重试。"
             }
         }
     }

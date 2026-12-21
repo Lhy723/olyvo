@@ -16,13 +16,16 @@ use crate::models::accounts_model::{AccountProvider, OnboardingFailure};
 
 /// Placeholder notice shown for legacy env-based managed OAuth mode.
 #[allow(dead_code)]
-pub const PLACEHOLDER_NOTICE: &str = "OAuth 客户端配置占位：尚未配置 OAuth client ID；请提供 provider 应用注册信息。当前不会打开浏览器，也不会保存凭据。";
+pub const PLACEHOLDER_NOTICE: &str =
+    "OAuth 登录尚未配置：缺少云盘应用的客户端 ID。当前不会打开浏览器，也不会保存凭据。";
 pub const MISSING_CLIENT_ID_MESSAGE: &str =
-    "尚未配置 OAuth client ID；请提供 provider 应用注册信息。没有打开浏览器，也没有保存凭据。";
-pub const MISSING_REDIRECT_MESSAGE: &str = "尚未配置与此应用注册一致的 redirect URI；请提供 provider 应用注册信息。没有打开浏览器，也没有保存凭据。";
-pub const SIGNED_BUILD_MESSAGE: &str = "受保护 Keychain 写入探测失败（OSStatus -34018）。当前构建没有数据保护权限，因此没有打开浏览器，也没有保存任何凭据。";
-pub const SIGNED_BUILD_NEXT: &str = "下一步：安装带有数据保护 Keychain entitlement 和匹配 provisioning profile 的签名 .app，然后重新打开账号页；当前没有 plaintext 回退。";
-pub const CONFIG_NEXT: &str = "下一步：为所选提供方配置已批准的 client ID 与注册一致的 redirect URI；不要手动填入客户端密钥。";
+    "尚未配置云盘应用的客户端 ID；没有打开浏览器，也没有保存凭据。";
+pub const MISSING_REDIRECT_MESSAGE: &str =
+    "尚未配置与此应用一致的登录回调地址；没有打开浏览器，也没有保存凭据。";
+pub const SIGNED_BUILD_MESSAGE: &str = "系统钥匙串写入检测失败（错误码 -34018）。当前构建没有数据保护权限，因此没有打开浏览器，也没有保存任何凭据。";
+pub const SIGNED_BUILD_NEXT: &str = "下一步：安装带有数据保护权限和匹配配置文件的签名版 .app，然后重新打开账号页；目前没有其他保存方式。";
+pub const CONFIG_NEXT: &str =
+    "下一步：为所选云盘配置已批准的客户端 ID 与一致的登录回调地址；不要手动填入客户端密钥。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "keychain-oauth"), allow(dead_code))]
@@ -204,9 +207,9 @@ pub trait AccountGateway: Send + Sync {
 }
 
 /// User-facing text for a build compiled without `keychain-oauth`.
-pub const FEATURE_DISABLED_MESSAGE: &str = "当前构建未启用 Keychain OAuth（ADR-0015）；桌面端 OAuth 由 ADR-0013 的「应用独占配置 + 添加云盘」提供，此入口不会打开浏览器，也不会保存任何凭据。";
+pub const FEATURE_DISABLED_MESSAGE: &str = "当前构建未启用系统钥匙串 OAuth；桌面端 OAuth 通过「添加云盘」使用 Olyvo 自己的云盘配置完成，此入口不会打开浏览器，也不会保存任何凭据。";
 /// Next step for a build compiled without `keychain-oauth`.
-pub const FEATURE_DISABLED_NEXT: &str = "下一步：使用「云盘管理 → 添加云盘」完成 OAuth；只有带 provisioning profile 的签名构建才需要启用 `keychain-oauth` feature。";
+pub const FEATURE_DISABLED_NEXT: &str = "下一步：使用「云盘管理 → 添加云盘」完成 OAuth 登录；只有带匹配配置文件的签名构建才需要启用系统钥匙串登录。";
 
 /// The gateway this build uses.
 ///

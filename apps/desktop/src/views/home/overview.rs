@@ -152,7 +152,7 @@ impl HomeSummaryViewModel {
                     if matches!(remote.source, RemoteSource::ManagedOAuth) {
                         SharedString::from("完成实时授权后可检测配额")
                     } else {
-                        SharedString::from("尚未探测配额")
+                        SharedString::from("尚未检测配额")
                     }
                 }
                 RemoteQuotaState::Probing => {
@@ -657,8 +657,8 @@ impl HomeView {
         let (dot_color, status_text) =
             crate::views::sidebar::probe_indicator(remote.probe_status, palette);
         let source_badge = match remote.source {
-            RemoteSource::ManagedOAuth => "OAuth Keychain",
-            RemoteSource::AppOwned => "应用独占 0600",
+            RemoteSource::ManagedOAuth => "OAuth 登录",
+            RemoteSource::AppOwned => "Olyvo 配置",
             RemoteSource::Imported => "本机导入",
         };
         let raw_browse = remote.raw_name.clone();

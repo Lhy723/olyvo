@@ -598,11 +598,11 @@ fn journal_fact(data_dir: &Path) -> JournalFact {
 
 fn render_backends(backends: &BTreeMap<Option<String>, usize>) -> String {
     if backends.is_empty() {
-        return "未记录（无应用配置 remote 元数据）".to_owned();
+        return "未记录（没有 Olyvo 云盘元数据）".to_owned();
     }
     let mut parts = Vec::with_capacity(backends.len());
     for (backend, count) in backends {
-        let label = backend.as_deref().unwrap_or("导入/未探测");
+        let label = backend.as_deref().unwrap_or("导入/未检测");
         parts.push(format!("{label}={count}"));
     }
     parts.join(", ")
