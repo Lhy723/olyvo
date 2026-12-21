@@ -3,16 +3,22 @@
 // Explicit imports only: a glob would import GPUI's `test` macro.
 
 // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
+use super::manage::{
+    RemoteRowIconSource, remote_row_backend, remote_row_icon, remote_row_icon_source,
+};
 use super::{
     ADD_CLOUD_FOOTER_PRIVACY, ConfirmationViewModel, next_expanded_scope_provider,
     valid_app_owned_remote_input, validate_friendly_label,
 };
+use crate::infra::app_owned_meta::RemoteMeta;
 use crate::models::accounts_model::AccountProvider;
 use crate::models::backend_config_model::{
     CONFIG_PATH_NOTICE, CONFIG_SAFETY_NOTICE, CatalogView, ConfigDraft, ConfigSinkFailure,
     EXPOSURE_STORAGE_NOTICE, EXPOSURE_WARNING, OAUTH_APP_OWNED_NOTICE, OptionId,
     WRITE_ACTION_NOTICE,
 };
+use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
+use crate::theme::Palette;
 use olyvo_rclone::{BackendOption, BackendOptionType, BackendSpec};
 use std::collections::BTreeMap;
 
@@ -237,4 +243,124 @@ fn plain_language_copy_keeps_honest_disclosures_without_jargon() {
             .message()
             .contains("自动备份")
     );
+}
+
+fn connected_row(raw_name: &str, backend: Option<&str>, source: RemoteSource) -> SidebarRemote {
+    SidebarRemote {
+        raw_name: raw_name.to_owned(),
+        display_name: raw_name.to_owned(),
+        backend: backend.map(str::to_owned),
+        is_app_owned: matches!(source, RemoteSource::AppOwned),
+        source,
+        probe_status: ProbeStatus::Connected,
+    }
+}
+
+#[test]
+fn connected_rows_resolve_brand_icons_for_managed_and_app_owned_remotes() {
+    let palette = Palette::for_mode(true);
+    let no_meta = BTreeMap::new();
+
+    let managed_google =
+        connected_row("olyvo-google-1", Some("google"), RemoteSource::ManagedOAuth);
+    assert_eq!(
+        remote_row_backend(&managed_google, &no_meta).as_deref(),
+        Some("google")
+    );
+    assert_eq!(
+        remote_row_icon_source(&managed_google, &no_meta),
+        RemoteRowIconSource::Backend
+    );
+    assert_eq!(
+        crate::views::provider_icons::provider_for_backend("google"),
+        Some(AccountProvider::Google)
+    );
+    assert!(crate::views::provider_icons::backend_icon("google").is_some());
+    let _ = remote_row_icon(&managed_google, &no_meta, &palette);
+
+    for (provider, raw_name) in [
+        (AccountProvider::Google, "olyvo-google-1"),
+        (AccountProvider::OneDrive, "olyvo-onedrive-1"),
+        (AccountProvider::Dropbox, "olyvo-dropbox-1"),
+    ] {
+        let managed = connected_row(
+            raw_name,
+            Some(provider.as_str()),
+            RemoteSource::ManagedOAuth,
+        );
+        assert_eq!(
+            remote_row_icon_source(&managed, &no_meta),
+            RemoteRowIconSource::Backend,
+            "{raw_name}"
+        );
+    }
+
+    let app_owned_drive = connected_row("app/google_drive", Some("drive"), RemoteSource::AppOwned);
+    assert_eq!(
+        remote_row_backend(&app_owned_drive, &no_meta).as_deref(),
+        Some("drive")
+    );
+    assert_eq!(
+        remote_row_icon_source(&app_owned_drive, &no_meta),
+        RemoteRowIconSource::Backend
+    );
+    let _ = remote_row_icon(&app_owned_drive, &no_meta, &palette);
+
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "google_drive".to_owned(),
+        RemoteMeta {
+            backend: "drive".to_owned(),
+            label: Some("Google1".to_owned()),
+        },
+    );
+    // Snapshot without backend must still resolve through app_owned_meta.
+    let app_owned_from_meta = connected_row("app/google_drive", None, RemoteSource::AppOwned);
+    assert_eq!(
+        remote_row_backend(&app_owned_from_meta, &meta).as_deref(),
+        Some("drive")
+    );
+    assert_eq!(
+        remote_row_icon_source(&app_owned_from_meta, &meta),
+        RemoteRowIconSource::Backend
+    );
+    assert_eq!(
+        crate::views::provider_icons::provider_for_backend("drive"),
+        Some(AccountProvider::Google)
+    );
+
+    let app_owned_webdav = connected_row("app/nas", Some("webdav"), RemoteSource::AppOwned);
+    assert_eq!(
+        remote_row_icon_source(&app_owned_webdav, &no_meta),
+        RemoteRowIconSource::Backend
+    );
+}
+
+#[test]
+fn connected_rows_fall_back_to_muted_cloud_or_folder_for_unknown_and_imported() {
+    let palette = Palette::for_mode(false);
+    let no_meta = BTreeMap::new();
+
+    let managed_unknown =
+        connected_row("olyvo-custom-1", Some("custom"), RemoteSource::ManagedOAuth);
+    assert_eq!(
+        remote_row_icon_source(&managed_unknown, &no_meta),
+        RemoteRowIconSource::CloudFallback
+    );
+    let _ = remote_row_icon(&managed_unknown, &no_meta, &palette);
+
+    let app_owned_unknown = connected_row("app/custom", Some("custom"), RemoteSource::AppOwned);
+    assert_eq!(
+        remote_row_icon_source(&app_owned_unknown, &no_meta),
+        RemoteRowIconSource::CloudFallback
+    );
+    let _ = remote_row_icon(&app_owned_unknown, &no_meta, &palette);
+
+    let imported = connected_row("nas", None, RemoteSource::Imported);
+    assert_eq!(remote_row_backend(&imported, &no_meta), None);
+    assert_eq!(
+        remote_row_icon_source(&imported, &no_meta),
+        RemoteRowIconSource::FolderFallback
+    );
+    let _ = remote_row_icon(&imported, &no_meta, &palette);
 }
