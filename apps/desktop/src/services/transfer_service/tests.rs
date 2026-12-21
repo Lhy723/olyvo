@@ -1662,3 +1662,83 @@ fn notifier_signal_wakes_on_transfer_worker_events() {
     assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(()));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn item_snapshots_expose_planned_and_finished_items_in_path_order() {
+    let backend = FakeBackend::default();
+    backend.dir("drive:folder");
+    backend.file("drive:folder/b.txt", 2);
+    backend.file("drive:folder/sub/a.txt", 3);
+    let request = TransferRequest {
+        source: cloud("drive:"),
+        destination: cloud("backup:"),
+        items: vec![folder_root("folder")],
+    };
+    let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+        .unwrap()
+        .approve();
+    let mut record = TaskRecord::begin(
+        1,
+        &approved,
+        TransferCapabilities::default(),
+        crate::infra::settings::TransferBandwidthLimit::Unlimited,
+    );
+
+    let planned = record.item_snapshots();
+    assert_eq!(planned.len(), 2);
+    assert!(
+        planned
+            .iter()
+            .all(|item| item.status == CopyItemStatus::Pending)
+    );
+    assert_eq!(planned[0].relative_path, "folder/b.txt");
+    assert_eq!(planned[1].relative_path, "folder/sub/a.txt");
+    assert!(planned.iter().all(|item| !item.is_dir));
+
+    record.apply(
+        TaskEvent::ItemFinished {
+            path: "folder/sub/a.txt".to_owned(),
+            status: CopyItemStatus::Copied,
+        },
+        Instant::now(),
+    );
+    let updated = record.item_snapshots();
+    let finished = updated
+        .iter()
+        .find(|item| item.relative_path == "folder/sub/a.txt")
+        .unwrap();
+    assert_eq!(finished.status, CopyItemStatus::Copied);
+    let pending = updated
+        .iter()
+        .find(|item| item.relative_path == "folder/b.txt")
+        .unwrap();
+    assert_eq!(pending.status, CopyItemStatus::Pending);
+}
+
+#[test]
+fn service_item_snapshots_are_keyed_by_task_id() {
+    let dir = temp_dir("item-snapshots");
+    let mut service = service_with_journal(&dir);
+    let backend = FakeBackend::default();
+    backend.dir("drive:folder");
+    backend.file("drive:folder/a.txt", 5);
+    backend.set_delay(Duration::from_millis(200));
+    let request = TransferRequest {
+        source: cloud("drive:"),
+        destination: cloud("backup:"),
+        items: vec![folder_root("folder")],
+    };
+    let approved = plan_with_backend(&backend, &request, &CancelToken::new())
+        .unwrap()
+        .approve();
+    let id = service.start(approved, backend).unwrap();
+    let snapshots = service.item_snapshots();
+    let items = snapshots
+        .get(&id)
+        .expect("task evidence is keyed by its id");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].relative_path, "folder/a.txt");
+    assert_eq!(items[0].status, CopyItemStatus::Pending);
+    let _ = service.cancel(id);
+    let _ = fs::remove_dir_all(&dir);
+}

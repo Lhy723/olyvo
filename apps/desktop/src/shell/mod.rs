@@ -438,8 +438,9 @@ impl OlyvoApp {
         let active_count = tasks.iter().filter(|t| t.is_running()).count();
         let interrupted_count = self.history.interrupted_count();
         let history_for_home = self.history.clone();
+        let task_items = self.service.item_snapshots();
         self.transfers_view.update(cx, |view, cx| {
-            view.set_snapshots(tasks.clone(), self.history.clone(), cx);
+            view.set_snapshots(tasks.clone(), self.history.clone(), task_items, cx);
         });
         self.transfer_pill.update(cx, |view, cx| {
             view.sync(tasks, interrupted_count, cx);

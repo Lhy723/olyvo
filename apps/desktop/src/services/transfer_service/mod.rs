@@ -460,6 +460,17 @@ impl TaskProgress {
     }
 }
 
+/// Lightweight per-item evidence for one task, safe to render.
+///
+/// Mirrors the planned manifest entries and the live `ItemFinished` updates
+/// the worker already tracks, without exposing the worker's internal map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskItemSnapshot {
+    pub(crate) relative_path: String,
+    pub(crate) is_dir: bool,
+    pub(crate) status: CopyItemStatus,
+}
+
 /// Read-only view of one task, safe to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskSnapshot {
@@ -951,6 +962,17 @@ impl TransferService {
 
     pub(crate) fn tasks(&self) -> impl Iterator<Item = &TaskSnapshot> {
         self.tasks.iter().map(|record| &record.snapshot)
+    }
+
+    /// Per-item evidence for every task in memory, keyed by task id.
+    ///
+    /// Rows are ordered by destination-relative path (the worker stores them
+    /// in a `BTreeMap`), so repeated polls hand the view a stable tree.
+    pub(crate) fn item_snapshots(&self) -> HashMap<TaskId, Vec<TaskItemSnapshot>> {
+        self.tasks
+            .iter()
+            .map(|record| (record.snapshot.id, record.item_snapshots()))
+            .collect()
     }
 
     #[cfg(test)]

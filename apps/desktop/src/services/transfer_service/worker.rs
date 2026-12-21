@@ -38,6 +38,18 @@ pub(super) struct TaskRecord {
 }
 
 impl TaskRecord {
+    /// Copies the current per-item states for the read-only view snapshot.
+    pub(super) fn item_snapshots(&self) -> Vec<TaskItemSnapshot> {
+        self.items
+            .iter()
+            .map(|(relative_path, item)| TaskItemSnapshot {
+                relative_path: relative_path.clone(),
+                is_dir: item.is_dir,
+                status: item.status,
+            })
+            .collect()
+    }
+
     pub(super) fn begin(
         id: TaskId,
         approved: &ApprovedTransfer,
