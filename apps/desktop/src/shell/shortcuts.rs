@@ -253,10 +253,8 @@ impl OlyvoApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pill_expanded = !self.pill_expanded;
-        let expanded = self.pill_expanded;
         self.transfer_pill.update(cx, |pill, cx| {
-            pill.set_expanded(expanded, cx);
+            pill.toggle_expanded(cx);
         });
         self.dispatch(Command::ToggleDock, cx);
     }

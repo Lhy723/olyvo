@@ -246,7 +246,6 @@ pub(crate) struct OlyvoApp {
     focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate,
     focus_reclaim_task: Option<Task<()>>,
     focus_reclaim_generation: u64,
-    pill_expanded: bool,
     split_dragging: bool,
     sidebar_resizing: bool,
     /// Horizontal offsets (in px) used for the one-shot tab reorder slide.
@@ -813,7 +812,6 @@ impl Render for OlyvoApp {
         let pane_layout = state.pane_layout();
         let active_pane = state.active_pane();
         let inspector_open = state.inspector_open();
-        let pill_visible = self.transfer_pill.read(cx).is_visible();
         let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
         // Publish the resolved preference on GPUI's own flag too: `with_animation`
         // and `with_spring`, plus the `Sidebar` component's internal width
@@ -1091,18 +1089,19 @@ impl Render for OlyvoApp {
                             .child(self.render_tab_bar(sidebar_collapsed, window, cx))
                             .child(main_surface)
                             .child(self.status_bar.clone())
-                            // Transient confirmations sit bottom-centre, above the
-                            // pill's corner; the host renders nothing when idle.
-                            .child(self.toast_host.clone())
-                            .when(pill_visible, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(16.))
-                                        .bottom(STATUS_BAR_HEIGHT + px(16.))
-                                        .child(self.transfer_pill.clone()),
-                                )
-                            }),
+                            // The transfer popover anchors above the status bar's
+                            // right edge, where its trigger icon sits; the pill
+                            // entity renders zero-size while collapsed. The toast
+                            // host paints after it so transient confirmations are
+                            // never covered by an open popover.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right(px(16.))
+                                    .bottom(STATUS_BAR_HEIGHT + px(16.))
+                                    .child(self.transfer_pill.clone()),
+                            )
+                            .child(self.toast_host.clone()),
                     ),
             )
             .child(self.command_search.clone())

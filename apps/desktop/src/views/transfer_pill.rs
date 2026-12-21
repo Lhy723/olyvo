@@ -1,11 +1,14 @@
-//! Floating bottom-right `TransferPillView` (`views/transfer_pill.rs`, Task 9 / spec §5.3.8).
+//! Transfer status trigger and popover (`views/transfer_pill.rs`, Task 9 / spec §5.3.8).
 //!
-//! Replaces the fixed bottom dock bar with an unobtrusive floating pill:
+//! The trigger is a compact icon-only button in the bottom `StatusBarView`
+//! ([`PillTriggerModel`]); clicking it opens a `380px` message/task list card
+//! anchored above the status bar:
 //! - Hidden automatically when idle and there are no active, unseen, or
 //!   interrupted journal tasks (`should_show_pill`).
-//! - Collapsed `36px` capsule ↔ expanded `380px` floating card crossfading over
-//!   `micro_transition()` (`135ms` ease-out), collapsing to a single frame under
-//!   Reduce Motion.
+//! - The trigger shows a spinner while a task runs, a state-colored icon
+//!   otherwise, and a numeric badge for interrupted or unseen task counts.
+//! - Expanded card entrance fades over `micro_transition()` (`135ms` ease-out),
+//!   collapsing to a single frame under Reduce Motion.
 //! - Surfacing startup `Interrupted` journal runs in amber on first paint so
 //!   crashed transfers are never hidden silently.
 //! - Progress bar caps at `99%` (`display_progress_percent`) while running,
@@ -23,28 +26,28 @@ use gpui_kit::base::TransitionState;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex,
-    spinner::Spinner,
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_transfer::TransferPhase;
 use std::rc::Rc;
 
-const PILL_HEIGHT: Pixels = px(36.);
 const EXPANDED_WIDTH: Pixels = px(380.);
+
+/// Side of the icon-only trigger button mounted in the `28px` status bar.
+pub(crate) const TRIGGER_SIZE: Pixels = px(24.);
 
 pub(crate) type PillCancelHandler = Rc<dyn Fn(TaskId, &mut App)>;
 pub(crate) type PillRetryTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut App)>;
 pub(crate) type PillOpenReceiptHandler = Rc<dyn Fn(TaskSnapshot, &mut Window, &mut App)>;
 pub(crate) type PillOpenHistoryHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Determines whether the bottom-right floating transfer pill should be visible.
+/// Determines whether the status-bar transfer trigger should be visible.
 ///
 /// Hidden when idle (`tasks` has no running runs and no unseen terminal runs)
 /// and either `interrupted_journal_count == 0` or `dismissed` is true for idle
-/// startup alerts. An active running task ALWAYS shows the pill.
+/// startup alerts. An active running task ALWAYS shows the trigger.
 pub(crate) fn should_show_pill(
     tasks: &[TaskSnapshot],
     interrupted_journal_count: usize,
@@ -57,6 +60,164 @@ pub(crate) fn should_show_pill(
         return false;
     }
     !tasks.is_empty() || interrupted_journal_count > 0
+}
+
+/// Semantic color of the compact status-bar transfer trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PillTriggerTone {
+    Accent,
+    Amber,
+    Danger,
+    Success,
+}
+
+/// Pure snapshot the status bar needs to render the compact transfer trigger.
+///
+/// `None` (from [`pill_trigger_model`]) means the trigger is hidden, matching
+/// [`should_show_pill`] so the status bar never shows a populated icon while
+/// idle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PillTriggerModel {
+    /// Show a spinner instead of the static icon.
+    pub running: bool,
+    pub tone: PillTriggerTone,
+    /// Numeric badge: interrupted startup runs, multiple running tasks, or
+    /// unseen terminal tasks.
+    pub badge: Option<usize>,
+    pub badge_tone: PillTriggerTone,
+    /// Whether the message/task list popover is open.
+    pub expanded: bool,
+    pub tooltip: SharedString,
+    pub accessibility_label: SharedString,
+}
+
+/// Next expanded state after the status-bar trigger or the card's collapse
+/// button is clicked.
+pub(crate) fn toggled_expansion(expanded: bool) -> bool {
+    !expanded
+}
+
+/// Builds the compact trigger snapshot from the same visibility rules as the
+/// expanded card. Returns `None` while the trigger must stay hidden.
+pub(crate) fn pill_trigger_model(
+    tasks: &[TaskSnapshot],
+    interrupted_journal_count: usize,
+    dismissed: bool,
+    expanded: bool,
+) -> Option<PillTriggerModel> {
+    if !should_show_pill(tasks, interrupted_journal_count, dismissed) {
+        return None;
+    }
+    let running_count = tasks.iter().filter(|task| task.is_running()).count();
+    let running = running_count > 0;
+    let has_failed = tasks.iter().any(|task| task.state == TaskState::Failed);
+    let tone = if running {
+        PillTriggerTone::Accent
+    } else if interrupted_journal_count > 0 {
+        PillTriggerTone::Amber
+    } else if has_failed {
+        PillTriggerTone::Danger
+    } else {
+        PillTriggerTone::Success
+    };
+    let badge = if interrupted_journal_count > 0 {
+        Some(interrupted_journal_count)
+    } else if running_count > 1 {
+        Some(running_count)
+    } else if !running && !tasks.is_empty() {
+        Some(tasks.len())
+    } else {
+        None
+    };
+    let badge_tone = if interrupted_journal_count > 0 {
+        PillTriggerTone::Amber
+    } else {
+        tone
+    };
+    let summary = summary_text_for(tasks, interrupted_journal_count);
+    // The badge is a separate signal from the running/last-task summary, so
+    // spell out what it counts whenever the summary does not already say it.
+    // Combined states (running + interrupted, multiple unseen terminal tasks)
+    // must name both the summary and the badge count to hover and screen
+    // readers, not leave the badge unexplained.
+    let badge_detail = if interrupted_journal_count > 0 {
+        Some(format!("{interrupted_journal_count} 个上次中断任务待处理"))
+    } else if running_count > 1 {
+        Some(format!("{running_count} 个后台传输"))
+    } else if !running && !tasks.is_empty() {
+        Some(format!("{} 个任务", tasks.len()))
+    } else {
+        None
+    };
+    let summary_text: &str = summary.as_ref();
+    let detail_text = match badge_detail {
+        Some(detail) if !summary_text.contains(&detail) => format!("{summary_text} · {detail}"),
+        _ => summary_text.to_owned(),
+    };
+    let action = if expanded { "收起" } else { "展开" };
+    let expanded_state = if expanded {
+        "已展开，点击收起"
+    } else {
+        "点击展开任务列表"
+    };
+    Some(PillTriggerModel {
+        running,
+        tone,
+        badge,
+        badge_tone,
+        expanded,
+        tooltip: SharedString::from(format!("{detail_text} · 点击{action}")),
+        accessibility_label: SharedString::from(format!(
+            "后台传输：{detail_text}，{expanded_state}"
+        )),
+    })
+}
+
+fn summary_text_for(tasks: &[TaskSnapshot], interrupted_journal_count: usize) -> SharedString {
+    let running: Vec<&TaskSnapshot> = tasks.iter().filter(|t| t.is_running()).collect();
+    if let Some(first) = running.first() {
+        let chip = status_chip_label_for_task(first);
+        let pct = display_progress_percent(first)
+            .map(|p| format!(" {p}%"))
+            .unwrap_or_default();
+        if running.len() > 1 {
+            return SharedString::from(format!("{chip}{pct} · 共 {} 个后台传输", running.len()));
+        }
+        // Live throughput of the one running task: the measured rate, and an
+        // ETA only when rclone estimated one. With several running tasks the
+        // numbers are omitted, because they would belong to an unnamed one.
+        let live = first
+            .progress
+            .map(|progress| {
+                let mut parts = vec![
+                    crate::views::format::transfer_speed_label(progress.speed_bps).to_string(),
+                ];
+                if let Some(eta) = crate::views::format::transfer_eta_label(progress.eta_secs) {
+                    parts.push(eta.to_string());
+                }
+                format!(" · {}", parts.join(" · "))
+            })
+            .unwrap_or_default();
+        return SharedString::from(format!(
+            "{chip}{pct}{live} · {} · {}",
+            first.progress_label(),
+            first.bandwidth_label()
+        ));
+    }
+
+    if interrupted_journal_count > 0 {
+        return SharedString::from(format!("{interrupted_journal_count} 个上次中断任务待处理"));
+    }
+
+    if let Some(latest) = tasks.last() {
+        return SharedString::from(format!(
+            "{} · {}",
+            status_chip_label_for_task(latest),
+            latest.progress_label()
+        ));
+    }
+
+    SharedString::from("传输空闲")
 }
 
 /// Computes an honest integer percentage `[0, 100]` for a task's progress bar.
@@ -126,7 +287,7 @@ pub(crate) fn status_chip_label(state: TaskState) -> &'static str {
     }
 }
 
-/// Cached floating bottom-right transfer capsule (`36px` ↔ `380px`).
+/// Status-bar transfer trigger state and its anchored `380px` task-list popover.
 pub(crate) struct TransferPillView {
     tasks: Vec<TaskSnapshot>,
     interrupted_journal_count: usize,
@@ -134,8 +295,9 @@ pub(crate) struct TransferPillView {
     dismissed: bool,
     motion_pref: MotionPreference,
     /// Expand/collapse phase, owned by the view rather than keyed to the mounted
-    /// element: the card and the pill are different elements, so the phase has to
-    /// survive the swap to make the collapse read as a transition.
+    /// popover card: the status-bar trigger stays mounted while the card mounts
+    /// and unmounts, so the phase lives here to make expansion fade in over
+    /// `micro_transition` (immediately under Reduce Motion) and collapse cleanly.
     expand_transition: TransitionState<f32>,
     on_cancel: PillCancelHandler,
     on_retry_task: PillRetryTaskHandler,
@@ -200,9 +362,8 @@ impl TransferPillView {
         cx.notify();
     }
 
-    fn toggle_expanded(&mut self, cx: &mut Context<Self>) {
-        self.expanded = !self.expanded;
-        cx.notify();
+    pub(crate) fn toggle_expanded(&mut self, cx: &mut Context<Self>) {
+        self.set_expanded(toggled_expansion(self.expanded), cx);
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
@@ -211,57 +372,14 @@ impl TransferPillView {
         cx.notify();
     }
 
-    fn summary_text(&self) -> SharedString {
-        let running: Vec<&TaskSnapshot> = self.tasks.iter().filter(|t| t.is_running()).collect();
-        if let Some(first) = running.first() {
-            let chip = status_chip_label_for_task(first);
-            let pct = display_progress_percent(first)
-                .map(|p| format!(" {p}%"))
-                .unwrap_or_default();
-            if running.len() > 1 {
-                return SharedString::from(format!(
-                    "{chip}{pct} · 共 {} 个后台传输",
-                    running.len()
-                ));
-            }
-            // Live throughput of the one running task: the measured rate, and an
-            // ETA only when rclone estimated one. With several running tasks the
-            // numbers are omitted, because they would belong to an unnamed one.
-            let live = first
-                .progress
-                .map(|progress| {
-                    let mut parts = vec![
-                        crate::views::format::transfer_speed_label(progress.speed_bps).to_string(),
-                    ];
-                    if let Some(eta) = crate::views::format::transfer_eta_label(progress.eta_secs) {
-                        parts.push(eta.to_string());
-                    }
-                    format!(" · {}", parts.join(" · "))
-                })
-                .unwrap_or_default();
-            return SharedString::from(format!(
-                "{chip}{pct}{live} · {} · {}",
-                first.progress_label(),
-                first.bandwidth_label()
-            ));
-        }
-
-        if self.interrupted_journal_count > 0 {
-            return SharedString::from(format!(
-                "{} 个上次中断任务待处理",
-                self.interrupted_journal_count
-            ));
-        }
-
-        if let Some(latest) = self.tasks.last() {
-            return SharedString::from(format!(
-                "{} · {}",
-                status_chip_label_for_task(latest),
-                latest.progress_label()
-            ));
-        }
-
-        SharedString::from("传输空闲")
+    /// Snapshot for the compact status-bar trigger, `None` when hidden.
+    pub(crate) fn trigger_model(&self) -> Option<PillTriggerModel> {
+        pill_trigger_model(
+            &self.tasks,
+            self.interrupted_journal_count,
+            self.dismissed,
+            self.expanded,
+        )
     }
 
     fn render_progress_bar(&self, task: &TaskSnapshot, palette: &Palette) -> Option<Div> {
@@ -447,80 +565,6 @@ impl TransferPillView {
         row
     }
 
-    fn render_collapsed_pill(&self, expansion: f32, cx: &mut Context<Self>) -> Stateful<Div> {
-        let palette = Palette::current(cx);
-        let has_running = self.tasks.iter().any(TaskSnapshot::is_running);
-        let has_interrupted = self.interrupted_journal_count > 0;
-        let has_failed = self.tasks.iter().any(|t| t.state == TaskState::Failed);
-
-        let accent_border = if has_interrupted && !has_running {
-            palette.amber
-        } else if has_failed && !has_running {
-            palette.danger
-        } else {
-            palette.border_strong
-        };
-
-        let dot_color = if has_running {
-            palette.accent
-        } else if has_interrupted {
-            palette.amber
-        } else if has_failed {
-            palette.danger
-        } else {
-            palette.success
-        };
-
-        h_flex()
-            .id("transfer-pill-collapsed")
-            .h(PILL_HEIGHT)
-            .px_3()
-            .gap_2()
-            .items_center()
-            .rounded_full()
-            .border_1()
-            .border_color(accent_border)
-            .bg(if has_interrupted && !has_running {
-                palette.amber_surface()
-            } else {
-                palette.elevated_bg
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_expanded(cx);
-            }))
-            .child(if has_running {
-                Spinner::new().xsmall().into_any_element()
-            } else {
-                div()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(dot_color)
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .font_medium()
-                    .font_features(tabular_figures())
-                    .text_color(if has_interrupted && !has_running {
-                        palette.amber
-                    } else {
-                        palette.text
-                    })
-                    .child(self.summary_text()),
-            )
-            .child(
-                Icon::new(IconName::ChevronUp)
-                    .xsmall()
-                    .text_color(palette.text_muted),
-            )
-            // Mirror of the card's fade: on collapse the phase is still close to
-            // `1.0`, so the capsule fades back in over the same `135ms` instead
-            // of snapping the moment the card unmounts.
-            .opacity(1.0 - expansion)
-    }
-
     fn render_expanded_card(&self, expansion: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let has_running = self.tasks.iter().any(TaskSnapshot::is_running);
@@ -563,7 +607,7 @@ impl TransferPillView {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(palette.text)
-                                    .child("后台传输胶囊"),
+                                    .child("后台传输任务"),
                             ),
                     )
                     .child(
@@ -586,7 +630,7 @@ impl TransferPillView {
                                         .xsmall()
                                         .icon(IconName::X)
                                         .tooltip("收起并隐藏空闲提示")
-                                        .accessibility_label("关闭传输胶囊")
+                                        .accessibility_label("关闭后台传输提示")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dismiss(cx);
                                         })),
@@ -597,8 +641,8 @@ impl TransferPillView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::ChevronDown)
-                                    .tooltip("折叠为悬浮胶囊")
-                                    .accessibility_label("折叠传输胶囊")
+                                    .tooltip("收起任务列表")
+                                    .accessibility_label("收起后台传输任务列表")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_expanded(cx);
                                     })),
@@ -665,7 +709,7 @@ impl Render for TransferPillView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
         // Sampled before the visibility check so the phase keeps tracking while the
-        // capsule is dismissed. Under Reduce Motion the policy is zero-length, so
+        // popover is dismissed. Under Reduce Motion the policy is zero-length, so
         // this settles on the target in the frame the state flips.
         let expansion = self
             .expand_transition
@@ -677,15 +721,11 @@ impl Render for TransferPillView {
             )
             .value;
 
-        if !self.is_visible() {
+        if !self.is_visible() || !self.expanded {
             return div().id("transfer-pill-hidden").into_any_element();
         }
 
-        if self.expanded {
-            self.render_expanded_card(expansion, cx).into_any_element()
-        } else {
-            self.render_collapsed_pill(expansion, cx).into_any_element()
-        }
+        self.render_expanded_card(expansion, cx).into_any_element()
     }
 }
 
@@ -693,7 +733,8 @@ impl Render for TransferPillView {
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
     use super::{
-        display_progress_percent, should_show_pill, status_chip_label, status_chip_label_for_task,
+        PillTriggerTone, display_progress_percent, pill_trigger_model, should_show_pill,
+        status_chip_label, status_chip_label_for_task, toggled_expansion,
     };
     use crate::services::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
     use olyvo_domain::{CloudPath, VerificationLevel};
@@ -774,6 +815,123 @@ mod tests {
         let mut verified_completed = sample_task(TaskState::Completed);
         verified_completed.phase = None;
         assert_eq!(display_progress_percent(&verified_completed), Some(100));
+    }
+
+    #[test]
+    fn trigger_is_hidden_with_the_card_when_idle_or_dismissed() {
+        assert!(pill_trigger_model(&[], 0, false, false).is_none());
+        assert!(pill_trigger_model(&[], 0, true, false).is_none());
+        assert!(pill_trigger_model(&[], 2, true, false).is_none());
+        assert!(pill_trigger_model(&[], 2, false, false).is_some());
+        let completed = sample_task(TaskState::Completed);
+        assert!(pill_trigger_model(std::slice::from_ref(&completed), 0, true, false).is_none());
+        let running = sample_task(TaskState::Running);
+        assert!(pill_trigger_model(&[running], 0, true, false).is_some());
+    }
+
+    #[test]
+    fn trigger_names_interrupted_count_with_amber_badge() {
+        let model = pill_trigger_model(&[], 2, false, false).expect("interrupted trigger");
+        assert!(!model.running);
+        assert_eq!(model.tone, PillTriggerTone::Amber);
+        assert_eq!(model.badge, Some(2));
+        assert_eq!(model.badge_tone, PillTriggerTone::Amber);
+        assert!(model.tooltip.contains("2 个上次中断任务待处理"));
+        assert!(model.tooltip.contains("展开"));
+        assert!(model.accessibility_label.contains("2 个上次中断任务待处理"));
+        assert!(model.accessibility_label.contains("点击展开任务列表"));
+    }
+
+    #[test]
+    fn trigger_shows_spinner_for_running_and_counts_multiple_runs() {
+        let single = pill_trigger_model(&[sample_task(TaskState::Running)], 0, false, false)
+            .expect("running trigger");
+        assert!(single.running);
+        assert_eq!(single.tone, PillTriggerTone::Accent);
+        assert_eq!(single.badge, None);
+        assert!(single.tooltip.contains("进行中"));
+
+        let mut second = sample_task(TaskState::Running);
+        second.id = 2;
+        let multiple =
+            pill_trigger_model(&[sample_task(TaskState::Running), second], 0, false, false)
+                .expect("multi-running trigger");
+        assert!(multiple.running);
+        assert_eq!(multiple.badge, Some(2));
+        assert!(multiple.tooltip.contains("共 2 个后台传输"));
+    }
+
+    #[test]
+    fn trigger_distinguishes_failed_and_completed_unseen_tasks() {
+        let failed = pill_trigger_model(&[sample_task(TaskState::Failed)], 0, false, false)
+            .expect("failed trigger");
+        assert_eq!(failed.tone, PillTriggerTone::Danger);
+        assert_eq!(failed.badge, Some(1));
+        assert!(failed.tooltip.contains("未完成"));
+
+        let completed = pill_trigger_model(&[sample_task(TaskState::Completed)], 0, false, false)
+            .expect("completed trigger");
+        assert_eq!(completed.tone, PillTriggerTone::Success);
+        assert_eq!(completed.badge, Some(1));
+        assert!(completed.tooltip.contains("已完成"));
+        assert!(completed.tooltip.contains("1 个任务"));
+        assert!(completed.accessibility_label.contains("1 个任务"));
+    }
+
+    #[test]
+    fn trigger_names_interrupted_badge_alongside_running_summary() {
+        let running = sample_task(TaskState::Running);
+        let model = pill_trigger_model(&[running], 2, false, false)
+            .expect("running plus interrupted trigger");
+        assert!(model.running);
+        assert_eq!(model.tone, PillTriggerTone::Accent);
+        assert_eq!(model.badge, Some(2));
+        assert_eq!(model.badge_tone, PillTriggerTone::Amber);
+        assert!(model.tooltip.contains("进行中"));
+        assert!(model.tooltip.contains("2 个上次中断任务待处理"));
+        assert!(model.accessibility_label.contains("进行中"));
+        assert!(model.accessibility_label.contains("2 个上次中断任务待处理"));
+    }
+
+    #[test]
+    fn trigger_names_the_unseen_task_count_for_multiple_terminal_tasks() {
+        let mut first = sample_task(TaskState::Failed);
+        first.id = 1;
+        let mut second = sample_task(TaskState::Completed);
+        second.id = 2;
+        let mut third = sample_task(TaskState::Completed);
+        third.id = 3;
+        let model = pill_trigger_model(&[first, second, third], 0, false, false)
+            .expect("multiple terminal trigger");
+        assert_eq!(model.badge, Some(3));
+        assert!(model.tooltip.contains("已完成"));
+        assert!(model.tooltip.contains("3 个任务"));
+        assert!(model.accessibility_label.contains("3 个任务"));
+    }
+
+    #[test]
+    fn trigger_click_toggles_popover_open_and_closed() {
+        let expanded = toggled_expansion(false);
+        assert!(expanded);
+        let open = pill_trigger_model(&[], 2, false, expanded).expect("open trigger");
+        assert!(open.expanded);
+        assert!(open.tooltip.contains("收起"));
+
+        let collapsed = toggled_expansion(expanded);
+        assert!(!collapsed);
+        let closed = pill_trigger_model(&[], 2, false, collapsed).expect("closed trigger");
+        assert!(!closed.expanded);
+        assert!(closed.tooltip.contains("展开"));
+    }
+
+    #[test]
+    fn trigger_reflects_expanded_state_in_tooltip_and_label() {
+        let collapsed = pill_trigger_model(&[], 2, false, false).expect("collapsed trigger");
+        let expanded = pill_trigger_model(&[], 2, false, true).expect("expanded trigger");
+        assert!(!collapsed.expanded);
+        assert!(expanded.expanded);
+        assert!(expanded.tooltip.contains("收起"));
+        assert!(expanded.accessibility_label.contains("已展开，点击收起"));
     }
 
     #[test]
