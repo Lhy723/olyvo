@@ -1211,7 +1211,10 @@ pub(crate) fn about_text(cx: &App) -> Div {
         .gap_2()
         .text_sm()
         .text_color(cx.theme().muted_foreground)
-        .child("Olyvo 0.1.0 · 本地优先的多云盘客户端。")
+        .child(format!(
+            "Olyvo {} · 本地优先的多云盘客户端。",
+            env!("CARGO_PKG_VERSION")
+        ))
         .child(
             "复制安全模式：复制只写入目标位置，同名默认跳过；不会覆盖、删除或移动文件，也不会读取或显示 rclone 配置内容。",
         )
