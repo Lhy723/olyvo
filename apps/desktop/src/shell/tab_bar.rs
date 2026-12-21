@@ -10,11 +10,21 @@ use crate::motion::{
     MICRO_MS, TAB_REORDER_MS, arc_ease_out, effective_duration_ms, effective_reduce_motion,
     micro_transition,
 };
+use crate::views::sidebar::{SIDEBAR_TOGGLE_SIZE_REM, expanded_toggle_center_y_px};
 use gpui_kit::base::{Interpolate, transition};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 
 /// Gap between tabs, matching `gap_1p5()` on the tab bar.
 const TAB_GAP_PX: f32 = 6.0;
+/// Fixed height of the integrated tab bar row.
+const TAB_BAR_HEIGHT_PX: f32 = 36.0;
+/// Root font size anchoring the shared geometry constants.
+const STANDARD_REM_PX: f32 = 16.0;
+/// Top edge of the collapsed toggle inside the tab bar. The tab bar starts at
+/// the window top, so anchoring the expanded toggle's vertical center yields
+/// the same 14px top edge the expanded toggle has in the sidebar header.
+const COLLAPSED_TOGGLE_TOP_PX: f32 =
+    expanded_toggle_center_y_px(STANDARD_REM_PX) - STANDARD_REM_PX * SIDEBAR_TOGGLE_SIZE_REM / 2.0;
 
 /// Popup callbacks run outside the tab pill's listener. Defer the store write
 /// so its synchronous `Changed` subscription cannot refresh the same entity
@@ -208,7 +218,7 @@ impl OlyvoApp {
             .id("workspace-tab-bar")
             .opacity(tab_bar_phase)
             .w_full()
-            .h(px(36.))
+            .h(px(TAB_BAR_HEIGHT_PX))
             .flex_shrink_0()
             .items_center()
             .gap_1p5()
@@ -267,14 +277,23 @@ impl OlyvoApp {
                         .window_control_area(WindowControlArea::Drag),
                 )
                 .child(
-                    SidebarToggleButton::new()
-                        .collapsed(true)
-                        .accessibility_label("展开侧边栏")
-                        .on_click(move |_, _, cx| {
-                            store_sidebar.update(cx, |s, cx| {
-                                s.dispatch(Command::ToggleSidebar, cx);
-                            });
-                        }),
+                    div()
+                        .id("tabbar-collapsed-toggle-slot")
+                        .h_full()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_start()
+                        .pt(px(COLLAPSED_TOGGLE_TOP_PX))
+                        .child(
+                            SidebarToggleButton::new()
+                                .collapsed(true)
+                                .accessibility_label("展开侧边栏")
+                                .on_click(move |_, _, cx| {
+                                    store_sidebar.update(cx, |s, cx| {
+                                        s.dispatch(Command::ToggleSidebar, cx);
+                                    });
+                                }),
+                        ),
                 )
             })
             .children(
@@ -488,5 +507,45 @@ impl OlyvoApp {
                 ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COLLAPSED_TOGGLE_TOP_PX, STANDARD_REM_PX, TAB_BAR_HEIGHT_PX};
+    use crate::theme::typography::UiFontSize;
+    use crate::views::sidebar::{
+        SIDEBAR_TOGGLE_SIZE_REM, expanded_toggle_center_y_px, expanded_toggle_top_px,
+    };
+
+    /// Vertical center of the collapsed sidebar toggle from the window top.
+    fn collapsed_toggle_center_y_px(rem_px: f32) -> f32 {
+        COLLAPSED_TOGGLE_TOP_PX + rem_px * SIDEBAR_TOGGLE_SIZE_REM / 2.0
+    }
+
+    #[test]
+    fn collapsed_and_expanded_sidebar_toggle_vertical_centers_match() {
+        assert_eq!(TAB_BAR_HEIGHT_PX, 36.0);
+        assert_eq!(COLLAPSED_TOGGLE_TOP_PX, 14.0);
+        for size in UiFontSize::ALL {
+            let rem_px = f32::from(size.rem_px());
+            let expanded_top = expanded_toggle_top_px(rem_px);
+            assert!(
+                (expanded_top - COLLAPSED_TOGGLE_TOP_PX).abs() < 0.001,
+                "{size:?}: expanded top {expanded_top} vs collapsed {COLLAPSED_TOGGLE_TOP_PX}"
+            );
+            let expanded_center = expanded_toggle_center_y_px(rem_px);
+            let collapsed_center = collapsed_toggle_center_y_px(rem_px);
+            assert!(
+                (expanded_center - collapsed_center).abs() < 0.001,
+                "{size:?}: expanded center {expanded_center} vs collapsed {collapsed_center}"
+            );
+            let half_button = rem_px * SIDEBAR_TOGGLE_SIZE_REM / 2.0;
+            assert!((expanded_center - (expanded_top + half_button)).abs() < 0.001);
+        }
+        // Standard 16px root: a 24px button at 14px top has its center at 26px.
+        assert_eq!(expanded_toggle_top_px(STANDARD_REM_PX), 14.0);
+        assert_eq!(collapsed_toggle_center_y_px(STANDARD_REM_PX), 26.0);
+        assert_eq!(expanded_toggle_center_y_px(STANDARD_REM_PX), 26.0);
     }
 }

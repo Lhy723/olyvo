@@ -30,6 +30,30 @@ use gpui_kit::*;
 use olyvo_domain::CloudPath;
 use std::rc::Rc;
 
+/// `SidebarToggleButton` wraps an icon-only `Button::small()`, which GPUI Kit
+/// sizes with `size_6` (`1.5rem`).
+pub(crate) const SIDEBAR_TOGGLE_SIZE_REM: f32 = 1.5;
+/// GPUI Kit's `Sidebar` header wrapper applies `pt_3` (`0.75rem`) above the
+/// caller's header view.
+const SIDEBAR_HEADER_PADDING_TOP_REM: f32 = 0.75;
+/// Height of the toggle row (`h(px(28.))`) in `SidebarView`'s header.
+const SIDEBAR_TOGGLE_ROW_PX: f32 = 28.0;
+
+/// Top edge of the expanded sidebar toggle from the window top.
+///
+/// GPUI Kit's `Sidebar` header wrapper adds `pt_3` (`0.75rem`) and the 28px
+/// row centers the `1.5rem` button, so the padding and the centering offset
+/// cancel to a constant 14px at every root font size.
+pub(crate) const fn expanded_toggle_top_px(rem_px: f32) -> f32 {
+    rem_px * SIDEBAR_HEADER_PADDING_TOP_REM
+        + (SIDEBAR_TOGGLE_ROW_PX - rem_px * SIDEBAR_TOGGLE_SIZE_REM) / 2.0
+}
+
+/// Vertical center of the expanded sidebar toggle from the window top.
+pub(crate) const fn expanded_toggle_center_y_px(rem_px: f32) -> f32 {
+    expanded_toggle_top_px(rem_px) + rem_px * SIDEBAR_TOGGLE_SIZE_REM / 2.0
+}
+
 /// Returns the semantic `(dot_color, status_label)` for an account's honest
 /// live-probe status. Never maps `Unprobed` or `Failed` to a connected green dot.
 pub(crate) fn probe_indicator(status: ProbeStatus, palette: &Palette) -> (Hsla, &'static str) {
