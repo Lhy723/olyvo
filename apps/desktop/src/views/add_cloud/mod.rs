@@ -53,6 +53,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_FRIENDLY_LABEL_LEN: usize = 128;
 
+/// Footer disclosure kept accurate: imported remotes are discovered through a
+/// read-only probe that consults the user's personal rclone config, and Olyvo
+/// never modifies that config.
+pub(crate) const ADD_CLOUD_FOOTER_PRIVACY: &str =
+    "外部导入的 rclone 云盘只读 · 不会修改你的 rclone 配置";
+
 /// Three segments of `AddCloudView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum AddCloudTab {
@@ -203,11 +209,11 @@ impl ConfirmationViewModel {
     #[cfg(test)]
     pub(crate) fn summary_lines(&self) -> Vec<String> {
         let mut lines = vec![
-            format!("后端：{} · remote：{}", self.backend, self.remote),
+            format!("云盘类型：{} · 标识：{}", self.backend, self.remote),
             self.target_notice.to_owned(),
         ];
         if let Some(label) = &self.friendly_label {
-            lines.push(format!("友好名称（仅存于 remotes_meta.json）：{label}"));
+            lines.push(format!("友好名称：{label}"));
         }
         for row in &self.rows {
             lines.push(format!("{}: {}", row.label, row.display_value));
@@ -291,7 +297,7 @@ impl AddCloudView {
         cx: &mut Context<Self>,
     ) -> Self {
         let quick_remote_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("可选远端名（留空自动生成，如 google_drive）")
+            InputState::new(window, cx).placeholder("可选云盘名称（留空自动生成，如 google_drive）")
         });
         let quick_label_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("可选友好名称，例如：个人 Google Drive")
@@ -311,7 +317,7 @@ impl AddCloudView {
         });
         let remote_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("remote 名：小写字母、数字、下划线，例如 nas_home")
+                .placeholder("云盘名称：小写字母、数字、下划线，例如 nas_home")
         });
         let label_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("可选友好名称，例如：家用 NAS"));
@@ -969,14 +975,14 @@ impl Render for AddCloudView {
                         div()
                             .text_xs()
                             .text_color(palette.text_subtle)
-                            .child("不读写你的个人 rclone 配置 · 外部导入云盘只读"),
+                            .child(ADD_CLOUD_FOOTER_PRIVACY),
                     ),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(palette.text_subtle)
-                    .child("应用独占配置 · 0600"),
+                    .child("Olyvo 云盘配置 · 仅保存于本机"),
             );
 
         div()

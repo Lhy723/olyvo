@@ -2,8 +2,9 @@
 //!
 //! This module is the only place that writes `rclone.conf`. It accepts a
 //! destination directory injected by the caller so tests never touch the real
-//! user config or home directory. The user's `~/.config/rclone/rclone.conf`
-//! and `RCLONE_CONFIG` are never read, written or renamed.
+//! user config or home directory. This module never writes or renames the
+//! user's `~/.config/rclone/rclone.conf` or `RCLONE_CONFIG`; imported remotes
+//! are only discovered through the adapter's read-only default-config probe.
 //!
 //! Secrets are supplied by the caller at confirmation time and exist only in
 //! the request passed to the adapter's argv. They are never formatted into an
@@ -68,10 +69,10 @@ impl ConfigSinkError {
     pub fn message(self) -> &'static str {
         match self {
             Self::InvalidDraft => {
-                "配置草稿无效。请返回检查后端、remote 名和必填字段后重试；没有写入任何文件。"
+                "配置无效。请返回检查云盘类型、名称和必填字段后重试；没有写入任何文件。"
             }
             Self::RemoteConflict => {
-                "应用独占配置里已经有同名 remote。Olyvo 不会覆盖它；请换一个名字，或先删除已有 remote。"
+                "Olyvo 的云盘配置里已经有同名云盘。Olyvo 不会覆盖它；请换一个名字，或先删除已有云盘。"
             }
             Self::MissingSecret => {
                 "有密钥字段缺少值。请回到表单重新填写被标记为已设置的密钥；没有写入任何文件。"
@@ -83,29 +84,29 @@ impl ConfigSinkError {
                 "当前本机 rclone 版本低于 1.76.0，请升级后重试；没有打开浏览器，原配置保持不变。"
             }
             Self::AuthorizeFailed => {
-                "浏览器 OAuth 授权失败或未返回有效令牌，已取消写入；原配置保持不变。请检查网络、账号权限或自定义 Client ID 后重试。"
+                "浏览器授权失败或没有返回有效登录凭证，已取消写入；原配置保持不变。请检查网络、账号权限或自定义客户端 ID 后重试。"
             }
             Self::AuthorizeTimedOut => {
-                "等待系统浏览器完成授权超时，本地回调已停止；没有写入任何文件，请重试。"
+                "等待系统浏览器完成授权超时，已停止等待；没有写入任何文件，请重试。"
             }
-            Self::AuthorizeCancelled => "已取消本次浏览器授权并终止回调进程；原配置保持不变。",
+            Self::AuthorizeCancelled => "已取消本次浏览器授权；原配置保持不变。",
             Self::BackupFailed => {
-                "写前备份失败，已停止写入。原配置保持不变；请检查应用数据目录权限和磁盘空间后重试。"
+                "修改前自动备份失败，已停止写入。原配置保持不变；请检查数据目录权限和磁盘空间后重试。"
             }
             Self::WriteFailed => {
-                "rclone 拒绝写入配置。原配置已从备份恢复（若是新建配置已清理未完成项）；请检查字段和后端要求后重试。"
+                "rclone 拒绝写入配置。原配置已从备份恢复（如果是新建配置，已清理未完成项）；请检查字段和云盘要求后重试。"
             }
             Self::RollbackFailed => {
-                "写入失败，且自动恢复备份也失败了。请保留应用数据目录并联系支持；不要手动删除备份文件。"
+                "写入失败，自动恢复备份也失败了。请保留应用数据目录并联系支持；不要手动删除备份文件。"
             }
             Self::PermissionDenied => {
-                "没有权限访问应用独占配置目录（macOS 为 ~/Library/Application Support/Olyvo，Windows 为 %APPDATA%\\Olyvo）。请检查权限后重试；原配置保持不变。"
+                "没有权限访问 Olyvo 的数据目录。请检查权限后重试；原配置保持不变。"
             }
             Self::UnexpectedChange => {
-                "配置在写入期间发生变化，已停止操作。请重试；如果连续出现，请检查是否有其他程序同时在修改该文件。"
+                "配置在写入期间发生变化，已停止操作。请重试；如果连续出现，请检查是否有其他程序同时在修改配置。"
             }
             Self::ProbeFailed => {
-                "配置写入后 live probe 未通过，已回滚原配置，因此不会显示为已连接。请检查网络和账号权限后重试。"
+                "配置写入后连接检测未通过，已自动恢复原配置，因此不会显示为已连接。请检查网络和账号权限后重试。"
             }
         }
     }
@@ -366,7 +367,7 @@ impl ConfigSink {
             Ok(Some(path)) => RollbackState::Available { path },
             Ok(None) => RollbackState::NoBackup,
             Err(_) => RollbackState::Unavailable {
-                reason: "无法读取应用独占配置目录中的备份文件",
+                reason: "无法读取 Olyvo 配置目录中的备份文件",
             },
         }
     }

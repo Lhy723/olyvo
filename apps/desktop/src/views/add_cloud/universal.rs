@@ -60,7 +60,7 @@ impl AddCloudView {
                 div()
                     .text_sm()
                     .text_color(palette.text_muted)
-                    .child("按本机 rclone schema 填写字段；配置只写入 Olyvo 应用独占文件。"),
+                    .child("按本机 rclone 支持的字段填写；配置只保存在 Olyvo 自己的云盘配置中。"),
             );
         let mut body = v_flex().w_full().gap_3().child(intro);
 
@@ -76,7 +76,7 @@ impl AddCloudView {
                                 .child("读取本机 rclone 支持的全部协议 schema"),
                         )
                         .child(div().text_xs().text_color(palette.text_muted).child(
-                            "读取本机 rclone providers（空 --config=），不读取你的 rclone.conf。",
+                            "读取本机 rclone 支持的协议列表，不会修改你个人 rclone 的配置。",
                         ))
                         .child(
                             h_flex().child(
@@ -399,11 +399,11 @@ impl AddCloudView {
         // Remote name + validation
         let remote_valid = valid_app_owned_remote_input(&draft.remote);
         let remote_hint = if draft.remote.starts_with("olyvo_") {
-            "remote 名不能以 olyvo_ 开头（olyvo_ 保留给 OAuth 托管账号）。"
+            "云盘名称不能以 olyvo_ 开头（olyvo_ 保留给 OAuth 登录账号）。"
         } else if remote_valid || !self.name_blurred {
             "使用小写字母、数字或下划线（a-z0-9_），例如 home_nas。"
         } else {
-            "remote 名无效：仅允许小写字母、数字和下划线，且不能为空。"
+            "云盘名称无效：仅允许小写字母、数字和下划线，且不能为空。"
         };
         let remote_hint_color =
             if draft.remote.starts_with("olyvo_") || (!remote_valid && self.name_blurred) {
@@ -427,7 +427,7 @@ impl AddCloudView {
                                 .text_xs()
                                 .font_medium()
                                 .text_color(palette.text)
-                                .child("remote 名称 *"),
+                                .child("云盘名称 *"),
                         )
                         .child(
                             div()
@@ -482,9 +482,8 @@ impl AddCloudView {
                             palette.text_subtle
                         })
                         .child(
-                            label_error.unwrap_or(
-                                "仅用于侧栏与列表展示，写入本机 0600 remotes_meta.json（不含任何凭据）。",
-                            ),
+                            label_error
+                                .unwrap_or("仅用于侧栏与列表展示，保存在本机（不含任何凭据）。"),
                         ),
                 ),
         );
@@ -608,7 +607,7 @@ impl AddCloudView {
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_muted)
-                                    .child("请填写所有必填字段与合法 remote 名"),
+                                    .child("请填写所有必填字段与合法的云盘名称"),
                             )
                         })
                         .child(
@@ -657,7 +656,7 @@ impl AddCloudView {
                             .text_size(px(14.))
                             .font_semibold()
                             .text_color(palette.text)
-                            .child("写前安全确认"),
+                            .child("保存前安全确认"),
                     )
                     .child(
                         Button::new("universal-back-form")
@@ -677,14 +676,14 @@ impl AddCloudView {
                     .text_xs()
                     .font_semibold()
                     .text_color(palette.text)
-                    .child(format!("后端：{} · remote：{}", vm.backend, vm.remote)),
+                    .child(format!("云盘类型：{} · 标识：{}", vm.backend, vm.remote)),
             )
             .when_some(vm.friendly_label.clone(), |col, label| {
                 col.child(
                     div()
                         .text_xs()
                         .text_color(palette.accent_text)
-                        .child(format!("友好名称（仅存于 remotes_meta.json）：{label}")),
+                        .child(format!("友好名称：{label}")),
                 )
             })
             .child(
@@ -803,7 +802,7 @@ impl AddCloudView {
         panel = panel
             .child(
                 Alert::warning("universal-storage-warning", vm.storage_notice)
-                    .title("明文存储、ps 参数暴露与 0600 备份提示"),
+                    .title("明文保存与自动备份提示"),
             )
             .child(
                 div()
@@ -838,7 +837,7 @@ impl AddCloudView {
                                 .primary()
                                 .small()
                                 .label(if config.sink.is_writing() {
-                                    "写入并 live probe 中…"
+                                    "正在保存并检测连接…"
                                 } else {
                                     "写入并连接"
                                 })
@@ -892,7 +891,7 @@ impl AddCloudView {
                         Alert::success(
                             "universal-sink-success",
                             format!(
-                                "{success} 已写入应用独占配置并通过 live probe，现在可安全浏览。"
+                                "{success} 已保存到 Olyvo 云盘配置并通过连接检测，现在可以浏览该云盘了。"
                             ),
                         )
                         .title("连接已验证"),

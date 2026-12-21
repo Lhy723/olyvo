@@ -214,10 +214,8 @@ pub(super) fn render_editing_view(
     let PreviewContent::Editing(session) = &sheet.content else {
         unreachable!()
     };
-    let backup_hint = format!(
-        "已写入 0600 编辑前备份：{}；回写前将校验云端文件是否被外部修改。",
-        session.backup.path.display()
-    );
+    let backup_hint =
+        "已自动保存编辑前备份；写回前会检查云端文件是否被其他设备或客户端修改。".to_owned();
     let is_saving = matches!(session.phase, EditPhase::Saving);
     let mut col = v_flex().w_full().gap_2p5();
     match &session.phase {

@@ -54,7 +54,7 @@ mod transfer;
 mod updates;
 
 pub(crate) const DATA_DIR_DISPLAY_PATH: &str = "~/Library/Application Support/Olyvo";
-pub(crate) const INDEX_PRIVACY_SUMMARY: &str = "默认关闭（Opt-in）。启用后仅在本机 SQLite FTS5 数据库（目录 0700 / 文件 0600）记录文件名、相对路径、大小与修改时间；绝不读取文件内容、哈希、缩略图或 OCR，日志不记录任何查询词或路径。";
+pub(crate) const INDEX_PRIVACY_SUMMARY: &str = "默认关闭。启用后仅在 Olyvo 本机数据库中记录文件名、相对路径、大小与修改时间；绝不读取文件内容、哈希、缩略图或 OCR，日志不记录任何查询词或路径。";
 
 const DOWNLOAD_RUN_DIR_PREFIX: &str = "olyvo-download-";
 
@@ -153,17 +153,17 @@ pub(crate) fn build_diagnostics_summary(
     rollback_reason: Option<&str>,
 ) -> DiagnosticsSummary {
     let rollback_status = if rollback_available {
-        "可用（存在 0600 写前备份快照，可在「云盘管理 → 已连接」中恢复）".to_owned()
+        "可用（已有修改前自动备份，可在「云盘管理 → 已连接」中恢复）".to_owned()
     } else if let Some(reason) = rollback_reason {
         format!("不可用（{reason}）")
     } else {
-        "暂无备份快照（首次写入或删除应用独占配置前自动生成 0600 备份）".to_owned()
+        "暂无备份（首次写入或删除 Olyvo 云盘配置前会自动备份）".to_owned()
     };
 
     DiagnosticsSummary {
         rclone_status: rclone_status.to_owned(),
         rclone_version: rclone_version.unwrap_or("未检测到").to_owned(),
-        data_dir_path: format!("{DATA_DIR_DISPLAY_PATH}（目录 0700 / 文件 0600）"),
+        data_dir_path: format!("{DATA_DIR_DISPLAY_PATH}（仅当前电脑账户可读）"),
         rollback_status,
         rollback_available,
     }
@@ -992,27 +992,33 @@ mod tests {
         assert_eq!(available.rclone_version, "v1.76.0");
         assert!(available.data_dir_path.contains(DATA_DIR_DISPLAY_PATH));
         assert!(available.rollback_available);
-        assert!(available.rollback_status.contains("0600"));
+        assert!(available.rollback_status.contains("修改前自动备份"));
+        assert!(!available.rollback_status.contains("0600"));
+        assert!(!available.data_dir_path.contains("0600"));
+        assert!(!available.data_dir_path.contains("0700"));
 
         let unavailable = build_diagnostics_summary(
             "已连接",
             None,
             false,
-            Some("无法读取应用独占配置目录中的备份文件"),
+            Some("无法读取 Olyvo 配置目录中的备份文件"),
         );
         assert_eq!(unavailable.rclone_version, "未检测到");
         assert!(!unavailable.rollback_available);
         assert!(
             unavailable
                 .rollback_status
-                .contains("无法读取应用独占配置目录中的备份文件")
+                .contains("无法读取 Olyvo 配置目录中的备份文件")
         );
 
         let no_backup = build_diagnostics_summary("尚未配置云盘", Some("v1.76.2"), false, None);
         assert!(!no_backup.rollback_available);
-        assert!(no_backup.rollback_status.contains("暂无备份快照"));
-        assert!(INDEX_PRIVACY_SUMMARY.contains("0700"));
-        assert!(INDEX_PRIVACY_SUMMARY.contains("0600"));
+        assert!(no_backup.rollback_status.contains("暂无备份"));
+        assert!(!no_backup.rollback_status.contains("0600"));
+        assert!(!no_backup.rollback_status.contains("应用独占"));
+        assert!(INDEX_PRIVACY_SUMMARY.contains("本机数据库"));
+        assert!(!INDEX_PRIVACY_SUMMARY.contains("0700"));
+        assert!(!INDEX_PRIVACY_SUMMARY.contains("0600"));
     }
 
     #[test]

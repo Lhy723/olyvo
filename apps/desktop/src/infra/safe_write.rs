@@ -20,9 +20,9 @@ const SAFE_OP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn make_client_for_path(path: &CloudPath) -> Result<RcloneClient, String> {
     if path.is_app_owned() {
         let data_dir = olyvo_journal::default_data_dir()
-            .ok_or_else(|| "无法定位应用数据目录，未修改远端文件。".to_owned())?;
+            .ok_or_else(|| "无法定位 Olyvo 数据目录，未修改云端文件。".to_owned())?;
         let owned = AppOwnedConfigPath::new(data_dir)
-            .map_err(|_| "无法初始化应用独占配置路径，未修改远端文件。".to_owned())?;
+            .map_err(|_| "无法初始化 Olyvo 云盘配置路径，未修改云端文件。".to_owned())?;
         Ok(RcloneClient::new().with_app_config(owned))
     } else {
         Ok(RcloneClient::new())
@@ -297,14 +297,13 @@ pub(crate) fn create_edit_backup(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("olyvo-edit-{}-{stamp}", std::process::id()));
-    ensure_data_dir(&dir)
-        .map_err(|_| "无法创建 0700 私密编辑备份目录，未进入编辑模式。".to_owned())?;
+    ensure_data_dir(&dir).map_err(|_| "无法创建本地编辑备份目录，未进入编辑模式。".to_owned())?;
     let clean = entry_name.replace(['/', '\\', '\0'], "_");
     let backup_path = dir.join(format!("{clean}.olyvo-edit-backup"));
     fs::write(&backup_path, original_text.as_bytes())
         .map_err(|_| "无法写入本地编辑前备份文件，未进入编辑模式。".to_owned())?;
     ensure_private_file_mode(&backup_path)
-        .map_err(|_| "无法收紧本地备份文件权限为 0600，未进入编辑模式。".to_owned())?;
+        .map_err(|_| "无法设置本地备份文件的访问权限，未进入编辑模式。".to_owned())?;
     Ok(EditBackup {
         dir,
         path: backup_path,
@@ -397,15 +396,14 @@ pub(crate) fn execute_edit_write_back_with_client(
         .map_or(0, |d| d.as_nanos());
     let stage_dir =
         std::env::temp_dir().join(format!("olyvo-stage-{}-{stamp}", std::process::id()));
-    ensure_data_dir(&stage_dir)
-        .map_err(|_| "无法创建 0700 暂存目录，未修改远端文件。".to_owned())?;
+    ensure_data_dir(&stage_dir).map_err(|_| "无法创建本地临时目录，未修改云端文件。".to_owned())?;
     let clean_name = target_name.replace(['/', '\\', '\0'], "_");
     let stage_path = stage_dir.join(clean_name);
     if fs::write(&stage_path, edited_text.as_bytes()).is_err()
         || ensure_private_file_mode(&stage_path).is_err()
     {
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err("无法安全写入 0600 本地暂存文件，未修改远端文件。".to_owned());
+        return Err("无法安全写入本地临时文件，未修改云端文件。".to_owned());
     }
     let staged_len = edited_text.len() as u64;
 
