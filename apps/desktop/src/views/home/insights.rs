@@ -358,7 +358,7 @@ impl HomeView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Eye)
-                            .label("预览")
+                            .tooltip("预览")
                             .accessibility_label(format!("预览 {}", row.name))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
@@ -381,7 +381,8 @@ impl HomeView {
                         )))
                         .ghost()
                         .xsmall()
-                        .label("定位到目录")
+                        .icon(IconName::FolderSearch)
+                        .tooltip("定位到目录")
                         .accessibility_label(format!("在浏览中定位 {}", row.name))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.reveal_row(&reveal, cx);
@@ -393,7 +394,8 @@ impl HomeView {
                         )))
                         .ghost()
                         .xsmall()
-                        .label("复制路径")
+                        .icon(IconName::Copy)
+                        .tooltip("复制路径")
                         .accessibility_label(format!("复制 {} 的云端路径", row.name))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.copy_row_path(&copy, cx);
@@ -453,7 +455,8 @@ impl HomeView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
-                            .label("刷新洞察")
+                            .tooltip("刷新洞察")
+                            .accessibility_label(format!("刷新洞察：{title}"))
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_insights(cx))),
                     ),
             )
