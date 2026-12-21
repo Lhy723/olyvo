@@ -1,7 +1,7 @@
 //! Software update settings page (SettingsView::updates_page).
 
 use super::*;
-use crate::services::update_service::UpdatePhase;
+use crate::services::update_service::{UpdatePhase, UpdateService};
 use std::rc::Rc;
 
 pub(crate) const UPDATE_DEV_BUILD_WARNING: &str =
@@ -83,6 +83,37 @@ pub(crate) fn install_confirmation_copy(version: &str, current_version: &str) ->
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoUpdateChangeSource {
+    UserToggle,
+    PageReset,
+}
+
+pub(crate) const fn auto_update_requests_check(
+    enabled: bool,
+    source: AutoUpdateChangeSource,
+) -> bool {
+    enabled && matches!(source, AutoUpdateChangeSource::UserToggle)
+}
+
+pub(crate) fn apply_auto_update_preference(
+    bridge: &Entity<SettingsBridge>,
+    service: &Entity<UpdateService>,
+    enabled: bool,
+    source: AutoUpdateChangeSource,
+    cx: &mut App,
+) {
+    let callback = bridge
+        .read(cx)
+        .callbacks
+        .on_change_auto_update_check
+        .clone();
+    callback(enabled, cx);
+    if auto_update_requests_check(enabled, source) {
+        service.update(cx, |service, cx| service.check_now(cx));
+    }
+}
+
 impl SettingsView {
     pub(super) fn updates_page(&self) -> SettingPage {
         let bridge = self.bridge.clone();
@@ -99,15 +130,13 @@ impl SettingsView {
             &["更新", "升级", "自动", "update", "upgrade"],
             move |cx| get_service.read(cx).auto_check,
             move |enabled, cx| {
-                let callback = set_bridge
-                    .read(cx)
-                    .callbacks
-                    .on_change_auto_update_check
-                    .clone();
-                callback(enabled, cx);
-                if enabled {
-                    set_service.update(cx, |service, cx| service.check_now(cx));
-                }
+                apply_auto_update_preference(
+                    &set_bridge,
+                    &set_service,
+                    enabled,
+                    AutoUpdateChangeSource::UserToggle,
+                    cx,
+                );
             },
             None,
             &resets,
@@ -116,16 +145,18 @@ impl SettingsView {
         // "恢复默认" restores the persisted preference without triggering a
         // network check, matching the behavior of every other settings page.
         let reset_service = update_service.clone();
+        let reset_service_for_dirty = update_service.clone();
         let reset_bridge = bridge.clone();
         resets.register(
-            Rc::new(move |cx: &App| !reset_service.read(cx).auto_check),
+            Rc::new(move |cx: &App| !reset_service_for_dirty.read(cx).auto_check),
             Rc::new(move |_window: &mut Window, cx: &mut App| {
-                let callback = reset_bridge
-                    .read(cx)
-                    .callbacks
-                    .on_change_auto_update_check
-                    .clone();
-                callback(true, cx);
+                apply_auto_update_preference(
+                    &reset_bridge,
+                    &reset_service,
+                    true,
+                    AutoUpdateChangeSource::PageReset,
+                    cx,
+                );
             }),
         );
 
@@ -541,9 +572,10 @@ impl SettingsView {
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
-        UPDATE_DEV_BUILD_WARNING, UPDATE_NOTES_MAX_HEIGHT, UPDATE_NOTES_TITLE,
-        UPDATE_PROGRESS_BAR_HEIGHT, help, install_confirmation_copy, update_dev_build_warning,
-        update_download_progress, update_panel_actions,
+        AutoUpdateChangeSource, UPDATE_DEV_BUILD_WARNING, UPDATE_NOTES_MAX_HEIGHT,
+        UPDATE_NOTES_TITLE, UPDATE_PROGRESS_BAR_HEIGHT, auto_update_requests_check, help,
+        install_confirmation_copy, update_dev_build_warning, update_download_progress,
+        update_panel_actions,
     };
     use crate::services::update_service::{AvailableUpdate, UpdateFailureKind, UpdatePhase};
     use olyvo_update::UpdateTarget;
@@ -733,6 +765,26 @@ mod tests {
         assert!(body.contains("退出") && body.contains("重新启动"));
         assert!(body.contains("Olyvo.app"));
         assert!(body.contains("回滚") && body.contains("恢复"));
+    }
+
+    #[test]
+    fn page_reset_restores_preference_without_requesting_a_check() {
+        assert!(!auto_update_requests_check(
+            true,
+            AutoUpdateChangeSource::PageReset
+        ));
+        assert!(!auto_update_requests_check(
+            false,
+            AutoUpdateChangeSource::PageReset
+        ));
+        assert!(auto_update_requests_check(
+            true,
+            AutoUpdateChangeSource::UserToggle
+        ));
+        assert!(!auto_update_requests_check(
+            false,
+            AutoUpdateChangeSource::UserToggle
+        ));
     }
 
     #[test]

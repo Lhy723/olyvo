@@ -318,20 +318,37 @@ impl UpdateService {
         }
     }
 
+    /// Arms the inline install confirmation only for a supported build that is
+    /// in the `Ready` phase. Returns `true` when the flag changed.
+    pub(crate) fn arm_install_confirmation(&mut self) -> bool {
+        if !self.install_supported
+            || !matches!(self.phase, UpdatePhase::Ready { .. })
+            || self.confirming_install
+        {
+            return false;
+        }
+        self.confirming_install = true;
+        true
+    }
+
+    /// Disarms the inline install confirmation; returns `true` when it was armed.
+    pub(crate) fn disarm_install_confirmation(&mut self) -> bool {
+        if !self.confirming_install {
+            return false;
+        }
+        self.confirming_install = false;
+        true
+    }
+
     /// Arm the inline confirmation before replacing the app bundle and quitting.
     pub(crate) fn request_install_confirmation(&mut self, cx: &mut Context<Self>) {
-        if !self.install_supported || !matches!(self.phase, UpdatePhase::Ready { .. }) {
-            return;
-        }
-        if !self.confirming_install {
-            self.confirming_install = true;
+        if self.arm_install_confirmation() {
             cx.notify();
         }
     }
 
     pub(crate) fn cancel_install_confirmation(&mut self, cx: &mut Context<Self>) {
-        if self.confirming_install {
-            self.confirming_install = false;
+        if self.disarm_install_confirmation() {
             cx.notify();
         }
     }
@@ -340,7 +357,7 @@ impl UpdateService {
     /// helper waits for this process to exit, swaps the bundle, launches the
     /// new app with a confirmation marker, and rolls back if it never appears.
     pub(crate) fn install_ready(&mut self, cx: &mut Context<Self>) {
-        self.confirming_install = false;
+        self.disarm_install_confirmation();
         let (update, staged_bundle) = match &self.phase {
             UpdatePhase::Ready {
                 update,
@@ -654,6 +671,70 @@ mod tests {
             Some(value) => unsafe { std::env::set_var("OLYVO_UPDATE_FEED_URL", value) },
             None => unsafe { std::env::remove_var("OLYVO_UPDATE_FEED_URL") },
         }
+    }
+
+    fn sample_update() -> AvailableUpdate {
+        AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            notes: String::new(),
+            target: UpdateTarget {
+                target: "aarch64-apple-darwin".to_owned(),
+                url: "https://example.invalid/olyvo.zip".to_owned(),
+                sha256: "0".repeat(64),
+                size: 1024,
+            },
+        }
+    }
+
+    fn ready_phase() -> UpdatePhase {
+        UpdatePhase::Ready {
+            update: sample_update(),
+            staged_bundle: PathBuf::from("/tmp/staging/Olyvo.app"),
+            staging_root: PathBuf::from("/tmp/staging"),
+        }
+    }
+
+    fn service_with_phase(phase: UpdatePhase, install_supported: bool) -> UpdateService {
+        UpdateService {
+            phase,
+            auto_check: false,
+            current_version: "0.1.0",
+            install_supported,
+            bundle: None,
+            updates_dir: None,
+            last_notice: None,
+            confirming_install: false,
+            target: Some("aarch64-apple-darwin"),
+            progress: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn install_confirmation_guards_require_supported_ready_phase() {
+        let mut unsupported_ready = service_with_phase(ready_phase(), false);
+        assert!(!unsupported_ready.arm_install_confirmation());
+        assert!(!unsupported_ready.confirming_install);
+        assert!(!unsupported_ready.disarm_install_confirmation());
+
+        let mut available = service_with_phase(UpdatePhase::Available(sample_update()), true);
+        assert!(!available.arm_install_confirmation());
+        assert!(!available.confirming_install);
+
+        let mut ready = service_with_phase(ready_phase(), true);
+        assert!(ready.arm_install_confirmation());
+        assert!(ready.confirming_install);
+        assert!(
+            !ready.arm_install_confirmation(),
+            "arming twice must be a no-op"
+        );
+        assert!(ready.disarm_install_confirmation());
+        assert!(!ready.confirming_install);
+        assert!(
+            !ready.disarm_install_confirmation(),
+            "disarming an idle confirmation must be a no-op"
+        );
     }
 
     #[test]
