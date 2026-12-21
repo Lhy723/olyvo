@@ -197,32 +197,12 @@ impl AddCloudView {
                     .text_xs()
                     .font_semibold()
                     .text_color(palette.text_muted)
-                    .child(if self.all_types || !self.search_value.trim().is_empty() {
-                        format!(
-                            "匹配 {} 个协议（本机 rclone 共支持 {} 种）",
-                            rows.len(),
-                            total_backends
-                        )
-                    } else {
-                        format!("常用协议（共支持 {} 种）", total_backends)
-                    }),
-            )
-            .when(self.search_value.trim().is_empty(), |row| {
-                row.child(
-                    Button::new("universal-toggle-all-types")
-                        .ghost()
-                        .small()
-                        .label(if self.all_types {
-                            "仅看常用 4 种"
-                        } else {
-                            "展开全部协议"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.all_types = !this.all_types;
-                            cx.notify();
-                        })),
-                )
-            });
+                    .child(format!(
+                        "匹配 {} 个协议（本机 rclone 共支持 {} 种）",
+                        rows.len(),
+                        total_backends
+                    )),
+            );
 
         let mut list = section_card(palette).child(header_row);
 
@@ -235,12 +215,8 @@ impl AddCloudView {
                     .child("没有匹配的协议。请换一个关键词，或清空搜索框浏览全部协议。"),
             );
         } else {
-            let expanded = self.all_types || !self.search_value.trim().is_empty();
             let mut last_group = String::new();
             for row in rows {
-                if !expanded && !matches!(row.name.as_str(), "webdav" | "s3" | "sftp" | "ftp") {
-                    continue;
-                }
                 let group_label = row.group.label();
                 if last_group != group_label {
                     last_group = group_label.clone();
