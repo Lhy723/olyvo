@@ -324,17 +324,20 @@ impl SettingsView {
             "settings-data-dir",
             help::DATA_DIR,
             &["数据目录", "占用", "日志", "0700", "0600", "rclone.conf"],
-            move |_window, cx| {
+            move |window, cx| {
                 let palette = Palette::current(cx);
                 let mono = cx.theme().mono_font_family.clone();
-                let (usage, usage_scanning, store) = {
+                let (usage, usage_scanning, store, motion_pref) = {
                     let b = b_usage.read(cx);
                     (
                         b.data_dir_usage.clone(),
                         b.data_dir_scanning,
                         b.store.clone(),
+                        b.motion_pref,
                     )
                 };
+                let reduce_motion =
+                    crate::motion::effective_reduce_motion(motion_pref, cx.reduce_motion());
                 let resolved_data_dir = olyvo_journal::default_data_dir()
                     .map(|dir| dir.display().to_string())
                     .unwrap_or_else(|| DATA_DIR_DISPLAY_PATH.to_owned());
@@ -342,54 +345,186 @@ impl SettingsView {
                 let b_refresh = b_usage.clone();
                 let s_go_rollback = store;
 
-                let mut panel = v_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(kv_row(
-                        "数据目录规范路径",
-                        format!("{DATA_DIR_DISPLAY_PATH}（目录 0700 / 文件 0600）"),
-                        true,
-                        &mono,
-                        &palette,
-                    ))
-                    .child(kv_row(
-                        "本机解析路径",
-                        resolved_data_dir,
-                        true,
-                        &mono,
-                        &palette,
-                    ));
+                let mut panel = v_flex().w_full().gap_3();
 
                 if let Some(u) = usage {
-                    panel = panel
-                        .child(kv_row(
-                            "传输历史日志 (transfers.jsonl)",
-                            human_bytes(u.journal_bytes).to_string(),
-                            false,
-                            &mono,
-                            &palette,
-                        ))
-                        .child(kv_row(
-                            "本机文件名索引 (catalog.db*)",
-                            human_bytes(u.catalog_bytes).to_string(),
-                            false,
-                            &mono,
-                            &palette,
-                        ))
-                        .child(kv_row(
-                            "应用独占配置与元数据",
-                            human_bytes(u.config_and_meta_bytes).to_string(),
-                            false,
-                            &mono,
-                            &palette,
-                        ))
-                        .child(kv_row(
-                            "数据目录总计",
-                            human_bytes(u.total_bytes).to_string(),
-                            false,
-                            &mono,
-                            &palette,
-                        ));
+                    let segments = data_dir_usage_segments(&u);
+                    let total = u.total_bytes;
+                    // Dimming while a background scan runs is a smooth,
+                    // honest refresh cue; Reduce Motion snaps in one frame.
+                    let scan_opacity = transition(
+                        ("settings-data-dir-scanning", "opacity"),
+                        if usage_scanning { 0.72_f32 } else { 1.0_f32 },
+                        crate::motion::micro_transition(reduce_motion),
+                        window,
+                        cx,
+                    );
+
+                    let mut hero = v_flex()
+                        .w_full()
+                        .gap_2p5()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(palette.elevated_bg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .opacity(scan_opacity)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_end()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child("数据目录总计"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(rems(1.75))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_features(tabular_figures())
+                                                .text_color(palette.text)
+                                                .child(human_bytes(total)),
+                                        ),
+                                )
+                                .when(usage_scanning, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .pb_1()
+                                            .child(Spinner::new().small())
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child("正在统计…"),
+                                            ),
+                                    )
+                                })
+                                .when(!usage_scanning && total > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .pb_1()
+                                            .text_xs()
+                                            .text_color(palette.text_subtle)
+                                            .child("真实磁盘占用 · 本机只读统计"),
+                                    )
+                                }),
+                        );
+
+                    if total == 0 {
+                        hero = hero
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(10.))
+                                    .rounded_full()
+                                    .bg(palette.skeleton_bg),
+                            )
+                            .child(
+                                div().text_xs().text_color(palette.text_muted).child(
+                                    "数据目录中暂无文件占用（0 B）。刷新后如有新文件会在这里按类别显示。",
+                                ),
+                            );
+                    } else {
+                        let mut bar = h_flex()
+                            .w_full()
+                            .h(px(10.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(palette.skeleton_bg);
+                        for segment in segments.iter().filter(|segment| segment.bytes > 0) {
+                            let animated = transition(
+                                (
+                                    SharedString::from(format!(
+                                        "settings-data-dir-segment-{}",
+                                        segment.kind.key()
+                                    )),
+                                    "width",
+                                ),
+                                segment.fraction.clamp(0.0, 1.0),
+                                crate::motion::micro_transition(reduce_motion),
+                                window,
+                                cx,
+                            );
+                            bar = bar.child(
+                                div()
+                                    .h_full()
+                                    .w(relative(animated.clamp(0.0, 1.0)))
+                                    .bg(data_dir_segment_color(segment.kind, &palette)),
+                            );
+                        }
+                        hero = hero.child(bar);
+                        let mut legend = v_flex().w_full().gap_1p5();
+                        for segment in segments {
+                            let color = data_dir_segment_color(segment.kind, &palette);
+                            legend = legend.child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .size(px(8.))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(if segment.bytes > 0 {
+                                                        palette.text
+                                                    } else {
+                                                        palette.text_muted
+                                                    })
+                                                    .child(segment.kind.label()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .font_features(tabular_figures())
+                                                    .text_color(palette.text)
+                                                    .child(human_bytes(segment.bytes)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(36.))
+                                                    .text_right()
+                                                    .text_xs()
+                                                    .font_features(tabular_figures())
+                                                    .text_color(palette.text_subtle)
+                                                    .child(format!("{}%", segment.percent)),
+                                            ),
+                                    ),
+                            );
+                        }
+                        hero = hero.child(legend);
+                    }
+                    panel = panel.child(hero);
                 } else {
                     panel = panel.child(
                         div()
@@ -400,6 +535,28 @@ impl SettingsView {
                 }
 
                 panel
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(palette.border)
+                            .child(kv_row(
+                                "数据目录规范路径",
+                                format!("{DATA_DIR_DISPLAY_PATH}（目录 0700 / 文件 0600）"),
+                                true,
+                                &mono,
+                                &palette,
+                            ))
+                            .child(kv_row(
+                                "本机解析路径",
+                                resolved_data_dir,
+                                true,
+                                &mono,
+                                &palette,
+                            )),
+                    )
                     .child(
                         h_flex()
                             .w_full()
@@ -494,7 +651,12 @@ impl SettingsView {
                 let brew_available = crate::services::rclone_manager::find_homebrew().is_some();
                 let rclone_action_busy = b_diag.read(cx).rclone_action_busy;
                 let rclone_action_outcome = b_diag.read(cx).rclone_action_outcome.clone();
+                let rclone_check_busy = b_diag.read(cx).rclone_check_busy;
+                let rclone_check_outcome = b_diag.read(cx).rclone_check_outcome.clone();
+                let rclone_detected = rclone_version.is_some();
                 let b_rclone_action = b_diag.clone();
+                let b_rclone_check = b_diag.clone();
+                let b_rclone_upgrade = b_diag.clone();
 
                 v_flex()
                 .w_full()
@@ -513,6 +675,44 @@ impl SettingsView {
                     &mono,
                     &palette,
                 ))
+                .when(rclone_detected, |this| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-rclone-check-update")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(if rclone_check_busy {
+                                        "正在检查更新…"
+                                    } else {
+                                        "检查 rclone 更新"
+                                    })
+                                    .accessibility_label(if rclone_check_busy {
+                                        "正在检查 rclone 更新…"
+                                    } else {
+                                        "检查 rclone 更新"
+                                    })
+                                    .disabled(rclone_check_busy || rclone_action_busy)
+                                    .on_click({
+                                        let b = b_rclone_check.clone();
+                                        move |_, _, cx| {
+                                            SettingsBridge::start_rclone_update_check(b.clone(), cx);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_subtle)
+                                    .child("通过本机 Homebrew 检查是否有新版本"),
+                            ),
+                    )
+                })
                 .when_some(rclone_action, |this, action| {
                     let button = Button::new("settings-rclone-homebrew")
                         .small()
@@ -563,6 +763,44 @@ impl SettingsView {
                         this.child(Alert::error("settings-rclone-action-err", outcome.message).title("rclone 更新失败"))
                     }
                 })
+                .when_some(rclone_check_outcome, |this, outcome| {
+                    let message = outcome.message();
+                    let title = outcome.title();
+                    let alert = match &outcome {
+                        RcloneUpdateCheck::UpToDate { .. } => {
+                            Alert::success("settings-rclone-check-result", message)
+                        }
+                        RcloneUpdateCheck::UpdateAvailable { .. } => {
+                            Alert::info("settings-rclone-check-result", message)
+                        }
+                        RcloneUpdateCheck::HomebrewMissing
+                        | RcloneUpdateCheck::NotBrewManaged => {
+                            Alert::warning("settings-rclone-check-result", message)
+                        }
+                        RcloneUpdateCheck::Failed(_) => {
+                            Alert::error("settings-rclone-check-result", message)
+                        }
+                    }
+                    .title(title);
+                    let this = this.child(alert);
+                    if outcome.is_update_available() {
+                        this.child(
+                            Button::new("settings-rclone-check-upgrade")
+                                .small()
+                                .label("通过 Homebrew 升级 rclone")
+                                .accessibility_label("通过 Homebrew 升级 rclone")
+                                .disabled(rclone_check_busy || rclone_action_busy)
+                                .on_click({
+                                    let b = b_rclone_upgrade.clone();
+                                    move |_, _, cx| {
+                                        SettingsBridge::start_homebrew_rclone_upgrade(b.clone(), cx);
+                                    }
+                                }),
+                        )
+                    } else {
+                        this
+                    }
+                })
                 .child(kv_row(
                     "应用独占配置回滚",
                     summary.rollback_status,
@@ -573,23 +811,35 @@ impl SettingsView {
                 .child(
                     record_card(&palette, SPACE_MD, SPACE_XS)
                         .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text)
-                                .child("导出可分享的排障摘要"),
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(palette.text)
+                                        .child("导出可分享的排障摘要"),
+                                )
+                                .child({
+                                    let detail = diagnostics_detail_tooltip();
+                                    div()
+                                        .id("settings-diag-export-detail")
+                                        .child(
+                                            Icon::new(IconName::Info)
+                                                .xsmall()
+                                                .text_color(palette.text_muted),
+                                        )
+                                        .tooltip(move |window, cx| {
+                                            settings_item_tooltip(detail.clone()).build(window, cx)
+                                        })
+                                }),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child(format!("包含：{}。", INCLUDED_ITEMS.join("；"))),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(format!("绝不包含：{}。", EXCLUDED_ITEMS.join("；"))),
+                                .child("仅含版本、状态与计数，不含账号、路径、凭据或查询词。"),
                         )
                         .child(
                             h_flex()
@@ -733,5 +983,14 @@ impl SettingsView {
             )
             .group(styled_setting_group().title("数据目录").item(data_dir_item))
             .group(styled_setting_group().title("rclone").item(diag_item))
+    }
+}
+
+fn data_dir_segment_color(kind: DataDirUsageKind, palette: &Palette) -> Hsla {
+    match kind {
+        DataDirUsageKind::Journal => palette.accent,
+        DataDirUsageKind::Catalog => palette.success,
+        DataDirUsageKind::ConfigAndMeta => palette.amber,
+        DataDirUsageKind::Other => palette.text_subtle,
     }
 }
