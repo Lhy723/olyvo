@@ -143,6 +143,18 @@ fn setting_keywords(
         .collect()
 }
 
+const SETTINGS_TOOLTIP_MAX_WIDTH: f32 = 340.;
+const SETTINGS_TOOLTIP_LINE_HEIGHT: f32 = 1.35;
+
+fn settings_item_tooltip(tooltip: &'static str) -> Tooltip {
+    Tooltip::new(tooltip)
+        .text_xs()
+        .line_height(relative(SETTINGS_TOOLTIP_LINE_HEIGHT))
+        .whitespace_normal()
+        .max_w(px(SETTINGS_TOOLTIP_MAX_WIDTH))
+        .py_1()
+}
+
 fn settings_item_tooltip_shell(
     key: &'static str,
     tooltip: &'static str,
@@ -151,7 +163,7 @@ fn settings_item_tooltip_shell(
     div()
         .id(SharedString::from(format!("{key}-row")))
         .w_full()
-        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .tooltip(move |window, cx| settings_item_tooltip(tooltip).build(window, cx))
         .child(content)
         .into_any_element()
 }
@@ -1352,10 +1364,12 @@ fn kv_row(
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
-        DATA_DIR_DISPLAY_PATH, INDEX_PRIVACY_SUMMARY, build_diagnostics_summary,
-        compute_data_dir_usage, delete_reclaimable_download_dirs_with, parse_download_run_pid,
-        scan_reclaimable_download_dirs_with,
+        DATA_DIR_DISPLAY_PATH, INDEX_PRIVACY_SUMMARY, SETTINGS_TOOLTIP_LINE_HEIGHT,
+        SETTINGS_TOOLTIP_MAX_WIDTH, build_diagnostics_summary, compute_data_dir_usage,
+        delete_reclaimable_download_dirs_with, parse_download_run_pid,
+        scan_reclaimable_download_dirs_with, settings_item_tooltip,
     };
+    use gpui_kit::{Styled as _, px, relative, rems};
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
@@ -1476,5 +1490,24 @@ mod tests {
         assert_eq!(usage.total_bytes, 700);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_item_tooltip_uses_small_wrapped_text_with_bounded_width() {
+        let mut tooltip = settings_item_tooltip(
+            "调整说明文字、时间戳等次要信息的对比度。柔和更低但较淡；标准适合大多数场景；清晰会加深次要文字以便阅读，但主次层次更接近。",
+        );
+        let style = tooltip.style();
+        assert_eq!(style.text.font_size, Some(rems(0.75).into()));
+        assert_eq!(
+            style.text.line_height,
+            Some(relative(SETTINGS_TOOLTIP_LINE_HEIGHT))
+        );
+        assert_eq!(style.text.white_space, Some(gpui_kit::WhiteSpace::Normal));
+        assert_eq!(
+            style.max_size.width,
+            Some(px(SETTINGS_TOOLTIP_MAX_WIDTH).into())
+        );
+        assert!((300.0..=360.0).contains(&SETTINGS_TOOLTIP_MAX_WIDTH));
     }
 }
