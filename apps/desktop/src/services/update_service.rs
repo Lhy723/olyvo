@@ -29,6 +29,23 @@ pub(crate) struct AvailableUpdate {
     pub target: UpdateTarget,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateFailureKind {
+    Check,
+    Download,
+    Install,
+}
+
+impl UpdateFailureKind {
+    pub(crate) const fn title(self) -> &'static str {
+        match self {
+            Self::Check => "检查更新失败",
+            Self::Download => "下载未完成",
+            Self::Install => "安装未完成",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UpdatePhase {
     Idle,
@@ -47,7 +64,10 @@ pub(crate) enum UpdatePhase {
         staged_bundle: PathBuf,
         staging_root: PathBuf,
     },
-    Failed(String),
+    Failed {
+        kind: UpdateFailureKind,
+        message: String,
+    },
     Installing {
         version: String,
     },
@@ -61,6 +81,7 @@ pub(crate) struct UpdateService {
     pub(crate) bundle: Option<PathBuf>,
     pub(crate) updates_dir: Option<PathBuf>,
     pub(crate) last_notice: Option<olyvo_update::UpdateResultNotice>,
+    pub(crate) confirming_install: bool,
     pub(crate) target: Option<&'static str>,
     pub(crate) progress: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
@@ -83,6 +104,7 @@ impl UpdateService {
             bundle,
             updates_dir,
             last_notice,
+            confirming_install: false,
             target: update_target(),
             progress: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -112,16 +134,20 @@ impl UpdateService {
         ) {
             return;
         }
+        self.confirming_install = false;
         let Some(target) = self.target else {
-            self.phase =
-                UpdatePhase::Failed("当前系统或架构不支持应用内更新。当前版本未改变。".to_owned());
+            self.phase = UpdatePhase::Failed {
+                kind: UpdateFailureKind::Check,
+                message: "当前系统或架构不支持应用内更新。当前版本未改变。".to_owned(),
+            };
             cx.notify();
             return;
         };
         let Some(_) = self.updates_dir else {
-            self.phase = UpdatePhase::Failed(
-                "无法找到本机应用数据目录，不能检查更新。当前版本未改变。".to_owned(),
-            );
+            self.phase = UpdatePhase::Failed {
+                kind: UpdateFailureKind::Check,
+                message: "无法找到本机应用数据目录，不能检查更新。当前版本未改变。".to_owned(),
+            };
             cx.notify();
             return;
         };
@@ -159,7 +185,10 @@ impl UpdateService {
                         };
                     }
                     Err(message) => {
-                        service.phase = UpdatePhase::Failed(message);
+                        service.phase = UpdatePhase::Failed {
+                            kind: UpdateFailureKind::Check,
+                            message,
+                        };
                     }
                 }
                 cx.notify();
@@ -173,10 +202,12 @@ impl UpdateService {
             UpdatePhase::Available(update) => update.clone(),
             _ => return,
         };
+        self.confirming_install = false;
         if !self.install_supported {
-            self.phase = UpdatePhase::Failed(
-                "应用内更新只适用于从 Olyvo.app 启动的正式构建；当前不会替换正在运行的程序。当前版本未改变。".to_owned(),
-            );
+            self.phase = UpdatePhase::Failed {
+                kind: UpdateFailureKind::Download,
+                message: "当前不是从 Olyvo.app 启动，开发构建仅支持检查更新，下载与安装已禁用。当前版本未改变。".to_owned(),
+            };
             cx.notify();
             return;
         }
@@ -258,7 +289,10 @@ impl UpdateService {
                         service.phase = UpdatePhase::Available(update);
                     }
                     Err(StageError::Failed(message)) => {
-                        service.phase = UpdatePhase::Failed(message);
+                        service.phase = UpdatePhase::Failed {
+                            kind: UpdateFailureKind::Download,
+                            message,
+                        };
                     }
                 }
                 cx.notify();
@@ -284,10 +318,46 @@ impl UpdateService {
         }
     }
 
+    /// Arms the inline install confirmation only for a supported build that is
+    /// in the `Ready` phase. Returns `true` when the flag changed.
+    pub(crate) fn arm_install_confirmation(&mut self) -> bool {
+        if !self.install_supported
+            || !matches!(self.phase, UpdatePhase::Ready { .. })
+            || self.confirming_install
+        {
+            return false;
+        }
+        self.confirming_install = true;
+        true
+    }
+
+    /// Disarms the inline install confirmation; returns `true` when it was armed.
+    pub(crate) fn disarm_install_confirmation(&mut self) -> bool {
+        if !self.confirming_install {
+            return false;
+        }
+        self.confirming_install = false;
+        true
+    }
+
+    /// Arm the inline confirmation before replacing the app bundle and quitting.
+    pub(crate) fn request_install_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.arm_install_confirmation() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_install_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.disarm_install_confirmation() {
+            cx.notify();
+        }
+    }
+
     /// Spawn the helper-mode copy of the current executable, then quit. The
     /// helper waits for this process to exit, swaps the bundle, launches the
     /// new app with a confirmation marker, and rolls back if it never appears.
     pub(crate) fn install_ready(&mut self, cx: &mut Context<Self>) {
+        self.disarm_install_confirmation();
         let (update, staged_bundle) = match &self.phase {
             UpdatePhase::Ready {
                 update,
@@ -298,23 +368,28 @@ impl UpdateService {
         };
         let (Some(bundle), Some(updates_dir)) = (self.bundle.clone(), self.updates_dir.clone())
         else {
-            self.phase = UpdatePhase::Failed(
-                "应用内更新只适用于从 Olyvo.app 启动的正式构建。当前版本未改变。".to_owned(),
-            );
+            self.phase = UpdatePhase::Failed {
+                kind: UpdateFailureKind::Install,
+                message: "当前不是从 Olyvo.app 启动，开发构建仅支持检查更新，安装已禁用。当前版本未改变。".to_owned(),
+            };
             cx.notify();
             return;
         };
         if let Err(message) = validate_bundle_pair(&bundle, &staged_bundle, &update.version) {
-            self.phase = UpdatePhase::Failed(message);
+            self.phase = UpdatePhase::Failed {
+                kind: UpdateFailureKind::Install,
+                message,
+            };
             cx.notify();
             return;
         }
         let current = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(_) => {
-                self.phase = UpdatePhase::Failed(
-                    "无法定位当前可执行文件，未开始安装。当前版本未改变。".to_owned(),
-                );
+                self.phase = UpdatePhase::Failed {
+                    kind: UpdateFailureKind::Install,
+                    message: "无法定位当前可执行文件，未开始安装。当前版本未改变。".to_owned(),
+                };
                 cx.notify();
                 return;
             }
@@ -328,7 +403,10 @@ impl UpdateService {
         ) {
             Ok(request) => request,
             Err(err) => {
-                self.phase = UpdatePhase::Failed(format!("无法准备安装：{err}。当前版本未改变。"));
+                self.phase = UpdatePhase::Failed {
+                    kind: UpdateFailureKind::Install,
+                    message: format!("无法准备安装：{err}。当前版本未改变。"),
+                };
                 cx.notify();
                 return;
             }
@@ -350,9 +428,10 @@ impl UpdateService {
             }
             Err(_) => {
                 let _ = fs::remove_file(&request.request_path);
-                self.phase = UpdatePhase::Failed(
-                    "无法启动更新安装助手，未改动任何文件。当前版本未改变。".to_owned(),
-                );
+                self.phase = UpdatePhase::Failed {
+                    kind: UpdateFailureKind::Install,
+                    message: "无法启动更新安装助手，未改动任何文件。当前版本未改变。".to_owned(),
+                };
                 cx.notify();
             }
         }
@@ -592,6 +671,70 @@ mod tests {
             Some(value) => unsafe { std::env::set_var("OLYVO_UPDATE_FEED_URL", value) },
             None => unsafe { std::env::remove_var("OLYVO_UPDATE_FEED_URL") },
         }
+    }
+
+    fn sample_update() -> AvailableUpdate {
+        AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            notes: String::new(),
+            target: UpdateTarget {
+                target: "aarch64-apple-darwin".to_owned(),
+                url: "https://example.invalid/olyvo.zip".to_owned(),
+                sha256: "0".repeat(64),
+                size: 1024,
+            },
+        }
+    }
+
+    fn ready_phase() -> UpdatePhase {
+        UpdatePhase::Ready {
+            update: sample_update(),
+            staged_bundle: PathBuf::from("/tmp/staging/Olyvo.app"),
+            staging_root: PathBuf::from("/tmp/staging"),
+        }
+    }
+
+    fn service_with_phase(phase: UpdatePhase, install_supported: bool) -> UpdateService {
+        UpdateService {
+            phase,
+            auto_check: false,
+            current_version: "0.1.0",
+            install_supported,
+            bundle: None,
+            updates_dir: None,
+            last_notice: None,
+            confirming_install: false,
+            target: Some("aarch64-apple-darwin"),
+            progress: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn install_confirmation_guards_require_supported_ready_phase() {
+        let mut unsupported_ready = service_with_phase(ready_phase(), false);
+        assert!(!unsupported_ready.arm_install_confirmation());
+        assert!(!unsupported_ready.confirming_install);
+        assert!(!unsupported_ready.disarm_install_confirmation());
+
+        let mut available = service_with_phase(UpdatePhase::Available(sample_update()), true);
+        assert!(!available.arm_install_confirmation());
+        assert!(!available.confirming_install);
+
+        let mut ready = service_with_phase(ready_phase(), true);
+        assert!(ready.arm_install_confirmation());
+        assert!(ready.confirming_install);
+        assert!(
+            !ready.arm_install_confirmation(),
+            "arming twice must be a no-op"
+        );
+        assert!(ready.disarm_install_confirmation());
+        assert!(!ready.confirming_install);
+        assert!(
+            !ready.disarm_install_confirmation(),
+            "disarming an idle confirmation must be a no-op"
+        );
     }
 
     #[test]
