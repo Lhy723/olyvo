@@ -59,21 +59,56 @@ fn directory_count_label(total: usize, matched: usize, filter: &str) -> SharedSt
     }
 }
 
-fn pane_summary(pane: &PaneState) -> SharedString {
+fn pane_summary(pane: &PaneState) -> Option<SharedString> {
     let selected = pane.selected_entries();
     if selected.len() > 1 {
-        return selection_summary_label(&selected);
+        return Some(selection_summary_label(&selected));
     }
-    if pane.location().is_none() {
-        return SharedString::from("未打开目录");
-    }
+    pane.location()?;
     if pane.error().is_some() {
-        return SharedString::from("目录读取失败");
+        return Some(SharedString::from("目录读取失败"));
     }
     if pane.is_loading() && pane.rows_count() == 0 {
-        return SharedString::from("正在读取目录…");
+        return Some(SharedString::from("正在读取目录…"));
     }
-    directory_count_label(pane.total_count(), pane.rows_count(), pane.filter())
+    Some(directory_count_label(
+        pane.total_count(),
+        pane.rows_count(),
+        pane.filter(),
+    ))
+}
+
+struct StatusBarContent {
+    summary: Option<SharedString>,
+    account_name: Option<SharedString>,
+    account_badge: Option<(&'static str, BadgeTone)>,
+}
+
+fn status_bar_content(
+    view: WorkspaceView,
+    pane_summary: Option<SharedString>,
+    remote: Option<&str>,
+    account_name: Option<&str>,
+    snapshot: &IndexSnapshot,
+    scanning_remote: Option<&str>,
+) -> StatusBarContent {
+    if view != WorkspaceView::Browse {
+        return StatusBarContent {
+            summary: None,
+            account_name: None,
+            account_badge: None,
+        };
+    }
+    let account_badge =
+        remote.map(|remote| account_index_status(snapshot, Some(remote), scanning_remote));
+    let account_name = remote
+        .zip(account_name)
+        .map(|(_, name)| SharedString::from(name));
+    StatusBarContent {
+        summary: pane_summary,
+        account_name,
+        account_badge,
+    }
 }
 
 fn account_index_status(
@@ -120,43 +155,60 @@ fn bandwidth_label(limit: TransferBandwidthLimit) -> Option<String> {
 impl Render for StatusBarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
-        let (summary, account_name, account_label, account_tone) = {
+        let content = {
             let state = self.store.read(cx).state();
-            if state.workspace_view() != WorkspaceView::Browse {
-                (
-                    SharedString::from("未打开目录"),
+            let view = state.workspace_view();
+            if view != WorkspaceView::Browse {
+                status_bar_content(
+                    view,
                     None,
-                    "未打开账号".to_owned(),
-                    BadgeTone::Neutral,
+                    None,
+                    None,
+                    state.index_snapshot(),
+                    state.scanning().map(|scan| scan.remote.as_str()),
                 )
             } else {
                 let pane = state.active();
                 let remote = pane.location().map(|path| path.remote());
-                let scanning_remote = state.scanning().map(|scan| scan.remote.as_str());
-                let (status, tone) =
-                    account_index_status(state.index_snapshot(), remote, scanning_remote);
-                let account_name =
+                let display_name =
                     remote.map(|remote| state.remote_display_name(remote).to_owned());
-                let account_label = match &account_name {
-                    Some(_) => status.to_owned(),
-                    None => "未打开账号".to_owned(),
-                };
-                (pane_summary(pane), account_name, account_label, tone)
+                let summary = pane_summary(pane);
+                status_bar_content(
+                    view,
+                    summary,
+                    remote,
+                    display_name.as_deref(),
+                    state.index_snapshot(),
+                    state.scanning().map(|scan| scan.remote.as_str()),
+                )
             }
         };
-
+        let summary_key = content
+            .summary
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let account_key = content
+            .account_name
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let account_label = content.account_badge.map(|(label, _)| label).unwrap_or("");
         let phase = transition(
             SharedString::from(format!(
-                "status-bar-{summary}-{}-{account_label}",
-                account_name.as_deref().unwrap_or("")
+                "status-bar-{summary_key}-{account_key}-{account_label}"
             )),
             1.0_f32,
             micro_transition(cx.reduce_motion()),
             window,
             cx,
         );
+        let mut left = div().min_w_0().truncate().font_features(tabular_figures());
+        if let Some(summary) = content.summary {
+            left = left.child(summary);
+        }
         let mut right = h_flex().flex_shrink_0().items_center().gap_2();
-        if let Some(name) = account_name {
+        if let Some(name) = content.account_name {
             right = right.child(
                 div()
                     .min_w_0()
@@ -167,24 +219,15 @@ impl Render for StatusBarView {
                     .child(name),
             );
         }
-        right = right.child(status_badge_with_icon(
-            tone_icon(account_tone),
-            account_label,
-            account_tone,
-            cx,
-        ));
+        if let Some((label, tone)) = content.account_badge {
+            right = right.child(status_badge_with_icon(tone_icon(tone), label, tone, cx));
+        }
         if let Some(label) = bandwidth_label(self.transfer_bandwidth_limit) {
             right = right.child(status_badge(label, BadgeTone::Warning, cx));
         }
 
         KitStatusBar::new()
-            .left(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_features(tabular_figures())
-                    .child(summary),
-            )
+            .left(left)
             .right(right)
             .h(STATUS_BAR_HEIGHT)
             .min_h(STATUS_BAR_HEIGHT)
@@ -202,9 +245,13 @@ impl Render for StatusBarView {
 #[cfg(test)]
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
-    use super::{STATUS_BAR_HEIGHT, account_index_status, bandwidth_label, directory_count_label};
+    use super::{
+        STATUS_BAR_HEIGHT, account_index_status, bandwidth_label, directory_count_label,
+        status_bar_content,
+    };
     use crate::infra::settings::TransferBandwidthLimit;
     use crate::models::index_model::{IndexAccount, IndexSnapshot};
+    use crate::session::WorkspaceView;
     use crate::views::components::BadgeTone;
     use olyvo_catalog::AccountStatus;
 
@@ -293,6 +340,76 @@ mod tests {
             account_index_status(&stale, None, None),
             ("未打开账号", BadgeTone::Neutral)
         );
+    }
+
+    #[test]
+    fn non_browse_routes_hide_directory_and_account_placeholders() {
+        let index = snapshot(
+            true,
+            vec![account("drive", true, AccountStatus::Complete, false)],
+        );
+        for view in [
+            WorkspaceView::Home,
+            WorkspaceView::Recent,
+            WorkspaceView::Transfers,
+            WorkspaceView::AddCloud,
+            WorkspaceView::Settings,
+        ] {
+            let content = status_bar_content(
+                view,
+                Some("12 个项目".into()),
+                Some("drive"),
+                Some("Drive"),
+                &index,
+                None,
+            );
+            assert!(content.summary.is_none(), "{view:?} must hide summary");
+            assert!(
+                content.account_name.is_none(),
+                "{view:?} must hide account name"
+            );
+            assert!(
+                content.account_badge.is_none(),
+                "{view:?} must hide placeholder badge"
+            );
+        }
+    }
+
+    #[test]
+    fn browse_without_a_location_hides_placeholders() {
+        let index = snapshot(
+            true,
+            vec![account("drive", true, AccountStatus::Complete, false)],
+        );
+        let content = status_bar_content(WorkspaceView::Browse, None, None, None, &index, None);
+        assert!(content.summary.is_none());
+        assert!(content.account_name.is_none());
+        assert!(content.account_badge.is_none());
+    }
+
+    #[test]
+    fn browse_with_a_location_keeps_summary_and_index_badge() {
+        let index = snapshot(
+            true,
+            vec![account("drive", true, AccountStatus::Complete, false)],
+        );
+        let content = status_bar_content(
+            WorkspaceView::Browse,
+            Some("12 个项目 · 筛选命中 3".into()),
+            Some("drive"),
+            Some("Drive"),
+            &index,
+            None,
+        );
+        assert_eq!(
+            content.summary.as_deref().map(ToString::to_string),
+            Some("12 个项目 · 筛选命中 3".to_owned())
+        );
+        assert_eq!(
+            content.account_name.as_deref().map(ToString::to_string),
+            Some("Drive".to_owned())
+        );
+        assert_eq!(content.account_badge, Some(("完整", BadgeTone::Success)));
     }
 
     #[test]
