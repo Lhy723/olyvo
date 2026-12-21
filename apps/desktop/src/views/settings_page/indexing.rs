@@ -454,20 +454,6 @@ impl SettingsView {
             },
         );
 
-        let privacy_item = settings_panel_item(
-            "settings-index-privacy",
-            help::INDEX_PRIVACY,
-            &["隐私", "0700", "0600", "FTS5", "privacy"],
-            |_window, cx| {
-                let palette = Palette::current(cx);
-                record_card(&palette, SPACE_MD, px(0.))
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(INDEX_PRIVACY_SUMMARY)
-                    .into_any_element()
-            },
-        );
-
         SettingPage::new("索引")
             .icon(IconName::Database)
             .header_style(&settings_page_hidden_header_style())
@@ -476,9 +462,9 @@ impl SettingsView {
             .group(settings_page_scroll_header(
                 "indexing",
                 "索引",
-                "本机文件名索引与隐私范围",
+                "本机文件名索引与隐私说明",
                 "settings-help-indexing",
-                "索引默认关闭；开启后只扫描本机文件名，可按云盘限定范围，并支持清理与压缩。",
+                "索引默认关闭；开启后只扫描本机文件名元数据，不读取文件内容、哈希、缩略图或 OCR，日志不记录查询词或路径；可按云盘限定范围，并支持清理与压缩。",
                 &[
                     "启用本机文件名索引（Cmd+K 快速搜索）",
                     "索引",
@@ -506,10 +492,6 @@ impl SettingsView {
                     "云盘",
                     "范围",
                     "per-account",
-                    "0700",
-                    "0600",
-                    "FTS5",
-                    "privacy",
                 ],
                 &resets,
             ))
@@ -521,6 +503,5 @@ impl SettingsView {
                     .item(index_status_item),
             )
             .group(styled_setting_group().title("云盘").item(per_account_item))
-            .group(styled_setting_group().title("隐私").item(privacy_item))
     }
 }
