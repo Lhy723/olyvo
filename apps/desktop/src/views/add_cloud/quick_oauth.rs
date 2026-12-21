@@ -15,8 +15,26 @@ impl AddCloudView {
         let authorizing = quick.is_authorizing();
         let mono = cx.theme().mono_font_family.clone();
 
+        let google_scope = quick.google_scope;
+        let google_tone =
+            if google_scope == crate::models::backend_config_model::GoogleDriveScope::ReadOnly {
+                BadgeTone::Success
+            } else {
+                BadgeTone::Accent
+            };
+        let google_desc = match google_scope {
+            crate::models::backend_config_model::GoogleDriveScope::FullDrive => {
+                "可浏览并复制到 Drive，新建文件夹、重命名和编辑写回"
+            }
+            crate::models::backend_config_model::GoogleDriveScope::DriveFile => {
+                "仅访问 Olyvo 创建或你在 Google 选择器授权的文件"
+            }
+            crate::models::backend_config_model::GoogleDriveScope::ReadOnly => {
+                "只读浏览与跨云复制来源，不能写入 Drive"
+            }
+        };
         let provider_meta = |provider: AccountProvider| match provider {
-            AccountProvider::Google => ("只读浏览", BadgeTone::Success, "安全浏览与跨云复制读取"),
+            AccountProvider::Google => (google_scope.badge(), google_tone, google_desc),
             AccountProvider::OneDrive => ("可读写", BadgeTone::Accent, "支持读取与跨云复制写入"),
             AccountProvider::Dropbox => ("可读写", BadgeTone::Accent, "支持读取与跨云复制写入"),
         };
@@ -302,17 +320,27 @@ impl AddCloudView {
             step2_card = step2_card.child(
                 h_flex()
                     .w_full()
-                    .items_center()
+                    .items_start()
                     .gap_2()
                     .child(
                         div()
                             .w(px(108.))
+                            .h(px(24.))
                             .flex_shrink_0()
+                            .flex()
+                            .items_center()
                             .text_xs()
                             .text_color(palette.text_muted)
                             .child("Google 权限"),
                     )
-                    .child(div().flex_1().min_w_0().child(scope_row)),
+                    .child(
+                        v_flex().flex_1().min_w_0().gap_1().child(scope_row).child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(quick.google_scope.summary()),
+                        ),
+                    ),
             );
         }
 
@@ -487,7 +515,10 @@ impl AddCloudView {
                                     .text_xs()
                                     .font_medium()
                                     .text_color(palette.text)
-                                    .child(active_provider.scope_summary()),
+                                    .child(match active_provider {
+                                        AccountProvider::Google => quick.google_scope.summary(),
+                                        _ => active_provider.scope_summary(),
+                                    }),
                             )
                             .child(
                                 div()

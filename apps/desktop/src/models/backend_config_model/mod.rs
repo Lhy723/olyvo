@@ -106,17 +106,21 @@ pub fn oauth_backend_for_provider(provider: AccountProvider) -> &'static str {
 }
 
 /// User-selected Google Drive OAuth scope tier in Quick OAuth (ADR-0014).
-/// Defaults strictly to [`Self::ReadOnly`] so write scopes require opt-in.
+/// Defaults to FullDrive because copying into Drive, folder creation and
+/// guarded rename/edit write-back are core workbench actions. Read-only
+/// remains an explicit safer choice for accounts that only need browsing and
+/// copying out of Drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GoogleDriveScope {
-    #[default]
     ReadOnly,
     DriveFile,
+    #[default]
     FullDrive,
 }
 
 impl GoogleDriveScope {
-    pub const ALL: [Self; 3] = [Self::ReadOnly, Self::DriveFile, Self::FullDrive];
+    /// Most useful first so the default is also the leading choice.
+    pub const ALL: [Self; 3] = [Self::FullDrive, Self::DriveFile, Self::ReadOnly];
 
     pub const fn as_scope_str(self) -> &'static str {
         match self {
@@ -128,9 +132,35 @@ impl GoogleDriveScope {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::ReadOnly => "仅只读浏览 (推荐)",
-            Self::DriveFile => "仅本应用新建/编辑文件",
-            Self::FullDrive => "完全读写与重命名",
+            Self::FullDrive => "完整读写（推荐）",
+            Self::DriveFile => "受限写入（仅本应用文件）",
+            Self::ReadOnly => "仅浏览（安全）",
+        }
+    }
+
+    /// Short badge shown on the provider card for the active Google scope.
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::FullDrive => "可读写",
+            Self::DriveFile => "受限写入",
+            Self::ReadOnly => "只读浏览",
+        }
+    }
+
+    /// Concise capability explanation shown beside the scope choices and in
+    /// the provider card. Explicitly states what the scope cannot do so a
+    /// broader selection never reads as unrestricted cloud access.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::FullDrive => {
+                "浏览整个 Google Drive，并可作为复制目标、新建文件夹、重命名或编辑写回；不会删除、移动或覆盖。"
+            }
+            Self::DriveFile => {
+                "仅访问 Olyvo 创建或你在 Google 选择器中授权的文件；可写入这些文件，但不能浏览整个 Drive。"
+            }
+            Self::ReadOnly => {
+                "只读浏览、搜索、预览，并可作为跨云复制来源；不能写入 Google Drive、新建文件夹、重命名或编辑写回。"
+            }
         }
     }
 

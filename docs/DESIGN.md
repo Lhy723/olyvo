@@ -98,7 +98,7 @@ Name, human-readable type (“PDF document”, “Folder”, “Image”), size,
 
 ### Onboarding (`AddCloudView` / Quick OAuth)
 
-1. Choose provider (`Google Drive` `drive.readonly`, `OneDrive`, `Dropbox`) or configure any installed backend under “全部协议” / import existing rclone remotes.
+1. On the 云盘连接 page choose `快捷连接` and a provider: Google Drive (default `drive`, with explicit `drive.file` / `drive.readonly` choices), OneDrive, or Dropbox; or configure any installed backend under “全部协议” / manage existing rclone remotes under “已连接”.
 2. Explain before the browser opens (ADR-0013): what Olyvo will read, copy-only write boundaries (`copy`/`copyto --ignore-existing`, `mkdir` only; no delete/move/overwrite/`sync`), optional custom remote/label/client ID, and that credentials persist in Olyvo's cross-platform `0600` app-owned `rclone.conf` (macOS `Application Support` / Windows `%APPDATA%`, FileVault / BitLocker recommended, never touching user `~/.config/rclone/rclone.conf`, zero per-launch password prompts).
 3. Run controlled `rclone --config= authorize` (system browser); show a waiting state with “取消授权” (kills & reaps child immediately).
 4. On return: backup existing `0600` config, write/update non-interactively, verify via live `lsjson` probe (`ProbeStatus`), and surface an immediate “立即浏览该云盘” action or rollback cleanly on failure.

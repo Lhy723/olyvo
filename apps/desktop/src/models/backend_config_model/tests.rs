@@ -690,31 +690,45 @@ fn update_remote_label_emits_meta_effect_with_redacted_debug() {
 }
 
 #[test]
-fn google_drive_scope_defaults_to_readonly_and_supports_explicit_opt_in() {
-    let mut state = ConfigPageState::default();
-    assert_eq!(state.quick_oauth.google_scope, GoogleDriveScope::ReadOnly);
-
-    state.apply(ConfigCommand::SetGoogleDriveScope(
-        GoogleDriveScope::FullDrive,
-    ));
-    let effects = state.apply(ConfigCommand::StartQuickOAuth {
+fn google_drive_scope_defaults_to_full_drive_and_supports_readonly_opt_in() {
+    let start = || ConfigCommand::StartQuickOAuth {
         provider: AccountProvider::Google,
         remote: None,
         label: None,
         client_id: None,
         client_secret: None,
         reauth: false,
-    });
-    assert_eq!(
-        effects,
+    };
+    let authorize_effects = |scope: &str| {
         vec![ConfigEffect::Sink(ConfigSinkEffect::AuthorizeQuickOAuth {
             provider: AccountProvider::Google,
             remote: None,
-            scope: Some("drive".to_owned()),
+            scope: Some(scope.to_owned()),
             label: None,
             client_id: None,
             client_secret: None,
             reauth: false,
         })]
-    );
+    };
+
+    assert_eq!(GoogleDriveScope::ALL[0], GoogleDriveScope::FullDrive);
+    assert!(GoogleDriveScope::FullDrive.label().contains("推荐"));
+    assert!(!GoogleDriveScope::ReadOnly.label().contains("推荐"));
+    assert!(GoogleDriveScope::ReadOnly.summary().contains("不能写入"));
+
+    let mut state = ConfigPageState::default();
+    assert_eq!(state.quick_oauth.google_scope, GoogleDriveScope::FullDrive);
+    assert_eq!(state.apply(start()), authorize_effects("drive"));
+
+    let mut readonly = ConfigPageState::default();
+    readonly.apply(ConfigCommand::SetGoogleDriveScope(
+        GoogleDriveScope::ReadOnly,
+    ));
+    assert_eq!(readonly.apply(start()), authorize_effects("drive.readonly"));
+
+    let mut drive_file = ConfigPageState::default();
+    drive_file.apply(ConfigCommand::SetGoogleDriveScope(
+        GoogleDriveScope::DriveFile,
+    ));
+    assert_eq!(drive_file.apply(start()), authorize_effects("drive.file"));
 }
