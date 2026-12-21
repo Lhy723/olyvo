@@ -48,15 +48,15 @@ pub(super) const INDEX_STATUS: &str = "显示索引当前状态、已收录文�
 
 pub(super) const INDEX_ACCOUNTS: &str = "按云盘账号分别决定是否纳入本机文件名索引。打开某账号的开关后，扫描与搜索只覆盖已开启的账号；从未纳入的账号显示「未纳入索引」。关闭只停止该账号的索引更新，不影响其文件浏览或云端数据。总开关关闭或扫描进行中时开关会禁用，并在列表上方说明原因。";
 
-pub(super) const DOWNLOAD_CACHE: &str = "扫描并清理「下载查看」在系统临时目录留下的 olyvo-download-* 缓存目录。扫描只匹配该前缀并自动跳过仍在下载或对应进程存活的目录；确认清理会永久删除这些本机临时文件以释放空间，不会触碰系统其他临时文件或任何云端数据。";
+pub(super) const DOWNLOAD_CACHE: &str = "扫描并清理「下载查看」在系统临时目录留下的下载缓存目录。扫描只匹配 Olyvo 自己的缓存目录并自动跳过仍在下载或对应进程存活的目录；确认清理会永久删除这些本机临时文件以释放空间，不会触碰系统其他临时文件或任何云端数据。";
 
 pub(super) const THUMBNAIL_BUDGET: &str = "设置本机缩略图缓存最多可占用的磁盘空间。32 MiB 节省磁盘、64 MiB 推荐、128 MiB 可缓存更多缩略图。预算越小越早淘汰最久未用的缩略图，节省空间；预算越大重复下载更少，但占用更多磁盘。修改即时生效并回收超额缓存。";
 
-pub(super) const THUMBNAIL_STATS: &str = "显示当前已缓存的缩略图数量、实际占用与预算上限。清空缩略图缓存只删除本机临时预览图并释放磁盘空间，之后查看时需重新生成或下载，不会删除、移动或修改任何云端文件。";
+pub(super) const THUMBNAIL_STATS: &str = "显示当前已缓存的缩略图数量、实际占用与预算上限。缩略图缓存保存在系统临时目录，仅当前电脑账户可读；清空缩略图缓存只删除本机临时预览图并释放磁盘空间，之后查看时需重新生成或下载，不会删除、移动或修改任何云端文件。";
 
-pub(super) const DATA_DIR: &str = "显示 Olyvo 私有数据目录、本机解析路径，以及按类别展示的磁盘占用可视化：传输历史日志、本机文件名索引、配置与元数据，以及其余文件（缩略图缓存、设置等，按总计扣除前三类如实计算）。刷新占用统计只读取本机文件大小；前往「已连接」可管理配置备份与回滚。本面板不会修改任何文件。";
+pub(super) const DATA_DIR: &str = "显示 Olyvo 私有数据目录、本机解析路径，以及按类别展示的磁盘占用可视化：传输历史日志、本机文件名索引、配置与元数据，以及其余文件（设置、更新暂存、备份等，按总计扣除前三类如实计算）。如果无法读取数据目录，会明确提示未能统计，不会显示为 0 B。刷新占用统计只读取本机文件大小；前往「已连接」可管理配置备份与恢复。本面板不会修改任何文件。";
 
-pub(super) const DIAGNOSTICS: &str = "显示 rclone 检测状态与版本、应用独占配置的回滚可用性，并可导出仅含版本、连接状态与计数的排障摘要（不含账号、路径、令牌或查询）。检测到 rclone 时可通过本机 Homebrew 检查更新；检测到 Homebrew 时可安装或升级 rclone；重新检测会刷新 rclone 状态，刷新备份回滚会重新读取配置备份信息。";
+pub(super) const DIAGNOSTICS: &str = "显示 rclone 检测状态与版本、配置备份与恢复状态，并可导出仅含版本、连接状态与计数的排障摘要（不含账号、路径、令牌或查询）。检测到 rclone 时可通过本机 Homebrew 检查更新；检测到 Homebrew 时可安装或升级 rclone，未检测到 Homebrew 时会在面板中直接说明。重新检测会刷新 rclone 状态，刷新备份状态会重新读取配置备份信息。";
 
 pub(super) const AUTO_UPDATE_CHECK: &str = "开启后，Olyvo 启动时会在后台检查是否有新版本，发现新版本只提示，不会自动下载或安装；关闭后仅在你点击「检查更新」时联网检查。检查只读取更新清单，不上传任何本地或云端数据。";
 
@@ -165,6 +165,25 @@ mod tests {
         assert!(INDEX_ACCOUNTS.contains("未纳入索引"));
         assert!(INDEX_ACCOUNTS.contains("说明原因"));
         assert!(THUMBNAIL_BUDGET.contains("32 MiB") && THUMBNAIL_BUDGET.contains("128 MiB"));
+        assert!(DATA_DIR.contains("设置、更新暂存、备份"));
+        assert!(!DATA_DIR.contains("缩略图缓存"));
+        assert!(DATA_DIR.contains("配置备份与恢复"));
+        assert!(DIAGNOSTICS.contains("配置备份与恢复"));
+        assert!(THUMBNAIL_STATS.contains("系统临时目录"));
+        for text in [
+            DOWNLOAD_CACHE,
+            THUMBNAIL_BUDGET,
+            THUMBNAIL_STATS,
+            DATA_DIR,
+            DIAGNOSTICS,
+        ] {
+            assert!(!text.contains("回滚"), "internal jargon in {text}");
+            assert!(!text.contains("应用独占"), "internal jargon in {text}");
+            assert!(
+                !text.contains("0700") && !text.contains("0600"),
+                "mode jargon in {text}"
+            );
+        }
     }
 
     #[test]

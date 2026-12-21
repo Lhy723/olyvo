@@ -8,7 +8,48 @@
 use crate::models::setup_model::{MINIMUM_VERSION, parse_version};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// Bounded waits for Homebrew subprocesses so a stuck `brew` (lock, prompt,
+/// network) can never hang Settings busy state forever.
+pub(crate) const BREW_READONLY_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const BREW_ACTION_TIMEOUT: Duration = Duration::from_secs(180);
+const BREW_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Fixed user-facing message when no Homebrew binary can be located.
+pub(crate) const HOMEBREW_MISSING_MESSAGE: &str =
+    "未检测到 Homebrew。请安装 Homebrew，或手动安装 rclone 1.76.0 或更高版本。";
+
+/// Why a bounded Homebrew subprocess could not produce output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrewRunError {
+    Spawn,
+    Timeout,
+    Wait,
+}
+
+impl BrewRunError {
+    pub(crate) const fn update_check_failure(self) -> RcloneUpdateCheck {
+        match self {
+            Self::Timeout => RcloneUpdateCheck::Failed(
+                "Homebrew 响应超时，已停止检查 rclone 更新。请稍后重试，或在终端运行 brew update。",
+            ),
+            Self::Spawn | Self::Wait => {
+                RcloneUpdateCheck::Failed("无法启动 Homebrew，未完成 rclone 更新检查。")
+            }
+        }
+    }
+
+    pub(crate) const fn action_failure(self) -> &'static str {
+        match self {
+            Self::Timeout => {
+                "Homebrew 操作超时，已停止等待并结束进程。请在终端确认 Homebrew 状态后重试。"
+            }
+            Self::Spawn | Self::Wait => "无法启动 Homebrew。请确认 Homebrew 可正常使用后重试。",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RcloneAction {
@@ -158,16 +199,58 @@ pub(crate) fn classify_rclone_update_check(
     }
 }
 
-fn run_brew_readonly(brew: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new(brew)
+fn run_brew_bounded(
+    program: &Path,
+    args: &[&str],
+    capture_stdout: bool,
+    timeout: Duration,
+) -> Result<Output, BrewRunError> {
+    let mut command = Command::new(program);
+    command
         .args(args)
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
         .env("HOMEBREW_NO_ANALYTICS", "1")
         .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::null());
+    run_command_bounded(&mut command, timeout)
+}
+
+/// Runs `command` with stdin already wired by the caller, polling `try_wait`
+/// until it exits or `timeout` elapses. On timeout the child is killed and
+/// reaped before returning [`BrewRunError::Timeout`].
+fn run_command_bounded(command: &mut Command, timeout: Duration) -> Result<Output, BrewRunError> {
+    let mut child = command.spawn().map_err(|_| BrewRunError::Spawn)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child.wait_with_output().map_err(|_| BrewRunError::Wait);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BrewRunError::Timeout);
+                }
+                std::thread::sleep(BREW_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BrewRunError::Wait);
+            }
+        }
+    }
+}
+
+fn run_brew_readonly(brew: &Path, args: &[&str]) -> Result<Output, BrewRunError> {
+    run_brew_bounded(brew, args, true, BREW_READONLY_TIMEOUT)
 }
 
 /// Checks whether a Homebrew-managed rclone has an update available. Blocking:
@@ -180,7 +263,7 @@ pub(crate) fn check_rclone_update() -> RcloneUpdateCheck {
     };
     let list = match run_brew_readonly(&brew, &CHECK_LIST_ARGS) {
         Ok(output) => output,
-        Err(_) => return RcloneUpdateCheck::Failed("无法启动 Homebrew，未完成 rclone 更新检查。"),
+        Err(error) => return error.update_check_failure(),
     };
     if !list.status.success() {
         return RcloneUpdateCheck::NotBrewManaged;
@@ -198,7 +281,7 @@ pub(crate) fn check_rclone_update() -> RcloneUpdateCheck {
                 "Homebrew 未能完成更新检查。可在终端运行 brew update 后重试。",
             );
         }
-        Err(_) => return RcloneUpdateCheck::Failed("无法启动 Homebrew，未完成 rclone 更新检查。"),
+        Err(error) => return error.update_check_failure(),
     };
     let latest = if outdated {
         match run_brew_readonly(&brew, &CHECK_INFO_ARGS) {
@@ -251,34 +334,34 @@ fn is_executable(path: &Path) -> bool {
 /// never uses a shell, and returns only a fixed user-facing result.
 pub(crate) fn run_homebrew_action(action: RcloneAction) -> Result<(), String> {
     let Some(brew) = find_homebrew() else {
-        return Err(
-            "未检测到 Homebrew。请安装 Homebrew，或手动安装 rclone 1.76.0 或更高版本。".to_owned(),
-        );
+        return Err(HOMEBREW_MISSING_MESSAGE.to_owned());
     };
+    run_homebrew_action_at(&brew, action)
+}
+
+/// Runs the Homebrew action with an already-resolved brew path, so callers
+/// with a cached probe never invoke [`find_homebrew`] on the GPUI thread.
+pub(crate) fn run_homebrew_action_at(brew: &Path, action: RcloneAction) -> Result<(), String> {
     if action == RcloneAction::Upgrade {
-        let listed = Command::new(&brew)
-            .args(["list", "--versions", "rclone"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if !listed.is_ok_and(|status| status.success()) {
-            return Err("当前 rclone 不是由 Homebrew 管理的，不能用 brew upgrade 升级。请手动更新或安装官方版本。".to_owned());
+        let listed = run_brew_bounded(
+            brew,
+            &["list", "--versions", "rclone"],
+            false,
+            BREW_READONLY_TIMEOUT,
+        );
+        match listed {
+            Ok(output) if output.status.success() => {}
+            Ok(_) => {
+                return Err("当前 rclone 不是由 Homebrew 管理的，不能用 brew upgrade 升级。请手动更新或安装官方版本。".to_owned());
+            }
+            Err(error) => return Err(error.action_failure().to_owned()),
         }
     }
-    let output = Command::new(&brew)
-        .args(action.command_args())
-        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .env("HOMEBREW_NO_ANALYTICS", "1")
-        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let status = match output {
-        Ok(output) => output.status,
-        Err(_) => return Err("无法启动 Homebrew。请确认 Homebrew 可正常使用后重试。".to_owned()),
+    let output = match run_brew_bounded(brew, &action.command_args(), false, BREW_ACTION_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => return Err(error.action_failure().to_owned()),
     };
+    let status = output.status;
     if status.success() {
         Ok(())
     } else {
@@ -405,6 +488,79 @@ mod tests {
             RcloneUpdateCheck::Failed("检查失败")
                 .message()
                 .contains("检查失败")
+        );
+    }
+
+    #[test]
+    fn timeout_and_spawn_failures_map_to_honest_messages() {
+        let timeout_check = BrewRunError::Timeout.update_check_failure();
+        assert_eq!(timeout_check.title(), "检查 rclone 更新失败");
+        assert!(timeout_check.message().contains("超时"));
+        assert!(BrewRunError::Timeout.action_failure().contains("超时"));
+        assert!(
+            BrewRunError::Spawn
+                .action_failure()
+                .contains("无法启动 Homebrew")
+        );
+        assert!(
+            BrewRunError::Wait
+                .action_failure()
+                .contains("无法启动 Homebrew")
+        );
+        assert!(
+            BrewRunError::Spawn
+                .update_check_failure()
+                .message()
+                .contains("无法启动 Homebrew")
+        );
+        assert!(BREW_READONLY_TIMEOUT < BREW_ACTION_TIMEOUT);
+        assert!(BREW_READONLY_TIMEOUT >= Duration::from_secs(5));
+        assert!(BREW_ACTION_TIMEOUT >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn bounded_runner_reports_spawn_failure_for_missing_program() {
+        let mut command = Command::new("/nonexistent/olyvo-test-brew");
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        assert_eq!(
+            run_command_bounded(&mut command, Duration::from_secs(1)).unwrap_err(),
+            BrewRunError::Spawn
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bounded_runner_captures_output_on_success() {
+        let mut command = Command::new("/bin/echo");
+        command
+            .arg("brew-ok")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let output = run_command_bounded(&mut command, Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "brew-ok");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bounded_runner_kills_and_reaps_on_timeout() {
+        let start = Instant::now();
+        let mut command = Command::new("/bin/sleep");
+        command
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let result = run_command_bounded(&mut command, Duration::from_millis(120));
+        assert_eq!(result.unwrap_err(), BrewRunError::Timeout);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bounded runner waited too long: {:?}",
+            start.elapsed()
         );
     }
 }
