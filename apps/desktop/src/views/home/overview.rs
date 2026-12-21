@@ -603,7 +603,7 @@ impl HomeView {
         palette: &Palette,
         tooltip: Option<SharedString>,
     ) -> AnyElement {
-        let card = div()
+        let card = v_flex()
             .id(id)
             .flex_1()
             .min_w(px(180.))
