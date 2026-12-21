@@ -8,9 +8,13 @@
 //! The reducer and the background service share the model so a snapshot coming
 //! from the worker is applied without reinterpreting it in the view.
 
-use olyvo_catalog::{AccountStatus, CatalogErrorKind, ScanStatus};
+use olyvo_catalog::{AccountStatus, CatalogErrorKind, STALE_ACCOUNT_AGE_SECS, ScanStatus};
 use olyvo_domain::format_bytes_human;
 use std::fmt;
+
+/// Days shown in the stale-index warning. Derived from the catalog's real
+/// staleness threshold so the copy can never drift from the query behavior.
+pub const STALE_WARNING_DAYS: i64 = STALE_ACCOUNT_AGE_SECS / (24 * 60 * 60);
 
 /// Why a local index operation failed. Messages are actionable and contain no
 /// provider output, filename, path or query.
@@ -188,6 +192,9 @@ impl IndexAccount {
     /// stale complete account as "快照过期", so the suffix is only added for
     /// other statuses.
     pub fn detail_label(&self) -> String {
+        if !self.enabled && self.status == AccountStatus::Never {
+            return "未纳入索引".to_owned();
+        }
         let stale = if self.stale && self.status != AccountStatus::Complete {
             " · 已过时"
         } else {
@@ -244,15 +251,119 @@ impl IndexSnapshot {
         self.accounts.iter().filter(|account| account.enabled)
     }
 
+    /// True only when indexing is on and an opted-in account with indexed
+    /// rows is stale. Disabled accounts are excluded from scans, so they can
+    /// never keep the warning lit.
     pub fn any_stale(&self) -> bool {
-        self.accounts
-            .iter()
-            .any(|account| account.entry_count > 0 && account.stale)
+        self.enabled
+            && self
+                .enabled_accounts()
+                .any(|account| account.entry_count > 0 && account.stale)
     }
 
     pub fn enabled_count(&self) -> usize {
         self.enabled_accounts().count()
     }
+}
+
+/// Enabled/disabled state for the indexing page controls, derived purely
+/// from the snapshot and live flags so the matrix is unit-tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexControls {
+    pub can_scan: bool,
+    pub can_compact: bool,
+    pub can_ask_clear: bool,
+    pub can_toggle_accounts: bool,
+    pub auto_refresh_editable: bool,
+    pub show_clear_confirmation: bool,
+}
+
+pub fn index_controls(
+    snapshot: &IndexSnapshot,
+    scanning: bool,
+    compacting: bool,
+    confirming_clear: bool,
+) -> IndexControls {
+    IndexControls {
+        can_scan: snapshot.enabled
+            && snapshot.enabled_count() > 0
+            && !scanning
+            && !compacting
+            && !confirming_clear,
+        can_compact: snapshot.available && !scanning && !compacting && !confirming_clear,
+        can_ask_clear: !compacting && !confirming_clear,
+        can_toggle_accounts: snapshot.enabled && !scanning,
+        auto_refresh_editable: snapshot.enabled,
+        show_clear_confirmation: confirming_clear && !compacting,
+    }
+}
+
+/// Why the per-account index switches are currently disabled, if they are.
+/// Shown inline above the account list so a disabled switch has a visible
+/// reason instead of silently ignoring clicks.
+pub fn toggle_disabled_reason(snapshot_enabled: bool, scanning: bool) -> Option<&'static str> {
+    if !snapshot_enabled {
+        Some("总开关已关闭；开启索引后可单独切换各云盘的索引开关。")
+    } else if scanning {
+        Some("扫描进行中；扫描结束后可切换各云盘的索引开关。")
+    } else {
+        None
+    }
+}
+
+/// Non-contradictory status summary for the indexing panel. When the master
+/// switch is off it states that the retained index is no longer updated and
+/// that the refresh interval only takes effect once indexing is enabled.
+pub fn index_summary_text(
+    snapshot: &IndexSnapshot,
+    phase: IndexPhase,
+    auto_refresh_off: bool,
+    auto_refresh_label: &str,
+) -> String {
+    let auto_refresh = if !snapshot.enabled {
+        if auto_refresh_off {
+            "定时刷新：关闭".to_owned()
+        } else {
+            format!("定时刷新：开启索引后生效（{auto_refresh_label}）")
+        }
+    } else {
+        format!("定时刷新：{auto_refresh_label}")
+    };
+    if !snapshot.enabled {
+        return format!(
+            "索引已关闭（已收录 {} 个文件，停止更新）· {auto_refresh}",
+            snapshot.entries
+        );
+    }
+    if snapshot.enabled_count() == 0 {
+        return format!("索引已开启 · 尚未纳入任何云盘 · {auto_refresh}");
+    }
+    format!(
+        "当前状态：{} · 已收录 {} 个文件 · {} 个云盘已开启索引 · {auto_refresh}",
+        phase.label(),
+        snapshot.entries,
+        snapshot.enabled_count()
+    )
+}
+
+/// Stale-index alert body. The day count follows the catalog threshold and the
+/// suggested action matches the real button label; when scanning is currently
+/// available it points at that button, otherwise it explains why it is blocked.
+pub fn stale_alert_text(can_scan: bool) -> String {
+    if can_scan {
+        format!(
+            "部分已纳入索引的云盘超过 {STALE_WARNING_DAYS} 天未完整更新，建议点击「立即扫描已启用账号」刷新快照。"
+        )
+    } else {
+        format!(
+            "部分已纳入索引的云盘超过 {STALE_WARNING_DAYS} 天未完整更新；请先完成当前操作或取消确认，再点击「立即扫描已启用账号」刷新快照。"
+        )
+    }
+}
+
+/// Accessible name for one account's index switch.
+pub fn account_switch_accessibility_label(display_name: &str) -> String {
+    format!("索引云盘：{display_name}")
 }
 
 /// Global index phase shown in the toolbar/Home.
@@ -386,8 +497,10 @@ impl IndexMaintenanceReport {
 mod tests {
     // Explicit imports only: sibling GPUI modules must not shadow `#[test]`.
     use super::{
-        IndexAccount, IndexFailure, IndexMaintenanceReport, IndexPhase, IndexSnapshot, ScanOutcome,
-        index_phase, scan_error_from_token,
+        IndexAccount, IndexFailure, IndexMaintenanceReport, IndexPhase, IndexSnapshot,
+        STALE_WARNING_DAYS, ScanOutcome, account_switch_accessibility_label, index_controls,
+        index_phase, index_summary_text, scan_error_from_token, stale_alert_text,
+        toggle_disabled_reason,
     };
     use olyvo_catalog::{AccountStatus, ScanStatus};
 
@@ -486,12 +599,47 @@ mod tests {
     fn stale_and_partial_helpers_use_only_opted_in_accounts() {
         let mut stale = account("drive", true, AccountStatus::Complete, 10);
         stale.stale = true;
-        let snapshot = snapshot(
+        let mut disabled_stale = account("off", false, AccountStatus::Complete, 99);
+        disabled_stale.stale = true;
+        let mixed = snapshot(
             true,
-            vec![stale, account("off", false, AccountStatus::Never, 0)],
+            vec![
+                stale,
+                disabled_stale,
+                account("unknown", false, AccountStatus::Never, 0),
+            ],
         );
-        assert!(snapshot.any_stale());
-        assert_eq!(snapshot.enabled_count(), 1);
+        assert!(mixed.any_stale());
+        assert_eq!(mixed.enabled_count(), 1);
+
+        // A disabled global switch never raises the stale warning, even when
+        // an opted-in account row is older than the threshold.
+        let mut stale_enabled = account("drive", true, AccountStatus::Complete, 10);
+        stale_enabled.stale = true;
+        let off = snapshot(false, vec![stale_enabled.clone()]);
+        assert!(!off.any_stale());
+        assert_eq!(off.enabled_count(), 1);
+
+        // Only an opted-in stale account with rows lights the warning.
+        let only_disabled = snapshot(
+            true,
+            vec![{
+                let mut stale = account("off", false, AccountStatus::Complete, 10);
+                stale.stale = true;
+                stale
+            }],
+        );
+        assert!(!only_disabled.any_stale());
+
+        let no_rows = snapshot(
+            true,
+            vec![{
+                let mut stale = account("drive", true, AccountStatus::Never, 0);
+                stale.stale = true;
+                stale
+            }],
+        );
+        assert!(!no_rows.any_stale());
     }
 
     #[test]
@@ -519,7 +667,9 @@ mod tests {
         assert_eq!(partial_detail.matches("已过时").count(), 1);
 
         let never = account("empty", false, AccountStatus::Never, 0);
-        assert_eq!(never.detail_label(), "未索引 · 0 个文件");
+        assert_eq!(never.detail_label(), "未纳入索引");
+        let never_enabled = account("empty-on", true, AccountStatus::Never, 0);
+        assert_eq!(never_enabled.detail_label(), "未索引 · 0 个文件");
     }
 
     #[test]
@@ -624,5 +774,124 @@ mod tests {
             assert!(!outcome.is_complete());
             assert!(!outcome.label().is_empty());
         }
+    }
+    #[test]
+    fn stale_warning_days_follow_the_catalog_threshold() {
+        assert_eq!(STALE_WARNING_DAYS, 7);
+        assert_eq!(
+            STALE_WARNING_DAYS,
+            olyvo_catalog::STALE_ACCOUNT_AGE_SECS / (24 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn enable_matrix_respects_master_switch_accounts_and_mutual_exclusion() {
+        let off = snapshot(
+            false,
+            vec![account("drive", true, AccountStatus::Complete, 10)],
+        );
+        let controls = index_controls(&off, false, false, false);
+        assert!(!controls.can_scan);
+        assert!(!controls.can_toggle_accounts);
+        assert!(!controls.auto_refresh_editable);
+        assert!(controls.can_compact);
+        assert!(controls.can_ask_clear);
+
+        let no_accounts = snapshot(true, vec![account("drive", false, AccountStatus::Never, 0)]);
+        let controls = index_controls(&no_accounts, false, false, false);
+        assert!(!controls.can_scan);
+        assert!(controls.auto_refresh_editable);
+        assert!(controls.can_toggle_accounts);
+
+        let ready = snapshot(
+            true,
+            vec![account("drive", true, AccountStatus::Complete, 10)],
+        );
+        let controls = index_controls(&ready, false, false, false);
+        assert!(controls.can_scan);
+        assert!(controls.can_compact);
+        assert!(controls.can_ask_clear);
+        assert!(!controls.show_clear_confirmation);
+
+        let scanning = index_controls(&ready, true, false, false);
+        assert!(!scanning.can_scan);
+        assert!(!scanning.can_compact);
+        assert!(!scanning.can_toggle_accounts);
+        assert!(scanning.can_ask_clear);
+
+        let compacting = index_controls(&ready, false, true, false);
+        assert!(!compacting.can_scan);
+        assert!(!compacting.can_compact);
+        assert!(!compacting.can_ask_clear);
+        assert!(!compacting.show_clear_confirmation);
+
+        let confirming = index_controls(&ready, false, false, true);
+        assert!(!confirming.can_scan);
+        assert!(!confirming.can_compact);
+        assert!(!confirming.can_ask_clear);
+        assert!(confirming.show_clear_confirmation);
+
+        // Confirmation cannot coexist with an in-flight compaction.
+        let stale_confirm = index_controls(&ready, false, true, true);
+        assert!(!stale_confirm.show_clear_confirmation);
+    }
+
+    #[test]
+    fn summary_is_honest_when_index_off_or_no_accounts_are_included() {
+        let off = snapshot(
+            false,
+            vec![account("drive", true, AccountStatus::Complete, 12)],
+        );
+        let off_summary = index_summary_text(&off, IndexPhase::Off, false, "每 6 小时");
+        assert_eq!(
+            off_summary,
+            "索引已关闭（已收录 12 个文件，停止更新）· 定时刷新：开启索引后生效（每 6 小时）"
+        );
+        assert!(!off_summary.contains("个云盘已开启索引"));
+        let off_no_auto = index_summary_text(&off, IndexPhase::Off, true, "关闭");
+        assert_eq!(
+            off_no_auto,
+            "索引已关闭（已收录 12 个文件，停止更新）· 定时刷新：关闭"
+        );
+
+        let no_accounts = snapshot(true, vec![account("drive", false, AccountStatus::Never, 0)]);
+        assert_eq!(
+            index_summary_text(&no_accounts, IndexPhase::Never, true, "关闭"),
+            "索引已开启 · 尚未纳入任何云盘 · 定时刷新：关闭"
+        );
+
+        let enabled = snapshot(
+            true,
+            vec![account("drive", true, AccountStatus::Complete, 12)],
+        );
+        assert_eq!(
+            index_summary_text(&enabled, IndexPhase::Complete, false, "每 12 小时"),
+            "当前状态：索引完整 · 已收录 12 个文件 · 1 个云盘已开启索引 · 定时刷新：每 12 小时"
+        );
+    }
+
+    #[test]
+    fn stale_alert_names_the_real_button_and_derives_days() {
+        let enabled = stale_alert_text(true);
+        assert!(enabled.contains("7 天"), "{enabled}");
+        assert!(enabled.contains("「立即扫描已启用账号」"), "{enabled}");
+        assert!(enabled.contains("建议点击"), "{enabled}");
+        assert!(!enabled.contains("「立即扫描」"), "{enabled}");
+
+        let blocked = stale_alert_text(false);
+        assert!(blocked.contains("7 天"), "{blocked}");
+        assert!(blocked.contains("「立即扫描已启用账号」"), "{blocked}");
+        assert!(blocked.contains("取消确认"), "{blocked}");
+    }
+
+    #[test]
+    fn toggle_disabled_reason_and_switch_accessibility_label_are_plain_chinese() {
+        assert!(toggle_disabled_reason(false, false).is_some());
+        assert!(toggle_disabled_reason(true, true).is_some());
+        assert_eq!(toggle_disabled_reason(true, false), None);
+        assert_eq!(
+            account_switch_accessibility_label("我的网盘"),
+            "索引云盘：我的网盘"
+        );
     }
 }
