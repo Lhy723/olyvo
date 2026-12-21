@@ -218,6 +218,14 @@ impl Palette {
         self
     }
 
+    /// Opaque amber warning surface for floating labels such as the interrupted
+    /// transfer pill. Pre-composited over card_bg so content behind the floating
+    /// element cannot show through, while keeping amber text at AA contrast.
+    pub(crate) fn amber_surface(&self) -> Hsla {
+        let tint = if self.is_dark { 0.16 } else { 0.07 };
+        self.card_bg.blend(self.amber.opacity(tint))
+    }
+
     /// WCAG 2.1 contrast ratio `(L_lighter + 0.05) / (L_darker + 0.05)` of `fg`
     /// painted over `bg`.
     ///
@@ -586,6 +594,20 @@ mod tests {
                     "file semantic color contrast must remain readable"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn amber_warning_surface_is_opaque_and_keeps_aa_text_contrast() {
+        for is_dark in [true, false] {
+            let palette = Palette::for_mode(is_dark);
+            let surface = palette.amber_surface();
+            assert!(
+                surface.a >= 0.999,
+                "warning surface must be opaque (alpha {})",
+                surface.a
+            );
+            assert_contrast("amber/amber_surface", palette.amber, surface, AA_BODY_TEXT);
         }
     }
 

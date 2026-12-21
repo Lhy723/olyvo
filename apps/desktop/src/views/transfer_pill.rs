@@ -454,9 +454,9 @@ impl TransferPillView {
         let has_failed = self.tasks.iter().any(|t| t.state == TaskState::Failed);
 
         let accent_border = if has_interrupted && !has_running {
-            palette.amber.opacity(0.65)
+            palette.amber
         } else if has_failed && !has_running {
-            palette.danger.opacity(0.65)
+            palette.danger
         } else {
             palette.border_strong
         };
@@ -481,7 +481,7 @@ impl TransferPillView {
             .border_1()
             .border_color(accent_border)
             .bg(if has_interrupted && !has_running {
-                palette.amber_soft
+                palette.amber_surface()
             } else {
                 palette.elevated_bg
             })
@@ -532,7 +532,7 @@ impl TransferPillView {
             .rounded(px(12.))
             .border_1()
             .border_color(if self.interrupted_journal_count > 0 && !has_running {
-                palette.amber.opacity(0.65)
+                palette.amber
             } else {
                 palette.border_strong
             })
@@ -626,8 +626,8 @@ impl TransferPillView {
                     .py_2()
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(palette.amber.opacity(0.5))
-                    .bg(palette.amber_soft)
+                    .border_color(palette.amber)
+                    .bg(palette.amber_surface())
                     .child(
                         div()
                             .flex_1()
