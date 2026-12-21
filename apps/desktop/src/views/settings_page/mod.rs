@@ -16,6 +16,7 @@ use crate::infra::settings::{
 };
 use crate::models::accounts_model::AccountsCommand;
 use crate::models::backend_config_model::ConfigCommand;
+use crate::services::rclone_manager::RcloneUpdateCheck;
 use crate::services::thumbnail_service::ThumbnailStore;
 use crate::services::update_service::UpdateService;
 use crate::session::{Command, PaneLayout, Sort, SortColumn, SortDirection, WorkspaceView};
@@ -28,7 +29,7 @@ use crate::views::components::{
 use crate::views::format::human_bytes;
 use crate::views::toast::{ToastHost, ToastKind};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{AxisExt as _, LogicalStyledExt as _};
+use gpui_kit::base::{AxisExt as _, LogicalStyledExt as _, transition};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
@@ -146,7 +147,8 @@ fn setting_keywords(
 const SETTINGS_TOOLTIP_MAX_WIDTH: f32 = 340.;
 const SETTINGS_TOOLTIP_LINE_HEIGHT: f32 = 1.35;
 
-fn settings_item_tooltip(tooltip: &'static str) -> Tooltip {
+fn settings_item_tooltip(tooltip: impl Into<SharedString>) -> Tooltip {
+    let tooltip: SharedString = tooltip.into();
     Tooltip::new(tooltip)
         .text_xs()
         .line_height(relative(SETTINGS_TOOLTIP_LINE_HEIGHT))
@@ -569,6 +571,16 @@ pub(crate) fn build_diagnostics_summary(
     }
 }
 
+/// Human-readable breakdown of the diagnostics export. The Storage card keeps
+/// one concise line and moves the full included/excluded lists into hover help.
+pub(crate) fn diagnostics_detail_tooltip() -> String {
+    format!(
+        "包含：{}。\n绝不包含：{}。",
+        INCLUDED_ITEMS.join("；"),
+        EXCLUDED_ITEMS.join("；")
+    )
+}
+
 /// One candidate `olyvo-download-*` directory discovered inside temp storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReclaimableTempDir {
@@ -601,6 +613,77 @@ pub(crate) struct DataDirUsage {
     pub catalog_bytes: u64,
     pub config_and_meta_bytes: u64,
     pub total_bytes: u64,
+}
+
+/// Category for one slice of the Storage → 数据目录 usage bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataDirUsageKind {
+    Journal,
+    Catalog,
+    ConfigAndMeta,
+    Other,
+}
+
+impl DataDirUsageKind {
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Journal => "journal",
+            Self::Catalog => "catalog",
+            Self::ConfigAndMeta => "config-meta",
+            Self::Other => "other",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Journal => "传输历史日志",
+            Self::Catalog => "本机文件名索引",
+            Self::ConfigAndMeta => "配置与元数据",
+            Self::Other => "其他文件（缩略图缓存、设置等）",
+        }
+    }
+}
+
+/// One real, byte-backed slice of [`DataDirUsage`]. `Other` is the honest
+/// remainder (`total - journal - catalog - config_and_meta`, saturating) so
+/// the four slices always account for the displayed total.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DataDirUsageSegment {
+    pub kind: DataDirUsageKind,
+    pub bytes: u64,
+    pub percent: u32,
+    pub fraction: f32,
+}
+
+/// Splits real scanned bytes into the four usage-bar segments. A zero total
+/// yields zero bytes, percentages and fractions for every segment instead of
+/// fabricated shares.
+pub(crate) fn data_dir_usage_segments(usage: &DataDirUsage) -> [DataDirUsageSegment; 4] {
+    let categorized = usage
+        .journal_bytes
+        .saturating_add(usage.catalog_bytes)
+        .saturating_add(usage.config_and_meta_bytes);
+    let other = usage.total_bytes.saturating_sub(categorized);
+    let total = usage.total_bytes;
+    let segment = |kind: DataDirUsageKind, bytes: u64| {
+        let fraction = if total == 0 {
+            0.0
+        } else {
+            bytes as f32 / total as f32
+        };
+        DataDirUsageSegment {
+            kind,
+            bytes,
+            percent: (fraction * 100.0).round() as u32,
+            fraction,
+        }
+    };
+    [
+        segment(DataDirUsageKind::Journal, usage.journal_bytes),
+        segment(DataDirUsageKind::Catalog, usage.catalog_bytes),
+        segment(DataDirUsageKind::ConfigAndMeta, usage.config_and_meta_bytes),
+        segment(DataDirUsageKind::Other, other),
+    ]
 }
 
 /// Extracts the creator PID from `olyvo-download-{millis}-{pid}-run-{seq}`.
@@ -876,6 +959,8 @@ struct SettingsBridge {
     diagnostics_export: Option<DiagnosticsExportState>,
     rclone_action_busy: bool,
     rclone_action_outcome: Option<RcloneActionOutcome>,
+    rclone_check_busy: bool,
+    rclone_check_outcome: Option<RcloneUpdateCheck>,
 }
 
 /// Result of the last "导出诊断摘要" action.
@@ -899,11 +984,38 @@ pub(crate) struct RcloneActionOutcome {
 }
 
 impl SettingsBridge {
+    fn start_rclone_update_check(bridge: Entity<Self>, cx: &mut App) {
+        let busy = {
+            let b = bridge.read(cx);
+            b.rclone_check_busy || b.rclone_action_busy
+        };
+        if busy {
+            return;
+        }
+        bridge.update(cx, |b, cx| {
+            b.rclone_check_busy = true;
+            b.rclone_check_outcome = None;
+            cx.notify();
+        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::services::rclone_manager::check_rclone_update() });
+        cx.spawn(async move |cx| {
+            let outcome = work.await;
+            bridge.update(cx, |b, cx| {
+                b.rclone_check_busy = false;
+                b.rclone_check_outcome = Some(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_homebrew_rclone_action(bridge: Entity<Self>, cx: &mut App) {
         let (busy, version) = {
             let b = bridge.read(cx);
             (
-                b.rclone_action_busy,
+                b.rclone_action_busy || b.rclone_check_busy,
                 b.store.read(cx).state().rclone_version().map(str::to_owned),
             )
         };
@@ -914,6 +1026,31 @@ impl SettingsBridge {
         else {
             return;
         };
+        Self::run_homebrew_rclone_action(action, bridge, cx);
+    }
+
+    /// Runs `brew upgrade rclone` from an update-check result even when the
+    /// installed version already meets Olyvo's minimum.
+    fn start_homebrew_rclone_upgrade(bridge: Entity<Self>, cx: &mut App) {
+        let busy = {
+            let b = bridge.read(cx);
+            b.rclone_action_busy || b.rclone_check_busy
+        };
+        if busy {
+            return;
+        }
+        Self::run_homebrew_rclone_action(
+            crate::services::rclone_manager::RcloneAction::Upgrade,
+            bridge,
+            cx,
+        );
+    }
+
+    fn run_homebrew_rclone_action(
+        action: crate::services::rclone_manager::RcloneAction,
+        bridge: Entity<Self>,
+        cx: &mut App,
+    ) {
         if crate::services::rclone_manager::find_homebrew().is_none() {
             bridge.update(cx, |b, cx| {
                 b.rclone_action_outcome = Some(RcloneActionOutcome {
@@ -943,6 +1080,9 @@ impl SettingsBridge {
             bridge.update(cx, |b, cx| {
                 b.rclone_action_busy = false;
                 b.rclone_action_outcome = Some(RcloneActionOutcome { ok, message });
+                if ok {
+                    b.rclone_check_outcome = None;
+                }
                 cx.notify();
             });
             if ok {
@@ -1195,6 +1335,8 @@ impl SettingsView {
             diagnostics_export: None,
             rclone_action_busy: false,
             rclone_action_outcome: None,
+            rclone_check_busy: false,
+            rclone_check_outcome: None,
         });
 
         let index_toast_host = cx.new(|_| ToastHost::with_scope("settings-index-toast"));
@@ -1364,16 +1506,19 @@ fn kv_row(
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
-        DATA_DIR_DISPLAY_PATH, INDEX_PRIVACY_SUMMARY, SETTINGS_TOOLTIP_LINE_HEIGHT,
-        SETTINGS_TOOLTIP_MAX_WIDTH, build_diagnostics_summary, compute_data_dir_usage,
-        delete_reclaimable_download_dirs_with, parse_download_run_pid,
-        scan_reclaimable_download_dirs_with, settings_item_tooltip,
+        DATA_DIR_DISPLAY_PATH, DataDirUsage, DataDirUsageKind, INDEX_PRIVACY_SUMMARY,
+        SETTINGS_TOOLTIP_LINE_HEIGHT, SETTINGS_TOOLTIP_MAX_WIDTH, build_diagnostics_summary,
+        compute_data_dir_usage, data_dir_usage_segments, delete_reclaimable_download_dirs_with,
+        diagnostics_detail_tooltip, parse_download_run_pid, scan_reclaimable_download_dirs_with,
+        settings_item_tooltip,
     };
+    use crate::infra::diagnostics::{EXCLUDED_ITEMS, INCLUDED_ITEMS};
+    use crate::infra::settings::MotionPreference;
     use gpui_kit::{Styled as _, px, relative, rems};
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn unique_test_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1490,6 +1635,98 @@ mod tests {
         assert_eq!(usage.total_bytes, 700);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_detail_tooltip_keeps_every_included_and_excluded_fact() {
+        let detail = diagnostics_detail_tooltip();
+        assert!(detail.contains("包含："));
+        assert!(detail.contains("绝不包含："));
+        for item in INCLUDED_ITEMS {
+            assert!(detail.contains(item), "missing included item: {item}");
+        }
+        for item in EXCLUDED_ITEMS {
+            assert!(detail.contains(item), "missing excluded item: {item}");
+        }
+    }
+
+    #[test]
+    fn data_dir_usage_segments_keep_zero_total_honest() {
+        let segments = data_dir_usage_segments(&DataDirUsage::default());
+        assert_eq!(segments.len(), 4);
+        for segment in segments {
+            assert_eq!(segment.bytes, 0);
+            assert_eq!(segment.percent, 0);
+            assert_eq!(segment.fraction, 0.0);
+        }
+        let kinds: Vec<_> = segments.iter().map(|segment| segment.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                DataDirUsageKind::Journal,
+                DataDirUsageKind::Catalog,
+                DataDirUsageKind::ConfigAndMeta,
+                DataDirUsageKind::Other,
+            ]
+        );
+    }
+
+    #[test]
+    fn data_dir_usage_segments_include_honest_other_bucket_and_sum_to_total() {
+        let usage = DataDirUsage {
+            journal_bytes: 100,
+            catalog_bytes: 300,
+            config_and_meta_bytes: 200,
+            total_bytes: 1000,
+        };
+        let segments = data_dir_usage_segments(&usage);
+        let by_kind = |kind| {
+            segments
+                .iter()
+                .find(|segment| segment.kind == kind)
+                .copied()
+                .expect("segment present")
+        };
+        assert_eq!(by_kind(DataDirUsageKind::Journal).bytes, 100);
+        assert_eq!(by_kind(DataDirUsageKind::Journal).percent, 10);
+        assert_eq!(by_kind(DataDirUsageKind::Catalog).bytes, 300);
+        assert_eq!(by_kind(DataDirUsageKind::Catalog).percent, 30);
+        assert_eq!(by_kind(DataDirUsageKind::ConfigAndMeta).bytes, 200);
+        assert_eq!(by_kind(DataDirUsageKind::Other).bytes, 400);
+        assert_eq!(by_kind(DataDirUsageKind::Other).percent, 40);
+        let byte_sum: u64 = segments.iter().map(|segment| segment.bytes).sum();
+        let fraction_sum: f32 = segments.iter().map(|segment| segment.fraction).sum();
+        assert_eq!(byte_sum, usage.total_bytes);
+        assert!((fraction_sum - 1.0).abs() < 1e-6);
+
+        // A malformed snapshot where categories exceed total saturates `other`
+        // at zero instead of underflowing or inventing negative bytes.
+        let malformed = DataDirUsage {
+            journal_bytes: 100,
+            catalog_bytes: 100,
+            config_and_meta_bytes: 0,
+            total_bytes: 50,
+        };
+        let malformed_segments = data_dir_usage_segments(&malformed);
+        assert_eq!(malformed_segments[3].bytes, 0);
+        assert_eq!(malformed_segments[3].percent, 0);
+        assert_eq!(
+            DataDirUsageKind::Other.label(),
+            "其他文件（缩略图缓存、设置等）"
+        );
+    }
+
+    #[test]
+    fn data_dir_animation_gating_follows_reduce_motion() {
+        let reduced = crate::motion::effective_reduce_motion(MotionPreference::Reduced, false);
+        assert!(reduced);
+        assert!(crate::motion::micro_duration(reduced).is_zero());
+        let enabled = crate::motion::effective_reduce_motion(MotionPreference::Enabled, true);
+        assert!(!enabled);
+        assert_eq!(
+            crate::motion::micro_duration(enabled),
+            Duration::from_millis(crate::motion::MICRO_MS)
+        );
     }
 
     #[test]
