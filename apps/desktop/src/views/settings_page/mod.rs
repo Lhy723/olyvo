@@ -85,13 +85,32 @@ pub(super) fn styled_setting_group() -> SettingGroup {
 
 /// A small page-level help affordance. Detailed copy stays hidden until hover,
 /// so the page body can stay compact.
-pub(super) fn settings_help_button(id: &'static str, text: &'static str) -> Button {
+pub(super) fn settings_help_button(
+    id: &'static str,
+    page_title: &'static str,
+    text: &'static str,
+) -> Button {
     Button::new(id)
         .ghost()
         .small()
         .icon(IconName::Info)
         .tooltip(text)
-        .accessibility_label("本页设置说明")
+        .accessibility_label(settings_help_accessible_label(page_title, text))
+}
+
+pub(super) fn settings_help_accessible_label(page_title: &str, help_text: &str) -> SharedString {
+    SharedString::from(format!("{page_title}页设置说明：{help_text}"))
+}
+
+pub(super) fn settings_control_accessibility_label(
+    title: &str,
+    value: Option<&str>,
+    help_text: &str,
+) -> SharedString {
+    match value {
+        Some(value) => SharedString::from(format!("{title}: {value}。{help_text}")),
+        None => SharedString::from(format!("{title}。{help_text}")),
+    }
 }
 
 /// The kit's `SettingPage` pins its own header above the scrollable list. We
@@ -107,6 +126,7 @@ type SharedStringGetter = Rc<dyn Fn(&App) -> SharedString>;
 type SharedStringSetter = Rc<dyn Fn(SharedString, &mut App)>;
 type BoolGetter = Rc<dyn Fn(&App) -> bool>;
 type BoolSetter = Rc<dyn Fn(bool, &mut App)>;
+type RowCaptionFn = Rc<dyn Fn(&App) -> Option<SharedString>>;
 
 /// Collects each item's dirty check and reset action for a page, so the
 /// scrollable page heading can show its reset button and restore defaults.
@@ -169,12 +189,28 @@ fn settings_item_tooltip_shell(
         .into_any_element()
 }
 
+fn settings_panel_tooltip_shell(
+    key: &'static str,
+    tooltip: &'static str,
+    content: AnyElement,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("{key}-row")))
+        .w_full()
+        .role(Role::Group)
+        .aria_label(tooltip)
+        .tooltip(move |window, cx| settings_item_tooltip(tooltip).build(window, cx))
+        .child(content)
+        .into_any_element()
+}
+
 fn settings_item_row(
     key: &'static str,
     title: &'static str,
     tooltip: &'static str,
     options: &RenderOptions,
     control: AnyElement,
+    caption: Option<SharedString>,
     cx: &mut App,
 ) -> AnyElement {
     let horizontal = options.layout().is_horizontal();
@@ -182,9 +218,21 @@ fn settings_item_row(
         .when(horizontal, |this| this.flex_1().max_w_3_5())
         .when(!horizontal, |this| this.w_full())
         .child(Label::new(SharedString::from(title)).text_sm());
-    let field = div()
+    let field = v_flex()
         .id(SharedString::from(format!("{key}-field")))
-        .child(control);
+        .gap_1()
+        .min_w_0()
+        .when(horizontal, |this| this.items_end())
+        .when(!horizontal, |this| this.w_full())
+        .child(control)
+        .when_some(caption, |this, caption| {
+            this.child(
+                Label::new(caption)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_normal(),
+            )
+        });
     let body = if horizontal {
         h_flex()
             .flex_row_dir(cx)
@@ -231,6 +279,69 @@ where
     G: Fn(&App) -> SharedString + 'static,
     S: Fn(SharedString, &mut App) + 'static,
 {
+    settings_dropdown_item_inner(
+        key,
+        title,
+        tooltip,
+        keywords,
+        options,
+        get,
+        set,
+        default_value,
+        None,
+        resets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settings_dropdown_item_with_caption<G, S, C>(
+    key: &'static str,
+    title: &'static str,
+    tooltip: &'static str,
+    keywords: &'static [&'static str],
+    options: Vec<(SharedString, SharedString)>,
+    get: G,
+    set: S,
+    default_value: Option<&'static str>,
+    caption: C,
+    resets: &SettingsPageReset,
+) -> SettingItem
+where
+    G: Fn(&App) -> SharedString + 'static,
+    S: Fn(SharedString, &mut App) + 'static,
+    C: Fn(&App) -> Option<SharedString> + 'static,
+{
+    settings_dropdown_item_inner(
+        key,
+        title,
+        tooltip,
+        keywords,
+        options,
+        get,
+        set,
+        default_value,
+        Some(Rc::new(caption)),
+        resets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_dropdown_item_inner<G, S>(
+    key: &'static str,
+    title: &'static str,
+    tooltip: &'static str,
+    keywords: &'static [&'static str],
+    options: Vec<(SharedString, SharedString)>,
+    get: G,
+    set: S,
+    default_value: Option<&'static str>,
+    caption: Option<RowCaptionFn>,
+    resets: &SettingsPageReset,
+) -> SettingItem
+where
+    G: Fn(&App) -> SharedString + 'static,
+    S: Fn(SharedString, &mut App) + 'static,
+{
     let get: SharedStringGetter = Rc::new(get);
     let set: SharedStringSetter = Rc::new(set);
     if let Some(default_key) = default_value {
@@ -239,6 +350,7 @@ where
     let item_keywords = setting_keywords(Some(title), keywords);
     SettingItem::render(move |render_options, _window, cx| {
         let current = get(cx);
+        let caption_text = caption.as_ref().and_then(|caption| caption(cx));
         let old_label = options
             .iter()
             .find(|(value, _)| *value == current)
@@ -249,7 +361,11 @@ where
         let set_for_menu = set.clone();
         let control = Button::new(SharedString::from(format!("{key}-control")))
             .when(render_options.layout().is_vertical(), |this| this.w_full())
-            .accessibility_label(format!("{title}: {old_label}"))
+            .accessibility_label(settings_control_accessibility_label(
+                title,
+                Some(old_label.as_ref()),
+                tooltip,
+            ))
             .label(old_label)
             .dropdown_caret(true)
             .outline()
@@ -272,7 +388,15 @@ where
                 })
             })
             .into_any_element();
-        settings_item_row(key, title, tooltip, render_options, control, cx)
+        settings_item_row(
+            key,
+            title,
+            tooltip,
+            render_options,
+            control,
+            caption_text,
+            cx,
+        )
     })
     .id(key)
     .keywords(item_keywords)
@@ -308,13 +432,13 @@ where
         let checked = get(cx);
         let set = set.clone();
         let control = Switch::new(SharedString::from(format!("{key}-control")))
-            .accessibility_label(SharedString::from(title))
+            .accessibility_label(settings_control_accessibility_label(title, None, tooltip))
             .checked(checked)
             .disabled(render_options.is_disabled())
             .with_size(render_options.size())
             .on_click(move |checked: &bool, _, cx: &mut App| set(*checked, cx))
             .into_any_element();
-        settings_item_row(key, title, tooltip, render_options, control, cx)
+        settings_item_row(key, title, tooltip, render_options, control, None, cx)
     })
     .id(key)
     .keywords(item_keywords)
@@ -384,13 +508,13 @@ where
         let input = state_entity.read(cx).input.clone();
         let horizontal = render_options.layout().is_horizontal();
         let control = Input::new(&input)
-            .aria_label(SharedString::from(title))
+            .aria_label(settings_control_accessibility_label(title, None, tooltip))
             .disabled(render_options.is_disabled())
             .with_size(render_options.size())
             .when(horizontal, |this| this.w_64())
             .when(!horizontal, |this| this.w_full())
             .into_any_element();
-        settings_item_row(key, title, tooltip, render_options, control, cx)
+        settings_item_row(key, title, tooltip, render_options, control, None, cx)
     })
     .id(key)
     .keywords(item_keywords)
@@ -407,7 +531,7 @@ where
 {
     SettingItem::render(move |_options, window, cx| {
         let content = render(window, cx);
-        settings_item_tooltip_shell(key, tooltip, content)
+        settings_panel_tooltip_shell(key, tooltip, content)
     })
     .id(key)
     .keywords(setting_keywords(None, keywords))
@@ -424,8 +548,30 @@ pub(super) fn settings_page_scroll_header(
     keywords: &'static [&'static str],
     resets: &SettingsPageReset,
 ) -> SettingGroup {
+    settings_page_scroll_header_with_keywords(
+        page_key,
+        title,
+        description,
+        help_id,
+        help_text,
+        keywords.iter().copied().map(SharedString::from).collect(),
+        resets,
+    )
+}
+
+/// Same header as [`settings_page_scroll_header`] with page-owned keywords
+/// (for pages that derive their search terms from item descriptors).
+pub(super) fn settings_page_scroll_header_with_keywords(
+    page_key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    help_id: &'static str,
+    help_text: &'static str,
+    mut header_keywords: Vec<SharedString>,
+    resets: &SettingsPageReset,
+) -> SettingGroup {
     let resets = resets.clone();
-    let mut header_keywords = setting_keywords(Some(title), keywords);
+    header_keywords.push(SharedString::from(title));
     header_keywords.push(SharedString::from(description));
     let item = SettingItem::render(move |_options, _window, cx| {
         let palette = Palette::current(cx);
@@ -455,7 +601,7 @@ pub(super) fn settings_page_scroll_header(
                                     .refine_style(&settings_page_header_style())
                                     .child(SharedString::from(title)),
                             )
-                            .child(settings_help_button(help_id, help_text)),
+                            .child(settings_help_button(help_id, title, help_text)),
                     )
                     .when(resettable, |row| {
                         row.child(
@@ -893,10 +1039,18 @@ fn pane_layout_key(layout: PaneLayout) -> &'static str {
     }
 }
 
-fn pane_layout_from_key(raw: &str) -> PaneLayout {
-    match raw {
-        "two_pane" => PaneLayout::TwoPane,
-        _ => PaneLayout::Single,
+fn pane_layout_from_key(raw: &str) -> Option<PaneLayout> {
+    match raw.trim() {
+        "single" => Some(PaneLayout::Single),
+        "two_pane" => Some(PaneLayout::TwoPane),
+        _ => None,
+    }
+}
+
+fn pane_layout_label(layout: PaneLayout) -> &'static str {
+    match layout {
+        PaneLayout::Single => "单栏浏览",
+        PaneLayout::TwoPane => "双栏分屏浏览",
     }
 }
 
@@ -1422,6 +1576,18 @@ impl SettingsView {
         });
     }
 
+    pub(crate) fn set_motion_pref(&mut self, pref: MotionPreference, cx: &mut Context<Self>) {
+        self.index_toast_host.update(cx, |host, cx| {
+            host.set_motion_pref(pref, cx);
+        });
+        self.bridge.update(cx, |b, cx| {
+            if b.motion_pref != pref {
+                b.motion_pref = pref;
+                cx.notify();
+            }
+        });
+    }
+
     pub(crate) fn export_diagnostics(&mut self, cx: &mut Context<Self>) {
         SettingsBridge::export_diagnostics(self.bridge.clone(), cx);
     }
@@ -1508,11 +1674,14 @@ mod tests {
         DATA_DIR_DISPLAY_PATH, DataDirUsage, DataDirUsageKind, SETTINGS_TOOLTIP_LINE_HEIGHT,
         SETTINGS_TOOLTIP_MAX_WIDTH, build_diagnostics_summary, compute_data_dir_usage,
         data_dir_usage_segments, delete_reclaimable_download_dirs_with, diagnostics_detail_tooltip,
-        help, parse_download_run_pid, scan_reclaimable_download_dirs_with, settings_item_tooltip,
+        help, pane_layout_from_key, pane_layout_key, pane_layout_label, parse_download_run_pid,
+        scan_reclaimable_download_dirs_with, settings_control_accessibility_label,
+        settings_help_accessible_label, settings_item_tooltip,
     };
     use crate::infra::diagnostics::{EXCLUDED_ITEMS, INCLUDED_ITEMS};
     use crate::infra::settings::MotionPreference;
-    use gpui_kit::{Styled as _, px, relative, rems};
+    use crate::session::PaneLayout;
+    use gpui_kit::{SharedString, Styled as _, px, relative, rems};
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
@@ -1764,5 +1933,50 @@ mod tests {
             Some(px(SETTINGS_TOOLTIP_MAX_WIDTH).into())
         );
         assert!((300.0..=360.0).contains(&SETTINGS_TOOLTIP_MAX_WIDTH));
+    }
+
+    #[test]
+    fn page_help_accessible_labels_are_page_specific_and_include_help_copy() {
+        let appearance = settings_help_accessible_label("外观", "外观页说明文本");
+        let updates = settings_help_accessible_label("更新", "更新页说明文本");
+        assert!(appearance.contains("外观页设置说明"));
+        assert!(appearance.contains("外观页说明文本"));
+        assert!(updates.contains("更新页设置说明"));
+        assert!(updates.contains("更新页说明文本"));
+        assert_ne!(appearance, updates);
+    }
+
+    #[test]
+    fn control_accessible_labels_keep_title_value_and_append_hover_help() {
+        let dropdown = settings_control_accessibility_label(
+            "外观模式",
+            Some("深色"),
+            "跟随系统会随系统外观变化。",
+        );
+        assert!(dropdown.starts_with("外观模式: 深色"));
+        assert!(dropdown.contains("跟随系统会随系统外观变化。"));
+        let switch = settings_control_accessibility_label("显示隐藏文件", None, "只影响浏览显示。");
+        assert!(switch.starts_with("显示隐藏文件。"));
+        assert!(switch.contains("只影响浏览显示。"));
+        assert_eq!(
+            settings_control_accessibility_label("标题", None, "说明"),
+            SharedString::from("标题。说明")
+        );
+    }
+
+    #[test]
+    fn pane_layout_helpers_round_trip_and_have_distinct_labels() {
+        for layout in [PaneLayout::Single, PaneLayout::TwoPane] {
+            let key = pane_layout_key(layout);
+            assert_eq!(pane_layout_from_key(key), Some(layout));
+            assert_eq!(pane_layout_from_key(&format!(" {key} ")), Some(layout));
+            assert!(!pane_layout_label(layout).is_empty());
+        }
+        assert_ne!(
+            pane_layout_label(PaneLayout::Single),
+            pane_layout_label(PaneLayout::TwoPane)
+        );
+        assert_eq!(pane_layout_from_key("three_pane"), None);
+        assert_eq!(pane_layout_from_key(""), None);
     }
 }
