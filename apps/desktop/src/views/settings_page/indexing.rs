@@ -1,9 +1,13 @@
-//! `索引` settings page (`SettingsView::index_and_privacy_page`).
+//! `索引` settings page (`SettingsView::index_page`).
 
 use super::*;
+use crate::models::index_model::{
+    account_switch_accessibility_label, index_controls, index_summary_text, stale_alert_text,
+    toggle_disabled_reason,
+};
 
 impl SettingsView {
-    pub(super) fn index_and_privacy_page(&self) -> SettingPage {
+    pub(super) fn index_page(&self) -> SettingPage {
         let bridge = self.bridge.clone();
         let store = self.store.clone();
         let resets = SettingsPageReset::default();
@@ -40,7 +44,8 @@ impl SettingsView {
             .collect();
         let b_auto_get = bridge.clone();
         let b_auto_set = bridge.clone();
-        let auto_refresh_item = settings_dropdown_item(
+        let b_auto_enabled = bridge.clone();
+        let auto_refresh_item = settings_dropdown_item_when(
             "settings-auto-index-refresh",
             "可选定时增量索引",
             help::AUTO_INDEX_REFRESH,
@@ -57,6 +62,15 @@ impl SettingsView {
                     b.callbacks.on_change_auto_index.clone()
                 });
                 cb(interval, cx);
+            },
+            move |cx| {
+                b_auto_enabled
+                    .read(cx)
+                    .store
+                    .read(cx)
+                    .state()
+                    .index_snapshot()
+                    .enabled
             },
             Some("off"),
             &resets,
@@ -80,11 +94,17 @@ impl SettingsView {
             ],
             move |_window, cx| {
                 let palette = Palette::current(cx);
-                let confirming = b_status.read(cx).confirming_clear_index;
-                let compacting = b_status.read(cx).compacting_index;
+                let (confirming, compacting, motion_pref, store) = {
+                    let b = b_status.read(cx);
+                    (
+                        b.confirming_clear_index,
+                        b.compacting_index,
+                        b.motion_pref,
+                        b.store.clone(),
+                    )
+                };
                 let (snapshot, phase, scanning, last_scan, index_failure) = {
-                    let s = b_status.read(cx).store.clone();
-                    let st = s.read(cx).state();
+                    let st = store.read(cx).state();
                     (
                         st.index_snapshot().clone(),
                         st.index_phase(),
@@ -94,6 +114,11 @@ impl SettingsView {
                         st.index_failure(),
                     )
                 };
+                let reduce_motion =
+                    crate::motion::effective_reduce_motion(motion_pref, cx.reduce_motion());
+                let auto_refresh = b_status.read(cx).auto_index_refresh;
+                let controls =
+                    index_controls(&snapshot, scanning.is_some(), compacting, confirming);
 
                 let mut panel = v_flex().w_full().gap_2p5();
 
@@ -121,21 +146,12 @@ impl SettingsView {
                     ));
                 }
 
-                let auto_refresh = b_status.read(cx).auto_index_refresh;
-                let summary_text = format!(
-                    "当前状态：{} · 已收录 {} 个文件 · {} 个云盘已开启索引 · 定时刷新：{}",
-                    phase.label(),
-                    snapshot.entries,
-                    snapshot.enabled_count(),
-                    auto_refresh.label()
+                let summary_text = index_summary_text(
+                    &snapshot,
+                    phase,
+                    auto_refresh.key() == "off",
+                    auto_refresh.label(),
                 );
-
-                let can_scan = snapshot.enabled
-                    && snapshot.enabled_count() > 0
-                    && scanning.is_none()
-                    && !compacting;
-                let can_compact =
-                    snapshot.available && scanning.is_none() && !compacting && !confirming;
                 let b_scan = b_status.clone();
                 let b_compact = b_status.clone();
                 let b_ask_clear = b_status.clone();
@@ -149,6 +165,8 @@ impl SettingsView {
                         .gap_3()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_xs()
                                 .font_features(tabular_figures())
                                 .text_color(palette.text)
@@ -156,7 +174,9 @@ impl SettingsView {
                         )
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .items_center()
+                                .justify_end()
                                 .gap_2()
                                 .child(
                                     Button::new("settings-index-start-scan")
@@ -164,7 +184,7 @@ impl SettingsView {
                                         .small()
                                         .icon(IconName::RefreshCw)
                                         .label("立即扫描已启用账号")
-                                        .disabled(!can_scan)
+                                        .disabled(!controls.can_scan)
                                         .on_click(move |_, _, cx| {
                                             let s = b_scan.read(cx).store.clone();
                                             s.update(cx, |st, cx| st.start_index_scan(cx));
@@ -180,7 +200,7 @@ impl SettingsView {
                                         } else {
                                             "整理并压缩索引库"
                                         })
-                                        .disabled(!can_compact)
+                                        .disabled(!controls.can_compact)
                                         .on_click(move |_, _, cx| {
                                             SettingsBridge::start_index_compaction(
                                                 b_compact.clone(),
@@ -189,24 +209,76 @@ impl SettingsView {
                                         }),
                                 )
                                 .child(
-                                    Button::new("settings-index-ask-clear")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Trash)
-                                        .label("清除本地索引库…")
-                                        .disabled(compacting)
-                                        .on_click(move |_, _, cx| {
-                                            b_ask_clear.update(cx, |b, cx| {
-                                                b.confirming_clear_index = true;
-                                                cx.notify();
-                                            });
-                                        }),
+                                    div()
+                                        .pl_2()
+                                        .border_l_1()
+                                        .border_color(palette.border)
+                                        .child(
+                                            Button::new("settings-index-ask-clear")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Trash)
+                                                .label("清除本地索引库…")
+                                                .disabled(!controls.can_ask_clear)
+                                                .on_click(move |_, _, cx| {
+                                                    b_ask_clear.update(cx, |b, cx| {
+                                                        b.confirming_clear_index = true;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 );
 
+                if snapshot.enabled && snapshot.enabled_count() == 0 {
+                    let s_go = store.clone();
+                    panel = panel.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("索引已开启，但还没有纳入任何云盘。请在下方「云盘」列表打开要索引的云盘开关，或前往「云盘管理」连接云盘。"),
+                            )
+                            .child(
+                                Button::new("settings-index-open-add-cloud")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Cloud)
+                                    .label("前往「云盘管理」")
+                                    .on_click(move |_, _, cx| {
+                                        let s = s_go.clone();
+                                        s.update(cx, |st, cx| {
+                                            st.dispatch(
+                                                Command::SetWorkspaceView(WorkspaceView::AddCloud),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    );
+                }
+
                 if let Some(scan) = &scanning {
                     let b_cancel = b_status.clone();
+                    let progress_glyph = if reduce_motion {
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(palette.accent_text)
+                            .into_any_element()
+                    } else {
+                        Spinner::new().small().into_any_element()
+                    };
                     panel = panel.child(
                         record_row_card(&palette, SPACE_SM)
                             .justify_between()
@@ -215,7 +287,7 @@ impl SettingsView {
                                     .min_w_0()
                                     .items_center()
                                     .gap_2()
-                                    .child(Spinner::new().small())
+                                    .child(progress_glyph)
                                     .child(
                                         div()
                                             .min_w_0()
@@ -259,69 +331,66 @@ impl SettingsView {
                     );
                 }
 
-                if snapshot.any_stale() {
+                if snapshot.enabled && snapshot.any_stale() {
                     panel = panel.child(
-                        Alert::warning(
-                            "settings-index-stale",
-                            "部分云盘的索引已超过 7 天未完整更新，建议点击「立即扫描」刷新快照。",
-                        )
-                        .title("索引已过时"),
+                        Alert::warning("settings-index-stale", stale_alert_text(controls.can_scan))
+                            .title("索引已过时"),
                     );
                 }
 
-                if confirming {
+                if controls.show_clear_confirmation {
                     let b_confirm = b_status.clone();
                     let b_abort = b_status.clone();
                     panel = panel.child(
-                    notice_card(&palette, NoticeTone::Danger)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text)
-                                .child("确认物理删除本机索引数据库？"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("这将停止当前扫描、关闭索引并物理删除本机 SQLite 索引库（含 DB / WAL / SHM 文件）。云端账号中的任何文件都不会被修改或删除。"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("settings-index-confirm-clear")
-                                        .small()
-                                        .danger()
-                                        .icon(IconName::Trash)
-                                        .label("确认物理删除索引")
-                                        .on_click(move |_, _, cx| {
-                                            let s = b_confirm.update(cx, |b, cx| {
-                                                b.confirming_clear_index = false;
-                                                cx.notify();
-                                                b.store.clone()
-                                            });
-                                            s.update(cx, |st, cx| {
-                                                st.cancel_index_scan(cx);
-                                                st.clear_index(cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("settings-index-cancel-clear")
-                                        .ghost()
-                                        .small()
-                                        .label("取消")
-                                        .on_click(move |_, _, cx| {
-                                            b_abort.update(cx, |b, cx| {
-                                                b.confirming_clear_index = false;
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        ),
-                );
+                        notice_card(&palette, NoticeTone::Danger)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text)
+                                    .child("确认物理删除本机索引数据库？"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("这将停止当前扫描、关闭索引并物理删除本机 SQLite 索引库（含 DB / WAL / SHM 文件）。云端账号中的任何文件都不会被修改或删除。"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("settings-index-confirm-clear")
+                                            .small()
+                                            .danger()
+                                            .icon(IconName::Trash)
+                                            .label("确认物理删除索引")
+                                            .on_click(move |_, _, cx| {
+                                                let s = b_confirm.update(cx, |b, cx| {
+                                                    b.confirming_clear_index = false;
+                                                    cx.notify();
+                                                    b.store.clone()
+                                                });
+                                                s.update(cx, |st, cx| {
+                                                    st.cancel_index_scan(cx);
+                                                    st.clear_index(cx);
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("settings-index-cancel-clear")
+                                            .ghost()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(move |_, _, cx| {
+                                                b_abort.update(cx, |b, cx| {
+                                                    b.confirming_clear_index = false;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    );
                 }
 
                 panel.into_any_element()
@@ -352,13 +421,20 @@ impl SettingsView {
                         &palette,
                     ));
                 } else {
+                    let allow_toggle = snapshot.enabled && scanning.is_none();
+                    if let Some(reason) =
+                        toggle_disabled_reason(snapshot.enabled, scanning.is_some())
+                    {
+                        list = list
+                            .child(div().text_xs().text_color(palette.text_muted).child(reason));
+                    }
                     for remote in &sidebar_remotes {
                         let raw_name = remote.raw_name.clone();
                         let account = snapshot.account_or_default(&raw_name);
                         let account_enabled = account.enabled;
-                        let allow_toggle = snapshot.enabled && scanning.is_none();
                         let toggle_raw = raw_name.clone();
                         let b_row = b_accounts.clone();
+                        let switch_label = account_switch_accessibility_label(&remote.display_name);
 
                         list = list.child(
                             record_row_card(&palette, SPACE_MD)
@@ -410,7 +486,7 @@ impl SettingsView {
                                         .child(
                                             div()
                                                 .min_w_0()
-                                                .truncate()
+                                                .whitespace_normal()
                                                 .font_features(tabular_figures())
                                                 .text_xs()
                                                 .text_color(palette.text_muted)
@@ -421,6 +497,7 @@ impl SettingsView {
                                     Switch::new(SharedString::from(format!(
                                         "settings-account-index-{raw_name}"
                                     )))
+                                    .accessibility_label(SharedString::from(switch_label))
                                     .checked(account_enabled)
                                     .disabled(!allow_toggle)
                                     .on_click(

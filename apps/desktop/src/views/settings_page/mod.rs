@@ -286,6 +286,7 @@ where
         options,
         get,
         set,
+        Rc::new(|_| true),
         default_value.map(SharedString::from),
         None,
         resets,
@@ -316,6 +317,7 @@ where
         options,
         get,
         set,
+        Rc::new(|_| true),
         default_value,
         None,
         resets,
@@ -348,8 +350,45 @@ where
         options,
         get,
         set,
+        Rc::new(|_| true),
         default_value.map(SharedString::from),
         Some(Rc::new(caption)),
+        resets,
+    )
+}
+
+/// Dropdown row whose control can also be disabled dynamically from live app
+/// state (for example a dependent option whose master switch is off).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settings_dropdown_item_when<G, S, E>(
+    key: &'static str,
+    title: &'static str,
+    tooltip: &'static str,
+    keywords: &'static [&'static str],
+    options: Vec<(SharedString, SharedString)>,
+    get: G,
+    set: S,
+    enabled: E,
+    default_value: Option<&'static str>,
+    resets: &SettingsPageReset,
+) -> SettingItem
+where
+    G: Fn(&App) -> SharedString + 'static,
+    S: Fn(SharedString, &mut App) + 'static,
+    E: Fn(&App) -> bool + 'static,
+{
+    let enabled: Rc<dyn Fn(&App) -> bool> = Rc::new(enabled);
+    settings_dropdown_item_inner(
+        key,
+        title,
+        tooltip,
+        keywords,
+        options,
+        get,
+        set,
+        enabled,
+        default_value.map(SharedString::from),
+        None,
         resets,
     )
 }
@@ -363,6 +402,7 @@ fn settings_dropdown_item_inner<G, S>(
     options: Vec<(SharedString, SharedString)>,
     get: G,
     set: S,
+    enabled: Rc<dyn Fn(&App) -> bool>,
     default_value: Option<SharedString>,
     caption: Option<RowCaptionFn>,
     resets: &SettingsPageReset,
@@ -380,6 +420,8 @@ where
     SettingItem::render(move |render_options, _window, cx| {
         let current = get(cx);
         let caption_text = caption.as_ref().and_then(|caption| caption(cx));
+
+        let disabled = render_options.is_disabled() || !enabled(cx);
         let old_label = options
             .iter()
             .find(|(value, _)| *value == current)
@@ -398,7 +440,7 @@ where
             .label(old_label)
             .dropdown_caret(true)
             .outline()
-            .disabled(render_options.is_disabled())
+            .disabled(disabled)
             .with_size(render_options.size())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let set_for_menu = set_for_menu.clone();
@@ -1067,6 +1109,7 @@ struct SettingsBridge {
     data_dir_scanning: bool,
     confirming_clear_index: bool,
     compacting_index: bool,
+    index_scan_active: bool,
     diagnostics_export: Option<DiagnosticsExportState>,
     proxy: transfer::ProxyUiState,
     rclone_action_busy: bool,
@@ -1220,6 +1263,7 @@ impl SettingsBridge {
         }
         bridge.update(cx, |b, cx| {
             b.compacting_index = true;
+            b.confirming_clear_index = false;
             cx.notify();
         });
         let store = bridge.read(cx).store.clone();
@@ -1421,6 +1465,7 @@ impl SettingsView {
     ) -> Self {
         let store_for_bridge = store.clone();
         let thumbnails_for_bridge = thumbnails.clone();
+        let initial_scan_active = store.read(cx).state().scanning().is_some();
         let bridge = cx.new(move |_| SettingsBridge {
             store: store_for_bridge,
             thumbnails: thumbnails_for_bridge,
@@ -1444,6 +1489,7 @@ impl SettingsView {
             data_dir_scanning: false,
             confirming_clear_index: false,
             compacting_index: false,
+            index_scan_active: initial_scan_active,
             diagnostics_export: None,
             proxy: transfer::ProxyUiState::load(),
             rclone_action_busy: false,
@@ -1479,20 +1525,38 @@ impl SettingsView {
                 });
             }
             StoreEvent::Changed => {
-                let compact_failed =
-                    store
-                        .read(cx)
-                        .state()
-                        .index_failure()
-                        .is_some_and(|(action, _)| {
+                let (compact_failed, scanning_now) = {
+                    let state = store.read(cx).state();
+                    (
+                        state.index_failure().is_some_and(|(action, _)| {
                             action == crate::models::index_model::IndexAction::Compact
-                        });
-                if compact_failed {
-                    bridge_for_store.update(cx, |b, cx| {
+                        }),
+                        state.scanning().is_some(),
+                    )
+                };
+                let scan_started = scanning_now && !bridge_for_store.read(cx).index_scan_active;
+                bridge_for_store.update(cx, |b, cx| {
+                    let mut bridge_changed = false;
+                    if compact_failed && b.compacting_index {
                         b.compacting_index = false;
+                        bridge_changed = true;
+                    }
+                    if scan_started && b.confirming_clear_index {
+                        b.confirming_clear_index = false;
+                        bridge_changed = true;
+                    }
+                    if b.index_scan_active != scanning_now {
+                        b.index_scan_active = scanning_now;
+                        bridge_changed = true;
+                    }
+                    if bridge_changed {
                         cx.notify();
-                    });
-                }
+                    }
+                });
+                // The settings view is cached by the shell; every catalog/store
+                // change (scan progress, finish, failure, clear) must repaint
+                // the indexing panel even when no bridge flag changed.
+                cx.notify();
             }
             StoreEvent::HealthCheckFinished(_) => {}
         });
@@ -1580,7 +1644,7 @@ impl Render for SettingsView {
             .pages([
                 self.appearance_page(),
                 self.browse_and_safety_page(probe_enabled),
-                self.index_and_privacy_page(),
+                self.index_page(),
                 self.storage_and_diagnostics_page(),
                 self.updates_page(),
             ]);
