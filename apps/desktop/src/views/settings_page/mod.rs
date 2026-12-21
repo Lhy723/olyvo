@@ -1,7 +1,8 @@
 //! Full-page 5-category settings workspace (`WorkspaceView::Settings`).
 //!
-//! Uses GPUI Kit `Settings` (`SettingPage` / `SettingGroup` / `SettingItem` /
-//! `SettingField`) across 5 searchable categories:
+//! Uses GPUI Kit `Settings` (`SettingPage` / `SettingGroup`) with Olyvo-owned
+//! tooltip-enabled setting rows and a scrollable page header across 5 searchable
+//! categories:
 //! 1. `外观` — theme, motion preference, row density, default pane layout, startup page
 //! 2. `浏览与安全` — hidden files visibility, default sort, capability probing & read-only guardrails
 //! 3. `索引` — opt-in SQLite FTS5 filename index, per-account toggles, scan/cancel/physical clear
@@ -27,11 +28,16 @@ use crate::views::components::{
 use crate::views::format::human_bytes;
 use crate::views::toast::{ToastHost, ToastKind};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{AxisExt as _, LogicalStyledExt as _};
 use gpui_kit::component::group_box::GroupBoxVariant;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::setting::{
-    SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    RenderOptions, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     alert::Alert,
@@ -42,12 +48,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod appearance;
+mod help;
 mod indexing;
 mod storage_diag;
 mod transfer;
@@ -84,6 +92,386 @@ pub(super) fn settings_help_button(id: &'static str, text: &'static str) -> Butt
         .icon(IconName::Info)
         .tooltip(text)
         .accessibility_label("本页设置说明")
+}
+
+/// The kit's `SettingPage` pins its own header above the scrollable list. We
+/// keep the page title for the sidebar menu but hide that fixed header so the
+/// page heading can scroll with the content inside a leading group.
+pub(super) fn settings_page_hidden_header_style() -> StyleRefinement {
+    StyleRefinement::default().hidden()
+}
+
+type ResetDirtyFn = Rc<dyn Fn(&App) -> bool>;
+type ResetActionFn = Rc<dyn Fn(&mut Window, &mut App)>;
+type SharedStringGetter = Rc<dyn Fn(&App) -> SharedString>;
+type SharedStringSetter = Rc<dyn Fn(SharedString, &mut App)>;
+type BoolGetter = Rc<dyn Fn(&App) -> bool>;
+type BoolSetter = Rc<dyn Fn(bool, &mut App)>;
+
+/// Collects each item's dirty check and reset action for a page, so the
+/// scrollable page heading can show its reset button and restore defaults.
+#[derive(Clone, Default)]
+pub(super) struct SettingsPageReset {
+    entries: Rc<RefCell<Vec<(ResetDirtyFn, ResetActionFn)>>>,
+}
+
+impl SettingsPageReset {
+    fn register(&self, dirty: ResetDirtyFn, reset: ResetActionFn) {
+        self.entries.borrow_mut().push((dirty, reset));
+    }
+
+    pub(super) fn any_dirty(&self, cx: &App) -> bool {
+        self.entries.borrow().iter().any(|(dirty, _)| dirty(cx))
+    }
+
+    pub(super) fn reset_all(&self, window: &mut Window, cx: &mut App) {
+        let entries = self.entries.borrow().clone();
+        for (_, reset) in entries {
+            reset(window, cx);
+        }
+    }
+}
+
+fn setting_keywords(
+    title: Option<&'static str>,
+    keywords: &'static [&'static str],
+) -> Vec<SharedString> {
+    title
+        .into_iter()
+        .chain(keywords.iter().copied())
+        .map(SharedString::from)
+        .collect()
+}
+
+fn settings_item_tooltip_shell(
+    key: &'static str,
+    tooltip: &'static str,
+    content: AnyElement,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("{key}-row")))
+        .w_full()
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .child(content)
+        .into_any_element()
+}
+
+fn settings_item_row(
+    key: &'static str,
+    title: &'static str,
+    tooltip: &'static str,
+    options: &RenderOptions,
+    control: AnyElement,
+    cx: &mut App,
+) -> AnyElement {
+    let horizontal = options.layout().is_horizontal();
+    let title_column = v_flex()
+        .when(horizontal, |this| this.flex_1().max_w_3_5())
+        .when(!horizontal, |this| this.w_full())
+        .child(Label::new(SharedString::from(title)).text_sm());
+    let field = div()
+        .id(SharedString::from(format!("{key}-field")))
+        .child(control);
+    let body = if horizontal {
+        h_flex()
+            .flex_row_dir(cx)
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(title_column)
+            .child(field)
+    } else {
+        v_flex().gap_3().child(title_column).child(field)
+    };
+    settings_item_tooltip_shell(key, tooltip, body.into_any_element())
+}
+
+fn register_key_reset(
+    resets: &SettingsPageReset,
+    get: SharedStringGetter,
+    set: SharedStringSetter,
+    default_key: &'static str,
+) {
+    let default_value = SharedString::from(default_key);
+    let dirty_default = default_value.clone();
+    resets.register(
+        Rc::new(move |cx: &App| get(cx) != dirty_default),
+        Rc::new(move |_window: &mut Window, cx: &mut App| {
+            set(default_value.clone(), cx);
+        }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settings_dropdown_item<G, S>(
+    key: &'static str,
+    title: &'static str,
+    tooltip: &'static str,
+    keywords: &'static [&'static str],
+    options: Vec<(SharedString, SharedString)>,
+    get: G,
+    set: S,
+    default_value: Option<&'static str>,
+    resets: &SettingsPageReset,
+) -> SettingItem
+where
+    G: Fn(&App) -> SharedString + 'static,
+    S: Fn(SharedString, &mut App) + 'static,
+{
+    let get: SharedStringGetter = Rc::new(get);
+    let set: SharedStringSetter = Rc::new(set);
+    if let Some(default_key) = default_value {
+        register_key_reset(resets, get.clone(), set.clone(), default_key);
+    }
+    let item_keywords = setting_keywords(Some(title), keywords);
+    SettingItem::render(move |render_options, _window, cx| {
+        let current = get(cx);
+        let old_label = options
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| current.clone());
+        let options_for_menu = options.clone();
+        let current_for_menu = current.clone();
+        let set_for_menu = set.clone();
+        let control = Button::new(SharedString::from(format!("{key}-control")))
+            .when(render_options.layout().is_vertical(), |this| this.w_full())
+            .accessibility_label(format!("{title}: {old_label}"))
+            .label(old_label)
+            .dropdown_caret(true)
+            .outline()
+            .disabled(render_options.is_disabled())
+            .with_size(render_options.size())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let set_for_menu = set_for_menu.clone();
+                let current_for_menu = current_for_menu.clone();
+                options_for_menu.iter().fold(menu, |menu, (value, label)| {
+                    let checked = &current_for_menu == value;
+                    menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(checked)
+                            .on_click({
+                                let value = value.clone();
+                                let set_for_menu = set_for_menu.clone();
+                                move |_, _, cx| set_for_menu(value.clone(), cx)
+                            }),
+                    )
+                })
+            })
+            .into_any_element();
+        settings_item_row(key, title, tooltip, render_options, control, cx)
+    })
+    .id(key)
+    .keywords(item_keywords)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settings_switch_item<G, S>(
+    key: &'static str,
+    title: &'static str,
+    tooltip: &'static str,
+    keywords: &'static [&'static str],
+    get: G,
+    set: S,
+    default_value: Option<bool>,
+    resets: &SettingsPageReset,
+) -> SettingItem
+where
+    G: Fn(&App) -> bool + 'static,
+    S: Fn(bool, &mut App) + 'static,
+{
+    let get: BoolGetter = Rc::new(get);
+    let set: BoolSetter = Rc::new(set);
+    if let Some(default_value) = default_value {
+        let dirty_get = get.clone();
+        let reset_set = set.clone();
+        resets.register(
+            Rc::new(move |cx: &App| dirty_get(cx) != default_value),
+            Rc::new(move |_window: &mut Window, cx: &mut App| reset_set(default_value, cx)),
+        );
+    }
+    let item_keywords = setting_keywords(Some(title), keywords);
+    SettingItem::render(move |render_options, _window, cx| {
+        let checked = get(cx);
+        let set = set.clone();
+        let control = Switch::new(SharedString::from(format!("{key}-control")))
+            .accessibility_label(SharedString::from(title))
+            .checked(checked)
+            .disabled(render_options.is_disabled())
+            .with_size(render_options.size())
+            .on_click(move |checked: &bool, _, cx: &mut App| set(*checked, cx))
+            .into_any_element();
+        settings_item_row(key, title, tooltip, render_options, control, cx)
+    })
+    .id(key)
+    .keywords(item_keywords)
+}
+
+struct SettingsInputState {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settings_input_item<G, S>(
+    key: &'static str,
+    title: &'static str,
+    tooltip: &'static str,
+    keywords: &'static [&'static str],
+    get: G,
+    set: S,
+    default_value: Option<&'static str>,
+    resets: &SettingsPageReset,
+) -> SettingItem
+where
+    G: Fn(&App) -> SharedString + 'static,
+    S: Fn(SharedString, &mut App) + 'static,
+{
+    let get: SharedStringGetter = Rc::new(get);
+    let set: SharedStringSetter = Rc::new(set);
+    if let Some(default_key) = default_value {
+        register_key_reset(resets, get.clone(), set.clone(), default_key);
+    }
+    let item_keywords = setting_keywords(Some(title), keywords);
+    SettingItem::render(move |render_options, window, cx| {
+        let current = get(cx);
+        let state_entity = window.use_keyed_state(
+            SharedString::from(format!(
+                "settings-input-{}-{}-{}",
+                render_options.page_ix(),
+                render_options.group_ix(),
+                render_options.item_ix()
+            )),
+            cx,
+            {
+                let current = current.clone();
+                let set = set.clone();
+                move |window, cx| {
+                    let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+                    let _subscription =
+                        cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                set(input.read(cx).value(), cx);
+                            }
+                        });
+                    SettingsInputState {
+                        input,
+                        _subscription,
+                    }
+                }
+            },
+        );
+        state_entity.update(cx, |state, cx| {
+            if state.input.read(cx).value() != current {
+                state.input.update(cx, |input, cx| {
+                    input.set_value(current.clone(), window, cx);
+                });
+            }
+        });
+        let input = state_entity.read(cx).input.clone();
+        let horizontal = render_options.layout().is_horizontal();
+        let control = Input::new(&input)
+            .aria_label(SharedString::from(title))
+            .disabled(render_options.is_disabled())
+            .with_size(render_options.size())
+            .when(horizontal, |this| this.w_64())
+            .when(!horizontal, |this| this.w_full())
+            .into_any_element();
+        settings_item_row(key, title, tooltip, render_options, control, cx)
+    })
+    .id(key)
+    .keywords(item_keywords)
+}
+
+pub(super) fn settings_panel_item<R>(
+    key: &'static str,
+    tooltip: &'static str,
+    keywords: &'static [&'static str],
+    render: R,
+) -> SettingItem
+where
+    R: Fn(&mut Window, &mut App) -> AnyElement + 'static,
+{
+    SettingItem::render(move |_options, window, cx| {
+        let content = render(window, cx);
+        settings_item_tooltip_shell(key, tooltip, content)
+    })
+    .id(key)
+    .keywords(setting_keywords(None, keywords))
+}
+
+/// Leading scrollable group that reproduces the kit page header (title, info
+/// help button, description and page reset) inside the page's scrolled list.
+pub(super) fn settings_page_scroll_header(
+    page_key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    help_id: &'static str,
+    help_text: &'static str,
+    keywords: &'static [&'static str],
+    resets: &SettingsPageReset,
+) -> SettingGroup {
+    let resets = resets.clone();
+    let mut header_keywords = setting_keywords(Some(title), keywords);
+    header_keywords.push(SharedString::from(description));
+    let item = SettingItem::render(move |_options, _window, cx| {
+        let palette = Palette::current(cx);
+        let resettable = resets.any_dirty(cx);
+        let resets_for_click = resets.clone();
+        let reset_id = SharedString::from(format!("settings-page-reset-{page_key}"));
+        v_flex()
+            .id(SharedString::from(format!(
+                "settings-page-header-{page_key}"
+            )))
+            .w_full()
+            .gap_3()
+            .border_b_1()
+            .border_color(palette.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .refine_style(&settings_page_header_style())
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(settings_help_button(help_id, help_text)),
+                    )
+                    .when(resettable, |row| {
+                        row.child(
+                            Button::new(reset_id)
+                                .icon(IconName::Undo2)
+                                .ghost()
+                                .small()
+                                .tooltip("将此页所有设置恢复为默认值")
+                                .accessibility_label("将此页设置恢复为默认值")
+                                .on_click(move |_, window, cx| {
+                                    resets_for_click.reset_all(window, cx);
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                Label::new(SharedString::from(description))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .into_any_element()
+    })
+    .id(SharedString::from(format!(
+        "settings-page-header-item-{page_key}"
+    )))
+    .keywords(header_keywords);
+    SettingGroup::new()
+        .variant(GroupBoxVariant::Normal)
+        .item(item)
 }
 
 /// Initial preference snapshot passed into `SettingsView` from `OlyvoApp`.
@@ -448,7 +836,7 @@ fn sort_dir_from_key(raw: &str) -> SortDirection {
     }
 }
 
-/// Independent state bridge read & mutated by GPUI Kit `SettingField` closures
+/// Independent state bridge read & mutated by settings item closures
 /// (`&App` / `&mut App`) without colliding with `SettingsView::render` borrows.
 struct SettingsBridge {
     store: Entity<SessionStore>,
