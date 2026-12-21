@@ -4,12 +4,13 @@
 // and shadow `#[test]`.
 
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
+use super::list_view::{list_divider_aria_label, list_divider_tooltip};
 use super::{
     HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match,
     hover_dwell_ready, project_rows, release_rows_on_tab_change, rows_need_rebuild,
     selected_paths_text,
 };
-use crate::infra::settings::RowDensity;
+use crate::infra::settings::{ListColumn, ListColumnWidths, RowDensity};
 use crate::session::TabId;
 use crate::views::header::DocFilter;
 use gpui_kit::assets::IconName;
@@ -251,4 +252,50 @@ fn a_prefilled_pane_never_needs_a_placeholder() {
         true
     ));
     assert!(!should_show_skeleton(None, start, false));
+}
+
+#[test]
+fn divider_tooltip_and_aria_label_show_current_width_and_hints() {
+    let size_tip = list_divider_tooltip(ListColumn::Size, 104.);
+    assert_eq!(
+        size_tip.as_ref(),
+        "大小列宽 104px · 拖动或方向键调整，双击恢复默认"
+    );
+    let modified_tip = list_divider_tooltip(ListColumn::Modified, 187.6);
+    assert_eq!(
+        modified_tip.as_ref(),
+        "修改时间列宽 188px · 拖动或方向键调整，双击恢复默认"
+    );
+    assert_ne!(size_tip, modified_tip);
+
+    let size_aria = list_divider_aria_label(ListColumn::Size, 136.);
+    assert!(size_aria.as_ref().contains("大小"));
+    assert!(size_aria.as_ref().contains("136px"));
+    assert!(size_aria.as_ref().contains("左右方向键"));
+    assert!(size_aria.as_ref().contains("双击恢复默认"));
+    let modified_aria = list_divider_aria_label(ListColumn::Modified, 148.);
+    assert!(modified_aria.as_ref().contains("修改时间"));
+    assert!(modified_aria.as_ref().contains("148px"));
+    assert_ne!(size_aria, modified_aria);
+}
+
+#[test]
+fn keyboard_divider_steps_adjust_both_columns_in_the_pointer_direction() {
+    let defaults = ListColumnWidths::default();
+    let widen = ListColumnWidths::keyboard_boundary_delta("left", false).unwrap();
+    let narrow = ListColumnWidths::keyboard_boundary_delta("right", false).unwrap();
+    let coarse = ListColumnWidths::keyboard_boundary_delta("left", true).unwrap();
+
+    // Moving the divider left widens the trailing column; right narrows it.
+    let widened_size = defaults.resized(ListColumn::Size, widen);
+    assert_eq!(widened_size.size, 112.);
+    assert_eq!(widened_size.modified, defaults.modified);
+
+    let narrowed_modified = defaults.resized(ListColumn::Modified, narrow);
+    assert_eq!(narrowed_modified.size, defaults.size);
+    assert_eq!(narrowed_modified.modified, 140.);
+
+    let coarse_modified = defaults.resized(ListColumn::Modified, coarse);
+    assert_eq!(coarse_modified.modified, 180.);
+    assert_eq!(ListColumnWidths::keyboard_boundary_delta("up", false), None);
 }

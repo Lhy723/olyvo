@@ -166,6 +166,10 @@ pub(crate) struct FileListView {
     thumbnails: Entity<ThumbnailStore>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
+    /// Keyboard focus for the Size and Modified column dividers, so arrow
+    /// keys can resize a divider without touching the list's shortcuts.
+    size_divider_focus: FocusHandle,
+    modified_divider_focus: FocusHandle,
     row_density: RowDensity,
     /// Shared by both panes and by every List surface (header, rows, skeleton).
     list_column_widths: Entity<ListColumnWidths>,
@@ -215,6 +219,8 @@ impl FileListView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let size_divider_focus = cx.focus_handle();
+        let modified_divider_focus = cx.focus_handle();
         let subscription = cx.subscribe(&store, |this, _store, _event: &StoreEvent, cx| {
             this.sync_from_store(cx);
         });
@@ -231,6 +237,8 @@ impl FileListView {
             thumbnails,
             scroll_handle: UniformListScrollHandle::default(),
             focus_handle,
+            size_divider_focus,
+            modified_divider_focus,
             row_density,
             list_column_widths,
             list_divider_drag: None,
@@ -267,6 +275,13 @@ impl FileListView {
     #[allow(dead_code)]
     pub(crate) fn is_focused(&self, window: &Window) -> bool {
         self.focus_handle.is_focused(window)
+    }
+
+    fn list_divider_focus(&self, column: ListColumn) -> &FocusHandle {
+        match column {
+            ListColumn::Size => &self.size_divider_focus,
+            ListColumn::Modified => &self.modified_divider_focus,
+        }
     }
 
     pub(crate) fn set_row_density(&mut self, density: RowDensity, cx: &mut Context<Self>) {
