@@ -1166,6 +1166,7 @@ fn rclone_failure_label(error: &RcloneFailure) -> &'static str {
         | RcloneFailure::UnsupportedVersion { .. } => "rclone 返回了无法使用的数据",
         RcloneFailure::TimedOut { .. } => "读取超时",
         RcloneFailure::Cancelled => "已取消",
+        RcloneFailure::ProxyPolicyConflict => "网盘代理策略冲突，跨云操作的两端需使用相同代理策略",
     }
 }
 

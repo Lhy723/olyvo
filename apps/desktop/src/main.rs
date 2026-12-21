@@ -117,6 +117,8 @@ fn main() {
     }
 
     diagnostics::mark_process_start();
+    // Apply the persisted network policy before any OAuth or rclone child runs.
+    infra::proxy::reload_rclone_proxy();
     // A SIGKILL leaves the in-flight rclone child reparented to init; it keeps
     // writing until that file finishes. Terminate those leftovers before this
     // instance can start its own copy on the same paths.

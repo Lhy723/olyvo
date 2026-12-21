@@ -79,6 +79,7 @@ pub(crate) fn spawn_with_env(
             .env_clear()
             .envs(env.iter().map(|(name, value)| (name, value)));
     }
+    crate::proxy::apply_proxy_env(&mut command, args)?;
     command.spawn().map_err(spawn_error)
 }
 
@@ -104,6 +105,7 @@ pub(crate) fn spawn_null_stdio(
             .env_clear()
             .envs(env.iter().map(|(name, value)| (name, value)));
     }
+    crate::proxy::apply_proxy_env(&mut command, args)?;
     command.spawn().map_err(spawn_error)
 }
 
@@ -131,6 +133,7 @@ pub(crate) fn spawn_stats_stderr(
             .env_clear()
             .envs(env.iter().map(|(name, value)| (name, value)));
     }
+    crate::proxy::apply_proxy_env(&mut command, args)?;
     command.spawn().map_err(spawn_error)
 }
 

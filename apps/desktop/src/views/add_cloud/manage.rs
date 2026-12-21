@@ -491,7 +491,36 @@ impl AddCloudView {
                                 .text_xs()
                                 .text_color(palette.text_muted)
                                 .child(subtitle),
-                        ),
+                        )
+                        .child({
+                            let proxy_checked =
+                                crate::infra::proxy::remote_uses_proxy(&remote.raw_name);
+                            let proxy_disabled = crate::infra::proxy::load_proxy_prefs().mode
+                                == crate::infra::proxy::ProxyMode::Direct;
+                            let proxy_key = remote.raw_name.clone();
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("使用代理")
+                                .child(
+                                    Switch::new(SharedString::from(format!(
+                                        "connected-proxy-{row_id}"
+                                    )))
+                                    .checked(proxy_checked)
+                                    .disabled(proxy_disabled)
+                                    .small()
+                                    .on_click(
+                                        move |next: &bool, _, cx| {
+                                            let _ = crate::infra::proxy::set_remote_use_proxy(
+                                                &proxy_key, *next,
+                                            );
+                                            cx.refresh_windows();
+                                        },
+                                    ),
+                                )
+                        }),
                 )
                 .child(actions),
         );

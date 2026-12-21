@@ -44,6 +44,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputContentType, InputEvent, InputState},
     spinner::Spinner,
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;

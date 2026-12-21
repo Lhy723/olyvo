@@ -11,6 +11,7 @@ mod fingerprint;
 mod managed;
 mod parse;
 mod process;
+mod proxy;
 
 pub use crate::discovery::{
     RcloneSource, ResolvedRclone, reset_rclone_executable_cache, resolve_rclone_executable,
@@ -39,6 +40,7 @@ pub use parse::{
     MAX_STATS_LINE_BYTES, MINIMUM_RCLONE_VERSION, RcloneVersion, RemoteListing, TransferProgress,
     parse_remote_listing,
 };
+pub use proxy::{ProxyConfig, set_proxy_config};
 use std::{
     error::Error,
     ffi::OsString,
@@ -141,6 +143,9 @@ pub enum RcloneFailure {
         found: RcloneVersion,
         minimum: RcloneVersion,
     },
+    /// A command references both a proxy-using remote and a bypassed remote.
+    /// rclone has one proxy per process, so such a command is refused.
+    ProxyPolicyConflict,
 }
 impl fmt::Display for RcloneFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -163,6 +168,10 @@ impl fmt::Display for RcloneFailure {
             Self::UnsupportedVersion { found, minimum } => {
                 write!(f, "rclone {found} is older than the required {minimum}")
             }
+            Self::ProxyPolicyConflict => write!(
+                f,
+                "this operation mixes remotes with different proxy settings; use the same proxy preference on both ends or change the global proxy mode"
+            ),
         }
     }
 }
@@ -178,7 +187,8 @@ impl From<RcloneFailure> for RcloneError {
             RcloneFailure::TimedOut { .. }
             | RcloneFailure::Cancelled
             | RcloneFailure::OutputTooLarge { .. }
-            | RcloneFailure::UnsupportedVersion { .. } => Self::CommandFailed(None),
+            | RcloneFailure::UnsupportedVersion { .. }
+            | RcloneFailure::ProxyPolicyConflict => Self::CommandFailed(None),
         }
     }
 }

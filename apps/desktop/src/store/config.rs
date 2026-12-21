@@ -633,7 +633,9 @@ fn map_catalog_failure(failure: olyvo_rclone::RcloneFailure) -> CatalogFailure {
     use olyvo_rclone::RcloneFailure as F;
     match failure {
         F::NotFound => CatalogFailure::RcloneUnavailable,
-        F::CommandFailed(_) | F::UnsupportedVersion { .. } => CatalogFailure::CommandFailed,
+        F::CommandFailed(_) | F::UnsupportedVersion { .. } | F::ProxyPolicyConflict => {
+            CatalogFailure::CommandFailed
+        }
         F::Io(_) => CatalogFailure::RcloneUnavailable,
         F::InvalidResponse => CatalogFailure::InvalidResponse,
         F::TimedOut { .. } => CatalogFailure::TimedOut,

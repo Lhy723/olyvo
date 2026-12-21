@@ -1,6 +1,7 @@
 //! `浏览与传输安全` settings page (`SettingsView::browse_and_safety_page`).
 
 use super::*;
+use crate::infra::proxy::{ProxyMode, load_proxy_prefs, reload_rclone_proxy, save_proxy_prefs};
 
 impl SettingsView {
     pub(super) fn browse_and_safety_page(&self, probe_enabled: bool) -> SettingPage {
@@ -259,6 +260,50 @@ impl SettingsView {
         })
         .keywords(["安全", "只读", "copy", "ignore-existing", "不覆盖"]);
 
+        let mode_options = ProxyMode::ALL
+            .into_iter()
+            .map(|mode| {
+                (
+                    SharedString::from(mode.key()),
+                    SharedString::from(mode.label()),
+                )
+            })
+            .collect();
+        let proxy_mode_item = SettingItem::new(
+            "全局代理模式",
+            SettingField::dropdown(
+                mode_options,
+                |_cx| SharedString::from(load_proxy_prefs().mode.key()),
+                |key, cx| {
+                    let mut prefs = load_proxy_prefs();
+                    prefs.mode = ProxyMode::from_key(key.as_ref()).unwrap_or_default();
+                    let _ = save_proxy_prefs(&prefs);
+                    reload_rclone_proxy();
+                    cx.refresh_windows();
+                },
+            ),
+        )
+        .description("系统代理读取 macOS 的 HTTP / HTTPS / SOCKS 代理设置（不支持 PAC 自动配置，请改用手动地址）；手动模式使用下方地址；直连会忽略继承的代理环境变量。每个网盘是否走代理，在「已连接」页对应云盘条目里单独开关。")
+        .keywords(["代理", "proxy", "网络", "系统代理", "直连"]);
+
+        let proxy_url_item = SettingItem::new(
+            "手动代理地址",
+            SettingField::input(
+                |_cx| SharedString::from(load_proxy_prefs().manual_url),
+                |value, cx| {
+                    let mut prefs = load_proxy_prefs();
+                    prefs.manual_url = value.to_string();
+                    let _ = save_proxy_prefs(&prefs);
+                    reload_rclone_proxy();
+                    cx.refresh_windows();
+                },
+            ),
+        )
+        .description(
+            "仅「手动填写代理地址」模式使用，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080",
+        )
+        .keywords(["代理", "proxy", "地址", "端口"]);
+
         SettingPage::new("浏览与传输安全")
             .icon(IconName::Settings2)
             .header_style(&settings_page_header_style())
@@ -278,6 +323,12 @@ impl SettingsView {
                     .item(probe_cap_item)
                     .item(timeout_item)
                     .item(safety_guardrail),
+            )
+            .group(
+                styled_setting_group()
+                    .title("网络与代理")
+                    .item(proxy_mode_item)
+                    .item(proxy_url_item),
             )
     }
 }

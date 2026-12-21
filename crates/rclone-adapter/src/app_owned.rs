@@ -87,6 +87,7 @@ impl From<RcloneFailure> for AppOwnedConfigError {
             RcloneFailure::Cancelled => Self::Cancelled,
             RcloneFailure::OutputTooLarge { .. } => Self::CommandFailed(None),
             RcloneFailure::UnsupportedVersion { .. } => Self::CommandFailed(None),
+            RcloneFailure::ProxyPolicyConflict => Self::CommandFailed(None),
         }
     }
 }

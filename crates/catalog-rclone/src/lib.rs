@@ -392,7 +392,8 @@ fn error_from_failure(failure: RcloneFailure) -> CatalogError {
         | RcloneFailure::NotFound
         | RcloneFailure::Io(_)
         | RcloneFailure::TimedOut { .. }
-        | RcloneFailure::UnsupportedVersion { .. } => CatalogErrorKind::Network,
+        | RcloneFailure::UnsupportedVersion { .. }
+        | RcloneFailure::ProxyPolicyConflict => CatalogErrorKind::Network,
     };
     CatalogError::with_source(kind, failure)
 }
