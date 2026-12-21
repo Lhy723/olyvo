@@ -30,7 +30,7 @@ Olyvo 的公开变更记录。更早的迭代历史可在 Git 提交记录中查
 - **字体** — 新增界面字号（14/16/17/18px）、界面字重（常规/中等/半粗）与次要文字对比度（柔和/标准/清晰）三项全局设置，改动即时生效并持久化；等宽字体随根字号同比缩放，深色模式次要文字对比度同步提高。
 - **标签拖动排序** — 顶部标签可拖动重新排序；拖动中按指针位置实时让位，相邻标签用 180ms 曲线动画滑入新槽位，当前标签保持不变。
 - **网盘品牌图标** — Google Drive、OneDrive、Dropbox 在侧边栏、首页账户卡和 Quick OAuth 选择卡显示各自的品牌图标；WebDAV、S3、FTP 等常见通用后端也有对应类型图标。
-- **更多云端品牌图标** — 侧边栏与云盘管理为 Box、Nextcloud、MEGA、iCloud Drive、Proton Drive、Seafile、Zoho WorkDrive、Backblaze B2、Google Photos、Microsoft Azure Blob/Files、Google Cloud Storage 新增嵌入式 CC0 品牌图标（来自 Iconify 的 `logos` 与 `simple-icons` 集合），按品牌色着色并在深浅主题下保持可见；后端名不区分大小写并忽略首尾空白，原有通用后端图标与 OAuth 品牌图标保持不变。
+- **更多云端品牌图标** — 侧边栏、首页账户卡与 Quick OAuth 选择卡为 Box、Nextcloud、MEGA、iCloud Drive、Proton Drive、Seafile、Zoho WorkDrive、Backblaze B2、Google Photos、Microsoft Azure Blob/Files、Google Cloud Storage 新增嵌入式 CC0 品牌图标（来自 Iconify 的 `logos` 与 `simple-icons` 集合），按品牌色着色并在深浅主题表面保持 ≥3:1 对比度；后端名不区分大小写并忽略首尾空白，原有通用后端图标与 OAuth 品牌图标保持不变。
 - **可拖拽的侧边栏** — 侧边栏右缘可拖拽调整宽度（180–360px，双击恢复 220px），并随窗口偏好持久化。
 - **状态标签** — 侧栏连接状态、状态栏账号状态与首页 KPI 副文统一为带图标、语义色的标签；浏览页不再显示无关的“未打开目录 / 未打开账号”。
 - **界面文案** — 精简首页、最近、传输、文件列表、预览、比较、重命名、回执、添加云端与设置等页面的说明和提示，去掉重复的长横幅与内部措辞。
