@@ -104,6 +104,12 @@ const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) fn needs_elapsed_ticker(transfers_active: bool, downloads_active: bool) -> bool {
     transfers_active || downloads_active
 }
+
+/// The Settings page owns its full height and provides its own scrolling
+/// heading, so the 44px workspace top bar is omitted on that route only.
+pub(crate) fn shows_workspace_header(view: WorkspaceView) -> bool {
+    view != WorkspaceView::Settings
+}
 /// Computes the clamped split ratio in `[min_ratio, 1.0 - min_ratio]` so
 /// neither split card shrinks below `min_pane_width`.
 pub(crate) fn compute_split_ratio(
@@ -956,11 +962,13 @@ impl Render for OlyvoApp {
                 .border_color(palette.border)
                 .overflow_hidden()
                 .child(div().mx(px(12.)).h(px(1.)).bg(palette.inset_highlight))
-                .child(
-                    self.header
-                        .clone()
-                        .cached(StyleRefinement::default().w_full().h(TOOLBAR_HEIGHT)),
-                )
+                .when(shows_workspace_header(workspace_view), |this| {
+                    this.child(
+                        self.header
+                            .clone()
+                            .cached(StyleRefinement::default().w_full().h(TOOLBAR_HEIGHT)),
+                    )
+                })
                 .child(animated_body)
                 .into_any_element()
         };
@@ -1104,12 +1112,30 @@ impl Render for OlyvoApp {
 #[cfg(test)]
 mod tests {
     use super::shortcuts::tab_index_for_digit;
-    use super::{PollActions, compute_split_ratio, needs_elapsed_ticker, poll_actions};
+    use super::{
+        PollActions, compute_split_ratio, needs_elapsed_ticker, poll_actions,
+        shows_workspace_header,
+    };
     use crate::services::transfer_service::{
         PollReport, TaskSnapshot, TaskState, TransferCapabilities,
     };
+    use crate::session::WorkspaceView;
     use crate::theme::MIN_PANE_WIDTH;
     use olyvo_domain::{CloudPath, VerificationLevel};
+
+    #[test]
+    fn workspace_header_is_hidden_only_on_settings_route() {
+        for view in [
+            WorkspaceView::Home,
+            WorkspaceView::Browse,
+            WorkspaceView::Recent,
+            WorkspaceView::Transfers,
+            WorkspaceView::AddCloud,
+        ] {
+            assert!(shows_workspace_header(view), "{view:?} keeps its header");
+        }
+        assert!(!shows_workspace_header(WorkspaceView::Settings));
+    }
 
     #[test]
     fn idle_elapsed_timer_is_disabled_when_no_active_tasks() {

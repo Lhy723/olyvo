@@ -5,27 +5,32 @@ use super::*;
 impl SettingsView {
     pub(super) fn storage_and_diagnostics_page(&self) -> SettingPage {
         let bridge = self.bridge.clone();
+        let resets = SettingsPageReset::default();
 
         let b_cache = bridge.clone();
-        let cache_item = SettingItem::render(move |_options, _window, cx| {
-            let palette = Palette::current(cx);
-            let (scan, scanning, deleting, confirming, outcome) = {
-                let b = b_cache.read(cx);
-                (
-                    b.temp_scan.clone(),
-                    b.temp_scanning,
-                    b.temp_deleting,
-                    b.confirming_temp_delete,
-                    b.last_delete_outcome.clone(),
-                )
-            };
+        let cache_item = settings_panel_item(
+            "settings-download-cache",
+            help::DOWNLOAD_CACHE,
+            &["缓存", "临时", "下载", "清理", "temp", "download", "cache"],
+            move |_window, cx| {
+                let palette = Palette::current(cx);
+                let (scan, scanning, deleting, confirming, outcome) = {
+                    let b = b_cache.read(cx);
+                    (
+                        b.temp_scan.clone(),
+                        b.temp_scanning,
+                        b.temp_deleting,
+                        b.confirming_temp_delete,
+                        b.last_delete_outcome.clone(),
+                    )
+                };
 
-            let b_scan_btn = b_cache.clone();
-            let b_ask_del = b_cache.clone();
-            let b_confirm_del = b_cache.clone();
-            let b_cancel_del = b_cache.clone();
+                let b_scan_btn = b_cache.clone();
+                let b_ask_del = b_cache.clone();
+                let b_confirm_del = b_cache.clone();
+                let b_cancel_del = b_cache.clone();
 
-            let mut box_ui = v_flex()
+                let mut box_ui = v_flex()
                 .w_full()
                 .gap_2p5()
                 .child(
@@ -78,92 +83,92 @@ impl SettingsView {
                         }),
                 );
 
-            if let Some(report) = &scan {
-                let mut status_text = format!(
-                    "已发现 {} 个可清理临时目录（共 {}）",
-                    report.reclaimable.len(),
-                    human_bytes(report.total_bytes)
-                );
-                if report.skipped_active_count > 0 || report.skipped_live_pid_count > 0 {
-                    status_text.push_str(&format!(
-                        " · 已安全跳过 {} 个活动或存活进程目录",
-                        report.skipped_active_count + report.skipped_live_pid_count
-                    ));
+                if let Some(report) = &scan {
+                    let mut status_text = format!(
+                        "已发现 {} 个可清理临时目录（共 {}）",
+                        report.reclaimable.len(),
+                        human_bytes(report.total_bytes)
+                    );
+                    if report.skipped_active_count > 0 || report.skipped_live_pid_count > 0 {
+                        status_text.push_str(&format!(
+                            " · 已安全跳过 {} 个活动或存活进程目录",
+                            report.skipped_active_count + report.skipped_live_pid_count
+                        ));
+                    }
+                    box_ui = box_ui.child(
+                        div()
+                            .text_xs()
+                            .font_features(tabular_figures())
+                            .text_color(palette.text)
+                            .child(status_text),
+                    );
                 }
-                box_ui = box_ui.child(
-                    div()
-                        .text_xs()
-                        .font_features(tabular_figures())
-                        .text_color(palette.text)
-                        .child(status_text),
-                );
-            }
 
-            if let Some(res) = &outcome {
-                box_ui = box_ui.child(
-                    Alert::success(
-                        "settings-temp-delete-result",
-                        format!(
-                            "已安全清理 {} 个临时目录，释放 {}；未成功 {} 个。",
-                            res.deleted_dirs,
-                            human_bytes(res.freed_bytes),
-                            res.failed_dirs
-                        ),
-                    )
-                    .title("缓存清理完成"),
-                );
-            }
-
-            if confirming && let Some(report) = &scan {
-                box_ui = box_ui.child(
-                    notice_card(&palette, NoticeTone::Danger)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text)
-                                .child(format!(
-                                    "确认永久删除 {} 个本地下载临时目录（{}）？",
-                                    report.reclaimable.len(),
-                                    human_bytes(report.total_bytes)
-                                )),
+                if let Some(res) = &outcome {
+                    box_ui = box_ui.child(
+                        Alert::success(
+                            "settings-temp-delete-result",
+                            format!(
+                                "已安全清理 {} 个临时目录，释放 {}；未成功 {} 个。",
+                                res.deleted_dirs,
+                                human_bytes(res.freed_bytes),
+                                res.failed_dirs
+                            ),
                         )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("settings-temp-confirm-delete")
-                                        .small()
-                                        .danger()
-                                        .icon(IconName::Trash)
-                                        .label("确认删除临时缓存")
-                                        .disabled(deleting)
-                                        .on_click(move |_, _, cx| {
-                                            SettingsBridge::start_temp_delete(
-                                                b_confirm_del.clone(),
-                                                cx,
-                                            );
-                                        }),
-                                )
-                                .child(
-                                    Button::new("settings-temp-cancel-delete")
-                                        .ghost()
-                                        .small()
-                                        .label("取消")
-                                        .on_click(move |_, _, cx| {
-                                            b_cancel_del.update(cx, |b, cx| {
-                                                b.confirming_temp_delete = false;
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        ),
-                );
-            }
+                        .title("缓存清理完成"),
+                    );
+                }
 
-            box_ui
-        })
-        .keywords(["缓存", "临时", "下载", "清理", "temp", "download", "cache"]);
+                if confirming && let Some(report) = &scan {
+                    box_ui = box_ui.child(
+                        notice_card(&palette, NoticeTone::Danger)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text)
+                                    .child(format!(
+                                        "确认永久删除 {} 个本地下载临时目录（{}）？",
+                                        report.reclaimable.len(),
+                                        human_bytes(report.total_bytes)
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("settings-temp-confirm-delete")
+                                            .small()
+                                            .danger()
+                                            .icon(IconName::Trash)
+                                            .label("确认删除临时缓存")
+                                            .disabled(deleting)
+                                            .on_click(move |_, _, cx| {
+                                                SettingsBridge::start_temp_delete(
+                                                    b_confirm_del.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("settings-temp-cancel-delete")
+                                            .ghost()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(move |_, _, cx| {
+                                                b_cancel_del.update(cx, |b, cx| {
+                                                    b.confirming_temp_delete = false;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+
+                box_ui.into_any_element()
+            },
+        );
 
         let budget_options = ThumbnailCacheBudget::ALL
             .iter()
@@ -176,57 +181,68 @@ impl SettingsView {
             .collect();
         let b_budget_get = bridge.clone();
         let b_budget_set = bridge.clone();
-        let budget_item = SettingItem::new(
+        let budget_item = settings_dropdown_item(
+            "settings-thumbnail-budget",
             "缩略图缓存磁盘预算",
-            SettingField::dropdown(
-                budget_options,
-                move |cx| {
-                    SharedString::from(b_budget_get.read(cx).thumbnails.read(cx).budget().key())
-                },
-                move |key, cx| {
-                    let Some(budget) = ThumbnailCacheBudget::from_key(key.as_ref()) else {
-                        return;
-                    };
-                    // The shell owns both halves: it applies the tier to the
-                    // store — which evicts the oldest thumbnails in the same
-                    // call, so the numbers below are never stale — and persists
-                    // it `0600` in the background.
-                    let cb = b_budget_set
-                        .read(cx)
-                        .callbacks
-                        .on_change_thumbnail_budget
-                        .clone();
-                    cb(budget, cx);
-                },
-            )
-            .default_value("64"),
-        )
-        .keywords([
-            "缩略图",
-            "缓存",
-            "预算",
-            "磁盘",
-            "thumbnail",
-            "cache",
-            "budget",
-        ]);
+            help::THUMBNAIL_BUDGET,
+            &[
+                "缩略图",
+                "缓存",
+                "预算",
+                "磁盘",
+                "thumbnail",
+                "cache",
+                "budget",
+            ],
+            budget_options,
+            move |cx| SharedString::from(b_budget_get.read(cx).thumbnails.read(cx).budget().key()),
+            move |key, cx| {
+                let Some(budget) = ThumbnailCacheBudget::from_key(key.as_ref()) else {
+                    return;
+                };
+                // The shell owns both halves: it applies the tier to the
+                // store — which evicts the oldest thumbnails in the same
+                // call, so the numbers below are never stale — and persists
+                // it `0600` in the background.
+                let cb = b_budget_set
+                    .read(cx)
+                    .callbacks
+                    .on_change_thumbnail_budget
+                    .clone();
+                cb(budget, cx);
+            },
+            Some("64"),
+            &resets,
+        );
 
         let b_thumb = bridge.clone();
         let thumb_toast = self.index_toast_host.clone();
-        let thumb_stats_item = SettingItem::render(move |_options, _window, cx| {
-            let palette = Palette::current(cx);
-            let mono = cx.theme().mono_font_family.clone();
-            let (count, bytes, budget_bytes) = {
-                let thumbs = b_thumb.read(cx).thumbnails.clone();
-                let thumbs = thumbs.read(cx);
-                let (count, bytes) = thumbs.stats();
-                (count, bytes, thumbs.max_cache_bytes())
-            };
+        let thumb_stats_item = settings_panel_item(
+            "settings-thumbnail-stats",
+            help::THUMBNAIL_STATS,
+            &[
+                "缩略图",
+                "缓存",
+                "张数",
+                "占用",
+                "清空",
+                "thumbnail",
+                "clear",
+            ],
+            move |_window, cx| {
+                let palette = Palette::current(cx);
+                let mono = cx.theme().mono_font_family.clone();
+                let (count, bytes, budget_bytes) = {
+                    let thumbs = b_thumb.read(cx).thumbnails.clone();
+                    let thumbs = thumbs.read(cx);
+                    let (count, bytes) = thumbs.stats();
+                    (count, bytes, thumbs.max_cache_bytes())
+                };
 
-            let b_clear = b_thumb.clone();
-            let toast = thumb_toast.clone();
+                let b_clear = b_thumb.clone();
+                let toast = thumb_toast.clone();
 
-            v_flex()
+                v_flex()
                 .w_full()
                 .gap_2()
                 .child(kv_row(
@@ -299,176 +315,188 @@ impl SettingsView {
                                 .child(format!("上限 {} · 最多 96 张", human_bytes(budget_bytes))),
                         ),
                 )
-        })
-        .keywords([
-            "缩略图",
-            "缓存",
-            "张数",
-            "占用",
-            "清空",
-            "thumbnail",
-            "clear",
-        ]);
+                .into_any_element()
+            },
+        );
 
         let b_usage = bridge.clone();
-        let data_dir_item = SettingItem::render(move |_options, _window, cx| {
-            let palette = Palette::current(cx);
-            let mono = cx.theme().mono_font_family.clone();
-            let (usage, usage_scanning, store) = {
-                let b = b_usage.read(cx);
-                (
-                    b.data_dir_usage.clone(),
-                    b.data_dir_scanning,
-                    b.store.clone(),
-                )
-            };
-            let resolved_data_dir = olyvo_journal::default_data_dir()
-                .map(|dir| dir.display().to_string())
-                .unwrap_or_else(|| DATA_DIR_DISPLAY_PATH.to_owned());
+        let data_dir_item = settings_panel_item(
+            "settings-data-dir",
+            help::DATA_DIR,
+            &["数据目录", "占用", "日志", "0700", "0600", "rclone.conf"],
+            move |_window, cx| {
+                let palette = Palette::current(cx);
+                let mono = cx.theme().mono_font_family.clone();
+                let (usage, usage_scanning, store) = {
+                    let b = b_usage.read(cx);
+                    (
+                        b.data_dir_usage.clone(),
+                        b.data_dir_scanning,
+                        b.store.clone(),
+                    )
+                };
+                let resolved_data_dir = olyvo_journal::default_data_dir()
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_else(|| DATA_DIR_DISPLAY_PATH.to_owned());
 
-            let b_refresh = b_usage.clone();
-            let s_go_rollback = store;
+                let b_refresh = b_usage.clone();
+                let s_go_rollback = store;
 
-            let mut panel = v_flex()
-                .w_full()
-                .gap_2()
-                .child(kv_row(
-                    "数据目录规范路径",
-                    format!("{DATA_DIR_DISPLAY_PATH}（目录 0700 / 文件 0600）"),
-                    true,
-                    &mono,
-                    &palette,
-                ))
-                .child(kv_row(
-                    "本机解析路径",
-                    resolved_data_dir,
-                    true,
-                    &mono,
-                    &palette,
-                ));
-
-            if let Some(u) = usage {
-                panel = panel
+                let mut panel = v_flex()
+                    .w_full()
+                    .gap_2()
                     .child(kv_row(
-                        "传输历史日志 (transfers.jsonl)",
-                        human_bytes(u.journal_bytes).to_string(),
-                        false,
+                        "数据目录规范路径",
+                        format!("{DATA_DIR_DISPLAY_PATH}（目录 0700 / 文件 0600）"),
+                        true,
                         &mono,
                         &palette,
                     ))
                     .child(kv_row(
-                        "本机文件名索引 (catalog.db*)",
-                        human_bytes(u.catalog_bytes).to_string(),
-                        false,
-                        &mono,
-                        &palette,
-                    ))
-                    .child(kv_row(
-                        "应用独占配置与元数据",
-                        human_bytes(u.config_and_meta_bytes).to_string(),
-                        false,
-                        &mono,
-                        &palette,
-                    ))
-                    .child(kv_row(
-                        "数据目录总计",
-                        human_bytes(u.total_bytes).to_string(),
-                        false,
+                        "本机解析路径",
+                        resolved_data_dir,
+                        true,
                         &mono,
                         &palette,
                     ));
-            } else {
-                panel = panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("点击「刷新占用统计」查看应用数据目录的真实磁盘占用明细。"),
-                );
-            }
 
-            panel.child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .pt_1()
+                if let Some(u) = usage {
+                    panel = panel
+                        .child(kv_row(
+                            "传输历史日志 (transfers.jsonl)",
+                            human_bytes(u.journal_bytes).to_string(),
+                            false,
+                            &mono,
+                            &palette,
+                        ))
+                        .child(kv_row(
+                            "本机文件名索引 (catalog.db*)",
+                            human_bytes(u.catalog_bytes).to_string(),
+                            false,
+                            &mono,
+                            &palette,
+                        ))
+                        .child(kv_row(
+                            "应用独占配置与元数据",
+                            human_bytes(u.config_and_meta_bytes).to_string(),
+                            false,
+                            &mono,
+                            &palette,
+                        ))
+                        .child(kv_row(
+                            "数据目录总计",
+                            human_bytes(u.total_bytes).to_string(),
+                            false,
+                            &mono,
+                            &palette,
+                        ));
+                } else {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("点击「刷新占用统计」查看应用数据目录的真实磁盘占用明细。"),
+                    );
+                }
+
+                panel
                     .child(
-                        Button::new("settings-data-dir-refresh")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label(if usage_scanning {
-                                "正在统计…"
-                            } else {
-                                "刷新占用统计"
-                            })
-                            .accessibility_label(if usage_scanning {
-                                "正在统计…"
-                            } else {
-                                "刷新占用统计"
-                            })
-                            .disabled(usage_scanning)
-                            .on_click(move |_, _, cx| {
-                                SettingsBridge::start_data_dir_scan(b_refresh.clone(), cx);
-                            }),
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                Button::new("settings-data-dir-refresh")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(if usage_scanning {
+                                        "正在统计…"
+                                    } else {
+                                        "刷新占用统计"
+                                    })
+                                    .accessibility_label(if usage_scanning {
+                                        "正在统计…"
+                                    } else {
+                                        "刷新占用统计"
+                                    })
+                                    .disabled(usage_scanning)
+                                    .on_click(move |_, _, cx| {
+                                        SettingsBridge::start_data_dir_scan(b_refresh.clone(), cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("settings-open-add-cloud-rollback")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .label("前往「已连接」")
+                                    .on_click(move |_, _, cx| {
+                                        s_go_rollback.update(cx, |st, cx| {
+                                            st.dispatch(
+                                                Command::SetWorkspaceView(WorkspaceView::AddCloud),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
                     )
-                    .child(
-                        Button::new("settings-open-add-cloud-rollback")
-                            .ghost()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("前往「已连接」")
-                            .on_click(move |_, _, cx| {
-                                s_go_rollback.update(cx, |st, cx| {
-                                    st.dispatch(
-                                        Command::SetWorkspaceView(WorkspaceView::AddCloud),
-                                        cx,
-                                    );
-                                });
-                            }),
-                    ),
-            )
-        })
-        .keywords(["数据目录", "占用", "日志", "0700", "0600", "rclone.conf"]);
+                    .into_any_element()
+            },
+        );
 
         let b_diag = bridge;
-        let diag_item = SettingItem::render(move |_options, _window, cx| {
-            let palette = Palette::current(cx);
-            let mono = cx.theme().mono_font_family.clone();
-            let store = b_diag.read(cx).store.clone();
-            let summary = {
-                let state = store.read(cx).state();
-                let (conn_text, _) = connection_label(state.connection(), cx);
-                let sink = &state.config().sink;
-                build_diagnostics_summary(
-                    conn_text.as_ref(),
-                    state.rclone_version(),
-                    sink.rollback_available(),
-                    sink.rollback_reason(),
-                )
-            };
+        let diag_item = settings_panel_item(
+            "settings-diagnostics",
+            help::DIAGNOSTICS,
+            &[
+                "rclone",
+                "版本",
+                "诊断",
+                "回滚",
+                "probe",
+                "diagnostics",
+                "导出",
+                "分享",
+            ],
+            move |_window, cx| {
+                let palette = Palette::current(cx);
+                let mono = cx.theme().mono_font_family.clone();
+                let store = b_diag.read(cx).store.clone();
+                let summary = {
+                    let state = store.read(cx).state();
+                    let (conn_text, _) = connection_label(state.connection(), cx);
+                    let sink = &state.config().sink;
+                    build_diagnostics_summary(
+                        conn_text.as_ref(),
+                        state.rclone_version(),
+                        sink.rollback_available(),
+                        sink.rollback_reason(),
+                    )
+                };
 
-            let s_probe = store.clone();
-            let s_rollback = store;
-            let b_export = b_diag.clone();
-            let export_state = b_diag.read(cx).diagnostics_export.clone();
-            let rclone_version = b_diag
-                .read(cx)
-                .store
-                .read(cx)
-                .state()
-                .rclone_version()
-                .map(str::to_owned);
-            let rclone_action =
-                crate::services::rclone_manager::action_for_version(rclone_version.as_deref());
-            let brew_available = crate::services::rclone_manager::find_homebrew().is_some();
-            let rclone_action_busy = b_diag.read(cx).rclone_action_busy;
-            let rclone_action_outcome = b_diag.read(cx).rclone_action_outcome.clone();
-            let b_rclone_action = b_diag.clone();
+                let s_probe = store.clone();
+                let s_rollback = store;
+                let b_export = b_diag.clone();
+                let export_state = b_diag.read(cx).diagnostics_export.clone();
+                let rclone_version = b_diag
+                    .read(cx)
+                    .store
+                    .read(cx)
+                    .state()
+                    .rclone_version()
+                    .map(str::to_owned);
+                let rclone_action =
+                    crate::services::rclone_manager::action_for_version(rclone_version.as_deref());
+                let brew_available = crate::services::rclone_manager::find_homebrew().is_some();
+                let rclone_action_busy = b_diag.read(cx).rclone_action_busy;
+                let rclone_action_outcome = b_diag.read(cx).rclone_action_outcome.clone();
+                let b_rclone_action = b_diag.clone();
 
-            v_flex()
+                v_flex()
                 .w_full()
                 .gap_2()
                 .child(kv_row(
@@ -647,29 +675,55 @@ impl SettingsView {
                                 .child("Olyvo 0.1.0 · 只读浏览与不覆盖安全复制"),
                         ),
                 )
-        })
-        .keywords([
-            "rclone",
-            "版本",
-            "诊断",
-            "回滚",
-            "probe",
-            "diagnostics",
-            "导出",
-            "分享",
-        ]);
+                .into_any_element()
+            },
+        );
 
         SettingPage::new("存储")
             .icon(IconName::HardDrive)
-            .title_suffix(|_, _| {
-                settings_help_button(
-                    "settings-help-storage",
-                    "下载缓存、缩略图预算、数据目录统计、rclone 安装/更新与配置回退。",
-                )
-            })
-            .header_style(&settings_page_header_style())
-            .description("缓存、数据目录与 rclone 诊断")
+            .header_style(&settings_page_hidden_header_style())
+            .resettable(false)
             .default_open(true)
+            .group(settings_page_scroll_header(
+                "storage",
+                "存储",
+                "缓存、数据目录与 rclone 诊断",
+                "settings-help-storage",
+                "下载缓存、缩略图预算、数据目录统计、rclone 安装/更新与配置回退。",
+                &[
+                    "缓存",
+                    "临时",
+                    "下载",
+                    "清理",
+                    "temp",
+                    "download",
+                    "cache",
+                    "缩略图缓存磁盘预算",
+                    "缩略图",
+                    "预算",
+                    "磁盘",
+                    "thumbnail",
+                    "budget",
+                    "张数",
+                    "占用",
+                    "清空",
+                    "clear",
+                    "数据目录",
+                    "日志",
+                    "0700",
+                    "0600",
+                    "rclone.conf",
+                    "rclone",
+                    "版本",
+                    "诊断",
+                    "回滚",
+                    "probe",
+                    "diagnostics",
+                    "导出",
+                    "分享",
+                ],
+                &resets,
+            ))
             .group(styled_setting_group().title("缓存").item(cache_item))
             .group(
                 styled_setting_group()
