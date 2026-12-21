@@ -801,7 +801,8 @@ impl WorkspaceHeaderView {
                 .ghost()
                 .small()
                 .icon(IconName::RefreshCw)
-                .label("刷新容量与连接")
+                .tooltip("刷新容量与连接")
+                .accessibility_label("刷新容量与连接")
                 .on_click(move |_, _, cx| {
                     store_home_refresh.update(cx, |s, cx| {
                         s.dispatch(Command::Probe, cx);
