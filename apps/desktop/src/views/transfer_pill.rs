@@ -135,6 +135,25 @@ pub(crate) fn pill_trigger_model(
         tone
     };
     let summary = summary_text_for(tasks, interrupted_journal_count);
+    // The badge is a separate signal from the running/last-task summary, so
+    // spell out what it counts whenever the summary does not already say it.
+    // Combined states (running + interrupted, multiple unseen terminal tasks)
+    // must name both the summary and the badge count to hover and screen
+    // readers, not leave the badge unexplained.
+    let badge_detail = if interrupted_journal_count > 0 {
+        Some(format!("{interrupted_journal_count} 个上次中断任务待处理"))
+    } else if running_count > 1 {
+        Some(format!("{running_count} 个后台传输"))
+    } else if !running && !tasks.is_empty() {
+        Some(format!("{} 个任务", tasks.len()))
+    } else {
+        None
+    };
+    let summary_text: &str = summary.as_ref();
+    let detail_text = match badge_detail {
+        Some(detail) if !summary_text.contains(&detail) => format!("{summary_text} · {detail}"),
+        _ => summary_text.to_owned(),
+    };
     let action = if expanded { "收起" } else { "展开" };
     let expanded_state = if expanded {
         "已展开，点击收起"
@@ -147,8 +166,10 @@ pub(crate) fn pill_trigger_model(
         badge,
         badge_tone,
         expanded,
-        tooltip: SharedString::from(format!("{summary} · 点击{action}")),
-        accessibility_label: SharedString::from(format!("后台传输：{summary}，{expanded_state}")),
+        tooltip: SharedString::from(format!("{detail_text} · 点击{action}")),
+        accessibility_label: SharedString::from(format!(
+            "后台传输：{detail_text}，{expanded_state}"
+        )),
     })
 }
 
@@ -266,7 +287,7 @@ pub(crate) fn status_chip_label(state: TaskState) -> &'static str {
     }
 }
 
-/// Cached floating bottom-right transfer capsule (`36px` ↔ `380px`).
+/// Status-bar transfer trigger state and its anchored `380px` task-list popover.
 pub(crate) struct TransferPillView {
     tasks: Vec<TaskSnapshot>,
     interrupted_journal_count: usize,
@@ -274,8 +295,9 @@ pub(crate) struct TransferPillView {
     dismissed: bool,
     motion_pref: MotionPreference,
     /// Expand/collapse phase, owned by the view rather than keyed to the mounted
-    /// element: the card and the pill are different elements, so the phase has to
-    /// survive the swap to make the collapse read as a transition.
+    /// popover card: the status-bar trigger stays mounted while the card mounts
+    /// and unmounts, so the phase lives here to make expansion fade in over
+    /// `micro_transition` (immediately under Reduce Motion) and collapse cleanly.
     expand_transition: TransitionState<f32>,
     on_cancel: PillCancelHandler,
     on_retry_task: PillRetryTaskHandler,
@@ -852,6 +874,39 @@ mod tests {
         assert_eq!(completed.tone, PillTriggerTone::Success);
         assert_eq!(completed.badge, Some(1));
         assert!(completed.tooltip.contains("已完成"));
+        assert!(completed.tooltip.contains("1 个任务"));
+        assert!(completed.accessibility_label.contains("1 个任务"));
+    }
+
+    #[test]
+    fn trigger_names_interrupted_badge_alongside_running_summary() {
+        let running = sample_task(TaskState::Running);
+        let model = pill_trigger_model(&[running], 2, false, false)
+            .expect("running plus interrupted trigger");
+        assert!(model.running);
+        assert_eq!(model.tone, PillTriggerTone::Accent);
+        assert_eq!(model.badge, Some(2));
+        assert_eq!(model.badge_tone, PillTriggerTone::Amber);
+        assert!(model.tooltip.contains("进行中"));
+        assert!(model.tooltip.contains("2 个上次中断任务待处理"));
+        assert!(model.accessibility_label.contains("进行中"));
+        assert!(model.accessibility_label.contains("2 个上次中断任务待处理"));
+    }
+
+    #[test]
+    fn trigger_names_the_unseen_task_count_for_multiple_terminal_tasks() {
+        let mut first = sample_task(TaskState::Failed);
+        first.id = 1;
+        let mut second = sample_task(TaskState::Completed);
+        second.id = 2;
+        let mut third = sample_task(TaskState::Completed);
+        third.id = 3;
+        let model = pill_trigger_model(&[first, second, third], 0, false, false)
+            .expect("multiple terminal trigger");
+        assert_eq!(model.badge, Some(3));
+        assert!(model.tooltip.contains("已完成"));
+        assert!(model.tooltip.contains("3 个任务"));
+        assert!(model.accessibility_label.contains("3 个任务"));
     }
 
     #[test]

@@ -90,13 +90,16 @@ impl StatusBarView {
             }));
         let badge = model.badge.map(|count| {
             let color = trigger_tone_color(model.badge_tone, &palette);
+            // Keep the badge fully inside the 24px wrapper: the Kit StatusBar
+            // right region clips overflow, so negative insets cut the pill edge
+            // and trailing glyphs of multi-digit counts.
             div()
                 .absolute()
-                .top(px(-2.))
-                .right(px(-4.))
-                .min_w(px(14.))
-                .h(px(14.))
-                .px(px(3.))
+                .top(px(0.))
+                .right(px(0.))
+                .min_w(px(13.))
+                .h(px(13.))
+                .px(px(2.))
                 .flex()
                 .items_center()
                 .justify_center()
