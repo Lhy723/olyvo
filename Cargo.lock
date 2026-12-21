@@ -4871,7 +4871,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "unicode-normalization",
@@ -4879,7 +4879,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-catalog-rclone"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "olyvo-catalog",
  "olyvo-domain",
@@ -4888,7 +4888,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "olyvo-catalog",
  "olyvo-domain",
@@ -4898,7 +4898,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-credentials"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "core-foundation 0.10.1",
  "security-framework-sys",
@@ -4909,7 +4909,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "olyvo-catalog",
@@ -4927,7 +4927,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4935,7 +4935,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-journal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "olyvo-domain",
  "serde_json",
@@ -4943,7 +4943,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-oauth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "rand 0.10.4",
@@ -4955,7 +4955,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-oauth-spike"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "olyvo-credentials",
  "olyvo-domain",
@@ -4965,7 +4965,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-rclone"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "olyvo-domain",
  "serde",
@@ -4974,7 +4974,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-transfer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "olyvo-domain",
  "olyvo-journal",
@@ -4982,7 +4982,7 @@ dependencies = [
 
 [[package]]
 name = "olyvo-update"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "serde",
