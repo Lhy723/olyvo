@@ -63,7 +63,6 @@ mod transfer;
 mod updates;
 
 pub(crate) const DATA_DIR_DISPLAY_PATH: &str = "~/Library/Application Support/Olyvo";
-pub(crate) const INDEX_PRIVACY_SUMMARY: &str = "默认关闭。启用后仅在 Olyvo 本机数据库中记录文件名、相对路径、大小与修改时间；绝不读取文件内容、哈希、缩略图或 OCR，日志不记录任何查询词或路径。";
 
 const DOWNLOAD_RUN_DIR_PREFIX: &str = "olyvo-download-";
 
@@ -1506,11 +1505,10 @@ fn kv_row(
 mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
-        DATA_DIR_DISPLAY_PATH, DataDirUsage, DataDirUsageKind, INDEX_PRIVACY_SUMMARY,
-        SETTINGS_TOOLTIP_LINE_HEIGHT, SETTINGS_TOOLTIP_MAX_WIDTH, build_diagnostics_summary,
-        compute_data_dir_usage, data_dir_usage_segments, delete_reclaimable_download_dirs_with,
-        diagnostics_detail_tooltip, parse_download_run_pid, scan_reclaimable_download_dirs_with,
-        settings_item_tooltip,
+        DATA_DIR_DISPLAY_PATH, DataDirUsage, DataDirUsageKind, SETTINGS_TOOLTIP_LINE_HEIGHT,
+        SETTINGS_TOOLTIP_MAX_WIDTH, build_diagnostics_summary, compute_data_dir_usage,
+        data_dir_usage_segments, delete_reclaimable_download_dirs_with, diagnostics_detail_tooltip,
+        help, parse_download_run_pid, scan_reclaimable_download_dirs_with, settings_item_tooltip,
     };
     use crate::infra::diagnostics::{EXCLUDED_ITEMS, INCLUDED_ITEMS};
     use crate::infra::settings::MotionPreference;
@@ -1563,9 +1561,29 @@ mod tests {
         assert!(no_backup.rollback_status.contains("暂无备份"));
         assert!(!no_backup.rollback_status.contains("0600"));
         assert!(!no_backup.rollback_status.contains("应用独占"));
-        assert!(INDEX_PRIVACY_SUMMARY.contains("本机数据库"));
-        assert!(!INDEX_PRIVACY_SUMMARY.contains("0700"));
-        assert!(!INDEX_PRIVACY_SUMMARY.contains("0600"));
+    }
+
+    #[test]
+    fn index_help_copy_keeps_local_only_privacy_facts() {
+        for text in [help::ENABLE_INDEX, help::INDEX_STATUS] {
+            assert!(text.contains("本机"));
+            assert!(text.contains("文件名"));
+            assert!(text.contains("绝不读取") || text.contains("不读取"));
+            assert!(text.contains("内容"));
+            assert!(text.contains("哈希"));
+            assert!(text.contains("缩略图"));
+            assert!(text.contains("OCR"));
+            assert!(text.contains("日志不记录"));
+            assert!(text.contains("查询词"));
+            assert!(text.contains("路径"));
+            assert!(!text.contains("0700"));
+            assert!(!text.contains("0600"));
+        }
+        assert!(help::ENABLE_INDEX.contains("默认关闭"));
+        assert!(help::ENABLE_INDEX.contains("相对路径"));
+        assert!(help::ENABLE_INDEX.contains("大小"));
+        assert!(help::ENABLE_INDEX.contains("修改时间"));
+        assert!(help::INDEX_STATUS.contains("只读取文件名元数据"));
     }
 
     #[test]

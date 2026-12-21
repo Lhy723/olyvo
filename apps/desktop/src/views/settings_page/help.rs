@@ -38,15 +38,13 @@ pub(super) const PROXY_MODE: &str = "控制 Olyvo 调用 rclone 时使用的网�
 
 pub(super) const PROXY_URL: &str = "填写手动代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890）。仅当代理模式选择「手动填写代理地址」时生效；地址会保存到本机设置并用于后续 rclone 连接，留空表示不使用手动代理。";
 
-pub(super) const ENABLE_INDEX: &str = "总开关：开启后把已启用云盘的文件名、相对路径、大小与修改时间写入本机 SQLite 索引库，供 Cmd+K 快速搜索，绝不读取文件内容或上传任何数据。关闭会立即停止当前扫描并停止更新索引；已建立的索引库可在下方另行清除。默认关闭。";
+pub(super) const ENABLE_INDEX: &str = "总开关：默认关闭。开启后只在本机 SQLite 索引库记录已启用云盘的文件名、相对路径、大小与修改时间，供 Cmd+K 快速搜索；绝不读取文件内容、哈希、缩略图或 OCR，不上传任何数据，日志不记录任何查询词或路径，索引库仅当前电脑账户可读写。关闭会立即停止当前扫描并停止更新索引；已建立的索引库可在下方另行清除。";
 
 pub(super) const AUTO_INDEX_REFRESH: &str = "在开启索引后，空闲时按周期自动增量刷新已启用账号的索引。关闭只在手动点击「立即扫描」时更新；每 6 / 12 / 24 小时越短索引越新，但会更频繁访问云端并占用少量资源。";
 
-pub(super) const INDEX_STATUS: &str = "显示索引当前状态、已收录文件数、已开启账号数与定时刷新设置，并提供「立即扫描已启用账号」「整理并压缩索引库」「清除本地索引库」。扫描只读取文件名元数据；整理只压缩本机数据库；清除会物理删除本机 SQLite 索引库（DB / WAL / SHM），不会修改或删除任何云端文件。";
+pub(super) const INDEX_STATUS: &str = "显示索引当前状态、已收录文件数、已开启账号数与定时刷新设置，并提供「立即扫描已启用账号」「整理并压缩索引库」「清除本地索引库」。扫描只读取文件名元数据，不读取文件内容、哈希、缩略图或 OCR，日志不记录查询词或路径；整理只压缩本机数据库；清除会物理删除本机 SQLite 索引库（DB / WAL / SHM），不会修改或删除任何云端文件。";
 
 pub(super) const INDEX_ACCOUNTS: &str = "按云盘账号分别决定是否纳入本机文件名索引。打开某账号的开关后，扫描与搜索只覆盖已开启的账号；关闭只停止该账号的索引更新，不影响其文件浏览或云端数据。总开关关闭或扫描进行中时无法单独切换。";
-
-pub(super) const INDEX_PRIVACY: &str = "索引隐私范围：默认关闭，仅在本机数据库保存文件名、相对路径、大小与修改时间；绝不读取文件内容、哈希、缩略图或 OCR，日志不记录任何查询词或路径，索引库文件仅当前电脑账户可读写。";
 
 pub(super) const DOWNLOAD_CACHE: &str = "扫描并清理「下载查看」在系统临时目录留下的 olyvo-download-* 缓存目录。扫描只匹配该前缀并自动跳过仍在下载或对应进程存活的目录；确认清理会永久删除这些本机临时文件以释放空间，不会触碰系统其他临时文件或任何云端数据。";
 
@@ -91,7 +89,6 @@ mod tests {
             ("indexing.auto_refresh", AUTO_INDEX_REFRESH),
             ("indexing.status", INDEX_STATUS),
             ("indexing.accounts", INDEX_ACCOUNTS),
-            ("indexing.privacy", INDEX_PRIVACY),
             ("storage.download_cache", DOWNLOAD_CACHE),
             ("storage.thumbnail_budget", THUMBNAIL_BUDGET),
             ("storage.thumbnail_stats", THUMBNAIL_STATS),
@@ -100,7 +97,7 @@ mod tests {
             ("updates.auto_check", AUTO_UPDATE_CHECK),
             ("updates.panel", UPDATE_PANEL),
         ];
-        assert_eq!(entries.len(), 29);
+        assert_eq!(entries.len(), 28);
         let mut seen = BTreeSet::new();
         for (key, text) in entries {
             assert!(seen.insert(key), "duplicate tooltip key: {key}");
