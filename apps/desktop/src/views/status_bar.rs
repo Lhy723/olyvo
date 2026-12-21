@@ -11,9 +11,16 @@ use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{Palette, tabular_figures};
 use crate::views::components::{BadgeTone, status_badge, status_badge_with_icon, tone_icon};
 use crate::views::format::selection_summary_label;
+use crate::views::transfer_pill::{
+    PillTriggerModel, PillTriggerTone, TRIGGER_SIZE, TransferPillView,
+};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::transition;
-use gpui_kit::component::h_flex;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::status_bar::StatusBar as KitStatusBar;
+use gpui_kit::component::{
+    Icon, Selectable as _, Sizable as _, StyledExt as _, button::Button, h_flex, spinner::Spinner,
+};
 use gpui_kit::*;
 use olyvo_catalog::AccountStatus;
 
@@ -21,6 +28,7 @@ pub(crate) const STATUS_BAR_HEIGHT: Pixels = px(28.);
 
 pub(crate) struct StatusBarView {
     store: Entity<SessionStore>,
+    transfer_pill: Entity<TransferPillView>,
     transfer_bandwidth_limit: TransferBandwidthLimit,
     _subscriptions: Vec<Subscription>,
 }
@@ -28,14 +36,17 @@ pub(crate) struct StatusBarView {
 impl StatusBarView {
     pub(crate) fn new(
         store: Entity<SessionStore>,
+        transfer_pill: Entity<TransferPillView>,
         transfer_bandwidth_limit: TransferBandwidthLimit,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.subscribe(&store, |_, _, _event: &StoreEvent, cx| cx.notify());
+        let pill_subscription = cx.observe(&transfer_pill, |_, _, cx| cx.notify());
         Self {
             store,
+            transfer_pill,
             transfer_bandwidth_limit,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, pill_subscription],
         }
     }
 
@@ -48,6 +59,64 @@ impl StatusBarView {
             self.transfer_bandwidth_limit = limit;
             cx.notify();
         }
+    }
+
+    fn render_transfer_trigger(
+        &self,
+        model: PillTriggerModel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::current(cx);
+        let tone = trigger_tone_color(model.tone, &palette);
+        let id = SharedString::from("status-bar-transfer-trigger");
+        let button = if model.running {
+            Button::new(id).ghost().icon(Spinner::new().xsmall())
+        } else {
+            Button::new(id)
+                .ghost()
+                .icon(Icon::new(IconName::ListChecks))
+        };
+        let button = button
+            .with_size(TRIGGER_SIZE)
+            .rounded(px(6.))
+            .text_color(tone)
+            .selected(model.expanded)
+            .aria_expanded(model.expanded)
+            .tooltip(model.tooltip)
+            .accessibility_label(model.accessibility_label)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.transfer_pill
+                    .update(cx, |pill, cx| pill.toggle_expanded(cx));
+            }));
+        let badge = model.badge.map(|count| {
+            let color = trigger_tone_color(model.badge_tone, &palette);
+            div()
+                .absolute()
+                .top(px(-2.))
+                .right(px(-4.))
+                .min_w(px(14.))
+                .h(px(14.))
+                .px(px(3.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(color.opacity(0.45))
+                .bg(trigger_tone_surface(model.badge_tone, &palette))
+                .text_size(px(9.))
+                .font_semibold()
+                .font_features(tabular_figures())
+                .text_color(color)
+                .child(badge_label(count))
+        });
+        div()
+            .relative()
+            .flex_shrink_0()
+            .size(TRIGGER_SIZE)
+            .child(button)
+            .children(badge)
+            .into_any_element()
     }
 }
 
@@ -152,6 +221,32 @@ fn bandwidth_label(limit: TransferBandwidthLimit) -> Option<String> {
     }
 }
 
+fn trigger_tone_color(tone: PillTriggerTone, palette: &Palette) -> Hsla {
+    match tone {
+        PillTriggerTone::Accent => palette.accent_text,
+        PillTriggerTone::Amber => palette.amber,
+        PillTriggerTone::Danger => palette.danger,
+        PillTriggerTone::Success => palette.success,
+    }
+}
+
+fn trigger_tone_surface(tone: PillTriggerTone, palette: &Palette) -> Hsla {
+    match tone {
+        PillTriggerTone::Accent => palette.accent_soft,
+        PillTriggerTone::Amber => palette.amber_soft,
+        PillTriggerTone::Danger => palette.danger_soft,
+        PillTriggerTone::Success => palette.success_soft,
+    }
+}
+
+fn badge_label(count: usize) -> SharedString {
+    if count > 99 {
+        SharedString::from("99+")
+    } else {
+        SharedString::from(count.to_string())
+    }
+}
+
 impl Render for StatusBarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
@@ -225,6 +320,10 @@ impl Render for StatusBarView {
         if let Some(label) = bandwidth_label(self.transfer_bandwidth_limit) {
             right = right.child(status_badge(label, BadgeTone::Warning, cx));
         }
+        let trigger = self.transfer_pill.read(cx).trigger_model();
+        if let Some(model) = trigger {
+            right = right.child(self.render_transfer_trigger(model, cx));
+        }
 
         KitStatusBar::new()
             .left(left)
@@ -246,13 +345,15 @@ impl Render for StatusBarView {
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
     use super::{
-        STATUS_BAR_HEIGHT, account_index_status, bandwidth_label, directory_count_label,
-        status_bar_content,
+        STATUS_BAR_HEIGHT, account_index_status, badge_label, bandwidth_label,
+        directory_count_label, status_bar_content, trigger_tone_color, trigger_tone_surface,
     };
     use crate::infra::settings::TransferBandwidthLimit;
     use crate::models::index_model::{IndexAccount, IndexSnapshot};
     use crate::session::WorkspaceView;
+    use crate::theme::Palette;
     use crate::views::components::BadgeTone;
+    use crate::views::transfer_pill::PillTriggerTone;
     use olyvo_catalog::AccountStatus;
 
     fn account(remote: &str, enabled: bool, status: AccountStatus, stale: bool) -> IndexAccount {
@@ -410,6 +511,37 @@ mod tests {
             Some("Drive".to_owned())
         );
         assert_eq!(content.account_badge, Some(("完整", BadgeTone::Success)));
+    }
+
+    #[test]
+    fn trigger_badge_caps_the_label_and_state_tones_use_semantic_palette() {
+        assert_eq!(badge_label(2).as_ref(), "2");
+        assert_eq!(badge_label(99).as_ref(), "99");
+        assert_eq!(badge_label(120).as_ref(), "99+");
+
+        for dark in [true, false] {
+            let palette = Palette::for_mode(dark);
+            assert_eq!(
+                trigger_tone_color(PillTriggerTone::Accent, &palette),
+                palette.accent_text
+            );
+            assert_eq!(
+                trigger_tone_color(PillTriggerTone::Amber, &palette),
+                palette.amber
+            );
+            assert_eq!(
+                trigger_tone_color(PillTriggerTone::Danger, &palette),
+                palette.danger
+            );
+            assert_eq!(
+                trigger_tone_color(PillTriggerTone::Success, &palette),
+                palette.success
+            );
+            assert_eq!(
+                trigger_tone_surface(PillTriggerTone::Amber, &palette),
+                palette.amber_soft
+            );
+        }
     }
 
     #[test]

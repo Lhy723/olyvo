@@ -673,8 +673,14 @@ impl OlyvoApp {
                 view
             })
         };
-        let status_bar =
-            cx.new(|cx| StatusBarView::new(store.clone(), prefs.transfer_bandwidth_limit, cx));
+        let status_bar = cx.new(|cx| {
+            StatusBarView::new(
+                store.clone(),
+                transfer_pill.clone(),
+                prefs.transfer_bandwidth_limit,
+                cx,
+            )
+        });
         let help_sheet = cx.new(|cx| HelpSheet::new(store.clone(), window, cx));
 
         let store_sub = cx.subscribe_in(
@@ -906,7 +912,6 @@ impl OlyvoApp {
             focus_reclaim: crate::infra::memory_reclaim::IdleFocusGate::default(),
             focus_reclaim_task: None,
             focus_reclaim_generation: 0,
-            pill_expanded: false,
             split_dragging: false,
             sidebar_resizing: false,
             tab_reorder_shifts: Vec::new(),
