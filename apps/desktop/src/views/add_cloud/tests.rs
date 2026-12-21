@@ -4,7 +4,8 @@
 
 // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
 use super::manage::{
-    RemoteRowIconSource, remote_row_backend, remote_row_icon, remote_row_icon_source,
+    PROXY_LABEL, PROXY_TOOLTIP, RemoteRowIconSource, proxy_switch_accessibility_label,
+    remote_row_backend, remote_row_icon, remote_row_icon_source,
 };
 use super::{
     ADD_CLOUD_FOOTER_PRIVACY, ConfirmationViewModel, next_expanded_scope_provider,
@@ -333,6 +334,16 @@ fn connected_rows_resolve_brand_icons_for_managed_and_app_owned_remotes() {
     assert_eq!(
         remote_row_icon_source(&app_owned_webdav, &no_meta),
         RemoteRowIconSource::Backend
+    );
+}
+
+#[test]
+fn proxy_control_copy_explains_per_remote_toggle() {
+    assert_eq!(PROXY_LABEL, "使用代理");
+    assert_eq!(PROXY_TOOLTIP, "为此云盘单独启用或关闭代理");
+    assert_eq!(
+        proxy_switch_accessibility_label("Google Drive"),
+        "为此云盘单独启用或关闭代理：Google Drive"
     );
 }
 

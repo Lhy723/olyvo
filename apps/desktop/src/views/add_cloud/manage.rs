@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(crate) const PROXY_LABEL: &str = "使用代理";
+pub(crate) const PROXY_TOOLTIP: &str = "为此云盘单独启用或关闭代理";
+
+pub(crate) fn proxy_switch_accessibility_label(display_name: &str) -> String {
+    format!("{PROXY_TOOLTIP}：{display_name}")
+}
+
 /// Which icon a connected-cloud row shows before its display name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemoteRowIconSource {
@@ -533,6 +540,10 @@ impl AddCloudView {
         };
 
         let row_icon = remote_row_icon(remote, state.app_owned_meta(), palette);
+        let proxy_checked = crate::infra::proxy::remote_uses_proxy(&remote.raw_name);
+        let proxy_disabled =
+            crate::infra::proxy::load_proxy_prefs().mode == crate::infra::proxy::ProxyMode::Direct;
+        let proxy_key = remote.raw_name.clone();
         let mut card = record_card(palette, SPACE_SM, SPACE_SM).child(
             h_flex()
                 .w_full()
@@ -546,6 +557,8 @@ impl AddCloudView {
                         .gap_0p5()
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
                                 .items_center()
                                 .gap_2()
                                 .child(row_icon.with_size(px(16.)).flex_shrink_0())
@@ -562,36 +575,15 @@ impl AddCloudView {
                                     status_badge(probe_label, probe_tone, cx)
                                         .flex_shrink_0()
                                         .font_medium(),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(subtitle),
                                 )
-                                .child({
-                                    let proxy_checked =
-                                        crate::infra::proxy::remote_uses_proxy(&remote.raw_name);
-                                    let proxy_disabled = crate::infra::proxy::load_proxy_prefs()
-                                        .mode
-                                        == crate::infra::proxy::ProxyMode::Direct;
-                                    let proxy_key = remote.raw_name.clone();
+                                .child(
                                     h_flex()
                                         .flex_shrink_0()
                                         .items_center()
                                         .gap_1p5()
                                         .text_xs()
                                         .text_color(palette.text_muted)
-                                        .child("使用代理")
+                                        .child(PROXY_LABEL)
                                         .child(
                                             Switch::new(SharedString::from(format!(
                                                 "connected-proxy-{row_id}"
@@ -599,14 +591,29 @@ impl AddCloudView {
                                             .checked(proxy_checked)
                                             .disabled(proxy_disabled)
                                             .small()
+                                            .tooltip(PROXY_TOOLTIP)
+                                            .accessibility_label(SharedString::from(
+                                                proxy_switch_accessibility_label(
+                                                    &remote.display_name,
+                                                ),
+                                            ))
                                             .on_click(move |next: &bool, _, cx| {
                                                 let _ = crate::infra::proxy::set_remote_use_proxy(
                                                     &proxy_key, *next,
                                                 );
                                                 cx.refresh_windows();
                                             }),
-                                        )
-                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(subtitle),
                         ),
                 )
                 .child(actions),
