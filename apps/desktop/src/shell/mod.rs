@@ -25,7 +25,8 @@ use crate::motion::{
     overlay_transition,
 };
 use crate::services::download_service::{
-    DownloadId, DownloadService, DownloadSnapshot, DownloadState,
+    DownloadId, DownloadService, DownloadSnapshot, DownloadState, DragOutRun, MAX_DRAG_OUT_FILES,
+    drag_out_plan, reveal_in_finder, reveal_target,
 };
 use crate::services::thumbnail_service::ThumbnailStore;
 use crate::services::transfer_service::{
@@ -82,7 +83,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
 use olyvo_transfer::ApprovedTransfer;
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -104,6 +106,37 @@ const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// When false, no periodic elapsed timer is kept alive on the window.
 pub(crate) fn needs_elapsed_ticker(transfers_active: bool, downloads_active: bool) -> bool {
     transfers_active || downloads_active
+}
+
+/// Uncached files in request order, capped, plus how many exceeded the cap.
+/// Cached files are filtered first, so they never consume a download slot.
+fn cap_missing_files(
+    files: &[CloudPath],
+    is_cached: impl Fn(&CloudPath) -> bool,
+    max: usize,
+) -> (Vec<CloudPath>, usize) {
+    let mut missing: Vec<CloudPath> = files
+        .iter()
+        .filter(|path| !is_cached(path))
+        .cloned()
+        .collect();
+    let over_limit = missing.len().saturating_sub(max);
+    missing.truncate(max);
+    (missing, over_limit)
+}
+
+/// What a drag-out toast leaves out, named only when it really happened.
+fn drag_out_skip_suffix(skipped_dirs: usize, over_limit: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if skipped_dirs > 0 {
+        parts.push(format!("{skipped_dirs} 个文件夹"));
+    }
+    if over_limit > 0 {
+        parts.push(format!(
+            "超出 {MAX_DRAG_OUT_FILES} 项上限的 {over_limit} 项"
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("（已跳过：{}）", parts.join("、")))
 }
 
 /// The Settings page owns its full height and provides its own scrolling
@@ -216,6 +249,12 @@ pub(crate) struct OlyvoApp {
     downloads: DownloadService,
     active_download_dirs: Arc<Mutex<BTreeSet<PathBuf>>>,
     download_sheet: Option<(DownloadId, DownloadSheetHandle)>,
+    /// Remote files downloaded during this run, keyed to the local path a
+    /// completed download verified on disk. Shared with the drag-out provider
+    /// so dragging the same rows again offers real `ExternalPaths`.
+    drag_out_cache: Rc<RefCell<HashMap<CloudPath, PathBuf>>>,
+    /// Drag-out download batches still waiting on at least one item.
+    drag_out_runs: Vec<DragOutRun>,
     history: TransferHistory,
     history_generation: u64,
     theme_pref: ThemePreference,
@@ -314,6 +353,150 @@ impl OlyvoApp {
         self.toast_host.update(cx, |host, cx| {
             host.push_with_action(ToastKind::Success, text, action_label, handler, cx);
         });
+    }
+
+    /// Dragging rows out with nothing local yet: download the selected files
+    /// into one private run directory. Only files are copied, the batch is
+    /// capped after already-local files are filtered out, and the toast
+    /// describes what was actually started and left out.
+    pub(super) fn begin_drag_out_download(
+        &mut self,
+        items: Vec<(CloudPath, bool)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Split first without a cap, then drop cached files, and only then
+        // apply the cap: a cached file must never consume a download slot and
+        // hide an uncached item behind the limit.
+        let requests = crate::views::file_list::drag_out_requests(&items, usize::MAX);
+        let (missing, over_limit) = {
+            let cache = self.drag_out_cache.borrow();
+            cap_missing_files(
+                &requests.files,
+                |path| cache.get(path).is_some_and(|local| local.is_file()),
+                MAX_DRAG_OUT_FILES,
+            )
+        };
+        let suffix = drag_out_skip_suffix(requests.skipped_dirs, over_limit).unwrap_or_default();
+        let plans: Vec<DownloadPlan> = missing
+            .iter()
+            .filter_map(|path| drag_out_plan(path.clone()))
+            .collect();
+        if plans.is_empty() {
+            if requests.files.is_empty() {
+                self.push_toast_kind(ToastKind::Error, "拖出的内容里没有可下载的文件", cx);
+            } else if missing.is_empty() {
+                self.push_toast_kind(
+                    ToastKind::Success,
+                    "所选文件已在本地缓存，可再次拖出；文件夹无法拖出",
+                    cx,
+                );
+            } else {
+                self.push_toast_kind(
+                    ToastKind::Error,
+                    "拖出的文件没有可用的本地文件名，无法下载",
+                    cx,
+                );
+            }
+            return;
+        }
+        match self.downloads.start_batch(plans) {
+            Ok(batch) => {
+                let started = batch.started.len();
+                if started > 0 {
+                    self.drag_out_runs
+                        .push(DragOutRun::new(batch.run_dir, batch.started));
+                    self.push_toast_kind(
+                        ToastKind::Success,
+                        &format!("正在下载 {started} 项以完成拖出，完成后会在访达中显示{suffix}"),
+                        cx,
+                    );
+                }
+                if !batch.failed.is_empty() {
+                    self.push_toast_kind(
+                        ToastKind::Error,
+                        &format!(
+                            "{} 项无法开始下载；云端文件未被修改，可重试或改用复制",
+                            batch.failed.len()
+                        ),
+                        cx,
+                    );
+                }
+                if started == 0 && batch.failed.is_empty() {
+                    self.push_toast_kind(ToastKind::Error, "拖出下载未开始：没有可下载的项目", cx);
+                }
+                self.sync_active_counts_and_ticker(cx);
+            }
+            Err(failure) => self.push_toast_kind(ToastKind::Error, failure.message(), cx),
+        }
+    }
+
+    /// Feeds one terminal download into its drag-out run. When the last item
+    /// settles, the batch is reported once: real files are revealed in Finder,
+    /// and a partial or empty batch says so instead of claiming success.
+    fn note_drag_out_finished(&mut self, task: DownloadSnapshot, cx: &mut Context<Self>) {
+        let Some(run_index) = self
+            .drag_out_runs
+            .iter()
+            .position(|run| run.contains(task.id))
+        else {
+            return;
+        };
+        let update = self.drag_out_runs[run_index].apply(task.id, task.state, &task.path);
+        if let Some((source, path)) = update.cached {
+            self.drag_out_cache.borrow_mut().insert(source, path);
+        }
+        let Some(settled) = update.settled else {
+            return;
+        };
+        self.drag_out_runs.remove(run_index);
+        let summary = settled.summary;
+        if summary.finished == 0 {
+            self.push_toast_kind(
+                ToastKind::Error,
+                &format!(
+                    "拖出下载未完成：{} 项失败，{} 项已取消；云端文件未被修改",
+                    summary.failed, summary.cancelled
+                ),
+                cx,
+            );
+            return;
+        }
+        let target = reveal_target(&settled.run_dir, &settled.files);
+        self.reveal_path(target.clone(), cx);
+        let text = if summary.is_complete() {
+            format!("已下载 {} 项，已在访达中显示", summary.finished)
+        } else {
+            format!(
+                "已下载 {} 项，{} 项未完成；已在访达中显示已完成的文件",
+                summary.finished,
+                summary.failed + summary.cancelled
+            )
+        };
+        let this = cx.entity().downgrade();
+        let handler: ToastActionHandler = Rc::new(move |_window, cx| {
+            let target = target.clone();
+            let _ = this.update(cx, |app, cx| app.reveal_path(target.clone(), cx));
+        });
+        self.push_toast_with_action(&text, "在访达中显示", handler, cx);
+    }
+
+    /// Reveals a local path in Finder off the UI thread; a failure is reported
+    /// honestly instead of silently doing nothing.
+    fn reveal_path(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async move { reveal_in_finder(&target) });
+        cx.spawn(async move |this, cx| {
+            if work.await.is_err() {
+                let _ = this.update(cx, |app, cx| {
+                    app.push_toast_kind(
+                        ToastKind::Error,
+                        "无法在访达中显示下载的文件；可从下载面板复制临时路径",
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     /// Prunes queued thumbnail fetches that no longer belong to what is on
@@ -565,7 +748,17 @@ impl OlyvoApp {
                 self.download_sheet = None;
             }
         }
+        let drag_out_ids: HashSet<DownloadId> = self
+            .drag_out_runs
+            .iter()
+            .flat_map(|run| run.ids())
+            .collect();
         for task in &report.finished {
+            if drag_out_ids.contains(&task.id) {
+                // One summary per gesture instead of one toast per file.
+                self.note_drag_out_finished(task.clone(), cx);
+                continue;
+            }
             match &task.state {
                 DownloadState::Finished { .. } => {
                     self.push_toast(&format!("下载完成 · {}", task.name), cx);
@@ -1114,8 +1307,8 @@ impl Render for OlyvoApp {
 mod tests {
     use super::shortcuts::tab_index_for_digit;
     use super::{
-        PollActions, compute_split_ratio, needs_elapsed_ticker, poll_actions,
-        shows_workspace_header,
+        PollActions, cap_missing_files, compute_split_ratio, drag_out_skip_suffix,
+        needs_elapsed_ticker, poll_actions, shows_workspace_header,
     };
     use crate::services::transfer_service::{
         PollReport, TaskSnapshot, TaskState, TransferCapabilities,
@@ -1136,6 +1329,39 @@ mod tests {
             assert!(shows_workspace_header(view), "{view:?} keeps its header");
         }
         assert!(!shows_workspace_header(WorkspaceView::Settings));
+    }
+
+    #[test]
+    fn cached_files_do_not_consume_the_drag_out_cap() {
+        let files: Vec<CloudPath> = (0..17)
+            .map(|index| CloudPath::parse(&format!("drive:f{index}.txt")).unwrap())
+            .collect();
+        // 16 cached plus one uncached: the uncached file must still be scheduled.
+        let cached: std::collections::HashSet<CloudPath> = files[..16].iter().cloned().collect();
+        let (missing, over_limit) = cap_missing_files(&files, |path| cached.contains(path), 16);
+        assert_eq!(missing, vec![files[16].clone()]);
+        assert_eq!(over_limit, 0);
+        // Uncached items beyond the cap are counted, not silently dropped.
+        let (missing, over_limit) = cap_missing_files(&files, |_| false, 16);
+        assert_eq!(missing.len(), 16);
+        assert_eq!(over_limit, 1);
+    }
+
+    #[test]
+    fn drag_out_skip_suffix_names_only_real_skips() {
+        assert_eq!(drag_out_skip_suffix(0, 0), None);
+        assert_eq!(
+            drag_out_skip_suffix(2, 0).as_deref(),
+            Some("（已跳过：2 个文件夹）")
+        );
+        assert_eq!(
+            drag_out_skip_suffix(0, 3).as_deref(),
+            Some("（已跳过：超出 16 项上限的 3 项）")
+        );
+        assert_eq!(
+            drag_out_skip_suffix(1, 2).as_deref(),
+            Some("（已跳过：1 个文件夹、超出 16 项上限的 2 项）")
+        );
     }
 
     #[test]
