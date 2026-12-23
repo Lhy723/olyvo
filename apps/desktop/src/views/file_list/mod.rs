@@ -8,8 +8,8 @@ use crate::services::thumbnail_service::{
     ThumbnailEvent, ThumbnailState, ThumbnailStore, is_eligible_for_thumbnail,
 };
 use crate::session::{
-    ClickModifiers, Command, FocusMovement, PaneId, PaneLayout, Sort, SortColumn, SortDirection,
-    TabId,
+    ActiveSheet, ClickModifiers, Command, FocusMovement, PaneId, PaneLayout, Sort, SortColumn,
+    SortDirection, TabId,
 };
 use crate::store::{SessionStore, StoreEvent};
 use crate::theme::{
@@ -33,7 +33,9 @@ use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath};
 use std::{
     cell::Cell,
+    collections::HashSet,
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -97,6 +99,17 @@ pub(crate) type OpenFileHandler = Rc<dyn Fn(CloudPath, CloudEntry, &mut Window, 
 pub(crate) type CopyRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
 pub(crate) type InspectRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
 pub(crate) type PasteRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
+/// Receives the normalized local paths of an accepted Finder drop together
+/// with the pane that was under the pointer.
+pub(crate) type ExternalDropHandler = Rc<dyn Fn(Vec<PathBuf>, PaneId, &mut Window, &mut App)>;
+/// Resolves cloud rows to local files that already exist on disk. `None` means
+/// nothing can be offered to the platform yet. Existence is the provider's
+/// responsibility: it may stat paths off the UI thread and must never return a
+/// path that is not really on disk.
+pub(crate) type LocalDragProvider = Rc<dyn Fn(&[CloudPath]) -> Option<Vec<LocalDragFile>>>;
+/// Called when a drag-out has no local files to offer, so a later mission can
+/// download-to-temp and reveal instead of faking a successful drag.
+pub(crate) type DragOutRequestHandler = Rc<dyn Fn(Vec<CloudPath>, &mut Window, &mut App)>;
 
 struct ThumbBoxOptions {
     box_size: Pixels,
@@ -200,6 +213,14 @@ pub(crate) struct FileListView {
     on_copy_selected: CopyRequestHandler,
     on_inspect_selected: InspectRequestHandler,
     on_paste_here: PasteRequestHandler,
+    on_external_drop: ExternalDropHandler,
+    local_drag_provider: LocalDragProvider,
+    on_drag_out_request: DragOutRequestHandler,
+    /// True while Finder files are dragged over the pane; drives the overlay.
+    external_drop_active: bool,
+    external_drop_count: usize,
+    /// Honest reason a drop was skipped, painted until the next drag or click.
+    drop_notice: Option<DropRejection>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -216,6 +237,9 @@ impl FileListView {
         on_copy_selected: CopyRequestHandler,
         on_inspect_selected: InspectRequestHandler,
         on_paste_here: PasteRequestHandler,
+        on_external_drop: ExternalDropHandler,
+        local_drag_provider: LocalDragProvider,
+        on_drag_out_request: DragOutRequestHandler,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -281,6 +305,12 @@ impl FileListView {
             on_copy_selected,
             on_inspect_selected,
             on_paste_here,
+            on_external_drop,
+            local_drag_provider,
+            on_drag_out_request,
+            external_drop_active: false,
+            external_drop_count: 0,
+            drop_notice: None,
             _subscriptions: vec![subscription, thumb_sub, list_width_sub, divider_keys_sub],
         };
         view.recompute_rows_if_needed(cx);
@@ -582,6 +612,142 @@ impl FileListView {
         }
     }
 
+    /// Records that Finder files are over the pane, keeping the overlay's count
+    /// in step without notifying on every pointer move.
+    fn note_external_drag(&mut self, count: usize, cx: &mut Context<Self>) {
+        if !self.external_drop_active || self.external_drop_count != count {
+            self.external_drop_active = true;
+            self.external_drop_count = count;
+            self.drop_notice = None;
+            cx.notify();
+        }
+    }
+
+    fn clear_external_drag(&mut self, cx: &mut Context<Self>) {
+        if self.external_drop_active || self.external_drop_count != 0 {
+            self.external_drop_active = false;
+            self.external_drop_count = 0;
+            cx.notify();
+        }
+    }
+
+    /// Routes an accepted Finder drop to the shell, or records an honest reason
+    /// it was skipped. Only `ExternalPaths` reaches this method, so internal tab
+    /// and pinned drags never enter the upload path.
+    fn handle_external_drop(
+        &mut self,
+        raw: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.external_drop_active = false;
+        self.external_drop_count = 0;
+        let (has_open_folder, modal_active) = {
+            let state = self.store.read(cx).state();
+            (
+                state.pane(self.pane).location().is_some(),
+                state.active_sheet() != ActiveSheet::None || self.context_menu.is_some(),
+            )
+        };
+        match drop_acceptance(has_open_folder, modal_active) {
+            Ok(()) => {
+                let paths = normalize_dropped_paths(raw);
+                if paths.is_empty() {
+                    self.drop_notice = Some(DropRejection::NoPaths);
+                } else {
+                    self.drop_notice = None;
+                    (self.on_external_drop)(paths, self.pane, window, cx);
+                }
+            }
+            Err(reason) => self.drop_notice = Some(reason),
+        }
+        cx.notify();
+    }
+
+    /// The whole-selection payload, computed once per render and shared by
+    /// every selected row instead of re-scanning the pane per painted row.
+    fn selection_drag_payload(&self, parent: &CloudPath, cx: &App) -> Option<Rc<CloudDragPayload>> {
+        let entries = self
+            .store
+            .read(cx)
+            .state()
+            .pane(self.pane)
+            .selected_entries();
+        let items = selected_drag_items(parent, &entries);
+        if items.is_empty() {
+            return None;
+        }
+        let label = match entries.as_slice() {
+            [entry] => SharedString::from(entry.name.as_str()),
+            _ => SharedString::from(format!("已选 {} 项", items.len())),
+        };
+        Some(Rc::new(CloudDragPayload { items, label }))
+    }
+
+    /// The payload for one unselected row: a single join and no selection
+    /// scan, so scrolling a large folder stays linear.
+    fn row_drag_payload(
+        &self,
+        ix: usize,
+        row: &RowDisplayData,
+        parent: &CloudPath,
+        cx: &App,
+    ) -> Option<Rc<CloudDragPayload>> {
+        let entry = self
+            .store
+            .read(cx)
+            .state()
+            .pane(self.pane)
+            .visible_row(ix)
+            .cloned()?;
+        let items = selected_drag_items(parent, std::slice::from_ref(&entry));
+        (!items.is_empty()).then(|| {
+            Rc::new(CloudDragPayload {
+                items,
+                label: row.name.clone(),
+            })
+        })
+    }
+
+    /// Attaches the row drag and its drag-out resolver to one row/card element.
+    /// The payload type is private to this view, so the tab bar and pinned
+    /// sidebar keep their own internal drags untouched.
+    fn with_row_drag<T>(&self, element: T, payload: Option<Rc<CloudDragPayload>>) -> T
+    where
+        T: gpui_kit::StatefulInteractiveElement,
+    {
+        let Some(payload) = payload else {
+            return element;
+        };
+        let provider = self.local_drag_provider.clone();
+        let request = self.on_drag_out_request.clone();
+        element
+            .on_drag(
+                payload,
+                |payload: &Rc<CloudDragPayload>, _offset, _window, cx| {
+                    let preview = payload.preview();
+                    cx.new(|_| preview)
+                },
+            )
+            .external_drag_payload(move |payload: &Rc<CloudDragPayload>, window, cx| {
+                let cloud_paths = payload.cloud_paths();
+                let local = (provider)(&cloud_paths)
+                    .map(normalize_local_drag_files)
+                    .filter(|files| !files.is_empty());
+                match local {
+                    Some(files) => Some(ExternalDragPayload::Files(FileDragPaths::new(
+                        files.into_iter().map(|file| (file.path, file.is_dir)),
+                    ))),
+                    None => {
+                        // Nothing local exists to hand the platform: ask the
+                        // shell for a download instead of faking a file drag.
+                        (request)(cloud_paths, window, cx);
+                        None
+                    }
+                }
+            })
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -732,6 +898,8 @@ impl FileListView {
                 return;
             }
             "escape" => {
+                self.drop_notice = None;
+                self.clear_external_drag(cx);
                 if self.context_menu.take().is_some() {
                     cx.notify();
                     return;
@@ -783,11 +951,17 @@ impl FileListView {
     }
 }
 
+mod drop;
 mod gallery_view;
 mod grid_view;
 mod list_view;
 mod miller_state;
 mod miller_view;
+
+use drop::{
+    CloudDragPayload, DropRejection, LocalDragFile, drop_acceptance, normalize_dropped_paths,
+    normalize_local_drag_files, selected_drag_items,
+};
 
 #[cfg(test)]
 mod tests;

@@ -47,7 +47,8 @@ use crate::views::command_search::{
     SearchDownloadHandler,
 };
 use crate::views::file_list::{
-    CopyRequestHandler, FileListView, InspectRequestHandler, OpenFileHandler, PasteRequestHandler,
+    CopyRequestHandler, DragOutRequestHandler, ExternalDropHandler, FileListView,
+    InspectRequestHandler, LocalDragProvider, OpenFileHandler, PasteRequestHandler,
 };
 use crate::views::header::WorkspaceHeaderView;
 use crate::views::home::{HomeView, QuickContinueIntent};
@@ -298,7 +299,7 @@ impl OlyvoApp {
         self.push_toast_kind(ToastKind::Success, text, cx);
     }
 
-    fn push_toast_kind(&mut self, kind: ToastKind, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn push_toast_kind(&mut self, kind: ToastKind, text: &str, cx: &mut Context<Self>) {
         self.toast_host
             .update(cx, |host, cx| host.push(kind, text, cx));
     }
