@@ -240,8 +240,11 @@ impl OlyvoApp {
         let drag_out_cache: Rc<RefCell<HashMap<CloudPath, PathBuf>>> =
             Rc::new(RefCell::new(HashMap::new()));
         // A second drag over rows downloaded earlier in this run offers the
-        // real local files immediately. Existence is re-checked on disk, so a
-        // stale cache entry can never become a fake local path.
+        // real local files immediately. Existence is re-checked on disk so a
+        // stale cache entry can never become a fake local path; that check is
+        // a bounded metadata stat (one per dragged row, capped with the drag
+        // payload) over paths this run itself downloaded, with no content
+        // read and no path outside the private run directories touched.
         let make_local_drag_provider = || -> LocalDragProvider {
             let cache = drag_out_cache.clone();
             Rc::new(move |items: &[(CloudPath, bool)]| {

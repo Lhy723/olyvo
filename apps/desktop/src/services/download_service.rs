@@ -170,6 +170,12 @@ impl DragOutSummary {
     pub(crate) fn is_settled(&self) -> bool {
         self.pending == 0
     }
+
+    /// True only when the gesture produced files and lost none: a partial
+    /// batch is never reported as a successful drag.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.pending == 0 && self.failed == 0 && self.cancelled == 0 && self.finished > 0
+    }
 }
 
 pub(crate) fn summarize_drag_out(
@@ -195,6 +201,102 @@ pub(crate) struct DragOutBatch {
     pub(crate) failed: Vec<(CloudPath, DownloadFailure)>,
 }
 
+/// Per-gesture drag-out state machine: which started downloads are still
+/// pending, what each ended as, and the one settlement report.
+#[derive(Debug)]
+pub(crate) struct DragOutRun {
+    run_dir: PathBuf,
+    items: Vec<DragOutItem>,
+    pending: usize,
+}
+
+#[derive(Debug)]
+struct DragOutItem {
+    id: DownloadId,
+    source: CloudPath,
+    state: Option<DownloadState>,
+    /// The verified local path, set only for a `Finished` item.
+    path: Option<PathBuf>,
+}
+
+/// What one snapshot changed: the cache entry it proved, and the settlement
+/// report that is produced exactly once.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DragOutUpdate {
+    pub(crate) cached: Option<(CloudPath, PathBuf)>,
+    pub(crate) settled: Option<SettledDragOut>,
+}
+
+/// The one settlement of a gesture: honest counts and the real local files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettledDragOut {
+    pub(crate) run_dir: PathBuf,
+    pub(crate) summary: DragOutSummary,
+    pub(crate) files: Vec<PathBuf>,
+}
+
+impl DragOutRun {
+    pub(crate) fn new(run_dir: PathBuf, started: Vec<(DownloadId, CloudPath)>) -> Self {
+        Self {
+            run_dir,
+            pending: started.len(),
+            items: started
+                .into_iter()
+                .map(|(id, source)| DragOutItem {
+                    id,
+                    source,
+                    state: None,
+                    path: None,
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn contains(&self, id: DownloadId) -> bool {
+        self.items.iter().any(|item| item.id == id)
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = DownloadId> + '_ {
+        self.items.iter().map(|item| item.id)
+    }
+
+    /// Applies one terminal snapshot. Unknown ids and duplicate terminal
+    /// events change nothing; only a `Finished` item is cached; the settlement
+    /// report is returned exactly once, when the last item settles.
+    pub(crate) fn apply(
+        &mut self,
+        id: DownloadId,
+        state: DownloadState,
+        path: &Path,
+    ) -> DragOutUpdate {
+        let mut update = DragOutUpdate::default();
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return update;
+        };
+        if item.state.is_some() {
+            return update;
+        }
+        if matches!(state, DownloadState::Finished { .. }) {
+            item.path = Some(path.to_path_buf());
+            update.cached = Some((item.source.clone(), path.to_path_buf()));
+        }
+        item.state = Some(state);
+        self.pending = self.pending.saturating_sub(1);
+        if self.pending == 0 {
+            update.settled = Some(SettledDragOut {
+                run_dir: self.run_dir.clone(),
+                summary: summarize_drag_out(self.items.iter().filter_map(|item| item.state)),
+                files: self
+                    .items
+                    .iter()
+                    .filter_map(|item| item.path.clone())
+                    .collect(),
+            });
+        }
+        update
+    }
+}
+
 /// The path to reveal for a settled batch: the single file itself, or the
 /// shared run directory when several landed together.
 pub(crate) fn reveal_target(run_dir: &Path, files: &[PathBuf]) -> PathBuf {
@@ -207,6 +309,11 @@ pub(crate) fn reveal_target(run_dir: &Path, files: &[PathBuf]) -> PathBuf {
 /// A unique local name inside one shared run directory: two remote files with
 /// the same basename become `report.pdf` and `report (2).pdf` instead of one
 /// overwriting the other.
+///
+/// `taken` is keyed by the FINAL name: `destination_in` sanitizes and truncates
+/// once more, so a suffix appended after that cap could vanish and turn two
+/// "distinct" names back into the same path. The stem is shortened until the
+/// suffix survives the final truncation.
 pub(crate) fn unique_local_name(name: &str, taken: &mut HashSet<String>) -> String {
     let safe = safe_local_name(name);
     let (stem, extension) = match safe.rsplit_once('.') {
@@ -215,15 +322,24 @@ pub(crate) fn unique_local_name(name: &str, taken: &mut HashSet<String>) -> Stri
         }
         _ => (safe, String::new()),
     };
+    let mut stem: Vec<char> = stem.chars().collect();
     let mut index = 1;
     loop {
-        let candidate = if index == 1 {
-            format!("{stem}{extension}")
+        let suffix = if index == 1 {
+            String::new()
         } else {
-            format!("{stem} ({index}){extension}")
+            format!(" ({index})")
         };
-        if taken.insert(candidate.clone()) {
-            return candidate;
+        loop {
+            let candidate = format!("{}{suffix}{extension}", stem.iter().collect::<String>());
+            if safe_local_name(&candidate) == candidate || stem.pop().is_none() {
+                break;
+            }
+        }
+        let candidate = format!("{}{suffix}{extension}", stem.iter().collect::<String>());
+        let final_name = safe_local_name(&candidate);
+        if taken.insert(final_name.clone()) {
+            return final_name;
         }
         index += 1;
     }
@@ -706,16 +822,18 @@ fn open_with_command(result: &DownloadResult, command: &str) -> Result<(), Downl
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadService, DownloadState, MAX_DRAG_OUT_FILES, complete_drag_files, drag_out_plan,
-        reveal_target, reveal_with_command, select_cached_drag_files, summarize_drag_out,
-        unique_local_name,
+        DownloadService, DownloadState, DragOutRun, DragOutUpdate, MAX_DRAG_OUT_FILES,
+        complete_drag_files, drag_out_plan, reveal_target, reveal_with_command,
+        select_cached_drag_files, summarize_drag_out, unique_local_name,
     };
-    use crate::models::download_model::{DownloadFailure, DownloadPlan};
+    use crate::models::download_model::{
+        DownloadFailure, DownloadPlan, destination_in, safe_local_name,
+    };
     use olyvo_domain::CloudPath;
     use std::{
         collections::{HashMap, HashSet},
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         time::Duration,
     };
 
@@ -1152,6 +1270,82 @@ mod tests {
         assert_eq!(batch.started.len(), MAX_DRAG_OUT_FILES);
         drop(service);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn long_duplicate_names_stay_distinct_after_the_final_truncation() {
+        let mut taken = HashSet::new();
+        let first = unique_local_name(&"a".repeat(130), &mut taken);
+        let second = unique_local_name(&"a".repeat(131), &mut taken);
+        assert_ne!(first, second);
+        // Both are already final: a second sanitize must not change them.
+        assert_eq!(safe_local_name(&first), first);
+        assert_eq!(safe_local_name(&second), second);
+        let run = PathBuf::from("/tmp/run");
+        assert_ne!(destination_in(&run, &first), destination_in(&run, &second));
+        assert!(second.contains("(2)"), "{second}");
+    }
+
+    #[test]
+    fn a_drag_out_run_settles_once_and_caches_only_finished_items() {
+        let a = CloudPath::parse("drive:a.txt").unwrap();
+        let b = CloudPath::parse("drive:b.txt").unwrap();
+        let mut run = DragOutRun::new(PathBuf::from("/tmp/run"), vec![(1, a.clone()), (2, b)]);
+
+        let first = run.apply(
+            1,
+            DownloadState::Finished { bytes: Some(4) },
+            Path::new("/tmp/run/a.txt"),
+        );
+        assert_eq!(first.cached, Some((a, PathBuf::from("/tmp/run/a.txt"))));
+        assert!(first.settled.is_none());
+
+        // A duplicate terminal event changes nothing.
+        assert_eq!(
+            run.apply(
+                1,
+                DownloadState::Finished { bytes: Some(4) },
+                Path::new("/tmp/run/a.txt")
+            ),
+            DragOutUpdate::default()
+        );
+        // Unknown ids change nothing either.
+        assert_eq!(
+            run.apply(99, DownloadState::Cancelled, Path::new("/tmp/run/x")),
+            DragOutUpdate::default()
+        );
+
+        // The last item settles the run exactly once; a failure is not cached
+        // and the batch is not reported as complete.
+        let last = run.apply(
+            2,
+            DownloadState::Failed(DownloadFailure::CopyFailed),
+            Path::new("/tmp/run/b.txt"),
+        );
+        assert!(last.cached.is_none());
+        let settled = last.settled.expect("the last item settles the run");
+        assert_eq!(settled.summary.finished, 1);
+        assert_eq!(settled.summary.failed, 1);
+        assert!(!settled.summary.is_complete());
+        assert_eq!(settled.files, vec![PathBuf::from("/tmp/run/a.txt")]);
+        assert!(
+            run.apply(2, DownloadState::Cancelled, Path::new("/tmp/run/b.txt"))
+                .settled
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_partial_drag_out_summary_is_never_complete() {
+        let partial = summarize_drag_out([
+            DownloadState::Finished { bytes: None },
+            DownloadState::Cancelled,
+        ]);
+        assert!(partial.is_settled());
+        assert!(!partial.is_complete());
+        let complete = summarize_drag_out([DownloadState::Finished { bytes: None }]);
+        assert!(complete.is_complete());
+        assert!(!summarize_drag_out([]).is_complete());
     }
 
     #[test]
