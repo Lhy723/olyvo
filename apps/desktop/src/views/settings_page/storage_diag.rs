@@ -1104,8 +1104,10 @@ impl SettingsView {
             .group(
                 styled_setting_group()
                     .title("缩略图")
-                    .item(budget_item)
-                    .item(thumb_stats_item),
+                    .items(settings_items_with_dividers(
+                        "storage-thumbnail",
+                        [budget_item, thumb_stats_item],
+                    )),
             )
             .group(styled_setting_group().title("数据目录").item(data_dir_item))
             .group(styled_setting_group().title("rclone").item(diag_item))

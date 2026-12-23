@@ -83,6 +83,77 @@ pub(super) fn styled_setting_group() -> SettingGroup {
     SettingGroup::new().text_size(rems(0.8125))
 }
 
+/// Interleaves a subtle 1px separator between consecutive setting rows so a
+/// multi-item group reads as separate items instead of one continuous card.
+///
+/// There is no divider above the first item or below the last, so single-item
+/// groups render unchanged. `group_key` keeps each separator's element id
+/// unique across the groups of a page. Separators are decorative custom
+/// elements with no keywords, so they disappear while a search query filters
+/// the group rather than dangling next to a lone match.
+pub(super) fn settings_items_with_dividers<I>(group_key: &'static str, items: I) -> Vec<SettingItem>
+where
+    I: IntoIterator<Item = SettingItem>,
+{
+    interleave_dividers(items, move |index| {
+        settings_divider(SharedString::from(format!("{group_key}-divider-{index}")))
+    })
+}
+
+/// Core interleaving rule: `n` items become `2n - 1` entries with a divider
+/// between each pair and none at either end.
+fn interleave_dividers<T, D, I>(items: I, mut divider: D) -> Vec<T>
+where
+    I: IntoIterator<Item = T>,
+    D: FnMut(usize) -> T,
+{
+    let mut out = Vec::new();
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            out.push(divider(index));
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// The kit's filled `GroupBox` lays its children out in a `gap_4` column, i.e.
+/// 16px between rows.
+const SETTINGS_GROUP_ROW_GAP: f32 = 16.;
+/// Height of the rule interleaved between setting rows.
+const SETTINGS_DIVIDER_HEIGHT: f32 = 1.;
+/// Negative vertical margins that fold the two adjacent 16px gaps onto the 1px
+/// rule: without them a divider child would add its own height plus a second
+/// gap, doubling the row pitch from 16px to 33px.
+const SETTINGS_DIVIDER_MARGIN_Y: f32 = -8.;
+
+/// Effective distance between two consecutive rows around a divider: the gap
+/// above, the compensated rule and the gap below. Kept near the plain 16px gap.
+fn settings_divider_row_pitch() -> f32 {
+    SETTINGS_GROUP_ROW_GAP * 2.0 + SETTINGS_DIVIDER_MARGIN_Y * 2.0 + SETTINGS_DIVIDER_HEIGHT
+}
+
+/// A static 1px rule in the theme border color (dark and light aware). It has
+/// no animation, so reduce-motion needs no special handling, and its negative
+/// margins keep the surrounding row spacing close to the original pitch.
+fn settings_divider(id: SharedString) -> SettingItem {
+    debug_assert!(
+        settings_divider_row_pitch() < SETTINGS_GROUP_ROW_GAP * 2.0,
+        "divider margins must compensate the group gap"
+    );
+    SettingItem::render(move |_options, _window, cx| {
+        let palette = Palette::current(cx);
+        div()
+            .id(id.clone())
+            .w_full()
+            .h(px(SETTINGS_DIVIDER_HEIGHT))
+            .my(px(SETTINGS_DIVIDER_MARGIN_Y))
+            .flex_shrink_0()
+            .bg(palette.border)
+            .into_any_element()
+    })
+}
+
 /// A small page-level help affordance. Detailed copy stays hidden until hover,
 /// so the page body can stay compact.
 pub(super) fn settings_help_button(
@@ -1929,14 +2000,15 @@ mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
         DATA_DIR_DISPLAY_PATH, DataDirUsage, DataDirUsageKind, DataDirUsageScan,
-        DeleteReclaimableOutcome, RcloneActionOutcome, SETTINGS_TOOLTIP_LINE_HEIGHT,
-        SETTINGS_TOOLTIP_MAX_WIDTH, TempDeleteOutcomeTone, build_diagnostics_summary,
-        data_dir_usage_segments, delete_reclaimable_download_dirs_with, diagnostics_detail_tooltip,
-        help, pane_layout_from_key, pane_layout_key, pane_layout_label, parse_download_run_pid,
-        scan_data_dir_usage, scan_reclaimable_download_dirs_with,
-        settings_control_accessibility_label, settings_help_accessible_label,
-        settings_item_tooltip, storage_diag::data_dir_segment_color, temp_delete_outcome_copy,
-        temp_delete_outcome_tone,
+        DeleteReclaimableOutcome, RcloneActionOutcome, SETTINGS_GROUP_ROW_GAP,
+        SETTINGS_TOOLTIP_LINE_HEIGHT, SETTINGS_TOOLTIP_MAX_WIDTH, TempDeleteOutcomeTone,
+        build_diagnostics_summary, data_dir_usage_segments, delete_reclaimable_download_dirs_with,
+        diagnostics_detail_tooltip, help, interleave_dividers, pane_layout_from_key,
+        pane_layout_key, pane_layout_label, parse_download_run_pid, scan_data_dir_usage,
+        scan_reclaimable_download_dirs_with, settings_control_accessibility_label,
+        settings_divider_row_pitch, settings_help_accessible_label, settings_item_tooltip,
+        settings_items_with_dividers, storage_diag::data_dir_segment_color,
+        temp_delete_outcome_copy, temp_delete_outcome_tone,
     };
     use crate::infra::diagnostics::{EXCLUDED_ITEMS, INCLUDED_ITEMS};
     use crate::infra::settings::MotionPreference;
@@ -1960,6 +2032,47 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn interleave_dividers_puts_one_between_items_and_none_at_the_ends() {
+        assert_eq!(
+            interleave_dividers([10, 20, 30], |index| index * 1000),
+            vec![10, 1000, 20, 2000, 30]
+        );
+        assert_eq!(interleave_dividers([7], |_| 0), vec![7]);
+        assert_eq!(
+            interleave_dividers(Vec::<i32>::new(), |_| 0),
+            Vec::<i32>::new()
+        );
+    }
+
+    #[test]
+    fn settings_items_with_dividers_adds_n_minus_one_rows() {
+        let make = || gpui_kit::component::setting::SettingItem::render(|_, _, _| gpui_kit::div());
+        assert_eq!(
+            settings_items_with_dividers("test", [make(), make(), make()]).len(),
+            5
+        );
+        assert_eq!(
+            settings_items_with_dividers("test", [make(), make()]).len(),
+            3
+        );
+        assert_eq!(settings_items_with_dividers("test", [make()]).len(), 1);
+    }
+
+    #[test]
+    fn divider_negative_margins_keep_row_pitch_close_to_group_gap() {
+        let pitch = settings_divider_row_pitch();
+        assert!(
+            (pitch - SETTINGS_GROUP_ROW_GAP).abs() <= 1.0,
+            "divider pitch {pitch} should stay within 1px of the {}px group gap",
+            SETTINGS_GROUP_ROW_GAP
+        );
+        assert!(
+            pitch < SETTINGS_GROUP_ROW_GAP * 2.0,
+            "a divider must not double the row pitch"
+        );
     }
 
     #[test]

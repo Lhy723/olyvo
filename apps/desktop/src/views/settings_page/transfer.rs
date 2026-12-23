@@ -885,24 +885,31 @@ impl SettingsView {
             .group(
                 styled_setting_group()
                     .title("浏览")
-                    .item(hidden_item)
-                    .item(sort_col_item)
-                    .item(sort_dir_item),
+                    .items(settings_items_with_dividers(
+                        "transfer-browse",
+                        [hidden_item, sort_col_item, sort_dir_item],
+                    )),
             )
             .group(
                 styled_setting_group()
                     .title("传输")
-                    .item(bandwidth_item)
-                    .item(probe_cap_item)
-                    .item(timeout_item)
-                    .item(safety_guardrail),
+                    .items(settings_items_with_dividers(
+                        "transfer-safety",
+                        [
+                            bandwidth_item,
+                            probe_cap_item,
+                            timeout_item,
+                            safety_guardrail,
+                        ],
+                    )),
             )
             .group(
                 styled_setting_group()
                     .title("网络")
-                    .item(proxy_mode_item)
-                    .item(proxy_url_item)
-                    .item(proxy_status_item),
+                    .items(settings_items_with_dividers(
+                        "transfer-network",
+                        [proxy_mode_item, proxy_url_item, proxy_status_item],
+                    )),
             )
     }
 }

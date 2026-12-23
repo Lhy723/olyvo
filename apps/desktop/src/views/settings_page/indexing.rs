@@ -575,9 +575,10 @@ impl SettingsView {
             .group(
                 styled_setting_group()
                     .title("索引")
-                    .item(global_switch_item)
-                    .item(auto_refresh_item)
-                    .item(index_status_item),
+                    .items(settings_items_with_dividers(
+                        "index-global",
+                        [global_switch_item, auto_refresh_item, index_status_item],
+                    )),
             )
             .group(styled_setting_group().title("云盘").item(per_account_item))
     }
