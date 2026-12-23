@@ -391,6 +391,10 @@ impl FileListView {
             let pane = state.pane(pane_id);
             (pane.selection().clone(), pane.location().cloned())
         };
+        // One selection scan per painted range, shared by every selected row.
+        let selected_payload = location
+            .as_ref()
+            .and_then(|parent| self.selection_drag_payload(parent, cx));
 
         let mut items = Vec::with_capacity(range.len());
         for painted_ix in range {
@@ -689,9 +693,14 @@ impl FileListView {
                     .tooltip_show_delay(Duration::ZERO);
             }
 
-            if let Some(parent) = location.as_ref() {
-                row_el = self.with_row_drag(row_el, ix, &row, parent, cx);
-            }
+            let drag_payload = if selection.contains(row.name.as_ref()) {
+                selected_payload.clone()
+            } else {
+                location
+                    .as_ref()
+                    .and_then(|parent| self.row_drag_payload(ix, &row, parent, cx))
+            };
+            row_el = self.with_row_drag(row_el, drag_payload);
 
             items.push(row_el.into_any_element());
         }

@@ -6,8 +6,7 @@
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
 use super::drop::{
     CloudDragPayload, DropRejection, LocalDragFile, MAX_DROPPED_PATHS, drop_acceptance,
-    local_available_files, normalize_dropped_paths, normalize_local_drag_files,
-    selected_drag_items,
+    normalize_dropped_paths, normalize_local_drag_files, selected_drag_items,
 };
 use super::list_view::{list_divider_aria_label, list_divider_key_step, list_divider_tooltip};
 use super::{
@@ -21,7 +20,7 @@ use crate::views::header::DocFilter;
 use gpui_kit::Modifiers;
 use gpui_kit::assets::IconName;
 use olyvo_domain::{CloudEntry, CloudPath};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 fn selected(name: &str) -> CloudEntry {
@@ -288,27 +287,6 @@ fn local_drag_files_require_absolute_paths_and_dedupe() {
             local_file("/Users/me/dir", true),
         ]
     );
-}
-
-#[test]
-fn local_available_files_keep_only_confirmed_paths() {
-    let candidates = vec![
-        local_file("/Users/me/here.txt", false),
-        local_file("/Users/me/missing.txt", false),
-        local_file("/Users/me/here.txt", false),
-        local_file("/Users/me/folder", true),
-    ];
-    let available = local_available_files(candidates, |path: &Path| {
-        path == Path::new("/Users/me/here.txt") || path == Path::new("/Users/me/folder")
-    });
-    assert_eq!(
-        available,
-        vec![
-            local_file("/Users/me/here.txt", false),
-            local_file("/Users/me/folder", true),
-        ]
-    );
-    assert!(local_available_files(Vec::new(), |_| true).is_empty());
 }
 
 #[test]

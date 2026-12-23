@@ -452,45 +452,53 @@ impl Render for FileListView {
             let pane = state.pane(pane_id);
             (
                 pane.location().is_some(),
-                state.active_sheet() != ActiveSheet::None,
+                state.active_sheet() != ActiveSheet::None || self.context_menu.is_some(),
                 pane.location().map(|path| path.to_string()),
             )
         };
         let drop_ready = drop_acceptance(has_open_folder, modal_active).is_ok();
-        let drop_overlay = (self.external_drop_active && drop_ready).then(|| {
-            let target = drop_target.clone().unwrap_or_default();
-            h_flex()
-                .id(SharedString::from(format!(
-                    "external-drop-overlay-{}",
-                    pane_id.key()
-                )))
-                .absolute()
-                .inset_0()
-                .m_2()
-                .rounded(px(10.))
-                .bg(p.accent_soft)
-                .border_2()
-                .border_color(p.accent)
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    Icon::new(IconName::ArrowUp)
-                        .small()
-                        .text_color(p.accent_text),
-                )
-                .child(
-                    div()
-                        .max_w(px(420.))
-                        .truncate()
-                        .text_sm()
-                        .text_color(p.accent_text)
-                        .child(SharedString::from(format!(
-                            "松开以上传 {} 个文件到 {target}",
-                            self.external_drop_count
-                        ))),
-                )
-        });
+        let drop_overlay =
+            (self.external_drop_active && drop_ready && self.external_drop_count > 0).then(|| {
+                let target = drop_target.clone().unwrap_or_default();
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "external-drop-overlay-{}",
+                        pane_id.key()
+                    )))
+                    .absolute()
+                    .inset_0()
+                    .m_2()
+                    .rounded(px(10.))
+                    .bg(p.accent_soft)
+                    .border_2()
+                    .border_color(p.accent)
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::ArrowUp)
+                            .small()
+                            .text_color(p.accent_text),
+                    )
+                    .child(
+                        v_flex()
+                            .max_w(px(420.))
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().truncate().text_sm().text_color(p.accent_text).child(
+                                SharedString::from(format!(
+                                    "松开后待上传确认：{} 个文件 → {target}",
+                                    self.external_drop_count
+                                )),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("上传服务接入中，松开不会立即开始上传"),
+                            ),
+                    )
+            });
         let drop_notice = self.drop_notice.map(|reason| {
             h_flex()
                 .id(SharedString::from(format!(
@@ -537,7 +545,11 @@ impl Render for FileListView {
             .on_drag_move::<ExternalPaths>(cx.listener(
                 |this, ev: &DragMoveEvent<ExternalPaths>, _window, cx| {
                     if ev.bounds.contains(&ev.event.position) {
-                        this.note_external_drag(ev.drag(cx).paths().len(), cx);
+                        // Count what would really be handed on, so the overlay
+                        // never promises duplicates, relative or over-cap paths.
+                        let count =
+                            normalize_dropped_paths(ev.drag(cx).paths().iter().cloned()).len();
+                        this.note_external_drag(count, cx);
                     } else {
                         this.clear_external_drag(cx);
                     }

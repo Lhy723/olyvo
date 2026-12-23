@@ -35,7 +35,7 @@ use std::{
     cell::Cell,
     collections::HashSet,
     ops::Range,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -103,7 +103,9 @@ pub(crate) type PasteRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
 /// with the pane that was under the pointer.
 pub(crate) type ExternalDropHandler = Rc<dyn Fn(Vec<PathBuf>, PaneId, &mut Window, &mut App)>;
 /// Resolves cloud rows to local files that already exist on disk. `None` means
-/// nothing can be offered to the platform yet.
+/// nothing can be offered to the platform yet. Existence is the provider's
+/// responsibility: it may stat paths off the UI thread and must never return a
+/// path that is not really on disk.
 pub(crate) type LocalDragProvider = Rc<dyn Fn(&[CloudPath]) -> Option<Vec<LocalDragFile>>>;
 /// Called when a drag-out has no local files to offer, so a later mission can
 /// download-to-temp and reveal instead of faking a successful drag.
@@ -644,7 +646,7 @@ impl FileListView {
             let state = self.store.read(cx).state();
             (
                 state.pane(self.pane).location().is_some(),
-                state.active_sheet() != ActiveSheet::None,
+                state.active_sheet() != ActiveSheet::None || self.context_menu.is_some(),
             )
         };
         match drop_acceptance(has_open_folder, modal_active) {
@@ -662,59 +664,72 @@ impl FileListView {
         cx.notify();
     }
 
-    /// The payload one row offers to a drag: the whole selection when the row is
-    /// part of it, otherwise just that row.
-    fn drag_payload_for_row(
+    /// The whole-selection payload, computed once per render and shared by
+    /// every selected row instead of re-scanning the pane per painted row.
+    fn selection_drag_payload(&self, parent: &CloudPath, cx: &App) -> Option<Rc<CloudDragPayload>> {
+        let entries = self
+            .store
+            .read(cx)
+            .state()
+            .pane(self.pane)
+            .selected_entries();
+        let items = selected_drag_items(parent, &entries);
+        if items.is_empty() {
+            return None;
+        }
+        let label = match entries.as_slice() {
+            [entry] => SharedString::from(entry.name.as_str()),
+            _ => SharedString::from(format!("已选 {} 项", items.len())),
+        };
+        Some(Rc::new(CloudDragPayload { items, label }))
+    }
+
+    /// The payload for one unselected row: a single join and no selection
+    /// scan, so scrolling a large folder stays linear.
+    fn row_drag_payload(
         &self,
         ix: usize,
         row: &RowDisplayData,
         parent: &CloudPath,
         cx: &App,
-    ) -> CloudDragPayload {
-        let pane = self.store.read(cx).state().pane(self.pane);
-        let entries: Vec<CloudEntry> = if pane.selection().contains(row.name.as_ref()) {
-            pane.selected_entries()
-        } else {
-            pane.visible_row(ix).cloned().into_iter().collect()
-        };
-        let items = selected_drag_items(parent, &entries);
-        let label = if items.len() > 1 {
-            SharedString::from(format!("{} 等 {} 项", row.name, items.len()))
-        } else {
-            row.name.clone()
-        };
-        CloudDragPayload { items, label }
+    ) -> Option<Rc<CloudDragPayload>> {
+        let entry = self
+            .store
+            .read(cx)
+            .state()
+            .pane(self.pane)
+            .visible_row(ix)
+            .cloned()?;
+        let items = selected_drag_items(parent, std::slice::from_ref(&entry));
+        (!items.is_empty()).then(|| {
+            Rc::new(CloudDragPayload {
+                items,
+                label: row.name.clone(),
+            })
+        })
     }
 
     /// Attaches the row drag and its drag-out resolver to one row/card element.
     /// The payload type is private to this view, so the tab bar and pinned
     /// sidebar keep their own internal drags untouched.
-    fn with_row_drag<T>(
-        &self,
-        element: T,
-        ix: usize,
-        row: &RowDisplayData,
-        parent: &CloudPath,
-        cx: &App,
-    ) -> T
+    fn with_row_drag<T>(&self, element: T, payload: Option<Rc<CloudDragPayload>>) -> T
     where
         T: gpui_kit::StatefulInteractiveElement,
     {
-        let payload = self.drag_payload_for_row(ix, row, parent, cx);
-        if payload.items.is_empty() {
+        let Some(payload) = payload else {
             return element;
-        }
+        };
         let provider = self.local_drag_provider.clone();
         let request = self.on_drag_out_request.clone();
         element
             .on_drag(
                 payload,
-                |payload: &CloudDragPayload, _offset, _window, cx| {
+                |payload: &Rc<CloudDragPayload>, _offset, _window, cx| {
                     let preview = payload.preview();
                     cx.new(|_| preview)
                 },
             )
-            .external_drag_payload(move |payload: &CloudDragPayload, window, cx| {
+            .external_drag_payload(move |payload: &Rc<CloudDragPayload>, window, cx| {
                 let cloud_paths = payload.cloud_paths();
                 let local = (provider)(&cloud_paths)
                     .map(normalize_local_drag_files)

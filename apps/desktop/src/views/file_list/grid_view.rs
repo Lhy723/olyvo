@@ -314,6 +314,10 @@ impl FileListView {
                 entries,
             )
         };
+        // One selection scan per painted range, shared by every selected card.
+        let selected_payload = location
+            .as_ref()
+            .and_then(|parent| self.selection_drag_payload(parent, cx));
         let tile_box = if is_large { px(108.) } else { px(52.) };
         let row_gap = px(10.);
 
@@ -478,9 +482,14 @@ impl FileListView {
                             }),
                     );
                 }
-                if let Some(parent) = location.as_ref() {
-                    card = self.with_row_drag(card, ix, &row, parent, cx);
-                }
+                let drag_payload = if is_selected {
+                    selected_payload.clone()
+                } else {
+                    location
+                        .as_ref()
+                        .and_then(|parent| self.row_drag_payload(ix, &row, parent, cx))
+                };
+                card = self.with_row_drag(card, drag_payload);
                 row_line = row_line.child(card);
             }
             out.push(row_line.into_any_element());

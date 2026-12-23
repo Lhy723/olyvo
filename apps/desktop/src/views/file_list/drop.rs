@@ -27,7 +27,7 @@ impl DropRejection {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::NoOpenFolder => "未打开云端目录，已忽略拖入的文件",
-            Self::ModalActive => "弹窗打开时不能接收拖入的文件，请先关闭弹窗",
+            Self::ModalActive => "有弹窗或菜单打开时不能接收拖入的文件，请先关闭",
             Self::NoPaths => "拖入的内容里没有可用的本地路径",
         }
     }
@@ -113,22 +113,6 @@ pub(crate) fn normalize_local_drag_files(
         }
     }
     out
-}
-
-/// Keeps only candidates the caller confirms exist on disk. The existence probe
-/// is injected so the filtering stays pure and testable, and so the real
-/// provider can decide how (and off which thread) it stats paths. The shell's
-/// provider does the existence check today, so this filter is exercised by its
-/// unit tests until a provider returns raw candidates.
-#[allow(dead_code)]
-pub(crate) fn local_available_files(
-    candidates: impl IntoIterator<Item = LocalDragFile>,
-    exists: impl Fn(&Path) -> bool,
-) -> Vec<LocalDragFile> {
-    normalize_local_drag_files(candidates)
-        .into_iter()
-        .filter(|file| exists(&file.path))
-        .collect()
 }
 
 /// What a row drag carries: the cloud paths (and whether each is a directory)

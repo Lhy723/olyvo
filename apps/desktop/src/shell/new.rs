@@ -229,7 +229,7 @@ impl OlyvoApp {
                     app.push_toast_kind(
                         ToastKind::Error,
                         &format!(
-                            "待上传接入：已接收 {} 个本地路径，上传服务尚未接入",
+                            "待上传确认：已接收 {} 个本地路径，未开始上传（上传服务尚未接入）",
                             paths.len()
                         ),
                         cx,
@@ -250,7 +250,7 @@ impl OlyvoApp {
                     app.push_toast_kind(
                         ToastKind::Error,
                         &format!(
-                            "拖出前需先下载到本地：已请求 {} 项，下载后拖出将在后续版本提供",
+                            "拖出前需先下载到本地：已请求 {} 项，未开始下载（下载后拖出将在后续版本提供）",
                             paths.len()
                         ),
                         cx,
