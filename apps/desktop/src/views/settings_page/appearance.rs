@@ -436,22 +436,24 @@ impl SettingsView {
             .group(
                 styled_setting_group()
                     .title("外观与动效")
-                    .item(theme_item)
-                    .item(motion_item),
+                    .items(settings_items_with_dividers(
+                        "appearance-theme",
+                        [theme_item, motion_item],
+                    )),
             )
-            .group(
-                styled_setting_group()
-                    .title("字体与对比度")
-                    .item(font_size_item)
-                    .item(font_weight_item)
-                    .item(text_contrast_item),
-            )
+            .group(styled_setting_group().title("字体与对比度").items(
+                settings_items_with_dividers(
+                    "appearance-type",
+                    [font_size_item, font_weight_item, text_contrast_item],
+                ),
+            ))
             .group(
                 styled_setting_group()
                     .title("布局与启动")
-                    .item(density_item)
-                    .item(layout_item)
-                    .item(startup_item),
+                    .items(settings_items_with_dividers(
+                        "appearance-layout",
+                        [density_item, layout_item, startup_item],
+                    )),
             )
     }
 }
