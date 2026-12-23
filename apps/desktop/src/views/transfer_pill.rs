@@ -575,11 +575,7 @@ impl TransferPillView {
             .max_h(DOCK_MAX_HEIGHT)
             .rounded(px(12.))
             .border_1()
-            .border_color(if self.interrupted_journal_count > 0 && !has_running {
-                palette.amber
-            } else {
-                palette.border_strong
-            })
+            .border_color(palette.border_strong)
             .bg(palette.card_bg)
             .overflow_hidden()
             .child(
@@ -660,36 +656,73 @@ impl TransferPillView {
             .overflow_y_scroll();
 
         if self.interrupted_journal_count > 0 {
+            // Amber stays a small accent: a neutral surface with a 3px left
+            // bar, a warning icon and amber copy keep the severity honest
+            // without turning the row into a solid warning block.
             body = body.child(
                 h_flex()
                     .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2p5()
-                    .py_2()
+                    .items_stretch()
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(palette.amber)
-                    .bg(palette.amber_surface())
+                    .border_color(palette.border)
+                    .bg(palette.elevated_bg)
+                    .overflow_hidden()
+                    .child(div().w(px(3.)).flex_shrink_0().bg(palette.amber))
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
-                            .text_color(palette.amber)
-                            .child(SharedString::from(format!(
-                                "{} 个上次未完成的复制任务；重试会跳过同名文件。",
-                                self.interrupted_journal_count
-                            ))),
-                    )
-                    .child(
-                        Button::new("pill-view-interrupted")
-                            .xsmall()
-                            .label("查看")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                (this.on_open_history)(window, cx);
-                            })),
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2p5()
+                            .py_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        // Small amber-tinted chip: the icon is
+                                        // the only amber surface left, so the
+                                        // warning reads at a glance without a
+                                        // solid block of color.
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(18.))
+                                            .h(px(18.))
+                                            .rounded(px(5.))
+                                            .bg(palette.amber_surface())
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .xsmall()
+                                                    .text_color(palette.amber),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(palette.amber)
+                                            .child(SharedString::from(format!(
+                                                "{} 个上次未完成的复制任务；重试会跳过同名文件。",
+                                                self.interrupted_journal_count
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                Button::new("pill-view-interrupted")
+                                    .xsmall()
+                                    .label("查看")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        (this.on_open_history)(window, cx);
+                                    })),
+                            ),
                     ),
             );
         }
