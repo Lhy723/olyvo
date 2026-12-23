@@ -102,14 +102,15 @@ pub(crate) type PasteRequestHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
 /// Receives the normalized local paths of an accepted Finder drop together
 /// with the pane that was under the pointer.
 pub(crate) type ExternalDropHandler = Rc<dyn Fn(Vec<PathBuf>, PaneId, &mut Window, &mut App)>;
-/// Resolves cloud rows to local files that already exist on disk. `None` means
-/// nothing can be offered to the platform yet. Existence is the provider's
-/// responsibility: it may stat paths off the UI thread and must never return a
+/// Resolves dragged rows (cloud path, is directory) to local files that
+/// already exist on disk. `None` means nothing can be offered to the platform
+/// yet. Existence is the provider's responsibility: it must never return a
 /// path that is not really on disk.
-pub(crate) type LocalDragProvider = Rc<dyn Fn(&[CloudPath]) -> Option<Vec<LocalDragFile>>>;
-/// Called when a drag-out has no local files to offer, so a later mission can
-/// download-to-temp and reveal instead of faking a successful drag.
-pub(crate) type DragOutRequestHandler = Rc<dyn Fn(Vec<CloudPath>, &mut Window, &mut App)>;
+pub(crate) type LocalDragProvider = Rc<dyn Fn(&[(CloudPath, bool)]) -> Option<Vec<LocalDragFile>>>;
+/// Called when a drag-out has no local files to offer, so the shell can
+/// download the selected rows to a private temp run and reveal them instead of
+/// faking a successful drag.
+pub(crate) type DragOutRequestHandler = Rc<dyn Fn(Vec<(CloudPath, bool)>, &mut Window, &mut App)>;
 
 struct ThumbBoxOptions {
     box_size: Pixels,
@@ -730,8 +731,8 @@ impl FileListView {
                 },
             )
             .external_drag_payload(move |payload: &Rc<CloudDragPayload>, window, cx| {
-                let cloud_paths = payload.cloud_paths();
-                let local = (provider)(&cloud_paths)
+                let items = payload.items.clone();
+                let local = (provider)(&items)
                     .map(normalize_local_drag_files)
                     .filter(|files| !files.is_empty());
                 match local {
@@ -741,7 +742,7 @@ impl FileListView {
                     None => {
                         // Nothing local exists to hand the platform: ask the
                         // shell for a download instead of faking a file drag.
-                        (request)(cloud_paths, window, cx);
+                        (request)(items, window, cx);
                         None
                     }
                 }
@@ -959,9 +960,10 @@ mod miller_state;
 mod miller_view;
 
 use drop::{
-    CloudDragPayload, DropRejection, LocalDragFile, drop_acceptance, normalize_dropped_paths,
+    CloudDragPayload, DropRejection, drop_acceptance, normalize_dropped_paths,
     normalize_local_drag_files, selected_drag_items,
 };
+pub(crate) use drop::{LocalDragFile, drag_out_requests};
 
 #[cfg(test)]
 mod tests;

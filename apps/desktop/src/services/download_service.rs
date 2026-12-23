@@ -13,10 +13,13 @@ use crate::{
     infra::async_signal::{NotifySender, SignalSender},
     models::download_model::{
         DownloadFailure, DownloadPlan, DownloadResult, create_run_dir, destination_in,
+        safe_local_name,
     },
 };
+use olyvo_domain::CloudPath;
 use olyvo_transfer::CancelToken;
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -26,6 +29,11 @@ use std::{
 
 const MAX_TASKS: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Upper bound on files one drag-out gesture downloads at once. Each item is a
+/// separate rclone child, so a runaway Finder selection stays bounded; the
+/// gesture's pure splitter reports whatever it left out.
+pub(crate) const MAX_DRAG_OUT_FILES: usize = 16;
 
 pub(crate) type DownloadId = u64;
 
@@ -82,6 +90,143 @@ impl DownloadSnapshot {
 pub(crate) struct DownloadPollReport {
     pub(crate) changed: bool,
     pub(crate) finished: Vec<DownloadSnapshot>,
+}
+
+/// One downloaded file paired with the remote path it came from. Only the
+/// local path is ever offered to the platform drag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DragOutLocalFile {
+    pub(crate) source: CloudPath,
+    pub(crate) path: PathBuf,
+}
+
+/// A plan for one dragged remote file.
+///
+/// The name is the remote's final segment and the size is deliberately
+/// unknown: a drag gesture carries no listing, so progress stays honest and
+/// indeterminate instead of inventing a total. A remote root has no file name
+/// and is not downloadable as a file.
+pub(crate) fn drag_out_plan(source: CloudPath) -> Option<DownloadPlan> {
+    let name = source
+        .relative_path()
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())?
+        .to_owned();
+    Some(DownloadPlan {
+        source,
+        name,
+        bytes: None,
+    })
+}
+
+/// Cache hits for a drag gesture, in request order. Directories are never
+/// offered, and `exists` is the caller's real on-disk check, so a stale cache
+/// entry can never become a fake local file.
+pub(crate) fn select_cached_drag_files(
+    items: &[(CloudPath, bool)],
+    cache: &HashMap<CloudPath, PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<DragOutLocalFile> {
+    items
+        .iter()
+        .filter(|(_, is_dir)| !*is_dir)
+        .filter_map(|(source, _)| {
+            let path = cache.get(source)?;
+            exists(path).then(|| DragOutLocalFile {
+                source: source.clone(),
+                path: path.clone(),
+            })
+        })
+        .collect()
+}
+
+/// A drag is only offered when every dragged row resolved to a real local
+/// file. A partial selection or a dragged directory stays a download request
+/// instead of silently dragging a subset.
+pub(crate) fn complete_drag_files(
+    items: &[(CloudPath, bool)],
+    cache: &HashMap<CloudPath, PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<Vec<DragOutLocalFile>> {
+    if items.is_empty() {
+        return None;
+    }
+    let files = select_cached_drag_files(items, cache, exists);
+    (files.len() == items.len()).then_some(files)
+}
+
+/// How a drag-out batch ended. Only terminal states are counted as outcomes;
+/// a still-copying item contributes to `pending` and nothing else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DragOutSummary {
+    pub(crate) finished: usize,
+    pub(crate) failed: usize,
+    pub(crate) cancelled: usize,
+    pub(crate) pending: usize,
+}
+
+impl DragOutSummary {
+    pub(crate) fn is_settled(&self) -> bool {
+        self.pending == 0
+    }
+}
+
+pub(crate) fn summarize_drag_out(
+    states: impl IntoIterator<Item = DownloadState>,
+) -> DragOutSummary {
+    let mut summary = DragOutSummary::default();
+    for state in states {
+        match state {
+            DownloadState::Copying => summary.pending += 1,
+            DownloadState::Finished { .. } => summary.finished += 1,
+            DownloadState::Failed(_) => summary.failed += 1,
+            DownloadState::Cancelled => summary.cancelled += 1,
+        }
+    }
+    summary
+}
+
+/// One drag-out gesture's downloads: a shared private run directory, the
+/// copies that started (id + source) and the ones that could not start.
+pub(crate) struct DragOutBatch {
+    pub(crate) run_dir: PathBuf,
+    pub(crate) started: Vec<(DownloadId, CloudPath)>,
+    pub(crate) failed: Vec<(CloudPath, DownloadFailure)>,
+}
+
+/// The path to reveal for a settled batch: the single file itself, or the
+/// shared run directory when several landed together.
+pub(crate) fn reveal_target(run_dir: &Path, files: &[PathBuf]) -> PathBuf {
+    match files {
+        [one] => one.clone(),
+        _ => run_dir.to_path_buf(),
+    }
+}
+
+/// A unique local name inside one shared run directory: two remote files with
+/// the same basename become `report.pdf` and `report (2).pdf` instead of one
+/// overwriting the other.
+pub(crate) fn unique_local_name(name: &str, taken: &mut HashSet<String>) -> String {
+    let safe = safe_local_name(name);
+    let (stem, extension) = match safe.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            (stem.to_owned(), format!(".{extension}"))
+        }
+        _ => (safe, String::new()),
+    };
+    let mut index = 1;
+    loop {
+        let candidate = if index == 1 {
+            format!("{stem}{extension}")
+        } else {
+            format!("{stem} ({index}){extension}")
+        };
+        if taken.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+    }
 }
 
 struct DownloadRecord {
@@ -223,7 +368,42 @@ impl DownloadService {
     /// failure can never be reported as a download.
     pub(crate) fn start(&mut self, plan: DownloadPlan) -> Result<DownloadId, DownloadFailure> {
         let run_dir = create_run_dir(&self.base_dir)?;
-        let path = destination_in(&run_dir, &plan.name);
+        self.start_in_run(&run_dir, plan)
+    }
+
+    /// Starts one drag-out gesture's downloads in a single private run
+    /// directory, so one revealable folder holds everything the gesture
+    /// produced. Names are de-conflicted and the batch is capped at
+    /// [`MAX_DRAG_OUT_FILES`]; a per-item start failure is reported, never
+    /// counted as a download.
+    pub(crate) fn start_batch(
+        &mut self,
+        plans: Vec<DownloadPlan>,
+    ) -> Result<DragOutBatch, DownloadFailure> {
+        let run_dir = create_run_dir(&self.base_dir)?;
+        let mut taken = HashSet::new();
+        let mut batch = DragOutBatch {
+            run_dir: run_dir.clone(),
+            started: Vec::new(),
+            failed: Vec::new(),
+        };
+        for mut plan in plans.into_iter().take(MAX_DRAG_OUT_FILES) {
+            plan.name = unique_local_name(&plan.name, &mut taken);
+            let source = plan.source.clone();
+            match self.start_in_run(&run_dir, plan) {
+                Ok(id) => batch.started.push((id, source)),
+                Err(failure) => batch.failed.push((source, failure)),
+            }
+        }
+        Ok(batch)
+    }
+
+    fn start_in_run(
+        &mut self,
+        run_dir: &Path,
+        plan: DownloadPlan,
+    ) -> Result<DownloadId, DownloadFailure> {
+        let path = destination_in(run_dir, &plan.name);
         // The run directory was just created. If the destination somehow
         // exists, refuse it: `copyto --ignore-existing` would skip it and the
         // size check could otherwise mistake stale content for this download.
@@ -238,7 +418,7 @@ impl DownloadService {
             id,
             name: plan.name.clone(),
             state: DownloadState::Copying,
-            run_dir: run_dir.clone(),
+            run_dir: run_dir.to_path_buf(),
             path: path.clone(),
             bytes: plan.bytes,
             copied_bytes: None,
@@ -472,6 +652,41 @@ pub(crate) fn open_quick_look(result: &DownloadResult) -> Result<(), DownloadFai
     }
 }
 
+/// Reveals an already-downloaded local file (or opens its folder) in Finder.
+/// Like the other launchers here it runs off the UI thread; no path is logged.
+pub(crate) fn reveal_in_finder(path: &Path) -> Result<(), DownloadFailure> {
+    #[cfg(target_os = "macos")]
+    {
+        reveal_with_command(path, "open")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err(DownloadFailure::OpenFailed)
+    }
+}
+
+fn reveal_with_command(path: &Path, command: &str) -> Result<(), DownloadFailure> {
+    if !path.exists() {
+        return Err(DownloadFailure::OpenFailed);
+    }
+    let mut process = Command::new(command);
+    if path.is_dir() {
+        process.arg(path);
+    } else {
+        process.arg("-R").arg(path);
+    }
+    match process
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err(DownloadFailure::OpenFailed),
+    }
+}
+
 fn open_with_command(result: &DownloadResult, command: &str) -> Result<(), DownloadFailure> {
     if !result.path.is_file() {
         return Err(DownloadFailure::OpenFailed);
@@ -490,10 +705,19 @@ fn open_with_command(result: &DownloadResult, command: &str) -> Result<(), Downl
 
 #[cfg(test)]
 mod tests {
-    use super::{DownloadService, DownloadState};
+    use super::{
+        DownloadService, DownloadState, MAX_DRAG_OUT_FILES, complete_drag_files, drag_out_plan,
+        reveal_target, reveal_with_command, select_cached_drag_files, summarize_drag_out,
+        unique_local_name,
+    };
     use crate::models::download_model::{DownloadFailure, DownloadPlan};
     use olyvo_domain::CloudPath;
-    use std::{fs, path::PathBuf, time::Duration};
+    use std::{
+        collections::{HashMap, HashSet},
+        fs,
+        path::PathBuf,
+        time::Duration,
+    };
 
     static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -776,5 +1000,176 @@ mod tests {
         drop(service);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&shim_dir);
+    }
+
+    #[test]
+    fn drag_out_plans_name_the_remote_file_and_keep_size_unknown() {
+        let path = CloudPath::parse("drive:docs/2026/report.pdf").unwrap();
+        let planned = drag_out_plan(path.clone()).unwrap();
+        assert_eq!(planned.source, path);
+        assert_eq!(planned.name, "report.pdf");
+        assert_eq!(planned.bytes, None);
+        assert!(drag_out_plan(CloudPath::root("drive").unwrap()).is_none());
+    }
+
+    #[test]
+    fn cached_drag_files_skip_directories_and_missing_paths_in_request_order() {
+        let a = CloudPath::parse("drive:a.txt").unwrap();
+        let b = CloudPath::parse("drive:b.txt").unwrap();
+        let dir = CloudPath::parse("drive:folder").unwrap();
+        let missing = CloudPath::parse("drive:c.txt").unwrap();
+        let mut cache = HashMap::new();
+        cache.insert(a.clone(), PathBuf::from("/tmp/run/a.txt"));
+        cache.insert(b.clone(), PathBuf::from("/tmp/run/b.txt"));
+        cache.insert(dir.clone(), PathBuf::from("/tmp/run/folder"));
+        let items = vec![
+            (b.clone(), false),
+            (dir, true),
+            (a.clone(), false),
+            (missing, false),
+        ];
+        assert_eq!(
+            select_cached_drag_files(&items, &cache, |path| path.ends_with("a.txt")
+                || path.ends_with("b.txt")),
+            vec![
+                super::DragOutLocalFile {
+                    source: b,
+                    path: PathBuf::from("/tmp/run/b.txt"),
+                },
+                super::DragOutLocalFile {
+                    source: a,
+                    path: PathBuf::from("/tmp/run/a.txt"),
+                },
+            ]
+        );
+        // A stale cache entry whose file vanished is never offered.
+        assert!(select_cached_drag_files(&items, &cache, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_drag_is_complete_only_when_every_row_is_a_local_file() {
+        let a = CloudPath::parse("drive:a.txt").unwrap();
+        let b = CloudPath::parse("drive:b.txt").unwrap();
+        let dir = CloudPath::parse("drive:folder").unwrap();
+        let mut cache = HashMap::new();
+        cache.insert(a.clone(), PathBuf::from("/tmp/run/a.txt"));
+        assert!(
+            complete_drag_files(&[(a.clone(), false), (b.clone(), false)], &cache, |_| true)
+                .is_none()
+        );
+        // A directory can never be satisfied by this file drag-out.
+        assert!(complete_drag_files(&[(dir, true)], &cache, |_| true).is_none());
+        assert!(complete_drag_files(&[], &cache, |_| true).is_none());
+        cache.insert(b.clone(), PathBuf::from("/tmp/run/b.txt"));
+        assert_eq!(
+            complete_drag_files(&[(a.clone(), false), (b.clone(), false)], &cache, |_| true)
+                .map(|files| files.len()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn drag_out_summary_counts_only_terminal_outcomes() {
+        let summary = summarize_drag_out([
+            DownloadState::Finished { bytes: Some(1) },
+            DownloadState::Failed(DownloadFailure::CopyFailed),
+            DownloadState::Cancelled,
+            DownloadState::Copying,
+        ]);
+        assert_eq!(
+            summary,
+            super::DragOutSummary {
+                finished: 1,
+                failed: 1,
+                cancelled: 1,
+                pending: 1,
+            }
+        );
+        assert!(!summary.is_settled());
+        assert!(summarize_drag_out([]).is_settled());
+    }
+
+    #[test]
+    fn one_file_is_revealed_directly_and_many_reveal_their_run_folder() {
+        let run = PathBuf::from("/tmp/run");
+        assert_eq!(reveal_target(&run, &[]), run);
+        assert_eq!(
+            reveal_target(&run, &[PathBuf::from("/tmp/run/a")]),
+            PathBuf::from("/tmp/run/a")
+        );
+        assert_eq!(
+            reveal_target(
+                &run,
+                &[PathBuf::from("/tmp/run/a"), PathBuf::from("/tmp/run/b")]
+            ),
+            run
+        );
+    }
+
+    #[test]
+    fn duplicate_drag_out_names_never_collide() {
+        let mut taken = HashSet::new();
+        assert_eq!(unique_local_name("report.pdf", &mut taken), "report.pdf");
+        assert_eq!(
+            unique_local_name("report.pdf", &mut taken),
+            "report (2).pdf"
+        );
+        assert_eq!(
+            unique_local_name("report.pdf", &mut taken),
+            "report (3).pdf"
+        );
+        assert_eq!(unique_local_name("README", &mut taken), "README");
+        assert_eq!(unique_local_name("README", &mut taken), "README (2)");
+    }
+
+    #[test]
+    fn a_batch_shares_one_run_directory_and_deconflicts_names() {
+        let (mut service, base) = service("/bin/false");
+        let batch = service
+            .start_batch(vec![plan("same.pdf"), plan("same.pdf")])
+            .unwrap();
+        assert_eq!(batch.started.len(), 2);
+        assert!(batch.failed.is_empty());
+        let paths: Vec<PathBuf> = batch
+            .started
+            .iter()
+            .map(|(id, _)| service.task(*id).unwrap().path.clone())
+            .collect();
+        assert!(paths.iter().all(|path| path.starts_with(&batch.run_dir)));
+        assert_ne!(paths[0], paths[1]);
+        assert!(batch.run_dir.starts_with(&base));
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_batch_is_capped_at_the_drag_out_bound() {
+        let (mut service, base) = service("/bin/false");
+        let plans = (0..MAX_DRAG_OUT_FILES + 5)
+            .map(|index| plan(&format!("f{index}.pdf")))
+            .collect();
+        let batch = service.start_batch(plans).unwrap();
+        assert_eq!(batch.started.len(), MAX_DRAG_OUT_FILES);
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reveal_refuses_missing_paths_and_failed_openers() {
+        assert_eq!(
+            reveal_with_command(std::path::Path::new("/definitely/missing/olyvo"), "open"),
+            Err(DownloadFailure::OpenFailed)
+        );
+        let file = std::env::temp_dir().join(format!(
+            "olyvo-reveal-test-{}-{}",
+            std::process::id(),
+            INSTANCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            reveal_with_command(&file, "/bin/false"),
+            Err(DownloadFailure::OpenFailed)
+        );
+        let _ = fs::remove_file(&file);
     }
 }

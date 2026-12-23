@@ -25,7 +25,8 @@ use crate::motion::{
     overlay_transition,
 };
 use crate::services::download_service::{
-    DownloadId, DownloadService, DownloadSnapshot, DownloadState,
+    DownloadId, DownloadService, DownloadSnapshot, DownloadState, MAX_DRAG_OUT_FILES,
+    drag_out_plan, reveal_in_finder, reveal_target, summarize_drag_out,
 };
 use crate::services::thumbnail_service::ThumbnailStore;
 use crate::services::transfer_service::{
@@ -82,7 +83,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use olyvo_domain::{CloudEntry, CloudPath, CopyPreviewItem};
 use olyvo_transfer::ApprovedTransfer;
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -190,6 +192,23 @@ pub(crate) fn poll_actions(report: PollReport) -> PollActions {
     }
 }
 
+/// One drag-out gesture's downloads. The run settles only when every started
+/// item reported a terminal state, so a partial batch is never celebrated as a
+/// successful drag.
+struct DragOutRun {
+    run_dir: PathBuf,
+    items: Vec<DragOutItem>,
+    pending: usize,
+}
+
+struct DragOutItem {
+    id: DownloadId,
+    source: CloudPath,
+    state: Option<DownloadState>,
+    /// The verified local path, set only for a `Finished` item.
+    path: Option<PathBuf>,
+}
+
 pub(crate) struct OlyvoApp {
     store: Entity<SessionStore>,
     sidebar: Entity<SidebarView>,
@@ -216,6 +235,12 @@ pub(crate) struct OlyvoApp {
     downloads: DownloadService,
     active_download_dirs: Arc<Mutex<BTreeSet<PathBuf>>>,
     download_sheet: Option<(DownloadId, DownloadSheetHandle)>,
+    /// Remote files downloaded during this run, keyed to the local path a
+    /// completed download verified on disk. Shared with the drag-out provider
+    /// so dragging the same rows again offers real `ExternalPaths`.
+    drag_out_cache: Rc<RefCell<HashMap<CloudPath, PathBuf>>>,
+    /// Drag-out download batches still waiting on at least one item.
+    drag_out_runs: Vec<DragOutRun>,
     history: TransferHistory,
     history_generation: u64,
     theme_pref: ThemePreference,
@@ -314,6 +339,181 @@ impl OlyvoApp {
         self.toast_host.update(cx, |host, cx| {
             host.push_with_action(ToastKind::Success, text, action_label, handler, cx);
         });
+    }
+
+    /// Dragging rows out with nothing local yet: download the selected files
+    /// into one private run directory. Only files are copied, the batch is
+    /// capped, and the toast describes what was actually started.
+    pub(super) fn begin_drag_out_download(
+        &mut self,
+        items: Vec<(CloudPath, bool)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let requests = crate::views::file_list::drag_out_requests(&items, MAX_DRAG_OUT_FILES);
+        let mut skipped = Vec::new();
+        if requests.skipped_dirs > 0 {
+            skipped.push(format!("{} 个文件夹", requests.skipped_dirs));
+        }
+        if requests.skipped_over_limit > 0 {
+            skipped.push(format!(
+                "超出 {} 项上限的 {} 项",
+                MAX_DRAG_OUT_FILES, requests.skipped_over_limit
+            ));
+        }
+        let suffix = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!("（已跳过：{}）", skipped.join("、"))
+        };
+        let plans: Vec<DownloadPlan> = {
+            let cache = self.drag_out_cache.borrow();
+            requests
+                .files
+                .iter()
+                .filter(|path| !cache.get(*path).is_some_and(|local| local.is_file()))
+                .filter_map(|path| drag_out_plan(path.clone()))
+                .collect()
+        };
+        if plans.is_empty() {
+            if requests.files.is_empty() {
+                self.push_toast_kind(ToastKind::Error, "拖出的内容里没有可下载的文件", cx);
+            } else {
+                self.push_toast_kind(
+                    ToastKind::Success,
+                    "所选文件已在本地缓存，可再次拖出；文件夹无法拖出",
+                    cx,
+                );
+            }
+            return;
+        }
+        match self.downloads.start_batch(plans) {
+            Ok(batch) => {
+                let started = batch.started.len();
+                if started > 0 {
+                    self.drag_out_runs.push(DragOutRun {
+                        run_dir: batch.run_dir,
+                        items: batch
+                            .started
+                            .iter()
+                            .map(|(id, source)| DragOutItem {
+                                id: *id,
+                                source: source.clone(),
+                                state: None,
+                                path: None,
+                            })
+                            .collect(),
+                        pending: started,
+                    });
+                    self.push_toast_kind(
+                        ToastKind::Success,
+                        &format!("正在下载 {started} 项以完成拖出，完成后会在访达中显示{suffix}"),
+                        cx,
+                    );
+                }
+                if !batch.failed.is_empty() {
+                    self.push_toast_kind(
+                        ToastKind::Error,
+                        &format!(
+                            "{} 项无法开始下载；云端文件未被修改，可重试或改用复制",
+                            batch.failed.len()
+                        ),
+                        cx,
+                    );
+                }
+                if started == 0 && batch.failed.is_empty() {
+                    self.push_toast_kind(ToastKind::Error, "拖出下载未开始：没有可下载的项目", cx);
+                }
+                self.sync_active_counts_and_ticker(cx);
+            }
+            Err(failure) => self.push_toast_kind(ToastKind::Error, failure.message(), cx),
+        }
+    }
+
+    /// Feeds one terminal download into its drag-out run. When the last item
+    /// settles, the batch is reported once: real files are revealed in Finder,
+    /// and a partial or empty batch says so instead of claiming success.
+    fn note_drag_out_finished(&mut self, task: DownloadSnapshot, cx: &mut Context<Self>) {
+        let Some(run_index) = self
+            .drag_out_runs
+            .iter()
+            .position(|run| run.items.iter().any(|item| item.id == task.id))
+        else {
+            return;
+        };
+        {
+            let run = &mut self.drag_out_runs[run_index];
+            let Some(item) = run.items.iter_mut().find(|item| item.id == task.id) else {
+                return;
+            };
+            if item.state.is_some() {
+                return;
+            }
+            if matches!(task.state, DownloadState::Finished { .. }) {
+                item.path = Some(task.path.clone());
+                self.drag_out_cache
+                    .borrow_mut()
+                    .insert(item.source.clone(), task.path.clone());
+            }
+            item.state = Some(task.state);
+            run.pending = run.pending.saturating_sub(1);
+            if run.pending > 0 {
+                return;
+            }
+        }
+        let run = self.drag_out_runs.remove(run_index);
+        let summary = summarize_drag_out(run.items.iter().filter_map(|item| item.state));
+        let files: Vec<PathBuf> = run
+            .items
+            .iter()
+            .filter_map(|item| item.path.clone())
+            .collect();
+        if summary.finished == 0 {
+            self.push_toast_kind(
+                ToastKind::Error,
+                &format!(
+                    "拖出下载未完成：{} 项失败，{} 项已取消；云端文件未被修改",
+                    summary.failed, summary.cancelled
+                ),
+                cx,
+            );
+            return;
+        }
+        let target = reveal_target(&run.run_dir, &files);
+        self.reveal_path(target.clone(), cx);
+        let text = if summary.failed + summary.cancelled == 0 {
+            format!("已下载 {} 项，已在访达中显示", summary.finished)
+        } else {
+            format!(
+                "已下载 {} 项，{} 项未完成；已在访达中显示已完成的文件",
+                summary.finished,
+                summary.failed + summary.cancelled
+            )
+        };
+        let this = cx.entity().downgrade();
+        let handler: ToastActionHandler = Rc::new(move |_window, cx| {
+            let target = target.clone();
+            let _ = this.update(cx, |app, cx| app.reveal_path(target.clone(), cx));
+        });
+        self.push_toast_with_action(&text, "在访达中显示", handler, cx);
+    }
+
+    /// Reveals a local path in Finder off the UI thread; a failure is reported
+    /// honestly instead of silently doing nothing.
+    fn reveal_path(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        let work = cx.background_spawn(async move { reveal_in_finder(&target) });
+        cx.spawn(async move |this, cx| {
+            if work.await.is_err() {
+                let _ = this.update(cx, |app, cx| {
+                    app.push_toast_kind(
+                        ToastKind::Error,
+                        "无法在访达中显示下载的文件；可从下载面板复制临时路径",
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     /// Prunes queued thumbnail fetches that no longer belong to what is on
@@ -565,7 +765,17 @@ impl OlyvoApp {
                 self.download_sheet = None;
             }
         }
+        let drag_out_ids: HashSet<DownloadId> = self
+            .drag_out_runs
+            .iter()
+            .flat_map(|run| run.items.iter().map(|item| item.id))
+            .collect();
         for task in &report.finished {
+            if drag_out_ids.contains(&task.id) {
+                // One summary per gesture instead of one toast per file.
+                self.note_drag_out_finished(task.clone(), cx);
+                continue;
+            }
             match &task.state {
                 DownloadState::Finished { .. } => {
                     self.push_toast(&format!("下载完成 · {}", task.name), cx);

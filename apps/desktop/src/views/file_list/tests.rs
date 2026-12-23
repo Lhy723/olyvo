@@ -5,8 +5,8 @@
 
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
 use super::drop::{
-    CloudDragPayload, DropRejection, LocalDragFile, MAX_DROPPED_PATHS, drop_acceptance,
-    normalize_dropped_paths, normalize_local_drag_files, selected_drag_items,
+    CloudDragPayload, DropRejection, LocalDragFile, MAX_DROPPED_PATHS, drag_out_requests,
+    drop_acceptance, normalize_dropped_paths, normalize_local_drag_files, selected_drag_items,
 };
 use super::list_view::{list_divider_aria_label, list_divider_key_step, list_divider_tooltip};
 use super::{
@@ -265,11 +265,26 @@ fn drag_payload_reports_paths_and_count() {
         label: "a.txt 等 2 项".into(),
     };
     assert_eq!(payload.count(), 2);
-    assert_eq!(payload.cloud_paths().len(), 2);
-    assert_eq!(
-        payload.cloud_paths()[1],
-        CloudPath::parse("drive:b").unwrap()
-    );
+    assert_eq!(payload.items.len(), 2);
+    assert_eq!(payload.items[1].0, CloudPath::parse("drive:b").unwrap());
+    assert!(payload.items[1].1);
+}
+
+#[test]
+fn drag_out_requests_split_files_from_dirs_and_cap_the_batch() {
+    let a = CloudPath::parse("drive:a.txt").unwrap();
+    let b = CloudPath::parse("drive:b.txt").unwrap();
+    let items = vec![
+        (a.clone(), false),
+        (CloudPath::parse("drive:folder").unwrap(), true),
+        (a.clone(), false),
+        (b, false),
+    ];
+    let requests = drag_out_requests(&items, 1);
+    assert_eq!(requests.files, vec![a]);
+    assert_eq!(requests.skipped_dirs, 1);
+    assert_eq!(requests.skipped_over_limit, 1);
+    assert_eq!(drag_out_requests(&[], 4), Default::default());
 }
 
 #[test]

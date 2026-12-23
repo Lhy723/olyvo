@@ -237,24 +237,37 @@ impl OlyvoApp {
                 });
             })
         };
-        // No cloud-to-local mapping exists yet, so nothing can be offered to
-        // the platform as a real file drag.
-        let make_local_drag_provider =
-            || -> LocalDragProvider { Rc::new(|_paths: &[CloudPath]| None) };
-        // Dragging a row out asks for a download first; the later mission can
-        // download to temp and reveal instead of faking a successful drag.
+        let drag_out_cache: Rc<RefCell<HashMap<CloudPath, PathBuf>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        // A second drag over rows downloaded earlier in this run offers the
+        // real local files immediately. Existence is re-checked on disk, so a
+        // stale cache entry can never become a fake local path.
+        let make_local_drag_provider = || -> LocalDragProvider {
+            let cache = drag_out_cache.clone();
+            Rc::new(move |items: &[(CloudPath, bool)]| {
+                let files = crate::services::download_service::complete_drag_files(
+                    items,
+                    &cache.borrow(),
+                    |path| path.is_file(),
+                )?;
+                Some(
+                    files
+                        .into_iter()
+                        .map(|file| crate::views::file_list::LocalDragFile {
+                            path: file.path,
+                            is_dir: false,
+                        })
+                        .collect(),
+                )
+            })
+        };
+        // Dragging a row out with nothing local starts the bounded download;
+        // the shell reveals the files and reports honestly when it finishes.
         let make_drag_out_request = || -> DragOutRequestHandler {
             let this = weak_app.clone();
-            Rc::new(move |paths, _window, cx| {
+            Rc::new(move |items, window, cx| {
                 let _ = this.update(cx, |app, cx| {
-                    app.push_toast_kind(
-                        ToastKind::Error,
-                        &format!(
-                            "拖出前需先下载到本地：已请求 {} 项，未开始下载（下载后拖出将在后续版本提供）",
-                            paths.len()
-                        ),
-                        cx,
-                    );
+                    app.begin_drag_out_download(items, window, cx);
                 });
             })
         };
@@ -929,6 +942,8 @@ impl OlyvoApp {
             downloads,
             active_download_dirs,
             download_sheet: None,
+            drag_out_cache,
+            drag_out_runs: Vec::new(),
             history: TransferHistory::default(),
             history_generation: 0,
             theme_pref,

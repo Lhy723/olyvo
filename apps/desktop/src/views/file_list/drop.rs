@@ -115,6 +115,36 @@ pub(crate) fn normalize_local_drag_files(
     out
 }
 
+/// What a drag-out gesture can download: files in request order, plus why
+/// other dragged rows were left out. Directories are never downloaded as a
+/// file, and the cap bounds how many rclone children one gesture starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DragOutRequests {
+    pub files: Vec<CloudPath>,
+    pub skipped_dirs: usize,
+    pub skipped_over_limit: usize,
+}
+
+pub(crate) fn drag_out_requests(items: &[(CloudPath, bool)], max_files: usize) -> DragOutRequests {
+    let mut seen = HashSet::new();
+    let mut requests = DragOutRequests::default();
+    for (path, is_dir) in items {
+        if *is_dir {
+            requests.skipped_dirs += 1;
+            continue;
+        }
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if requests.files.len() >= max_files {
+            requests.skipped_over_limit += 1;
+            continue;
+        }
+        requests.files.push(path.clone());
+    }
+    requests
+}
+
 /// What a row drag carries: the cloud paths (and whether each is a directory)
 /// plus the label the preview paints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,10 +154,6 @@ pub(crate) struct CloudDragPayload {
 }
 
 impl CloudDragPayload {
-    pub(crate) fn cloud_paths(&self) -> Vec<CloudPath> {
-        self.items.iter().map(|(path, _)| path.clone()).collect()
-    }
-
     pub(crate) fn count(&self) -> usize {
         self.items.len()
     }
