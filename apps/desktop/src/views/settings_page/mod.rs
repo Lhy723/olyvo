@@ -117,15 +117,37 @@ where
     out
 }
 
+/// The kit's filled `GroupBox` lays its children out in a `gap_4` column, i.e.
+/// 16px between rows.
+const SETTINGS_GROUP_ROW_GAP: f32 = 16.;
+/// Height of the rule interleaved between setting rows.
+const SETTINGS_DIVIDER_HEIGHT: f32 = 1.;
+/// Negative vertical margins that fold the two adjacent 16px gaps onto the 1px
+/// rule: without them a divider child would add its own height plus a second
+/// gap, doubling the row pitch from 16px to 33px.
+const SETTINGS_DIVIDER_MARGIN_Y: f32 = -8.;
+
+/// Effective distance between two consecutive rows around a divider: the gap
+/// above, the compensated rule and the gap below. Kept near the plain 16px gap.
+fn settings_divider_row_pitch() -> f32 {
+    SETTINGS_GROUP_ROW_GAP * 2.0 + SETTINGS_DIVIDER_MARGIN_Y * 2.0 + SETTINGS_DIVIDER_HEIGHT
+}
+
 /// A static 1px rule in the theme border color (dark and light aware). It has
-/// no animation, so reduce-motion needs no special handling.
+/// no animation, so reduce-motion needs no special handling, and its negative
+/// margins keep the surrounding row spacing close to the original pitch.
 fn settings_divider(id: SharedString) -> SettingItem {
+    debug_assert!(
+        settings_divider_row_pitch() < SETTINGS_GROUP_ROW_GAP * 2.0,
+        "divider margins must compensate the group gap"
+    );
     SettingItem::render(move |_options, _window, cx| {
         let palette = Palette::current(cx);
         div()
             .id(id.clone())
             .w_full()
-            .h(px(1.))
+            .h(px(SETTINGS_DIVIDER_HEIGHT))
+            .my(px(SETTINGS_DIVIDER_MARGIN_Y))
             .flex_shrink_0()
             .bg(palette.border)
             .into_any_element()
@@ -1978,13 +2000,14 @@ mod tests {
     // Explicit imports only: parent `gpui_kit::*` glob must not shadow `#[test]`.
     use super::{
         DATA_DIR_DISPLAY_PATH, DataDirUsage, DataDirUsageKind, DataDirUsageScan,
-        DeleteReclaimableOutcome, RcloneActionOutcome, SETTINGS_TOOLTIP_LINE_HEIGHT,
-        SETTINGS_TOOLTIP_MAX_WIDTH, TempDeleteOutcomeTone, build_diagnostics_summary,
-        data_dir_usage_segments, delete_reclaimable_download_dirs_with, diagnostics_detail_tooltip,
-        help, interleave_dividers, pane_layout_from_key, pane_layout_key, pane_layout_label,
-        parse_download_run_pid, scan_data_dir_usage, scan_reclaimable_download_dirs_with,
-        settings_control_accessibility_label, settings_help_accessible_label,
-        settings_item_tooltip, settings_items_with_dividers, storage_diag::data_dir_segment_color,
+        DeleteReclaimableOutcome, RcloneActionOutcome, SETTINGS_GROUP_ROW_GAP,
+        SETTINGS_TOOLTIP_LINE_HEIGHT, SETTINGS_TOOLTIP_MAX_WIDTH, TempDeleteOutcomeTone,
+        build_diagnostics_summary, data_dir_usage_segments, delete_reclaimable_download_dirs_with,
+        diagnostics_detail_tooltip, help, interleave_dividers, pane_layout_from_key,
+        pane_layout_key, pane_layout_label, parse_download_run_pid, scan_data_dir_usage,
+        scan_reclaimable_download_dirs_with, settings_control_accessibility_label,
+        settings_divider_row_pitch, settings_help_accessible_label, settings_item_tooltip,
+        settings_items_with_dividers, storage_diag::data_dir_segment_color,
         temp_delete_outcome_copy, temp_delete_outcome_tone,
     };
     use crate::infra::diagnostics::{EXCLUDED_ITEMS, INCLUDED_ITEMS};
@@ -2036,6 +2059,20 @@ mod tests {
             3
         );
         assert_eq!(settings_items_with_dividers("test", [make()]).len(), 1);
+    }
+
+    #[test]
+    fn divider_negative_margins_keep_row_pitch_close_to_group_gap() {
+        let pitch = settings_divider_row_pitch();
+        assert!(
+            (pitch - SETTINGS_GROUP_ROW_GAP).abs() <= 1.0,
+            "divider pitch {pitch} should stay within 1px of the {}px group gap",
+            SETTINGS_GROUP_ROW_GAP
+        );
+        assert!(
+            pitch < SETTINGS_GROUP_ROW_GAP * 2.0,
+            "a divider must not double the row pitch"
+        );
     }
 
     #[test]
