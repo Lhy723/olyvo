@@ -10,7 +10,7 @@ pub(super) const MOTION: &str = "控制页面切换、侧栏、弹层与过渡�
 
 pub(super) const ROW_DENSITY: &str = "调整文件列表每行高度（默认舒适）。舒适模式行距宽松易读；紧凑模式在同一屏显示更多条目、减少滚动，适合浏览大文件夹。";
 
-pub(super) const FONT_SIZE: &str = "调整整个界面文字与控件的基础字号（默认标准 16px）。紧凑 14px、标准 16px、较大 17px、特大 18px；字号越大越易读，但同屏内容更少，修改后立即生效。";
+pub(super) const FONT_SIZE: &str = "调整整个界面文字与控件的基础字号（默认 16px）。可在 12px 至 20px 之间按档位选择（12px、13px、14px、15px、16px、17px、18px、20px）；字号越大越易读，但同屏内容更少，修改后立即生效。";
 
 pub(super) const FONT_WEIGHT: &str = "设置界面文字的基础字重（默认常规）。常规最均衡；中等与半粗更醒目，适合大字号或希望更清晰时使用，但密集列表会显得更厚重。";
 
@@ -129,6 +129,14 @@ mod tests {
                 FONT_SIZE.contains(size.label()),
                 "missing size {}",
                 size.label()
+            );
+        }
+        assert!(FONT_SIZE.contains("默认 16px"));
+        assert!(FONT_SIZE.contains("12px 至 20px"));
+        for name in ["紧凑", "标准", "较大", "特大"] {
+            assert!(
+                !FONT_SIZE.contains(name),
+                "font size help should be numeric only, found {name}"
             );
         }
         for weight in UiFontWeight::ALL {

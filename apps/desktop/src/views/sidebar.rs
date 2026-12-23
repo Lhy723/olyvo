@@ -36,17 +36,40 @@ pub(crate) const SIDEBAR_TOGGLE_SIZE_REM: f32 = 1.5;
 /// GPUI Kit's `Sidebar` header wrapper applies `pt_3` (`0.75rem`) above the
 /// caller's header view.
 const SIDEBAR_HEADER_PADDING_TOP_REM: f32 = 0.75;
-/// Height of the toggle row (`h(px(28.))`) in `SidebarView`'s header.
+/// Baseline height of the toggle row in `SidebarView`'s header.
 const SIDEBAR_TOGGLE_ROW_PX: f32 = 28.0;
+
+/// Height of the toggle row: the 28px baseline grows so the `1.5rem` toggle
+/// stays fully inside it at large root font sizes.
+pub(crate) const fn sidebar_toggle_row_px(rem_px: f32) -> f32 {
+    let button = rem_px * SIDEBAR_TOGGLE_SIZE_REM;
+    if SIDEBAR_TOGGLE_ROW_PX > button {
+        SIDEBAR_TOGGLE_ROW_PX
+    } else {
+        button
+    }
+}
 
 /// Top edge of the expanded sidebar toggle from the window top.
 ///
-/// GPUI Kit's `Sidebar` header wrapper adds `pt_3` (`0.75rem`) and the 28px
+/// GPUI Kit's `Sidebar` header wrapper adds `pt_3` (`0.75rem`) and the toggle
 /// row centers the `1.5rem` button, so the padding and the centering offset
-/// cancel to a constant 14px at every root font size.
+/// cancel to a constant 14px while the row keeps its 28px baseline.
 pub(crate) const fn expanded_toggle_top_px(rem_px: f32) -> f32 {
     rem_px * SIDEBAR_HEADER_PADDING_TOP_REM
-        + (SIDEBAR_TOGGLE_ROW_PX - rem_px * SIDEBAR_TOGGLE_SIZE_REM) / 2.0
+        + (sidebar_toggle_row_px(rem_px) - rem_px * SIDEBAR_TOGGLE_SIZE_REM) / 2.0
+}
+
+/// Top edge of the expanded toggle's row from the window top.
+#[cfg(test)]
+pub(crate) const fn expanded_toggle_row_top_px(rem_px: f32) -> f32 {
+    rem_px * SIDEBAR_HEADER_PADDING_TOP_REM
+}
+
+/// Bottom edge of the expanded toggle's row from the window top.
+#[cfg(test)]
+pub(crate) const fn expanded_toggle_row_bottom_px(rem_px: f32) -> f32 {
+    expanded_toggle_row_top_px(rem_px) + sidebar_toggle_row_px(rem_px)
 }
 
 /// Vertical center of the expanded sidebar toggle from the window top.
@@ -694,6 +717,7 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
+        let rem_px = f32::from(crate::theme::typography::current(cx).font_size.rem_px());
         let state = self.store.read(cx).state();
         let collapsed = state.sidebar_collapsed();
         let sidebar_width = state.sidebar_width();
@@ -723,7 +747,7 @@ impl Render for SidebarView {
                 // upper strip draggable.
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(px(sidebar_toggle_row_px(rem_px)))
                     .items_center()
                     .justify_between()
                     .child(
@@ -1150,6 +1174,16 @@ mod tests {
     use crate::session::{ProbeStatus, RemoteSource, SidebarRemote};
     use crate::theme::Palette;
 
+    /// Source of the implementation, without the test module. Splitting on the
+    /// test-module marker (not any `#[cfg(test)]`) keeps test-only helpers in
+    /// the implementation from truncating the scanned code.
+    fn implementation_source() -> &'static str {
+        include_str!("sidebar.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap()
+    }
+
     #[test]
     fn unprobed_and_failed_remotes_never_receive_connected_green_dot() {
         for is_dark in [true, false] {
@@ -1196,8 +1230,7 @@ mod tests {
             );
         }
 
-        let source = include_str!("sidebar.rs");
-        let implementation = source.split("#[cfg(test)]").next().unwrap();
+        let implementation = implementation_source();
         assert_eq!(
             implementation
                 .matches("selected_footer_button(b, &palette)")
@@ -1247,8 +1280,7 @@ mod tests {
             saved_search_delete_label("近 7 天 PDF"),
             "删除智能视图 近 7 天 PDF"
         );
-        let source = include_str!("sidebar.rs");
-        let implementation = source.split("#[cfg(test)]").next().unwrap();
+        let implementation = implementation_source();
         assert!(implementation.contains(".click_to_toggle(true)"));
         assert!(implementation.contains(".accessibility_label(delete_label.clone())"));
     }
@@ -1260,8 +1292,7 @@ mod tests {
             workspace_delete_label("多云双栏"),
             "删除工作区预设 多云双栏"
         );
-        let source = include_str!("sidebar.rs");
-        let implementation = source.split("#[cfg(test)]").next().unwrap();
+        let implementation = implementation_source();
         // The section is collapsible and its `+` is the only save entry point.
         assert!(implementation.contains("SidebarMenuItem::new(\"工作区预设\")"));
         assert!(implementation.contains(".accessibility_label(\"保存当前工作区\")"));
