@@ -99,16 +99,6 @@ fn validate_local_path(path: &Path, expect_dir: bool) -> Result<&str, RcloneFail
 }
 
 impl RcloneClient {
-    /// Uploads one local file without a timeout.
-    pub fn upload_file(
-        &self,
-        request: &UploadRequest,
-        cancel: &AtomicBool,
-    ) -> Result<UploadOutcome, RcloneError> {
-        self.upload_file_bounded(request, crate::DEFAULT_TIMEOUT, cancel)
-            .map_err(RcloneError::from)
-    }
-
     /// Uploads one local file with a bounded, cancellable child.
     ///
     /// The argv is `copyto <absolute local file> <remote path>

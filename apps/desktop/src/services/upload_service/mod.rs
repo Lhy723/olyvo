@@ -584,6 +584,19 @@ impl UploadService {
             record.cancel.cancel();
             record.snapshot.status = UploadJobStatus::Cancelled;
             record.snapshot.finished_at = Some(now);
+            record.snapshot.cancelling = false;
+            record.snapshot.current = None;
+            // Nothing ran, so every file is untouched: settle the rows instead
+            // of leaving `Pending` under a cancelled job. The rows stay
+            // retryable through a fresh approval.
+            let untouched = record.snapshot.counts.pending;
+            record.snapshot.counts.pending = 0;
+            record.snapshot.counts.cancelled += untouched;
+            for file in &mut record.snapshot.files {
+                if !file.status.is_terminal() {
+                    file.status = UploadFileStatus::Cancelled;
+                }
+            }
             self.queue.retain(|queued| queued.job != id);
             return true;
         }
@@ -913,7 +926,6 @@ fn run_job(
         at_unix_ms: unix_ms_now(),
         files: approval.manifest.files.len(),
         directories: approval.manifest.directories.len(),
-        total_bytes: approval.manifest.total_bytes,
         destination_root: approval.destination_root.relative_path().to_owned(),
     };
     if audit.append(&started).is_err() {
@@ -1061,6 +1073,22 @@ fn run_job(
                 continue;
             }
 
+            // Defense in depth: planner-built manifests are already
+            // validated, but a future UI-built approval must not escape the
+            // selected local root either.
+            if !is_safe_relative_path(&entry.relative_path) {
+                settle(
+                    &mut run,
+                    &audit,
+                    &mut audit_failed,
+                    &mut audit_error,
+                    &sender,
+                    &entry.relative_path,
+                    UploadFileStatus::Failed,
+                    false,
+                );
+                continue;
+            }
             let local = approval.local_root.join(&entry.relative_path);
             let _ = sender.send(UploadEvent::Progress {
                 job,

@@ -468,6 +468,59 @@ fn cancel_stops_the_job_and_settles_every_remaining_file() {
 }
 
 #[test]
+fn cancelling_a_queued_job_settles_rows_and_keeps_it_reapprovable() {
+    let dir = temp_dir("queued-cancel");
+    let audit = Arc::new(UploadAudit::new(dir.join("uploads.jsonl")));
+    let fake = FakeBackend::with_audit(audit.path());
+    fake.block("one:backup/slow.txt");
+    let local = temp_dir("queued-cancel-local");
+    materialize(&local, &[("slow.txt", 1), ("b.txt", 1)]);
+    let mut service = UploadService::new(Arc::new(fake.clone()), Some(audit));
+    let running = service
+        .start(
+            approval(&local, "one:backup", &[("slow.txt", 1)], &[]),
+            Instant::now(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fake.uploads().is_empty() {
+        service.poll(Instant::now());
+        assert!(Instant::now() < deadline, "the first upload never started");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let queued = service
+        .start(
+            approval(&local, "one:backup", &[("b.txt", 1)], &[]),
+            Instant::now(),
+        )
+        .unwrap();
+    assert!(service.cancel(queued, Instant::now()));
+
+    let snapshot = service.job(queued).unwrap().clone();
+    assert_eq!(snapshot.status, UploadJobStatus::Cancelled);
+    assert_eq!(snapshot.counts.pending, 0);
+    assert_eq!(snapshot.counts.cancelled, 1);
+    assert_eq!(snapshot.files[0].status, UploadFileStatus::Cancelled);
+    assert!(snapshot.can_retry(), "a queued cancel stays retryable");
+
+    // Let the running job stop and be reaped.
+    assert!(service.cancel(running, Instant::now()));
+    let _ = wait_terminal(&mut service, running);
+
+    // Retrying needs (and accepts) a fresh approval of the untouched file.
+    let retry = service
+        .retry(
+            queued,
+            approval(&local, "one:backup", &[("b.txt", 1)], &[]),
+            Instant::now(),
+        )
+        .unwrap();
+    let retried = wait_terminal(&mut service, retry);
+    assert_eq!(retried.status, UploadJobStatus::Completed);
+    assert_eq!(retried.counts.uploaded, 1);
+}
+
+#[test]
 fn a_lost_upload_is_a_failure_never_a_completion() {
     let dir = temp_dir("lost");
     let audit = Arc::new(UploadAudit::new(dir.join("uploads.jsonl")));

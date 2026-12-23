@@ -67,7 +67,6 @@ pub(crate) enum UploadAuditEvent {
         at_unix_ms: u64,
         files: usize,
         directories: usize,
-        total_bytes: u64,
         /// Destination root relative path, without the remote name.
         destination_root: String,
     },
@@ -166,7 +165,6 @@ impl UploadAuditEvent {
                 at_unix_ms,
                 files,
                 directories,
-                total_bytes,
                 destination_root,
             } => json!({
                 "event": "job_started",
@@ -174,7 +172,6 @@ impl UploadAuditEvent {
                 "at_unix_ms": at_unix_ms,
                 "files": files,
                 "directories": directories,
-                "total_bytes": total_bytes,
                 "destination_root": destination_root,
             }),
             Self::FileFinished {
@@ -222,7 +219,6 @@ impl UploadAuditEvent {
                 at_unix_ms,
                 files: usize::try_from(object.get("files")?.as_u64()?).ok()?,
                 directories: usize::try_from(object.get("directories")?.as_u64()?).ok()?,
-                total_bytes: object.get("total_bytes")?.as_u64()?,
                 destination_root: object.get("destination_root")?.as_str()?.to_owned(),
             }),
             "file_finished" => Some(Self::FileFinished {
@@ -565,7 +561,6 @@ mod tests {
             at_unix_ms: 1,
             files: 2,
             directories: 1,
-            total_bytes: 7,
             destination_root: "backup/docs".to_owned(),
         }
     }
@@ -610,6 +605,7 @@ mod tests {
         assert!(text.starts_with(&header_line()));
         assert!(!text.contains("/tmp/"), "no local path is recorded");
         assert!(!text.contains(dir.to_str().unwrap()));
+        assert!(!text.contains("total_bytes"), "no size is recorded");
         assert_eq!(
             fs::metadata(audit.path()).unwrap().permissions().mode() & 0o777,
             0o600
