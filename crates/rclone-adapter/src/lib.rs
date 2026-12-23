@@ -12,6 +12,7 @@ mod managed;
 mod parse;
 mod process;
 mod proxy;
+mod upload;
 
 pub use crate::discovery::{
     RcloneSource, ResolvedRclone, reset_rclone_executable_cache, resolve_rclone_executable,
@@ -52,6 +53,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub use upload::{UploadBatchRequest, UploadOutcome, UploadRequest};
 
 /// Default upper bound for probe and one-shot listing commands.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -535,7 +537,7 @@ impl RcloneClient {
         }
         args.extend(COPY_STATS_ARGS);
         args.extend(config.as_deref());
-        match run_copy_child(&self.executable, &args, None, cancel, on_progress)? {
+        match run_copy_child(&self.executable, &args, None, None, cancel, on_progress)? {
             CopyChildExit::Cancelled => Ok(CopyOutcome::Cancelled),
             CopyChildExit::Exited { status, progress } => {
                 if status.success() {
@@ -634,7 +636,7 @@ impl RcloneClient {
         }
         args.extend(COPY_STATS_ARGS);
         args.extend(config.as_deref());
-        match run_copy_child(&self.executable, &args, None, cancel, on_progress)? {
+        match run_copy_child(&self.executable, &args, None, None, cancel, on_progress)? {
             CopyChildExit::Cancelled => Ok(CopyBatchOutcome::Cancelled),
             CopyChildExit::Exited { status, progress } => Ok(if status.success() {
                 CopyBatchOutcome::Completed { progress }
@@ -914,12 +916,14 @@ fn run_copy_child(
     executable: &Path,
     args: &[&str],
     env: Option<&[(OsString, OsString)]>,
+    timeout: Option<Duration>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(TransferProgress),
 ) -> Result<CopyChildExit, RcloneFailure> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(CopyChildExit::Cancelled);
     }
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut child = process::spawn_stats_stderr(executable, args, env)?;
     let Some(stderr) = child.stderr.take() else {
         process::kill_and_reap(&mut child);
@@ -970,6 +974,15 @@ fn run_copy_child(
             process::kill_and_reap(&mut child);
             release_reader(lines, reader);
             return Ok(CopyChildExit::Cancelled);
+        }
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            process::kill_and_reap(&mut child);
+            release_reader(lines, reader);
+            return Err(RcloneFailure::TimedOut {
+                after: timeout.unwrap_or_default(),
+            });
         }
         match child.try_wait() {
             Ok(Some(status)) => {

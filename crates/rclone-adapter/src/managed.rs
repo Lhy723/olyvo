@@ -21,10 +21,11 @@
 //! secrets are refused at construction time.
 
 use crate::{
-    Availability, BackendCapabilities, CapabilityProbeError, CopyOutcome, CopyRequest,
-    DEFAULT_TIMEOUT, MAX_CAPTURE_BYTES, MINIMUM_RCLONE_VERSION, MkdirOutcome, RcloneClient,
-    RcloneFailure, RcloneVersion, RecursiveEntry, StorageAboutOutcome, StreamSummary,
-    StreamingOptions, about, capability, parse, process, stream_recursive_listing_with_env,
+    Availability, BackendCapabilities, COPY_STATS_ARGS, CapabilityProbeError, CopyChildExit,
+    CopyOutcome, CopyRequest, DEFAULT_TIMEOUT, MAX_CAPTURE_BYTES, MINIMUM_RCLONE_VERSION,
+    MkdirOutcome, RcloneClient, RcloneFailure, RcloneVersion, RecursiveEntry, StorageAboutOutcome,
+    StreamSummary, StreamingOptions, TransferProgress, UploadOutcome, about, capability, parse,
+    process, run_copy_child, stream_recursive_listing_with_env,
 };
 use olyvo_domain::{CloudEntry, CloudPath, format_unix_utc};
 use serde::Serialize;
@@ -666,6 +667,69 @@ impl ManagedRclone {
                 Err(err) => {
                     process::kill_and_reap(&mut child);
                     return Err(ManagedError::Rclone(RcloneFailure::Io(err)));
+                }
+            }
+        }
+    }
+
+    /// Upload one local file to a managed remote without overwriting.
+    ///
+    /// Runs `rclone copyto <absolute local file> <remote path>
+    /// --ignore-existing <stats flags> --config=` with the cleared,
+    /// allowlisted environment. The short-lived token stays in the child
+    /// environment and never enters argv. stdin/stdout are null and stderr is
+    /// read only for numeric stats; a cancelled or timed-out child is killed
+    /// and reaped before returning. As on the non-managed path, a successful
+    /// exit does not distinguish a new write from an `--ignore-existing` skip.
+    pub fn upload_file(
+        &self,
+        local_path: &Path,
+        destination: &CloudPath,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(TransferProgress),
+    ) -> Result<UploadOutcome, ManagedError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(UploadOutcome::Cancelled);
+        }
+        if !local_path.is_absolute() {
+            return Err(ManagedError::AbsolutePathRequired);
+        }
+        let metadata = std::fs::metadata(local_path)
+            .map_err(|error| ManagedError::Rclone(RcloneFailure::Io(error)))?;
+        if !metadata.is_file() {
+            return Err(ManagedError::Rclone(RcloneFailure::InvalidResponse));
+        }
+        let local = local_path
+            .to_str()
+            .ok_or(ManagedError::Rclone(RcloneFailure::InvalidResponse))?;
+        let account = self.account_for(destination.remote())?;
+        let env = self.environment_for(&[account])?;
+        let destination_arg = destination.as_rclone_arg();
+        let mut args = vec![
+            "copyto",
+            local,
+            destination_arg.as_str(),
+            "--ignore-existing",
+        ];
+        args.extend(COPY_STATS_ARGS);
+        args.push("--config=");
+        match run_copy_child(
+            &self.executable,
+            &args,
+            Some(env.vars()),
+            Some(timeout),
+            cancel,
+            on_progress,
+        )? {
+            CopyChildExit::Cancelled => Ok(UploadOutcome::Cancelled),
+            CopyChildExit::Exited { status, progress } => {
+                if status.success() {
+                    Ok(UploadOutcome::Uploaded { progress })
+                } else {
+                    Err(ManagedError::Rclone(RcloneFailure::CommandFailed(
+                        status.code(),
+                    )))
                 }
             }
         }
@@ -1950,6 +2014,86 @@ exit 0
         );
         assert_argv_safe(&args, GOOGLE_TOKEN, None);
         assert_eq!(shim.calls(), ["copy"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_upload_uses_copyto_stats_and_env_only_config() {
+        let shim = Shim::default("upload-file");
+        let local = shim.path("local.txt");
+        std::fs::write(&local, b"hello").unwrap();
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let destination = CloudPath::parse("olyvo_google_acct_1:backup/docs/a.txt").unwrap();
+        let outcome = managed
+            .upload_file(
+                &local,
+                &destination,
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(outcome, UploadOutcome::Uploaded { progress: None });
+
+        let mut expected = vec![
+            "copyto".to_owned(),
+            local.to_str().unwrap().to_owned(),
+            "olyvo_google_acct_1:backup/docs/a.txt".to_owned(),
+            "--ignore-existing".to_owned(),
+        ];
+        expected.extend(
+            [
+                "--stats",
+                "1s",
+                "--stats-one-line",
+                "--use-json-log",
+                "--log-level",
+                "NOTICE",
+                "--stats-log-level",
+                "NOTICE",
+            ]
+            .map(str::to_owned),
+        );
+        expected.push("--config=".to_owned());
+        assert_eq!(shim.args(), expected);
+        assert_argv_safe(&shim.args(), GOOGLE_TOKEN, None);
+        assert_allowlisted(
+            &shim.env(),
+            &expected_names("olyvo_google_acct_1", &["TYPE", "TOKEN", "CLIENT_ID"]),
+        );
+        assert_eq!(shim.calls(), ["copyto"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_upload_refuses_relative_or_missing_local_paths_without_spawn() {
+        let shim = Shim::default("upload-invalid");
+        let managed = shim
+            .prepare(vec![live_account(ManagedProvider::Google)])
+            .unwrap();
+        let destination = CloudPath::parse("olyvo_google_acct_1:backup/a.txt").unwrap();
+        let relative = managed.upload_file(
+            Path::new("relative.txt"),
+            &destination,
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert!(matches!(relative, Err(ManagedError::AbsolutePathRequired)));
+        let missing = managed.upload_file(
+            &shim.path("does-not-exist.txt"),
+            &destination,
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert!(matches!(
+            missing,
+            Err(ManagedError::Rclone(RcloneFailure::Io(_)))
+        ));
+        assert!(shim.calls().is_empty());
     }
 
     #[cfg(unix)]
