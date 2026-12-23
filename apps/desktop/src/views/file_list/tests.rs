@@ -4,6 +4,11 @@
 // and shadow `#[test]`.
 
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
+use super::drop::{
+    CloudDragPayload, DropRejection, LocalDragFile, MAX_DROPPED_PATHS, drop_acceptance,
+    local_available_files, normalize_dropped_paths, normalize_local_drag_files,
+    selected_drag_items,
+};
 use super::list_view::{list_divider_aria_label, list_divider_key_step, list_divider_tooltip};
 use super::{
     HOVER_DWELL_MS, SPINNER_DELAY_MS, build_row_display_data, find_type_ahead_match,
@@ -16,6 +21,7 @@ use crate::views::header::DocFilter;
 use gpui_kit::Modifiers;
 use gpui_kit::assets::IconName;
 use olyvo_domain::{CloudEntry, CloudPath};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 fn selected(name: &str) -> CloudEntry {
@@ -140,6 +146,169 @@ fn multi_selection_paths_keep_the_pane_order_one_per_line() {
         )
         .is_some_and(|text| text == "drive:docs/2026/ok.txt\ndrive:docs/2026/fine.txt")
     );
+}
+
+fn local_file(path: &str, is_dir: bool) -> LocalDragFile {
+    LocalDragFile {
+        path: PathBuf::from(path),
+        is_dir,
+    }
+}
+
+#[test]
+fn drop_acceptance_names_the_modal_before_the_missing_folder() {
+    assert_eq!(drop_acceptance(true, false), Ok(()));
+    assert_eq!(
+        drop_acceptance(false, false),
+        Err(DropRejection::NoOpenFolder)
+    );
+    // A modal owns the interaction, so it is the reason reported even when a
+    // folder happens to be open underneath it.
+    assert_eq!(drop_acceptance(true, true), Err(DropRejection::ModalActive));
+    assert_eq!(
+        drop_acceptance(false, true),
+        Err(DropRejection::ModalActive)
+    );
+
+    let messages = [
+        DropRejection::NoOpenFolder.message(),
+        DropRejection::ModalActive.message(),
+        DropRejection::NoPaths.message(),
+    ];
+    for message in messages {
+        assert!(!message.is_empty());
+    }
+    assert_ne!(messages[0], messages[1]);
+    assert_ne!(messages[1], messages[2]);
+}
+
+#[test]
+fn dropped_paths_keep_first_seen_order_and_skip_relative_entries() {
+    let paths = vec![
+        PathBuf::from("/Users/me/a.txt"),
+        PathBuf::from("relative/b.txt"),
+        PathBuf::from(""),
+        PathBuf::from("/Users/me/a.txt"),
+        PathBuf::from("/Users/me/dir"),
+        PathBuf::from("/Users/me/c.txt"),
+    ];
+    assert_eq!(
+        normalize_dropped_paths(paths),
+        vec![
+            PathBuf::from("/Users/me/a.txt"),
+            PathBuf::from("/Users/me/dir"),
+            PathBuf::from("/Users/me/c.txt"),
+        ]
+    );
+    assert!(normalize_dropped_paths(Vec::new()).is_empty());
+}
+
+#[test]
+fn dropped_paths_are_capped_at_the_bound() {
+    let many: Vec<PathBuf> = (0..MAX_DROPPED_PATHS + 20)
+        .map(|ix| PathBuf::from(format!("/Users/me/f{ix}.txt")))
+        .collect();
+    let normalized = normalize_dropped_paths(many.clone());
+    assert_eq!(normalized.len(), MAX_DROPPED_PATHS);
+    assert_eq!(normalized[0], many[0]);
+    assert_eq!(
+        normalized[MAX_DROPPED_PATHS - 1],
+        many[MAX_DROPPED_PATHS - 1]
+    );
+}
+
+#[test]
+fn selected_drag_items_join_the_parent_and_dedupe() {
+    let parent = CloudPath::parse("drive:docs/2026").unwrap();
+    let entries = [
+        selected("b.txt"),
+        CloudEntry {
+            name: "a.txt".to_owned(),
+            is_dir: false,
+            bytes: None,
+            mime_type: None,
+            modified_at: None,
+        },
+        CloudEntry {
+            name: "folder".to_owned(),
+            is_dir: true,
+            bytes: None,
+            mime_type: None,
+            modified_at: None,
+        },
+        selected("b.txt"),
+        selected("nested/path"),
+    ];
+    assert_eq!(
+        selected_drag_items(&parent, &entries),
+        vec![
+            (CloudPath::parse("drive:docs/2026/b.txt").unwrap(), false),
+            (CloudPath::parse("drive:docs/2026/a.txt").unwrap(), false),
+            (CloudPath::parse("drive:docs/2026/folder").unwrap(), true),
+        ]
+    );
+
+    let root = CloudPath::root("backup").unwrap();
+    assert_eq!(
+        selected_drag_items(&root, &[selected("x.csv")]),
+        vec![(CloudPath::parse("backup:x.csv").unwrap(), false)]
+    );
+    assert!(selected_drag_items(&parent, &[]).is_empty());
+}
+
+#[test]
+fn drag_payload_reports_paths_and_count() {
+    let payload = CloudDragPayload {
+        items: vec![
+            (CloudPath::parse("drive:a.txt").unwrap(), false),
+            (CloudPath::parse("drive:b").unwrap(), true),
+        ],
+        label: "a.txt 等 2 项".into(),
+    };
+    assert_eq!(payload.count(), 2);
+    assert_eq!(payload.cloud_paths().len(), 2);
+    assert_eq!(
+        payload.cloud_paths()[1],
+        CloudPath::parse("drive:b").unwrap()
+    );
+}
+
+#[test]
+fn local_drag_files_require_absolute_paths_and_dedupe() {
+    let files = vec![
+        local_file("/Users/me/a.txt", false),
+        local_file("relative.txt", false),
+        local_file("/Users/me/a.txt", false),
+        local_file("/Users/me/dir", true),
+    ];
+    assert_eq!(
+        normalize_local_drag_files(files),
+        vec![
+            local_file("/Users/me/a.txt", false),
+            local_file("/Users/me/dir", true),
+        ]
+    );
+}
+
+#[test]
+fn local_available_files_keep_only_confirmed_paths() {
+    let candidates = vec![
+        local_file("/Users/me/here.txt", false),
+        local_file("/Users/me/missing.txt", false),
+        local_file("/Users/me/here.txt", false),
+        local_file("/Users/me/folder", true),
+    ];
+    let available = local_available_files(candidates, |path: &Path| {
+        path == Path::new("/Users/me/here.txt") || path == Path::new("/Users/me/folder")
+    });
+    assert_eq!(
+        available,
+        vec![
+            local_file("/Users/me/here.txt", false),
+            local_file("/Users/me/folder", true),
+        ]
+    );
+    assert!(local_available_files(Vec::new(), |_| true).is_empty());
 }
 
 #[test]

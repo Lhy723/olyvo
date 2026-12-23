@@ -689,6 +689,10 @@ impl FileListView {
                     .tooltip_show_delay(Duration::ZERO);
             }
 
+            if let Some(parent) = location.as_ref() {
+                row_el = self.with_row_drag(row_el, ix, &row, parent, cx);
+            }
+
             items.push(row_el.into_any_element());
         }
         items

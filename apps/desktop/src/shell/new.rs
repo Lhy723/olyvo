@@ -219,6 +219,45 @@ impl OlyvoApp {
                 });
             })
         };
+        // The upload service is not merged yet: an accepted Finder drop lands
+        // in an honest pending stub instead of pretending to upload.
+        let make_external_drop = || -> ExternalDropHandler {
+            let this = weak_app.clone();
+            Rc::new(move |paths, pane, _window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.dispatch(Command::SetActivePane(pane), cx);
+                    app.push_toast_kind(
+                        ToastKind::Error,
+                        &format!(
+                            "待上传接入：已接收 {} 个本地路径，上传服务尚未接入",
+                            paths.len()
+                        ),
+                        cx,
+                    );
+                });
+            })
+        };
+        // No cloud-to-local mapping exists yet, so nothing can be offered to
+        // the platform as a real file drag.
+        let make_local_drag_provider =
+            || -> LocalDragProvider { Rc::new(|_paths: &[CloudPath]| None) };
+        // Dragging a row out asks for a download first; the later mission can
+        // download to temp and reveal instead of faking a successful drag.
+        let make_drag_out_request = || -> DragOutRequestHandler {
+            let this = weak_app.clone();
+            Rc::new(move |paths, _window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.push_toast_kind(
+                        ToastKind::Error,
+                        &format!(
+                            "拖出前需先下载到本地：已请求 {} 项，下载后拖出将在后续版本提供",
+                            paths.len()
+                        ),
+                        cx,
+                    );
+                });
+            })
+        };
 
         let thumbnail_budget = app_settings.thumbnail_cache_budget;
         let thumbnails = cx.new(|_| ThumbnailStore::new(thumbnail_budget));
@@ -236,6 +275,9 @@ impl OlyvoApp {
                     make_copy_selected(),
                     make_inspect_selected(),
                     make_paste_here(),
+                    make_external_drop(),
+                    make_local_drag_provider(),
+                    make_drag_out_request(),
                     cx,
                 )
             }),
@@ -251,6 +293,9 @@ impl OlyvoApp {
                     make_copy_selected(),
                     make_inspect_selected(),
                     make_paste_here(),
+                    make_external_drop(),
+                    make_local_drag_provider(),
+                    make_drag_out_request(),
                     cx,
                 )
             }),

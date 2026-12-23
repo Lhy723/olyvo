@@ -447,6 +447,78 @@ impl Render for FileListView {
 
         let context_overlay = self.render_context_menu(cx);
 
+        let (has_open_folder, modal_active, drop_target) = {
+            let state = self.store.read(cx).state();
+            let pane = state.pane(pane_id);
+            (
+                pane.location().is_some(),
+                state.active_sheet() != ActiveSheet::None,
+                pane.location().map(|path| path.to_string()),
+            )
+        };
+        let drop_ready = drop_acceptance(has_open_folder, modal_active).is_ok();
+        let drop_overlay = (self.external_drop_active && drop_ready).then(|| {
+            let target = drop_target.clone().unwrap_or_default();
+            h_flex()
+                .id(SharedString::from(format!(
+                    "external-drop-overlay-{}",
+                    pane_id.key()
+                )))
+                .absolute()
+                .inset_0()
+                .m_2()
+                .rounded(px(10.))
+                .bg(p.accent_soft)
+                .border_2()
+                .border_color(p.accent)
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::ArrowUp)
+                        .small()
+                        .text_color(p.accent_text),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .truncate()
+                        .text_sm()
+                        .text_color(p.accent_text)
+                        .child(SharedString::from(format!(
+                            "松开以上传 {} 个文件到 {target}",
+                            self.external_drop_count
+                        ))),
+                )
+        });
+        let drop_notice = self.drop_notice.map(|reason| {
+            h_flex()
+                .id(SharedString::from(format!(
+                    "external-drop-notice-{}",
+                    pane_id.key()
+                )))
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_t_1()
+                .border_color(p.border)
+                .bg(p.danger_soft)
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .xsmall()
+                        .text_color(p.danger),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text)
+                        .child(SharedString::from(reason.message())),
+                )
+        });
+
         v_flex()
             .id(SharedString::from(format!(
                 "file-list-pane-{}",
@@ -462,10 +534,27 @@ impl Render for FileListView {
             .min_w_0()
             .min_h_0()
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, ev: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                    if ev.bounds.contains(&ev.event.position) {
+                        this.note_external_drag(ev.drag(cx).paths().len(), cx);
+                    } else {
+                        this.clear_external_drag(cx);
+                    }
+                },
+            ))
+            .on_file_drop_exit(cx.listener(|this, _ev: &FileDropEvent, _window, cx| {
+                this.clear_external_drag(cx);
+            }))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_external_drop(paths.paths().to_vec(), window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     this.context_menu = None;
+                    this.drop_notice = None;
+                    this.clear_external_drag(cx);
                     this.focus_handle.focus(window, cx);
                     if this.store.read(cx).state().active_pane() != pane_id {
                         this.dispatch(Command::SetActivePane(pane_id), cx);
@@ -531,6 +620,8 @@ impl Render for FileListView {
             )
             .when_some(clipboard_bar, |this, bar| this.child(bar))
             .when_some(selection_status, |this, status| this.child(status))
+            .when_some(drop_notice, |this, notice| this.child(notice))
+            .when_some(drop_overlay, |this, overlay| this.child(overlay))
             .when_some(context_overlay, |this, menu| this.child(menu))
     }
 }

@@ -478,6 +478,9 @@ impl FileListView {
                             }),
                     );
                 }
+                if let Some(parent) = location.as_ref() {
+                    card = self.with_row_drag(card, ix, &row, parent, cx);
+                }
                 row_line = row_line.child(card);
             }
             out.push(row_line.into_any_element());
