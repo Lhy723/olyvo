@@ -36,17 +36,38 @@ pub(crate) const SIDEBAR_TOGGLE_SIZE_REM: f32 = 1.5;
 /// GPUI Kit's `Sidebar` header wrapper applies `pt_3` (`0.75rem`) above the
 /// caller's header view.
 const SIDEBAR_HEADER_PADDING_TOP_REM: f32 = 0.75;
-/// Height of the toggle row (`h(px(28.))`) in `SidebarView`'s header.
+/// Baseline height of the toggle row in `SidebarView`'s header.
 const SIDEBAR_TOGGLE_ROW_PX: f32 = 28.0;
+
+/// Height of the toggle row: the 28px baseline grows so the `1.5rem` toggle
+/// stays fully inside it at large root font sizes.
+pub(crate) const fn sidebar_toggle_row_px(rem_px: f32) -> f32 {
+    let button = rem_px * SIDEBAR_TOGGLE_SIZE_REM;
+    if SIDEBAR_TOGGLE_ROW_PX > button {
+        SIDEBAR_TOGGLE_ROW_PX
+    } else {
+        button
+    }
+}
 
 /// Top edge of the expanded sidebar toggle from the window top.
 ///
-/// GPUI Kit's `Sidebar` header wrapper adds `pt_3` (`0.75rem`) and the 28px
+/// GPUI Kit's `Sidebar` header wrapper adds `pt_3` (`0.75rem`) and the toggle
 /// row centers the `1.5rem` button, so the padding and the centering offset
-/// cancel to a constant 14px at every root font size.
+/// cancel to a constant 14px while the row keeps its 28px baseline.
 pub(crate) const fn expanded_toggle_top_px(rem_px: f32) -> f32 {
     rem_px * SIDEBAR_HEADER_PADDING_TOP_REM
-        + (SIDEBAR_TOGGLE_ROW_PX - rem_px * SIDEBAR_TOGGLE_SIZE_REM) / 2.0
+        + (sidebar_toggle_row_px(rem_px) - rem_px * SIDEBAR_TOGGLE_SIZE_REM) / 2.0
+}
+
+/// Top edge of the expanded toggle's row from the window top.
+pub(crate) const fn expanded_toggle_row_top_px(rem_px: f32) -> f32 {
+    rem_px * SIDEBAR_HEADER_PADDING_TOP_REM
+}
+
+/// Bottom edge of the expanded toggle's row from the window top.
+pub(crate) const fn expanded_toggle_row_bottom_px(rem_px: f32) -> f32 {
+    expanded_toggle_row_top_px(rem_px) + sidebar_toggle_row_px(rem_px)
 }
 
 /// Vertical center of the expanded sidebar toggle from the window top.
@@ -694,6 +715,7 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
+        let rem_px = f32::from(crate::theme::typography::current(cx).font_size.rem_px());
         let state = self.store.read(cx).state();
         let collapsed = state.sidebar_collapsed();
         let sidebar_width = state.sidebar_width();
@@ -723,7 +745,7 @@ impl Render for SidebarView {
                 // upper strip draggable.
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(px(sidebar_toggle_row_px(rem_px)))
                     .items_center()
                     .justify_between()
                     .child(

@@ -16,15 +16,27 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 
 /// Gap between tabs, matching `gap_1p5()` on the tab bar.
 const TAB_GAP_PX: f32 = 6.0;
-/// Fixed height of the integrated tab bar row.
-const TAB_BAR_HEIGHT_PX: f32 = 36.0;
-/// Root font size anchoring the shared geometry constants.
-const STANDARD_REM_PX: f32 = 16.0;
+/// Minimum height of the integrated tab bar row.
+const TAB_BAR_MIN_HEIGHT_PX: f32 = 36.0;
+
+/// Height of the tab bar: at least 36px, and tall enough to fully contain the
+/// sidebar toggle, whose center matches the expanded toggle in the sidebar.
+pub(crate) fn tab_bar_height_px(rem_px: f32) -> f32 {
+    let toggle_bottom =
+        expanded_toggle_center_y_px(rem_px) + rem_px * SIDEBAR_TOGGLE_SIZE_REM / 2.0;
+    if toggle_bottom > TAB_BAR_MIN_HEIGHT_PX {
+        toggle_bottom.ceil()
+    } else {
+        TAB_BAR_MIN_HEIGHT_PX
+    }
+}
+
 /// Top edge of the collapsed toggle inside the tab bar. The tab bar starts at
-/// the window top, so anchoring the expanded toggle's vertical center yields
-/// the same 14px top edge the expanded toggle has in the sidebar header.
-const COLLAPSED_TOGGLE_TOP_PX: f32 =
-    expanded_toggle_center_y_px(STANDARD_REM_PX) - STANDARD_REM_PX * SIDEBAR_TOGGLE_SIZE_REM / 2.0;
+/// the window top, so anchoring the expanded toggle's vertical center keeps
+/// both toggles at the same height on screen.
+pub(crate) fn collapsed_toggle_top_px(rem_px: f32) -> f32 {
+    expanded_toggle_center_y_px(rem_px) - rem_px * SIDEBAR_TOGGLE_SIZE_REM / 2.0
+}
 
 /// Popup callbacks run outside the tab pill's listener. Defer the store write
 /// so its synchronous `Changed` subscription cannot refresh the same entity
@@ -146,6 +158,7 @@ impl OlyvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = Palette::current(cx);
+        let rem_px = f32::from(crate::theme::typography::current(cx).font_size.rem_px());
         let reduce_motion = effective_reduce_motion(self.motion_pref, cx.reduce_motion());
         let tab_anim_dur = effective_duration_ms(MICRO_MS, reduce_motion);
         let tab_reorder_dur = effective_duration_ms(TAB_REORDER_MS, reduce_motion);
@@ -218,7 +231,7 @@ impl OlyvoApp {
             .id("workspace-tab-bar")
             .opacity(tab_bar_phase)
             .w_full()
-            .h(px(TAB_BAR_HEIGHT_PX))
+            .h(px(tab_bar_height_px(rem_px)))
             .flex_shrink_0()
             .items_center()
             .gap_1p5()
@@ -283,7 +296,7 @@ impl OlyvoApp {
                         .flex()
                         .flex_shrink_0()
                         .items_start()
-                        .pt(px(COLLAPSED_TOGGLE_TOP_PX))
+                        .pt(px(collapsed_toggle_top_px(rem_px)))
                         .child(
                             SidebarToggleButton::new()
                                 .collapsed(true)
@@ -512,40 +525,73 @@ impl OlyvoApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{COLLAPSED_TOGGLE_TOP_PX, STANDARD_REM_PX, TAB_BAR_HEIGHT_PX};
+    use super::{TAB_BAR_MIN_HEIGHT_PX, collapsed_toggle_top_px, tab_bar_height_px};
     use crate::theme::typography::UiFontSize;
     use crate::views::sidebar::{
-        SIDEBAR_TOGGLE_SIZE_REM, expanded_toggle_center_y_px, expanded_toggle_top_px,
+        SIDEBAR_TOGGLE_SIZE_REM, expanded_toggle_center_y_px, expanded_toggle_row_bottom_px,
+        expanded_toggle_row_top_px, expanded_toggle_top_px, sidebar_toggle_row_px,
     };
+
+    fn toggle_half_px(rem_px: f32) -> f32 {
+        rem_px * SIDEBAR_TOGGLE_SIZE_REM / 2.0
+    }
 
     /// Vertical center of the collapsed sidebar toggle from the window top.
     fn collapsed_toggle_center_y_px(rem_px: f32) -> f32 {
-        COLLAPSED_TOGGLE_TOP_PX + rem_px * SIDEBAR_TOGGLE_SIZE_REM / 2.0
+        collapsed_toggle_top_px(rem_px) + toggle_half_px(rem_px)
     }
 
     #[test]
     fn collapsed_and_expanded_sidebar_toggle_vertical_centers_match() {
-        assert_eq!(TAB_BAR_HEIGHT_PX, 36.0);
-        assert_eq!(COLLAPSED_TOGGLE_TOP_PX, 14.0);
         for size in UiFontSize::ALL {
             let rem_px = f32::from(size.rem_px());
             let expanded_top = expanded_toggle_top_px(rem_px);
-            assert!(
-                (expanded_top - COLLAPSED_TOGGLE_TOP_PX).abs() < 0.001,
-                "{size:?}: expanded top {expanded_top} vs collapsed {COLLAPSED_TOGGLE_TOP_PX}"
-            );
             let expanded_center = expanded_toggle_center_y_px(rem_px);
             let collapsed_center = collapsed_toggle_center_y_px(rem_px);
             assert!(
                 (expanded_center - collapsed_center).abs() < 0.001,
                 "{size:?}: expanded center {expanded_center} vs collapsed {collapsed_center}"
             );
-            let half_button = rem_px * SIDEBAR_TOGGLE_SIZE_REM / 2.0;
-            assert!((expanded_center - (expanded_top + half_button)).abs() < 0.001);
+            assert!(
+                (expanded_center - (expanded_top + toggle_half_px(rem_px))).abs() < 0.001,
+                "{size:?}: expanded center is not the button midpoint"
+            );
         }
         // Standard 16px root: a 24px button at 14px top has its center at 26px.
-        assert_eq!(expanded_toggle_top_px(STANDARD_REM_PX), 14.0);
-        assert_eq!(collapsed_toggle_center_y_px(STANDARD_REM_PX), 26.0);
-        assert_eq!(expanded_toggle_center_y_px(STANDARD_REM_PX), 26.0);
+        let standard = f32::from(UiFontSize::Standard.rem_px());
+        assert_eq!(expanded_toggle_top_px(standard), 14.0);
+        assert_eq!(collapsed_toggle_center_y_px(standard), 26.0);
+        assert_eq!(expanded_toggle_center_y_px(standard), 26.0);
+        assert_eq!(sidebar_toggle_row_px(standard), 28.0);
+        assert_eq!(tab_bar_height_px(standard), 38.0);
+    }
+
+    #[test]
+    fn sidebar_toggle_stays_inside_the_tab_bar_and_sidebar_row_at_every_font_size() {
+        for size in UiFontSize::ALL {
+            let rem_px = f32::from(size.rem_px());
+            let half = toggle_half_px(rem_px);
+
+            let bar_height = tab_bar_height_px(rem_px);
+            assert!(bar_height >= TAB_BAR_MIN_HEIGHT_PX);
+            let collapsed_top = collapsed_toggle_top_px(rem_px);
+            let collapsed_bottom = collapsed_top + 2.0 * half;
+            assert!(collapsed_top >= 0.0, "{size:?}: negative toggle top");
+            assert!(
+                collapsed_bottom <= bar_height + 0.001,
+                "{size:?}: collapsed toggle bottom {collapsed_bottom} exceeds bar {bar_height}"
+            );
+
+            let expanded_top = expanded_toggle_top_px(rem_px);
+            let expanded_bottom = expanded_top + 2.0 * half;
+            assert!(
+                expanded_top >= expanded_toggle_row_top_px(rem_px) - 0.001,
+                "{size:?}: expanded toggle top {expanded_top} is above its row"
+            );
+            assert!(
+                expanded_bottom <= expanded_toggle_row_bottom_px(rem_px) + 0.001,
+                "{size:?}: expanded toggle bottom {expanded_bottom} exceeds its row"
+            );
+        }
     }
 }
