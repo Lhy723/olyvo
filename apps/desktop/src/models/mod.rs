@@ -22,3 +22,5 @@ pub(crate) mod recent_model;
 pub(crate) mod search_model;
 #[allow(dead_code)]
 pub(crate) mod setup_model;
+#[allow(dead_code)]
+pub(crate) mod upload_model;

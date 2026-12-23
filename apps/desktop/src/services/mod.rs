@@ -12,3 +12,5 @@ pub(crate) mod rclone_manager;
 pub(crate) mod thumbnail_service;
 pub(crate) mod transfer_service;
 pub(crate) mod update_service;
+#[allow(dead_code)]
+pub(crate) mod upload_service;
