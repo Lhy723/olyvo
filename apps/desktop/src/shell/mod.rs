@@ -19,6 +19,7 @@ use crate::infra::settings::{
     normalize_capability_timeout_ms,
 };
 use crate::infra::workspaces::Workspace;
+use crate::models::activity_model::{ActivityKey, ActivityKind, unified_activity};
 use crate::models::backend_config_model::ConfigCommand;
 use crate::models::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
 use crate::models::upload_model::{
@@ -73,7 +74,9 @@ use crate::views::sheets::upload_sheet::{self, ConfirmUploadHandler, UploadConfi
 use crate::views::sidebar::SidebarView;
 use crate::views::status_bar::{STATUS_BAR_HEIGHT, StatusBarView};
 use crate::views::toast::{ToastActionHandler, ToastHost, ToastKind};
-use crate::views::transfer_pill::TransferPillView;
+use crate::views::transfer_pill::{
+    PillCancelHandler, PillOpenReceiptHandler, PillRetryHandler, TransferPillView,
+};
 use crate::views::transfers::{
     TransferHandlers, TransferHistory, TransferRetryRecordHandler, TransfersView,
     retry_preview_items,
@@ -759,6 +762,9 @@ impl OlyvoApp {
 
     pub(super) fn sync_transfer_views(&mut self, cx: &mut Context<Self>) {
         let tasks: Vec<TaskSnapshot> = self.service.tasks().cloned().collect();
+        let upload_jobs: Vec<UploadJobSnapshot> = self.uploads.jobs().cloned().collect();
+        let download_tasks: Vec<DownloadSnapshot> = self.downloads.tasks().cloned().collect();
+        let activities = unified_activity(&tasks, &upload_jobs, &download_tasks);
         let transfer_busy = tasks
             .iter()
             .any(|task| task.is_running() || task.is_queued());
@@ -773,11 +779,81 @@ impl OlyvoApp {
             view.set_snapshots(tasks.clone(), self.history.clone(), task_items, cx);
         });
         self.transfer_pill.update(cx, |view, cx| {
-            view.sync(tasks, interrupted_count, cx);
+            view.sync(activities, interrupted_count, cx);
         });
         self.home_view.update(cx, |view, cx| {
             view.set_transfer_summary(active_count, history_for_home, cx);
         });
+    }
+
+    /// Cancels one unified activity by its stable key, dispatching across the
+    /// three services. Returns true only when the service accepted the cancel
+    /// request; a running task/upload/download reports its terminal cancelled
+    /// state only after the child was stopped and reaped.
+    pub(crate) fn cancel_activity(&mut self, key: &ActivityKey, cx: &mut Context<Self>) -> bool {
+        match key.kind {
+            ActivityKind::Transfer => {
+                let cancelled = self.service.cancel(key.id);
+                if cancelled {
+                    self.sync_transfer_views(cx);
+                    cx.notify();
+                }
+                cancelled
+            }
+            ActivityKind::Upload => self.cancel_upload(key.id, cx),
+            ActivityKind::Download => {
+                let cancelled = self.downloads.cancel(key.id);
+                if cancelled {
+                    self.sync_active_counts_and_ticker(cx);
+                    cx.notify();
+                }
+                cancelled
+            }
+        }
+    }
+
+    /// Retries one unified activity by its stable key. Transfers reopen the
+    /// approval copy sheet, uploads reopen `UploadSheet` for a fresh narrowed
+    /// approval, and downloads have no retry path.
+    pub(crate) fn retry_activity(
+        &mut self,
+        key: &ActivityKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match key.kind {
+            ActivityKind::Transfer => {
+                let task = self.service.tasks().find(|task| task.id == key.id).cloned();
+                if let Some(task) = task {
+                    self.retry_task(task, window, cx);
+                }
+            }
+            ActivityKind::Upload => {
+                if self.uploads.job(key.id).is_some_and(|job| job.can_retry()) {
+                    self.open_upload_retry(key.id, window, cx);
+                }
+            }
+            ActivityKind::Download => {}
+        }
+    }
+
+    /// Opens the receipt for a terminal transfer row, looked up live from the
+    /// transfer service. Uploads and downloads have no receipt.
+    pub(crate) fn open_activity_receipt(
+        &mut self,
+        key: &ActivityKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if key.kind != ActivityKind::Transfer {
+            return;
+        }
+        let task = self.service.tasks().find(|task| task.id == key.id).cloned();
+        if let Some(task) = task
+            && task.is_terminal()
+        {
+            self.open_task_receipt(task, window, cx);
+        }
     }
 
     pub(super) fn sync_active_counts_and_ticker(&mut self, cx: &mut Context<Self>) {
@@ -1149,7 +1225,6 @@ impl OlyvoApp {
     /// Requests cancellation of an active upload. A queued job is cancelled at
     /// once; a running job reports `Cancelled` only after its worker stopped
     /// and reaped the child.
-    #[allow(dead_code)]
     pub(crate) fn cancel_upload(&mut self, job_id: UploadJobId, cx: &mut Context<Self>) -> bool {
         let cancelled = self.uploads.cancel(job_id, Instant::now());
         if cancelled {
@@ -1162,7 +1237,6 @@ impl OlyvoApp {
     /// Reopens the approval sheet for a failed/cancelled upload with a fresh
     /// approval restricted to the retryable files. Nothing is retried until
     /// the user confirms the narrowed list again.
-    #[allow(dead_code)]
     pub(crate) fn open_upload_retry(
         &mut self,
         job_id: UploadJobId,
@@ -1768,6 +1842,7 @@ mod tests {
             counts,
             bytes_total: 10,
             bytes_uploaded: counts.uploaded as u64 * 5,
+            speed_bps: None,
             dirs_total,
             dirs_created,
             dirs_failed,
