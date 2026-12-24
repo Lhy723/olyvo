@@ -446,6 +446,7 @@ mod tests {
             path: PathBuf::from("/tmp/olyvo-download-test/report.pdf"),
             bytes,
             copied_bytes,
+            speed_bps: None,
             cancelling: false,
             elapsed_secs: 2,
             started: Instant::now(),

@@ -837,12 +837,14 @@ fn elapsed_updates_at_least_once_per_second_without_faking_progress() {
     service.start(approved, backend.clone()).unwrap();
 
     let mut observed_elapsed = 0;
+    let mut observed_started = None;
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(1_150) {
         let report = service.poll(Instant::now());
         let snapshot = service.tasks().next().unwrap();
         assert_eq!(snapshot.state, TaskState::Running);
         assert_eq!(snapshot.done(), 0, "no item finished yet");
+        observed_started = Some(snapshot.started);
         if snapshot.elapsed_secs >= 1 {
             observed_elapsed = snapshot.elapsed_secs;
             assert!(report.changed);
@@ -859,6 +861,11 @@ fn elapsed_updates_at_least_once_per_second_without_faking_progress() {
     // past the nominal 1.2 s.
     let finished = run_until_terminal(&mut service, Duration::from_secs(15));
     assert_eq!(finished.state, TaskState::Completed);
+    assert_eq!(
+        finished.started,
+        observed_started.expect("a running snapshot was observed"),
+        "the real start instant stays frozen on the terminal snapshot"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

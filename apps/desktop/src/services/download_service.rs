@@ -63,6 +63,11 @@ pub(crate) struct DownloadSnapshot {
     pub(crate) bytes: Option<u64>,
     /// Real bytes observed on disk only; `None` while the copy runs.
     pub(crate) copied_bytes: Option<u64>,
+    /// Measured byte rate from successive `poll(now)` byte observations:
+    /// `None` until two observations span a positive interval and once the
+    /// download is terminal; `Some(0)` is a measured stall. Never derived from
+    /// the planned size.
+    pub(crate) speed_bps: Option<u64>,
     pub(crate) cancelling: bool,
     pub(crate) elapsed_secs: u64,
     pub(crate) started: Instant,
@@ -349,6 +354,38 @@ struct DownloadRecord {
     snapshot: DownloadSnapshot,
     cancel: CancelToken,
     finished_at: Option<Instant>,
+    speed: SpeedMeter,
+}
+
+/// Per-record byte-rate sampler over successive `poll(now)` observations.
+///
+/// Only real observed byte counts are compared; a plan total is never a
+/// sample. The first observation is a baseline, and a zero delta over a
+/// positive interval is a measured zero (stalled).
+#[derive(Debug, Clone, Copy, Default)]
+struct SpeedMeter {
+    last: Option<(Instant, u64)>,
+}
+
+impl SpeedMeter {
+    fn clear(&mut self) {
+        self.last = None;
+    }
+
+    fn sample(&mut self, bytes: u64, now: Instant) -> Option<u64> {
+        let Some((at, previous)) = self.last else {
+            self.last = Some((now, bytes));
+            return None;
+        };
+        if now <= at {
+            return None;
+        }
+        let elapsed_ns = now.duration_since(at).as_nanos();
+        let delta = u128::from(bytes.saturating_sub(previous));
+        let rate = (delta.saturating_mul(1_000_000_000) / elapsed_ns).min(u128::from(u64::MAX));
+        self.last = Some((now, bytes));
+        Some(rate as u64)
+    }
 }
 
 enum DownloadEvent {
@@ -538,6 +575,7 @@ impl DownloadService {
             path: path.clone(),
             bytes: plan.bytes,
             copied_bytes: None,
+            speed_bps: None,
             cancelling: false,
             elapsed_secs: 0,
             started: Instant::now(),
@@ -546,6 +584,7 @@ impl DownloadService {
             snapshot,
             cancel: cancel.clone(),
             finished_at: None,
+            speed: SpeedMeter::default(),
         });
         self.prune();
 
@@ -614,6 +653,8 @@ impl DownloadService {
             return false;
         }
         record.snapshot.state = DownloadState::Failed(failure);
+        record.snapshot.speed_bps = None;
+        record.speed.clear();
         true
     }
 
@@ -660,6 +701,8 @@ impl DownloadService {
             }
             if record.snapshot.state.is_terminal() {
                 record.finished_at = Some(now);
+                record.snapshot.speed_bps = None;
+                record.speed.clear();
             }
             report.finished.push(record.snapshot.clone());
         }
@@ -670,6 +713,20 @@ impl DownloadService {
                 .as_secs();
             if record.snapshot.elapsed_secs != elapsed {
                 record.snapshot.elapsed_secs = elapsed;
+                report.changed = true;
+            }
+            if record.snapshot.state.is_terminal() {
+                record.speed.clear();
+                if record.snapshot.speed_bps.take().is_some() {
+                    report.changed = true;
+                }
+                continue;
+            }
+            if let Some(bytes) = record.snapshot.copied_bytes
+                && let Some(rate) = record.speed.sample(bytes, now)
+                && record.snapshot.speed_bps != Some(rate)
+            {
+                record.snapshot.speed_bps = Some(rate);
                 report.changed = true;
             }
         }
@@ -1365,5 +1422,75 @@ mod tests {
             Err(DownloadFailure::OpenFailed)
         );
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn speed_bps_is_sampled_from_successive_poll_observations_only() {
+        use super::{DownloadEvent, DownloadRecord, SpeedMeter};
+        use olyvo_transfer::CancelToken;
+
+        let (mut service, base) = service("/bin/false");
+        let t0 = std::time::Instant::now();
+        let id = 7;
+        service.records.push(DownloadRecord {
+            snapshot: super::DownloadSnapshot {
+                id,
+                name: "report.pdf".to_owned(),
+                state: DownloadState::Copying,
+                run_dir: base.clone(),
+                path: base.join("report.pdf"),
+                bytes: Some(400),
+                copied_bytes: None,
+                speed_bps: None,
+                cancelling: false,
+                elapsed_secs: 0,
+                started: t0,
+            },
+            cancel: CancelToken::new(),
+            finished_at: None,
+            speed: SpeedMeter::default(),
+        });
+
+        // The plan total is not an observation: no rate before real bytes.
+        service.poll(t0 + Duration::from_secs(3));
+        assert_eq!(service.task(id).unwrap().speed_bps, None);
+
+        // The first real observation is only a baseline, never a rate.
+        service
+            .sender
+            .send(DownloadEvent::Progress { id, bytes: 100 })
+            .unwrap();
+        service.poll(t0 + Duration::from_secs(4));
+        assert_eq!(service.task(id).unwrap().copied_bytes, Some(100));
+        assert_eq!(service.task(id).unwrap().speed_bps, None);
+
+        // 300 new bytes over 1.5s = 200 B/s.
+        service
+            .sender
+            .send(DownloadEvent::Progress { id, bytes: 400 })
+            .unwrap();
+        let report = service.poll(t0 + Duration::from_millis(5_500));
+        assert_eq!(service.task(id).unwrap().speed_bps, Some(200));
+        assert!(report.changed);
+
+        // No new bytes over the next 2s is a measured zero, not unknown.
+        service.poll(t0 + Duration::from_millis(7_500));
+        assert_eq!(service.task(id).unwrap().speed_bps, Some(0));
+
+        // Terminal completion clears the live rate.
+        service
+            .sender
+            .send(DownloadEvent::State {
+                id,
+                state: DownloadState::Finished { bytes: Some(400) },
+            })
+            .unwrap();
+        let report = service.poll(t0 + Duration::from_secs(8));
+        let settled = report.finished.last().unwrap();
+        assert_eq!(settled.state, DownloadState::Finished { bytes: Some(400) });
+        assert_eq!(settled.speed_bps, None);
+        assert_eq!(service.task(id).unwrap().speed_bps, None);
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
     }
 }
