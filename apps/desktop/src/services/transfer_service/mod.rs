@@ -510,6 +510,10 @@ pub(crate) struct TaskSnapshot {
     pub(crate) current_item: Option<String>,
     pub(crate) cancelling: bool,
     pub(crate) elapsed_secs: u64,
+    /// Real wall-clock start of this task, set when its record begins and
+    /// reset when a queued task actually starts. Frozen for terminal rows so
+    /// ordering and age never drift with poll time.
+    pub(crate) started: Instant,
     pub(crate) issues: Vec<TaskIssue>,
     pub(crate) journal_error: Option<String>,
     pub(crate) checkpoint_failures: usize,
@@ -954,13 +958,19 @@ impl TransferService {
                 .tasks
                 .iter_mut()
                 .find(|record| record.snapshot.id == event.task)
-                && let Some(snapshot) = record.apply(event.event, now)
             {
-                report.finished.push(snapshot);
+                record.snapshot.started = record.started;
+                if let Some(snapshot) = record.apply(event.event, now) {
+                    report.finished.push(snapshot);
+                }
             }
         }
         self.start_next_queued(now);
         for record in &mut self.tasks {
+            if record.snapshot.started != record.started {
+                record.snapshot.started = record.started;
+                report.changed = true;
+            }
             // A terminal task froze its elapsed time at the terminal event; a
             // running task advances once per second on every poll.
             let end = record.finished_at.unwrap_or(now);
@@ -1075,6 +1085,7 @@ impl TransferService {
             record.snapshot.cancelling = false;
             record.cancel_requested_at = None;
             record.started = now;
+            record.snapshot.started = now;
             record.finished_at = None;
             let cancel = record.cancel.clone();
             let sender = self.sender.clone();

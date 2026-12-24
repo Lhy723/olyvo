@@ -2223,6 +2223,7 @@ mod tests {
                 current_item: None,
                 cancelling: false,
                 elapsed_secs: 1,
+                started: std::time::Instant::now(),
                 issues: Vec::new(),
                 journal_error: None,
                 checkpoint_failures: 0,

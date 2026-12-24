@@ -62,6 +62,7 @@ impl TaskRecord {
         capabilities: TransferCapabilities,
         bandwidth_limit: TransferBandwidthLimit,
     ) -> Self {
+        let started = Instant::now();
         let snapshot = TaskSnapshot {
             id,
             run_id: approved.run_id().to_owned(),
@@ -82,6 +83,7 @@ impl TaskRecord {
             current_item: None,
             cancelling: false,
             elapsed_secs: 0,
+            started,
             issues: approved
                 .issues()
                 .iter()
@@ -107,7 +109,7 @@ impl TaskRecord {
             unknown_size_files: 0,
             copied_known_bytes: 0,
             copied_unknown_size_files: 0,
-            started: Instant::now(),
+            started,
             finished_at: None,
             cancel: CancelToken::new(),
             cancel_requested_at: None,
@@ -270,6 +272,7 @@ impl TaskRecord {
             TaskEvent::Finished(outcome) => {
                 let outcome = *outcome;
                 self.finished_at = Some(now);
+                self.snapshot.started = self.started;
                 self.snapshot.elapsed_secs = now.saturating_duration_since(self.started).as_secs();
                 self.snapshot.state = TaskState::from(outcome.state);
                 self.snapshot.phase = None;

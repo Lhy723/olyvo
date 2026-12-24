@@ -6,18 +6,14 @@
 //! the flags a view uses to decide whether to show a spinner or actions.
 //!
 //! Missing snapshot data stays `None`; a plan total or an elapsed duration is
-//! never turned into a fabricated rate, ETA or percentage. Transfer snapshots
-//! carry no start instant, so their ordering instant is derived from the same
-//! `now - elapsed_secs` convention the existing session timeline uses.
+//! never turned into a fabricated rate, ETA or percentage. Ordering uses each
+//! snapshot's real start instant, so terminal rows never drift with poll time.
 
 use crate::models::upload_model::UploadJobStatus;
 use crate::services::download_service::{DownloadSnapshot, DownloadState};
 use crate::services::transfer_service::{TaskProgress, TaskSnapshot, TaskState};
 use crate::services::upload_service::UploadJobSnapshot;
-use std::{
-    fmt,
-    time::{Duration, Instant},
-};
+use std::{fmt, time::Instant};
 
 const ACTIVE_PERCENT_CAP: f32 = 99.0;
 const COMPLETE_PERCENT: f32 = 100.0;
@@ -133,9 +129,8 @@ pub(crate) struct ActivityItem {
     pub(crate) running: bool,
     pub(crate) can_cancel: bool,
     pub(crate) can_retry: bool,
-    /// Ordering instant on the caller's clock. Download and upload snapshots
-    /// expose their real start; transfer snapshots expose only `elapsed_secs`,
-    /// so their instant follows the existing `now - elapsed_secs` convention.
+    /// Ordering instant on the caller's clock: the task's real start instant
+    /// for transfers, the real start for uploads/downloads.
     pub(crate) started_at: Instant,
 }
 
@@ -168,9 +163,8 @@ impl ActivityItem {
         self.state.is_active()
     }
 
-    /// Converts one transfer service snapshot. `now` anchors the ordering
-    /// instant derived from `elapsed_secs`.
-    pub(crate) fn from_task(snapshot: &TaskSnapshot, now: Instant) -> Self {
+    /// Converts one transfer service snapshot using its real start instant.
+    pub(crate) fn from_task(snapshot: &TaskSnapshot) -> Self {
         let state = task_state(snapshot.state);
         let progress = snapshot.progress;
         let bytes_total = snapshot.bytes_total.or_else(|| {
@@ -194,9 +188,6 @@ impl ActivityItem {
         let destination = snapshot.destination.to_string();
         let title =
             display_title(snapshot.source.relative_path()).unwrap_or_else(|| source.clone());
-        let started_at = now
-            .checked_sub(Duration::from_secs(snapshot.elapsed_secs))
-            .unwrap_or(now);
         let cancelling = snapshot.cancelling;
         Self {
             key: ActivityKey::new(ActivityKind::Transfer, snapshot.id),
@@ -215,7 +206,7 @@ impl ActivityItem {
             running: state == ActivityState::Running,
             can_cancel: state.is_active() && !cancelling,
             can_retry: snapshot.retry_affordance(),
-            started_at,
+            started_at: snapshot.started,
         }
     }
 
@@ -401,20 +392,15 @@ pub(crate) fn sort_newest_first(items: &mut [ActivityItem]) {
     });
 }
 
-/// Converts every snapshot kind into one newest-first list. `now` anchors
-/// transfer ordering because transfer snapshots expose only elapsed time.
+/// Converts every snapshot kind into one newest-first list using each
+/// snapshot's real start instant.
 pub(crate) fn unified_activity(
     tasks: &[TaskSnapshot],
     uploads: &[UploadJobSnapshot],
     downloads: &[DownloadSnapshot],
-    now: Instant,
 ) -> Vec<ActivityItem> {
     let mut items = Vec::with_capacity(tasks.len() + uploads.len() + downloads.len());
-    items.extend(
-        tasks
-            .iter()
-            .map(|snapshot| ActivityItem::from_task(snapshot, now)),
-    );
+    items.extend(tasks.iter().map(ActivityItem::from_task));
     items.extend(uploads.iter().map(ActivityItem::from_upload));
     items.extend(downloads.iter().map(ActivityItem::from_download));
     sort_newest_first(&mut items);
@@ -468,6 +454,7 @@ mod tests {
             current_item: None,
             cancelling: false,
             elapsed_secs: 0,
+            started: Instant::now(),
             issues: Vec::new(),
             journal_error: None,
             checkpoint_failures: 0,
@@ -521,7 +508,6 @@ mod tests {
 
     #[test]
     fn running_transfer_carries_measured_progress_and_caps_at_ninety_nine() {
-        let now = Instant::now();
         let mut snapshot = task(7, TaskState::Running);
         snapshot.files_total = 2;
         snapshot.copied = 1;
@@ -536,7 +522,7 @@ mod tests {
             eta_secs: Some(4),
             progress_fraction: Some(0.75),
         });
-        let item = ActivityItem::from_task(&snapshot, now);
+        let item = ActivityItem::from_task(&snapshot);
         assert_eq!(item.key, ActivityKey::new(ActivityKind::Transfer, 7));
         assert_eq!(item.key.label(), "transfer-7");
         assert_eq!(item.kind, ActivityKind::Transfer);
@@ -554,20 +540,20 @@ mod tests {
         assert!(item.running);
         assert!(item.can_cancel);
         assert!(!item.can_retry);
-        assert_eq!(item.started_at, now - Duration::from_secs(12));
+        assert_eq!(item.started_at, snapshot.started);
 
         // A full ratio mid-flight is still capped at 99, and an unmeasured
         // speed/ETA stays absent instead of being invented.
         snapshot.progress = None;
         snapshot.bytes_copied = Some(200);
-        let capped = ActivityItem::from_task(&snapshot, now);
+        let capped = ActivityItem::from_task(&snapshot);
         assert_eq!(capped.percent, Some(99.0));
         assert_eq!(capped.speed_bps, None);
         assert_eq!(capped.eta_secs, None);
 
         // Cancellation is a request, not a terminal claim: still running.
         snapshot.cancelling = true;
-        let cancelling = ActivityItem::from_task(&snapshot, now);
+        let cancelling = ActivityItem::from_task(&snapshot);
         assert!(cancelling.running);
         assert!(cancelling.cancelling);
         assert!(!cancelling.can_cancel);
@@ -576,11 +562,10 @@ mod tests {
 
     #[test]
     fn transfer_terminal_states_only_report_full_percent_when_cleanly_completed() {
-        let now = Instant::now();
         let mut completed = task(1, TaskState::Completed);
         completed.files_total = 2;
         completed.copied = 2;
-        let item = ActivityItem::from_task(&completed, now);
+        let item = ActivityItem::from_task(&completed);
         assert_eq!(item.state, ActivityState::Completed);
         assert_eq!(item.percent, Some(100.0));
         assert!(!item.running);
@@ -591,7 +576,7 @@ mod tests {
         let mut failed = task(2, TaskState::Failed);
         failed.files_total = 2;
         failed.copied = 2;
-        let item = ActivityItem::from_task(&failed, now);
+        let item = ActivityItem::from_task(&failed);
         assert_eq!(item.state, ActivityState::Failed);
         assert_eq!(item.percent, Some(99.0));
         assert!(!item.running);
@@ -603,7 +588,7 @@ mod tests {
             is_dir: true,
             bytes: None,
         }];
-        let retryable = ActivityItem::from_task(&failed, now);
+        let retryable = ActivityItem::from_task(&failed);
         assert!(retryable.can_retry);
         assert_eq!(retryable.percent, Some(99.0));
 
@@ -613,7 +598,7 @@ mod tests {
         cancelled.pending = 1;
         cancelled.bytes_total = Some(200);
         cancelled.bytes_copied = Some(100);
-        let item = ActivityItem::from_task(&cancelled, now);
+        let item = ActivityItem::from_task(&cancelled);
         assert_eq!(item.state, ActivityState::Cancelled);
         assert_eq!(item.percent, Some(50.0));
         assert!(!item.running);
@@ -622,10 +607,9 @@ mod tests {
 
     #[test]
     fn queued_and_missing_transfer_data_stay_honest() {
-        let now = Instant::now();
         let mut queued = task(4, TaskState::Queued);
         queued.bytes_total = Some(200);
-        let item = ActivityItem::from_task(&queued, now);
+        let item = ActivityItem::from_task(&queued);
         assert_eq!(item.state, ActivityState::Queued);
         assert_eq!(item.percent, Some(0.0));
         assert!(!item.running);
@@ -634,7 +618,7 @@ mod tests {
         assert_eq!(item.eta_secs, None);
 
         // No total, no bytes and no progress: every optional value is absent.
-        let empty = ActivityItem::from_task(&task(5, TaskState::Running), now);
+        let empty = ActivityItem::from_task(&task(5, TaskState::Running));
         assert_eq!(empty.percent, None);
         assert_eq!(empty.bytes_done, None);
         assert_eq!(empty.bytes_total, None);
@@ -787,8 +771,10 @@ mod tests {
         let now = base + Duration::from_secs(100);
 
         let mut oldest = task(1, TaskState::Running);
+        oldest.started = now - Duration::from_secs(30);
         oldest.elapsed_secs = 30;
         let mut newer_task = task(2, TaskState::Running);
+        newer_task.started = now - Duration::from_secs(5);
         newer_task.elapsed_secs = 5;
 
         let mut an_upload = upload(1, UploadJobStatus::Running);
@@ -797,7 +783,7 @@ mod tests {
         let mut a_download = download(1, DownloadState::Copying);
         a_download.started = now - Duration::from_secs(1);
 
-        let items = unified_activity(&[oldest, newer_task], &[an_upload], &[a_download], now);
+        let items = unified_activity(&[oldest, newer_task], &[an_upload], &[a_download]);
         let keys: Vec<String> = items.iter().map(|item| item.key.label()).collect();
         assert_eq!(
             keys,
@@ -807,10 +793,10 @@ mod tests {
 
         // Equal ordering instants fall back to the stable key order.
         let mut tied_task = task(3, TaskState::Running);
-        tied_task.elapsed_secs = 2;
+        tied_task.started = now - Duration::from_secs(2);
         let mut tied_download = download(9, DownloadState::Copying);
         tied_download.started = now - Duration::from_secs(2);
-        let mut items = unified_activity(&[tied_task], &[], &[tied_download], now);
+        let mut items = unified_activity(&[tied_task], &[], &[tied_download]);
         assert_eq!(
             items
                 .iter()
@@ -834,7 +820,6 @@ mod tests {
             &[task(4, TaskState::Completed)],
             &[upload(2, UploadJobStatus::Completed)],
             &[],
-            now,
         );
         assert!(!any_running(&idle));
         idle.clear();
@@ -842,16 +827,81 @@ mod tests {
     }
 
     #[test]
+    fn terminal_transfer_started_at_and_order_do_not_drift_as_now_advances() {
+        let first_poll = Instant::now();
+        let later_poll = first_poll + Duration::from_secs(3_600);
+
+        // A terminal transfer started 60s before the first poll; its run lasted
+        // 5s, so `elapsed_secs` is frozen at 5, not an age.
+        let mut terminal = task(21, TaskState::Failed);
+        terminal.started = first_poll - Duration::from_secs(60);
+        terminal.elapsed_secs = 5;
+        terminal.files_total = 1;
+        terminal.copied = 1;
+        // Active rows started closer to the first poll than the terminal row.
+        let mut upload_active = upload(22, UploadJobStatus::Running);
+        upload_active.started = first_poll - Duration::from_secs(30);
+        upload_active.bytes_uploaded = 200;
+        let mut download_active = download(23, DownloadState::Copying);
+        download_active.started = first_poll - Duration::from_secs(1);
+        download_active.copied_bytes = Some(200);
+
+        let first = unified_activity(
+            &[terminal.clone()],
+            &[upload_active.clone()],
+            &[download_active.clone()],
+        );
+        let first_keys: Vec<String> = first.iter().map(|item| item.key.label()).collect();
+        assert_eq!(first_keys, vec!["download-23", "upload-22", "transfer-21"]);
+        let first_terminal = first
+            .iter()
+            .find(|item| item.key.kind == ActivityKind::Transfer)
+            .unwrap();
+        assert_eq!(first_terminal.started_at, terminal.started);
+
+        // A later poll: now moved one hour, active rows' elapsed grew with it,
+        // and the terminal row keeps its frozen duration. Nothing may reorder
+        // and the terminal row's started_at must not move.
+        let mut upload_later = upload_active.clone();
+        upload_later.elapsed_secs = later_poll
+            .saturating_duration_since(upload_later.started)
+            .as_secs();
+        let mut download_later = download_active.clone();
+        download_later.elapsed_secs = later_poll
+            .saturating_duration_since(download_later.started)
+            .as_secs();
+        let later = unified_activity(&[terminal.clone()], &[upload_later], &[download_later]);
+        let later_keys: Vec<String> = later.iter().map(|item| item.key.label()).collect();
+        let later_terminal = later
+            .iter()
+            .find(|item| item.key.kind == ActivityKind::Transfer)
+            .unwrap();
+        assert_eq!(
+            later_keys, first_keys,
+            "advancing now must not reorder rows"
+        );
+        assert_eq!(later_terminal.started_at, first_terminal.started_at);
+        assert_eq!(later_terminal.started_at, terminal.started);
+
+        // Changing elapsed_secs alone cannot shift the start instant either.
+        let mut shifted_elapsed = terminal.clone();
+        shifted_elapsed.elapsed_secs = 600;
+        assert_eq!(
+            ActivityItem::from_task(&shifted_elapsed).started_at,
+            terminal.started
+        );
+    }
+
+    #[test]
     fn keys_stay_stable_and_distinct_across_kinds_and_debug_is_redacted() {
-        let now = Instant::now();
-        let transfer = ActivityItem::from_task(&task(1, TaskState::Running), now);
+        let transfer = ActivityItem::from_task(&task(1, TaskState::Running));
         let upload = ActivityItem::from_upload(&upload(1, UploadJobStatus::Running));
         let download = ActivityItem::from_download(&download(1, DownloadState::Copying));
         assert_ne!(transfer.key, upload.key);
         assert_ne!(upload.key, download.key);
         assert_eq!(
             transfer.key,
-            ActivityItem::from_task(&task(1, TaskState::Completed), now).key
+            ActivityItem::from_task(&task(1, TaskState::Completed)).key
         );
         assert_eq!(transfer.key.label(), transfer.key.to_string());
         assert_eq!(transfer.kind.label(), "云间传输");
@@ -861,7 +911,7 @@ mod tests {
 
         let debug = format!(
             "{:?}",
-            ActivityItem::from_task(&task(1, TaskState::Running), now)
+            ActivityItem::from_task(&task(1, TaskState::Running))
         );
         assert!(debug.contains("ActivityItem"), "{debug}");
         assert!(!debug.contains("report.pdf"), "{debug}");
