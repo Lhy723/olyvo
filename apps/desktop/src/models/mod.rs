@@ -5,6 +5,8 @@ pub(crate) mod accounts_contract;
 #[allow(dead_code)]
 pub(crate) mod accounts_model;
 #[allow(dead_code)]
+pub(crate) mod activity_history;
+#[allow(dead_code)]
 pub(crate) mod activity_model;
 #[allow(dead_code)]
 pub(crate) mod backend_config_model;

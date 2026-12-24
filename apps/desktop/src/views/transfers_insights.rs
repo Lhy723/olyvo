@@ -32,8 +32,8 @@ pub(crate) struct TransferInsights {
 impl TransferInsights {
     /// `云间传输累计运行 N 次 · 已确认文件 X · 跳过同名 Y`, i.e. the line without
     /// the problem count that the bar turns into a button. The label states its
-    /// scope: in-memory upload/download session rows are excluded from these
-    /// totals and are never presented as journal evidence.
+    /// scope: upload/download rows (in-memory session or durable audit history)
+    /// are excluded from these totals and are never presented as journal evidence.
     pub(crate) fn headline_label(&self) -> String {
         format!(
             "仅云间传输累计运行 {} 次 · 已确认文件 {} · 跳过同名 {}（不含上传/下载）",

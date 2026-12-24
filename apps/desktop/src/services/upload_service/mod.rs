@@ -547,6 +547,11 @@ impl UploadService {
         self.audit.is_some()
     }
 
+    /// The shared durable upload audit handle, if the data directory exists.
+    pub(crate) fn audit(&self) -> Option<&Arc<UploadAudit>> {
+        self.audit.as_ref()
+    }
+
     /// Queues one approved upload. The service owns it from now on.
     pub(crate) fn start(
         &mut self,

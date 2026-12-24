@@ -13,9 +13,20 @@
 | M95 — unified bottom activity dock | DONE in code and unit tests | Bottom transfer pill consumes `ActivityItem` for uploads/downloads/transfers: spinner while active, per-kind actions (`cancel_activity`, `retry_activity`, `open_activity_receipt`), honest speed labels (`计算中`, `0 B/s`, measured rates), Reduce Motion gating. No on-screen animation/click observation claimed. |
 | M96 — unified transfer-history page | DONE in code and unit tests | Sidebar `TransfersView` shows upload/download session activities alongside transfer runs and durable `transfers.jsonl` rows in `进行中 / 已完成 / 失败·中断`, including filters, keyword search, counts, cancelling state (`正在取消…`), upload-only re-approved retry, download no-retry/no-receipt/no-tree, honest speed/progress and `仅当前会话` labels; session rows never merge into journal records; insights bar explicitly scoped to transfers/journal (`仅云间传输 … 不含上传/下载`). GUI unobserved. |
 
-**Boundary:** uploads/downloads are in-memory session snapshots (UploadService ≤16 terminal jobs, DownloadService ≤8 tasks), not durable journal records; ADR-0019 records the unified activity decision. On-screen GUI behavior and real-account upload/download/transfer runs remain unverified.
+**Boundary (superseded by M97–M98 below):** the M93–M96 cut kept uploads/downloads as in-memory session snapshots (then UploadService ≤16 terminal jobs, DownloadService ≤8 tasks), not durable journal records; ADR-0019 records the unified activity decision and its 2026-12-24 addendum records what changed.
 
-**Verification (2026-12-24):** `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test -p olyvo-desktop` (**779 passed / 2 ignored** default features; 772 before M96) and `cargo clippy -p olyvo-desktop --all-targets -- -D warnings` pass. No on-screen GUI observation is claimed.
+**Verification at M96 merge (historical):** `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test -p olyvo-desktop` (**779 passed / 2 ignored** default features; 772 before M96) and `cargo clippy -p olyvo-desktop --all-targets -- -D warnings` passed. No on-screen GUI observation is claimed.
+
+## Durable upload/download history and removed caps (2026-12-24, M97–M98)
+
+| Mission | Status | Evidence / boundary |
+| --- | --- | --- |
+| M97 — remove arbitrary activity caps | DONE (merged on main, `2b90cd4`) | Removed UploadService 16-task retention / 8-queue `QueueFull` / 10,000-file / depth-32 limits, TransferService 16-task / 8-queue limits, DownloadService 8-task retention / 16 drag-out cap, 64 dropped-path cap and TransfersView 60-row display cap. Every requested item is accepted/retained; approval, audit-before-write, `--ignore-existing`, cancellation kill+reap, timeouts, audit rotation and privacy bounds remain. |
+| M98 — durable upload/download history | DONE in code and unit tests | `uploads.jsonl` events reconstruct durable upload records; new private `downloads.jsonl` audit (0600/0700, lock, fsync, 1 MiB × 2 rotation, `{"olyvo_downloads":1}`) written by `DownloadService`; `refresh_history` loads both audits off the UI thread and excludes records started at/after boot; `TransfersView` renders read-only `历史记录` rows in sections, filters, keyword search, day grouping and counts; transfers/journal rows stay distinct and insights stay transfer/journal-only. GUI unobserved. |
+
+**Boundary:** durable upload/download records hold only destination-relative paths, remote-relative download sources, counts/statuses and timestamps — no local paths, sizes, durations, contents, credentials or provider output; durable rows are read-only and offer no cancel/retry/receipt/tree. Current-session rows remain `仅当前会话`. On-screen GUI behavior and real-account upload/download/transfer runs remain unverified.
+
+**Verification (2026-12-24 M98):** `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test --workspace` (**1469 passed / 4 ignored**; desktop **804 passed / 2 ignored** default features) and `cargo clippy -p olyvo-desktop --all-targets -- -D warnings` pass. No on-screen GUI observation is claimed.
 
 ## Stack refresh (2026-12-08)
 

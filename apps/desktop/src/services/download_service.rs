@@ -15,6 +15,9 @@ use crate::{
         DownloadFailure, DownloadPlan, DownloadResult, create_run_dir, destination_in,
         safe_local_name,
     },
+    services::download_audit::{
+        DownloadAudit, DownloadAuditEvent, DownloadAuditStatus, unix_ms_now,
+    },
 };
 use olyvo_domain::CloudPath;
 use olyvo_transfer::CancelToken;
@@ -23,11 +26,19 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
     time::{Duration, Instant},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// User-visible message when a durable download audit record could not be
+/// written. Fixed text so no raw OS path or error is shown; the download
+/// itself is never blocked by an audit write failure.
+pub(crate) const DOWNLOAD_AUDIT_ERROR: &str = "无法写入本地下载历史（downloads.jsonl），下载本身不受影响。请检查数据目录权限，或确认该文件不是由更新版本创建后重试。";
 
 pub(crate) type DownloadId = u64;
 
@@ -65,6 +76,10 @@ pub(crate) struct DownloadSnapshot {
     pub(crate) cancelling: bool,
     pub(crate) elapsed_secs: u64,
     pub(crate) started: Instant,
+    /// Present when the durable download audit (`downloads.jsonl`) could not
+    /// be written. The download itself still proceeds; the shell surfaces this
+    /// failure once as a non-blocking notice.
+    pub(crate) audit_error: Option<String>,
 }
 
 impl DownloadSnapshot {
@@ -386,6 +401,7 @@ enum DownloadEvent {
     State {
         id: DownloadId,
         state: DownloadState,
+        audit_error: Option<String>,
     },
     Progress {
         id: DownloadId,
@@ -472,6 +488,7 @@ pub(crate) struct DownloadService {
     next_id: DownloadId,
     base_dir: PathBuf,
     executable: PathBuf,
+    audit: Option<Arc<DownloadAudit>>,
 }
 
 impl DownloadService {
@@ -482,6 +499,25 @@ impl DownloadService {
     #[allow(dead_code)]
     pub(crate) fn new_with_signal(signal: SignalSender) -> Self {
         Self::new().with_notifier(signal)
+    }
+
+    /// Explicit audited constructor used by the shell: the service receives a
+    /// durable audit handle instead of opening one implicitly. Tests keep the
+    /// no-audit constructors above.
+    pub(crate) fn new_audited_with_signal(signal: SignalSender, audit: Arc<DownloadAudit>) -> Self {
+        Self::new_with_signal(signal).with_audit(audit)
+    }
+
+    /// Attaches the durable download audit explicitly.
+    #[must_use]
+    pub(crate) fn with_audit(mut self, audit: Arc<DownloadAudit>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// The shared durable download audit handle, if attached.
+    pub(crate) fn audit(&self) -> Option<&Arc<DownloadAudit>> {
+        self.audit.as_ref()
     }
 
     /// Attaches an async wakeup notifier fired whenever a download worker
@@ -507,6 +543,7 @@ impl DownloadService {
             next_id: 1,
             base_dir,
             executable,
+            audit: None,
         }
     }
 
@@ -559,6 +596,21 @@ impl DownloadService {
 
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
+        // Durable evidence before the copy worker starts; source is
+        // remote-relative only and never includes the local destination. A
+        // write failure is recorded on the snapshot and never blocks the
+        // download itself.
+        let started_audit_error = match &self.audit {
+            Some(audit) => audit
+                .append(&DownloadAuditEvent::DownloadStarted {
+                    id,
+                    at_unix_ms: unix_ms_now(),
+                    source: plan.source.relative_path().to_owned(),
+                })
+                .err()
+                .map(|_| DOWNLOAD_AUDIT_ERROR.to_owned()),
+            None => None,
+        };
         let cancel = CancelToken::new();
         let snapshot = DownloadSnapshot {
             id,
@@ -572,6 +624,7 @@ impl DownloadService {
             cancelling: false,
             elapsed_secs: 0,
             started: Instant::now(),
+            audit_error: started_audit_error,
         };
         self.records.push(DownloadRecord {
             snapshot,
@@ -586,6 +639,7 @@ impl DownloadService {
             destination: path,
         };
         let sender = self.sender.clone();
+        let audit = self.audit.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("olyvo-download-{id}"))
             .spawn(move || {
@@ -598,15 +652,52 @@ impl DownloadService {
                     },
                     Err(failure) => DownloadState::Failed(failure),
                 };
-                let _ = sender.send(DownloadEvent::State { id, state });
+                let audit_status = match &state {
+                    DownloadState::Finished { .. } => Some(DownloadAuditStatus::Completed),
+                    DownloadState::Failed(_) => Some(DownloadAuditStatus::Failed),
+                    DownloadState::Cancelled => Some(DownloadAuditStatus::Cancelled),
+                    DownloadState::Copying => None,
+                };
+                let mut audit_error = None;
+                if let (Some(audit), Some(status)) = (&audit, audit_status)
+                    && audit
+                        .append(&DownloadAuditEvent::DownloadFinished {
+                            id,
+                            at_unix_ms: unix_ms_now(),
+                            status,
+                        })
+                        .is_err()
+                {
+                    audit_error = Some(DOWNLOAD_AUDIT_ERROR.to_owned());
+                }
+                let _ = sender.send(DownloadEvent::State {
+                    id,
+                    state,
+                    audit_error,
+                });
             });
         if spawned.is_err() {
+            let mut audit_error = None;
+            if let Some(audit) = &self.audit
+                && audit
+                    .append(&DownloadAuditEvent::DownloadFinished {
+                        id,
+                        at_unix_ms: unix_ms_now(),
+                        status: DownloadAuditStatus::Failed,
+                    })
+                    .is_err()
+            {
+                audit_error = Some(DOWNLOAD_AUDIT_ERROR.to_owned());
+            }
             if let Some(record) = self
                 .records
                 .iter_mut()
                 .find(|record| record.snapshot.id == id)
             {
                 record.snapshot.state = DownloadState::Failed(DownloadFailure::TempDir);
+                if let Some(error) = audit_error {
+                    record.snapshot.audit_error = Some(error);
+                }
                 record.finished_at = Some(Instant::now());
             }
             return Err(DownloadFailure::TempDir);
@@ -655,7 +746,7 @@ impl DownloadService {
         let mut report = DownloadPollReport::default();
         while let Ok(event) = self.events.try_recv() {
             report.changed = true;
-            let (event_id, state) = match event {
+            let (event_id, state, audit_error) = match event {
                 DownloadEvent::Progress { id, bytes } => {
                     if let Some(record) = self
                         .records
@@ -667,7 +758,11 @@ impl DownloadService {
                     }
                     continue;
                 }
-                DownloadEvent::State { id, state } => (id, state),
+                DownloadEvent::State {
+                    id,
+                    state,
+                    audit_error,
+                } => (id, state, audit_error),
             };
             let Some(record) = self
                 .records
@@ -676,6 +771,9 @@ impl DownloadService {
             else {
                 continue;
             };
+            if let Some(error) = audit_error {
+                record.snapshot.audit_error = Some(error);
+            }
             // A cancel request can race a completed child. Report the user's
             // action: the file exists, but was not opened.
             record.snapshot.state = if record.snapshot.state.is_terminal() {
@@ -1437,6 +1535,7 @@ mod tests {
                 cancelling: false,
                 elapsed_secs: 0,
                 started: t0,
+                audit_error: None,
             },
             cancel: CancelToken::new(),
             finished_at: None,
@@ -1475,6 +1574,7 @@ mod tests {
             .send(DownloadEvent::State {
                 id,
                 state: DownloadState::Finished { bytes: Some(400) },
+                audit_error: None,
             })
             .unwrap();
         let report = service.poll(t0 + Duration::from_secs(8));
@@ -1484,5 +1584,128 @@ mod tests {
         assert_eq!(service.task(id).unwrap().speed_bps, None);
         drop(service);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn download_service_writes_private_audit_with_relative_source_only() {
+        use crate::models::activity_history::StoredActivityOutcome;
+        use crate::services::download_audit::{DownloadAudit, DownloadAuditStatus};
+        use std::sync::Arc;
+
+        let (script, shim_dir) = shim("audit-finish", "printf 'data' > \"$3\"\nexit 0");
+        let (base_service, base) = service(script.to_string_lossy().as_ref());
+        let audit = Arc::new(DownloadAudit::new(base.join("downloads.jsonl")));
+        let mut audited = base_service.with_audit(audit.clone());
+        let _id = audited.start(plan("report.pdf")).unwrap();
+        let mut finished = None;
+        for _ in 0..240 {
+            let report = audited.poll(std::time::Instant::now());
+            if let Some(snapshot) = report.finished.last() {
+                finished = Some(snapshot.state);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(finished, Some(DownloadState::Finished { .. })));
+        drop(audited);
+
+        let text = fs::read_to_string(audit.path()).unwrap();
+        assert!(text.starts_with("{\"olyvo_downloads\":1}"));
+        assert!(text.find("download_started").unwrap() < text.find("download_finished").unwrap());
+        assert!(text.contains("\"source\":\"docs/report.pdf\""));
+        assert!(!text.contains("drive:"), "the remote name is not recorded");
+        assert!(
+            !text.contains(base.to_str().unwrap()),
+            "no local path is recorded"
+        );
+        assert!(!text.contains("bytes"), "no size is recorded");
+        let history = audit.load().unwrap();
+        assert!(history.download_started(1));
+        assert_eq!(
+            history.download_finished(1),
+            Some(DownloadAuditStatus::Completed)
+        );
+        let records = history.activity_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, StoredActivityOutcome::Completed);
+        assert_eq!(records[0].path, "docs/report.pdf");
+
+        let (fail_script, fail_dir) = shim("audit-fail", "exit 7");
+        let (fail_service, fail_base) = service(fail_script.to_string_lossy().as_ref());
+        let fail_audit = Arc::new(DownloadAudit::new(fail_base.join("downloads.jsonl")));
+        let mut failed_service = fail_service.with_audit(fail_audit.clone());
+        failed_service.start(plan("broken.pdf")).unwrap();
+        let mut failed = false;
+        for _ in 0..240 {
+            let report = failed_service.poll(std::time::Instant::now());
+            if let Some(snapshot) = report.finished.last() {
+                failed = matches!(snapshot.state, DownloadState::Failed(_));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(failed);
+        drop(failed_service);
+        assert_eq!(
+            fail_audit.load().unwrap().download_finished(1),
+            Some(DownloadAuditStatus::Failed)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&fail_base);
+        let _ = fs::remove_dir_all(&shim_dir);
+        let _ = fs::remove_dir_all(&fail_dir);
+    }
+
+    #[test]
+    fn a_failing_download_audit_is_retained_without_blocking_the_download() {
+        use crate::services::download_audit::DownloadAudit;
+        use std::sync::Arc;
+
+        let (script, shim_dir) = shim("audit-broken", "printf 'data' > \"$3\"\nexit 0");
+        let (base_service, base) = service(script.to_string_lossy().as_ref());
+        let audit_path = base.join("downloads.jsonl");
+        // A newer-format header makes every append refuse instead of mixing.
+        fs::write(&audit_path, "{\"olyvo_downloads\":2}\n").unwrap();
+        let audit = Arc::new(DownloadAudit::new(&audit_path));
+        let mut audited = base_service.with_audit(audit);
+        let id = audited.start(plan("report.pdf")).unwrap();
+
+        // The failed Started write is attached to the snapshot immediately and
+        // does not prevent the download from running.
+        let snapshot = audited.task(id).unwrap();
+        assert_eq!(snapshot.state, DownloadState::Copying);
+        assert_eq!(
+            snapshot.audit_error.as_deref(),
+            Some(super::DOWNLOAD_AUDIT_ERROR)
+        );
+
+        let mut finished = None;
+        for _ in 0..240 {
+            let report = audited.poll(std::time::Instant::now());
+            if let Some(snapshot) = report.finished.last() {
+                finished = Some(snapshot.clone());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = finished.expect("download settles despite audit failure");
+        assert!(matches!(finished.state, DownloadState::Finished { .. }));
+        assert_eq!(
+            finished.audit_error.as_deref(),
+            Some(super::DOWNLOAD_AUDIT_ERROR)
+        );
+        assert_eq!(
+            audited.task(id).unwrap().audit_error.as_deref(),
+            Some(super::DOWNLOAD_AUDIT_ERROR)
+        );
+        // The incompatible audit file was never modified by the failed writes.
+        assert_eq!(
+            fs::read_to_string(&audit_path).unwrap(),
+            "{\"olyvo_downloads\":2}\n"
+        );
+        drop(audited);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shim_dir);
     }
 }

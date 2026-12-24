@@ -23,9 +23,12 @@
 //! - Records contain destination-relative paths only: no local paths, no
 //!   credentials, no file contents and no provider output.
 
+use crate::models::activity_history::{StoredActivityOutcome, StoredActivityRecord};
+use crate::models::activity_model::ActivityKind;
 use olyvo_journal::{default_data_dir, ensure_data_dir, ensure_private_file_mode};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
@@ -291,6 +294,122 @@ impl UploadAuditHistory {
             })
             .collect()
     }
+
+    /// Reconstructs durable upload history records in event sequence.
+    ///
+    /// A `JobStarted` reusing a job id that is still open closes the older
+    /// record as `Interrupted`; a record still open at end of file stays
+    /// `Interrupted`. `JobFinished` summary counts win; for an interrupted
+    /// record the `FileFinished` checkpoints provide the counts.
+    pub(crate) fn activity_records(&self) -> Vec<StoredActivityRecord> {
+        let mut records = Vec::new();
+        let mut open: BTreeMap<u64, OpenUpload> = BTreeMap::new();
+        for event in &self.events {
+            match event {
+                UploadAuditEvent::JobStarted {
+                    job_id,
+                    at_unix_ms,
+                    files,
+                    directories,
+                    destination_root,
+                } => {
+                    if let Some(previous) = open.remove(job_id) {
+                        records.push(previous.into_record(StoredActivityOutcome::Interrupted));
+                    }
+                    open.insert(
+                        *job_id,
+                        OpenUpload {
+                            job_id: *job_id,
+                            started_at_ms: *at_unix_ms,
+                            planned_files: *files,
+                            planned_directories: *directories,
+                            destination_root: destination_root.clone(),
+                            uploaded: 0,
+                            skipped: 0,
+                            failed: 0,
+                            cancelled: 0,
+                        },
+                    );
+                }
+                UploadAuditEvent::FileFinished { job_id, status, .. } => {
+                    let Some(current) = open.get_mut(job_id) else {
+                        continue;
+                    };
+                    match status {
+                        UploadAuditFileStatus::Uploaded => current.uploaded += 1,
+                        UploadAuditFileStatus::Skipped => current.skipped += 1,
+                        UploadAuditFileStatus::Failed => current.failed += 1,
+                        UploadAuditFileStatus::Cancelled => current.cancelled += 1,
+                    }
+                }
+                UploadAuditEvent::JobFinished {
+                    job_id,
+                    status,
+                    uploaded,
+                    skipped,
+                    failed,
+                    cancelled,
+                    ..
+                } => {
+                    let Some(mut current) = open.remove(job_id) else {
+                        continue;
+                    };
+                    current.uploaded = *uploaded;
+                    current.skipped = *skipped;
+                    current.failed = *failed;
+                    current.cancelled = *cancelled;
+                    let outcome = match status {
+                        UploadAuditJobStatus::Completed => StoredActivityOutcome::Completed,
+                        // Partial work is never reported as completed.
+                        UploadAuditJobStatus::CompletedWithIssues
+                        | UploadAuditJobStatus::Failed => StoredActivityOutcome::Failed,
+                        UploadAuditJobStatus::Cancelled => StoredActivityOutcome::Cancelled,
+                    };
+                    records.push(current.into_record(outcome));
+                }
+            }
+        }
+        for (_, current) in open {
+            records.push(current.into_record(StoredActivityOutcome::Interrupted));
+        }
+        records.sort_by(|left, right| {
+            left.started_at_ms
+                .cmp(&right.started_at_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        records
+    }
+}
+
+#[derive(Debug)]
+struct OpenUpload {
+    job_id: u64,
+    started_at_ms: u64,
+    planned_files: usize,
+    planned_directories: usize,
+    destination_root: String,
+    uploaded: usize,
+    skipped: usize,
+    failed: usize,
+    cancelled: usize,
+}
+
+impl OpenUpload {
+    fn into_record(self, outcome: StoredActivityOutcome) -> StoredActivityRecord {
+        StoredActivityRecord {
+            kind: ActivityKind::Upload,
+            id: self.job_id,
+            started_at_ms: self.started_at_ms,
+            path: self.destination_root,
+            outcome,
+            planned_files: self.planned_files,
+            planned_directories: self.planned_directories,
+            uploaded: self.uploaded,
+            skipped: self.skipped,
+            failed: self.failed,
+            cancelled: self.cancelled,
+        }
+    }
 }
 
 impl UploadAudit {
@@ -545,6 +664,7 @@ mod tests {
         UPLOADS_FORMAT_VERSION, UploadAudit, UploadAuditEvent, UploadAuditFileStatus,
         UploadAuditJobStatus, header_line, unix_ms_now,
     };
+    use crate::models::activity_history::StoredActivityOutcome;
     use std::{fs, path::PathBuf};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -704,5 +824,152 @@ mod tests {
     #[test]
     fn timestamp_is_a_real_epoch_reading() {
         assert!(unix_ms_now() > 1_700_000_000_000);
+    }
+
+    fn started_at(job_id: u64, at: u64, root: &str) -> UploadAuditEvent {
+        UploadAuditEvent::JobStarted {
+            job_id,
+            at_unix_ms: at,
+            files: 3,
+            directories: 2,
+            destination_root: root.to_owned(),
+        }
+    }
+
+    #[test]
+    fn activity_records_reconstruct_statuses_counts_and_interruption() {
+        let dir = temp_dir("records");
+        let audit = UploadAudit::new(dir.join("uploads.jsonl"));
+        // Session 1: id 1 completed with a skip.
+        audit.append(&started_at(1, 100, "backup/docs")).unwrap();
+        audit
+            .append(&file(1, "a.txt", UploadAuditFileStatus::Uploaded))
+            .unwrap();
+        audit
+            .append(&file(1, "taken.txt", UploadAuditFileStatus::Skipped))
+            .unwrap();
+        audit
+            .append(&UploadAuditEvent::JobFinished {
+                job_id: 1,
+                at_unix_ms: 110,
+                status: UploadAuditJobStatus::Completed,
+                uploaded: 1,
+                skipped: 1,
+                failed: 0,
+                cancelled: 0,
+            })
+            .unwrap();
+        // Session 2: id 1 reused and failed; id 2 partial counts as failed.
+        audit.append(&started_at(1, 200, "backup/other")).unwrap();
+        audit
+            .append(&file(1, "x.txt", UploadAuditFileStatus::Failed))
+            .unwrap();
+        audit
+            .append(&UploadAuditEvent::JobFinished {
+                job_id: 1,
+                at_unix_ms: 220,
+                status: UploadAuditJobStatus::Failed,
+                uploaded: 0,
+                skipped: 0,
+                failed: 1,
+                cancelled: 0,
+            })
+            .unwrap();
+        audit.append(&started_at(2, 300, "backup/partial")).unwrap();
+        audit
+            .append(&file(2, "ok.txt", UploadAuditFileStatus::Uploaded))
+            .unwrap();
+        audit
+            .append(&UploadAuditEvent::JobFinished {
+                job_id: 2,
+                at_unix_ms: 320,
+                status: UploadAuditJobStatus::CompletedWithIssues,
+                uploaded: 1,
+                skipped: 0,
+                failed: 1,
+                cancelled: 0,
+            })
+            .unwrap();
+        // Session 3: id 3 started, wrote two checkpoints, never finished;
+        // id 4 started, then id 4 was reused while still open, then finished.
+        audit.append(&started_at(3, 400, "backup/crash")).unwrap();
+        audit
+            .append(&file(3, "one.txt", UploadAuditFileStatus::Uploaded))
+            .unwrap();
+        audit
+            .append(&file(3, "two.txt", UploadAuditFileStatus::Cancelled))
+            .unwrap();
+        audit.append(&started_at(4, 500, "backup/old")).unwrap();
+        audit.append(&started_at(4, 600, "backup/new")).unwrap();
+        audit
+            .append(&UploadAuditEvent::JobFinished {
+                job_id: 4,
+                at_unix_ms: 610,
+                status: UploadAuditJobStatus::Cancelled,
+                uploaded: 0,
+                skipped: 0,
+                failed: 0,
+                cancelled: 3,
+            })
+            .unwrap();
+
+        let records = audit.load().unwrap().activity_records();
+        let summary: Vec<(u64, u64, &str, StoredActivityOutcome)> = records
+            .iter()
+            .map(|record| {
+                (
+                    record.id,
+                    record.started_at_ms,
+                    record.path.as_str(),
+                    record.outcome,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, 100, "backup/docs", StoredActivityOutcome::Completed),
+                (1, 200, "backup/other", StoredActivityOutcome::Failed),
+                (2, 300, "backup/partial", StoredActivityOutcome::Failed),
+                (3, 400, "backup/crash", StoredActivityOutcome::Interrupted),
+                (4, 500, "backup/old", StoredActivityOutcome::Interrupted),
+                (4, 600, "backup/new", StoredActivityOutcome::Cancelled),
+            ]
+        );
+        assert!(records.iter().all(|record| record.is_upload()));
+        assert_ne!(records[0].key_label(), records[1].key_label());
+
+        // Completed record uses the summary counts and planned sizes.
+        assert_eq!(records[0].planned_files, 3);
+        assert_eq!(records[0].planned_directories, 2);
+        assert_eq!(
+            records[0].upload_counts_label().as_deref(),
+            Some("已上传 1 · 跳过 1 · 失败 0 · 取消 0 · 计划文件 3 · 空文件夹 2")
+        );
+        // Interrupted record falls back to its file checkpoints and keeps
+        // no fabricated duration, size or local path.
+        assert_eq!(records[3].uploaded, 1);
+        assert_eq!(records[3].cancelled, 1);
+        assert_eq!(records[3].failed, 0);
+        assert_eq!(records[3].planned_files, 3);
+        assert!(records[3].history_note().contains("不含本地路径"));
+    }
+
+    #[test]
+    fn orphan_finish_without_start_is_ignored() {
+        let dir = temp_dir("orphan-finish");
+        let audit = UploadAudit::new(dir.join("uploads.jsonl"));
+        audit
+            .append(&UploadAuditEvent::JobFinished {
+                job_id: 9,
+                at_unix_ms: 10,
+                status: UploadAuditJobStatus::Completed,
+                uploaded: 1,
+                skipped: 0,
+                failed: 0,
+                cancelled: 0,
+            })
+            .unwrap();
+        assert!(audit.load().unwrap().activity_records().is_empty());
     }
 }

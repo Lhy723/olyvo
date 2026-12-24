@@ -4,10 +4,12 @@ use super::{
     TransferSection, UnifiedTransferItem, active_progress_fraction, active_row_animates,
     activity_kind_presentation, activity_live_presentation, activity_progress,
     activity_row_actions, counts_label, group_transfer_sections, journal_record_retryable,
-    live_speed_presentation, merge_transfer_timeline, paths_label, progress_segments,
-    record_age_label, record_state_label, retry_preview_items, retryable_timeline_count,
-    section_for_item, transfer_day, transfer_item_matches, transfer_search_text,
+    live_speed_presentation, merge_transfer_timeline, merge_transfer_timeline_with_stored,
+    paths_label, progress_segments, record_age_label, record_state_label, retry_preview_items,
+    retryable_timeline_count, section_for_item, transfer_day, transfer_item_matches,
+    transfer_search_text,
 };
+use crate::models::activity_history::{StoredActivityOutcome, StoredActivityRecord};
 use crate::models::activity_model::{ActivityItem, ActivityKey, ActivityKind, ActivityState};
 use crate::services::download_service::{DownloadSnapshot, DownloadState};
 use crate::services::transfer_service::{
@@ -675,6 +677,7 @@ fn item_run_id(item: &UnifiedTransferItem<'_>) -> String {
         UnifiedTransferItem::Session(task) => task.run_id.clone(),
         UnifiedTransferItem::Activity(activity) => activity.key.label(),
         UnifiedTransferItem::Journal(record) => record.id.clone(),
+        UnifiedTransferItem::Stored(record) => record.key_label(),
     }
 }
 
@@ -961,6 +964,7 @@ fn item_key_label(item: &UnifiedTransferItem<'_>) -> String {
         UnifiedTransferItem::Session(task) => format!("transfer-{}", task.id),
         UnifiedTransferItem::Activity(activity) => activity.key.label(),
         UnifiedTransferItem::Journal(record) => format!("journal-{}", record.id),
+        UnifiedTransferItem::Stored(record) => record.key_label(),
     }
 }
 
@@ -1394,6 +1398,7 @@ fn download_session_percent_is_capped_while_active_and_indeterminate_without_tot
         cancelling: false,
         elapsed_secs: 4,
         started: Instant::now(),
+        audit_error: None,
     };
     let item = ActivityItem::from_download(&snapshot);
     assert_eq!(item.percent, Some(99.0), "active copy never claims 100%");
@@ -1638,4 +1643,274 @@ fn session_activities_never_merge_into_journal_records_and_count_retries() {
     // Two re-approvable uploads + one resumable journal record; the download
     // flag and running upload never count.
     assert_eq!(retryable_timeline_count(&timeline), 3);
+}
+
+fn stored(
+    kind: ActivityKind,
+    id: u64,
+    started_at_ms: u64,
+    path: &str,
+    outcome: StoredActivityOutcome,
+) -> StoredActivityRecord {
+    let (planned_files, planned_directories, uploaded, skipped, failed, cancelled) = match kind {
+        ActivityKind::Upload => match outcome {
+            StoredActivityOutcome::Completed => (2, 0, 2, 0, 0, 0),
+            StoredActivityOutcome::Failed => (3, 1, 1, 0, 1, 1),
+            StoredActivityOutcome::Cancelled => (2, 0, 1, 0, 0, 1),
+            StoredActivityOutcome::Interrupted => (4, 0, 1, 0, 0, 1),
+        },
+        ActivityKind::Download | ActivityKind::Transfer => (0, 0, 0, 0, 0, 0),
+    };
+    StoredActivityRecord {
+        kind,
+        id,
+        started_at_ms,
+        path: path.to_owned(),
+        outcome,
+        planned_files,
+        planned_directories,
+        uploaded,
+        skipped,
+        failed,
+        cancelled,
+    }
+}
+
+#[test]
+fn stored_upload_and_download_records_group_filter_search_and_count() {
+    let base = 1_700_000_000_000u64;
+    let records = vec![
+        stored(
+            ActivityKind::Download,
+            1,
+            base,
+            "docs/report.pdf",
+            StoredActivityOutcome::Completed,
+        ),
+        stored(
+            ActivityKind::Upload,
+            1,
+            base + 1_000,
+            "backup/docs",
+            StoredActivityOutcome::Failed,
+        ),
+        stored(
+            ActivityKind::Download,
+            2,
+            base + 2_000,
+            "docs/open.pdf",
+            StoredActivityOutcome::Interrupted,
+        ),
+        stored(
+            ActivityKind::Upload,
+            2,
+            base + 3_000,
+            "backup/notes",
+            StoredActivityOutcome::Completed,
+        ),
+    ];
+
+    let all = merge_transfer_timeline_with_stored(&[], &[], &[], &records, TransferFilter::All, "");
+    let keys: Vec<String> = all.iter().map(item_key_label).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "upload-history-2-1700000003000",
+            "download-history-2-1700000002000",
+            "upload-history-1-1700000001000",
+            "download-history-1-1700000000000",
+        ]
+    );
+    assert_eq!(retryable_timeline_count(&all), 0);
+    assert!(
+        matches!(all[0], UnifiedTransferItem::Stored(record) if record.kind == ActivityKind::Upload)
+    );
+
+    let sections = group_transfer_sections(all);
+    assert_eq!(sections.count(TransferSection::Ongoing), 0);
+    assert_eq!(sections.count(TransferSection::Completed), 2);
+    assert_eq!(sections.count(TransferSection::FailedOrInterrupted), 2);
+    let completed: Vec<String> = sections.completed.iter().map(item_key_label).collect();
+    assert_eq!(
+        completed,
+        vec![
+            "upload-history-2-1700000003000",
+            "download-history-1-1700000000000",
+        ]
+    );
+    let failed: Vec<String> = sections
+        .failed_or_interrupted
+        .iter()
+        .map(item_key_label)
+        .collect();
+    assert_eq!(
+        failed,
+        vec![
+            "download-history-2-1700000002000",
+            "upload-history-1-1700000001000",
+        ]
+    );
+
+    assert_eq!(
+        section_for_item(&UnifiedTransferItem::Stored(&records[1])),
+        TransferSection::FailedOrInterrupted
+    );
+    assert_eq!(
+        section_for_item(&UnifiedTransferItem::Stored(&records[3])),
+        TransferSection::Completed
+    );
+
+    let active =
+        merge_transfer_timeline_with_stored(&[], &[], &[], &records, TransferFilter::Active, "");
+    assert!(active.is_empty(), "durable ledger rows are never active");
+
+    let failed_only = merge_transfer_timeline_with_stored(
+        &[],
+        &[],
+        &[],
+        &records,
+        TransferFilter::FailedOrInterrupted,
+        "",
+    );
+    let failed_keys: Vec<String> = failed_only.iter().map(item_key_label).collect();
+    assert_eq!(
+        failed_keys,
+        vec![
+            "download-history-2-1700000002000",
+            "upload-history-1-1700000001000",
+        ]
+    );
+
+    // Keyword search covers kind, stored path, status and the 历史记录 marker.
+    let search = |keyword: &str| -> Vec<String> {
+        merge_transfer_timeline_with_stored(&[], &[], &[], &records, TransferFilter::All, keyword)
+            .iter()
+            .map(item_key_label)
+            .collect()
+    };
+    assert_eq!(search("report"), vec!["download-history-1-1700000000000"]);
+    assert_eq!(
+        search("backup/docs"),
+        vec!["upload-history-1-1700000001000"]
+    );
+    assert_eq!(search("历史记录").len(), 4);
+    assert_eq!(search("已中断"), vec!["download-history-2-1700000002000"]);
+    assert_eq!(
+        search("下载"),
+        vec![
+            "download-history-2-1700000002000",
+            "download-history-1-1700000000000",
+        ]
+    );
+    assert_eq!(
+        search("上传"),
+        vec![
+            "upload-history-2-1700000003000",
+            "upload-history-1-1700000001000",
+        ]
+    );
+    assert_eq!(search("已上传 2"), vec!["upload-history-2-1700000003000"]);
+    assert!(search("不存在的关键词").is_empty());
+
+    let upload_text = transfer_search_text(&UnifiedTransferItem::Stored(&records[1]));
+    assert!(upload_text.contains("backup/docs"), "{upload_text}");
+    assert!(upload_text.contains("未完成"), "{upload_text}");
+    assert!(upload_text.contains("历史记录"), "{upload_text}");
+    assert!(upload_text.contains("已上传 1"), "{upload_text}");
+    let download_text = transfer_search_text(&UnifiedTransferItem::Stored(&records[2]));
+    assert!(download_text.contains("docs/open.pdf"), "{download_text}");
+    assert!(download_text.contains("已中断"), "{download_text}");
+    assert!(
+        transfer_item_matches(&UnifiedTransferItem::Stored(&records[0]), "REPORT"),
+        "keyword search is case-insensitive"
+    );
+
+    // Durable rows keep millisecond start instants for day grouping.
+    let record = &records[0];
+    let started_at = record.started_at_unix_secs();
+    assert_eq!(started_at, base / 1_000);
+    assert_eq!(transfer_day(started_at, started_at), TransferDay::Today);
+    assert_eq!(
+        transfer_day(started_at - 86_400, started_at),
+        TransferDay::Yesterday
+    );
+    assert_eq!(
+        transfer_day(started_at - 3 * 86_400, started_at),
+        TransferDay::Earlier
+    );
+}
+
+#[test]
+fn stored_rows_stay_distinct_from_session_activity_and_journal_rows() {
+    let mut journal = record_with(
+        TransferState::Completed,
+        &[CopyItemStatus::Copied],
+        Vec::new(),
+    );
+    journal.id = "rec-7".to_owned();
+    let tasks = [session_task(
+        "run-7",
+        "drive:x",
+        "backup:x",
+        TaskState::Completed,
+    )];
+    let activities = [activity_item(
+        ActivityKind::Upload,
+        7,
+        ActivityState::Completed,
+        "/Users/me/a",
+        "one:backup/a",
+    )];
+    let records = [journal];
+    let stored_records = [stored(
+        ActivityKind::Upload,
+        7,
+        1_700_000_000_000,
+        "backup/docs",
+        StoredActivityOutcome::Completed,
+    )];
+
+    let timeline = merge_transfer_timeline_with_stored(
+        &tasks,
+        &activities,
+        &records,
+        &stored_records,
+        TransferFilter::All,
+        "",
+    );
+    assert_eq!(timeline.len(), 4);
+    assert!(
+        timeline
+            .iter()
+            .any(|item| matches!(item, UnifiedTransferItem::Session(_)))
+    );
+    assert!(
+        timeline
+            .iter()
+            .any(|item| matches!(item, UnifiedTransferItem::Activity(_)))
+    );
+    assert!(
+        timeline
+            .iter()
+            .any(|item| matches!(item, UnifiedTransferItem::Journal(_)))
+    );
+    let stored_row = timeline
+        .iter()
+        .find_map(|item| match item {
+            UnifiedTransferItem::Stored(record) => Some(record),
+            _ => None,
+        })
+        .expect("stored row is present");
+    assert_eq!(stored_row.path, "backup/docs");
+    assert_eq!(stored_row.outcome, StoredActivityOutcome::Completed);
+    let keys: Vec<String> = timeline.iter().map(item_key_label).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "upload-7",
+            "transfer-7",
+            "journal-rec-7",
+            "upload-history-7-1700000000000",
+        ]
+    );
 }

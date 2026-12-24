@@ -19,6 +19,7 @@ use crate::infra::settings::{
     normalize_capability_timeout_ms,
 };
 use crate::infra::workspaces::Workspace;
+use crate::models::activity_history::StoredActivityHistory;
 use crate::models::activity_model::{ActivityKey, ActivityKind, unified_activity};
 use crate::models::backend_config_model::ConfigCommand;
 use crate::models::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
@@ -29,6 +30,7 @@ use crate::motion::{
     OVERLAY_MS, effective_duration_ms, effective_reduce_motion, effective_spring,
     overlay_transition,
 };
+use crate::services::download_audit::DownloadAudit;
 use crate::services::download_service::{
     DownloadId, DownloadService, DownloadSnapshot, DownloadState, DragOutRun, drag_out_plan,
     reveal_in_finder, reveal_target,
@@ -39,6 +41,7 @@ use crate::services::transfer_service::{
     TransferService,
 };
 use crate::services::update_service::UpdateService;
+use crate::services::upload_service::audit::UploadAudit;
 use crate::services::upload_service::{UploadJobSnapshot, UploadService, UploadStartError};
 use crate::session::{
     ActiveSheet, Command, Connection, FileComparePair, FocusMovement, PaneId, PaneLayout, Route,
@@ -345,6 +348,60 @@ pub(crate) fn poll_actions(report: PollReport) -> PollActions {
     }
 }
 
+/// Non-blocking notice for a finished download whose durable audit record
+/// could not be written. The download itself still succeeded; the message
+/// names the remote file and the fixed honest reason without raw errors.
+pub(crate) fn download_audit_notice(snapshot: &DownloadSnapshot) -> Option<String> {
+    snapshot
+        .audit_error
+        .as_ref()
+        .map(|error| format!("{error} · {}", snapshot.name))
+}
+
+/// Loads both durable upload and download audits off the UI thread.
+///
+/// Records started at or after the process boot instant are dropped because
+/// the in-memory session rows already cover them. An unreadable audit becomes
+/// a visible load error while the other source stays readable.
+fn load_stored_activity_history(
+    uploads: Option<&UploadAudit>,
+    downloads: Option<&DownloadAudit>,
+    boot_unix_ms: u64,
+) -> StoredActivityHistory {
+    let mut stored = StoredActivityHistory::default();
+    let mut errors = Vec::new();
+    if let Some(audit) = uploads {
+        match audit.load() {
+            Ok(history) => {
+                stored.skipped_lines += history.skipped_lines;
+                stored.unknown_events += history.unknown_events;
+                stored.records.extend(history.activity_records());
+            }
+            Err(error) => errors.push(format!(
+                "无法读取本地上传历史（{error}）。请检查数据目录权限后重试。"
+            )),
+        }
+    }
+    if let Some(audit) = downloads {
+        match audit.load() {
+            Ok(history) => {
+                stored.skipped_lines += history.skipped_lines;
+                stored.unknown_events += history.unknown_events;
+                stored.records.extend(history.activity_records());
+            }
+            Err(error) => errors.push(format!(
+                "无法读取本地下载历史（{error}）。请检查数据目录权限后重试。"
+            )),
+        }
+    }
+    if !errors.is_empty() {
+        stored.load_error = Some(errors.join(" "));
+    }
+    stored.sort_oldest_first();
+    stored.retain_started_before(boot_unix_ms);
+    stored
+}
+
 pub(crate) struct OlyvoApp {
     store: Entity<SessionStore>,
     sidebar: Entity<SidebarView>,
@@ -382,6 +439,11 @@ pub(crate) struct OlyvoApp {
     /// Drag-out download batches still waiting on at least one item.
     drag_out_runs: Vec<DragOutRun>,
     history: TransferHistory,
+    /// Durable upload/download history reconstructed from the local audits,
+    /// excluding records started in this process session.
+    stored_history: StoredActivityHistory,
+    /// Wall-clock milliseconds captured once when the process started.
+    boot_unix_ms: u64,
     history_generation: u64,
     theme_pref: ThemePreference,
     row_density: RowDensity,
@@ -756,6 +818,7 @@ impl OlyvoApp {
                 tasks.clone(),
                 session_activities,
                 self.history.clone(),
+                self.stored_history.clone(),
                 task_items,
                 cx,
             );
@@ -965,6 +1028,9 @@ impl OlyvoApp {
             .flat_map(|run| run.ids())
             .collect();
         for task in &report.finished {
+            if let Some(notice) = download_audit_notice(task) {
+                self.push_toast_kind(ToastKind::Error, &notice, cx);
+            }
             if drag_out_ids.contains(&task.id) {
                 // One summary per gesture instead of one toast per file.
                 self.note_drag_out_finished(task.clone(), cx);
@@ -1260,9 +1326,20 @@ impl OlyvoApp {
         self.history_generation = self.history_generation.wrapping_add(1);
         let generation = self.history_generation;
         let handle = self.service.journal_handle();
-        let work = cx.background_spawn(async move { transfer_service::load_history(handle) });
+        let upload_audit = self.uploads.audit().cloned();
+        let download_audit = self.downloads.audit().cloned();
+        let boot_unix_ms = self.boot_unix_ms;
+        let work = cx.background_spawn(async move {
+            let history = transfer_service::load_history(handle);
+            let stored = load_stored_activity_history(
+                upload_audit.as_deref(),
+                download_audit.as_deref(),
+                boot_unix_ms,
+            );
+            (history, stored)
+        });
         cx.spawn(async move |this, cx| {
-            let history = work.await;
+            let (history, stored) = work.await;
             let _ = this.update(cx, |app, cx| {
                 if app.history_generation != generation {
                     return;
@@ -1277,6 +1354,7 @@ impl OlyvoApp {
                     journal_path: history.journal_path.clone(),
                 };
                 app.history = history.clone();
+                app.stored_history = stored;
                 app.recent_view.update(cx, |view, cx| {
                     view.set_history(history, cx);
                 });
@@ -1776,15 +1854,25 @@ impl Render for OlyvoApp {
 mod tests {
     use super::shortcuts::tab_index_for_digit;
     use super::{
-        PollActions, compute_split_ratio, drag_out_skip_suffix, needs_elapsed_ticker, poll_actions,
-        retry_needs_directories, shows_workspace_header, uncached_drag_out_files,
-        upload_finished_notice, upload_refresh_targets,
+        PollActions, compute_split_ratio, download_audit_notice, drag_out_skip_suffix,
+        load_stored_activity_history, needs_elapsed_ticker, poll_actions, retry_needs_directories,
+        shows_workspace_header, uncached_drag_out_files, upload_finished_notice,
+        upload_refresh_targets,
     };
+    use crate::models::activity_history::StoredActivityOutcome;
+    use crate::models::activity_model::ActivityKind;
     use crate::models::upload_model::{UploadCounts, UploadJobStatus};
+    use crate::services::download_audit::{DownloadAudit, DownloadAuditEvent, DownloadAuditStatus};
+    use crate::services::download_service::{
+        DOWNLOAD_AUDIT_ERROR, DownloadSnapshot, DownloadState,
+    };
     use crate::services::transfer_service::{
         PollReport, TaskSnapshot, TaskState, TransferCapabilities,
     };
     use crate::services::upload_service::UploadJobSnapshot;
+    use crate::services::upload_service::audit::{
+        UploadAudit, UploadAuditEvent, UploadAuditJobStatus,
+    };
     use crate::session::WorkspaceView;
     use crate::theme::MIN_PANE_WIDTH;
     use crate::views::toast::ToastKind;
@@ -2247,6 +2335,153 @@ mod tests {
                 refresh_history: true,
                 refresh_destinations: vec![dest],
             }
+        );
+    }
+
+    #[test]
+    fn stored_activity_history_loads_both_audits_and_drops_current_session_records() {
+        use std::{fs, path::PathBuf};
+
+        let dir: PathBuf =
+            std::env::temp_dir().join(format!("olyvo-shell-stored-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let boot = 1_700_000_000_000u64;
+
+        let uploads = UploadAudit::new(dir.join("uploads.jsonl"));
+        uploads
+            .append(&UploadAuditEvent::JobStarted {
+                job_id: 1,
+                at_unix_ms: boot - 1_000,
+                files: 2,
+                directories: 0,
+                destination_root: "backup/docs".to_owned(),
+            })
+            .unwrap();
+        uploads
+            .append(&UploadAuditEvent::JobFinished {
+                job_id: 1,
+                at_unix_ms: boot - 900,
+                status: UploadAuditJobStatus::Completed,
+                uploaded: 2,
+                skipped: 0,
+                failed: 0,
+                cancelled: 0,
+            })
+            .unwrap();
+        uploads
+            .append(&UploadAuditEvent::JobStarted {
+                job_id: 2,
+                at_unix_ms: boot,
+                files: 1,
+                directories: 0,
+                destination_root: "backup/current".to_owned(),
+            })
+            .unwrap();
+
+        let downloads = DownloadAudit::new(dir.join("downloads.jsonl"));
+        downloads
+            .append(&DownloadAuditEvent::DownloadStarted {
+                id: 1,
+                at_unix_ms: boot - 2_000,
+                source: "docs/old.pdf".to_owned(),
+            })
+            .unwrap();
+        downloads
+            .append(&DownloadAuditEvent::DownloadFinished {
+                id: 1,
+                at_unix_ms: boot - 1_900,
+                status: DownloadAuditStatus::Completed,
+            })
+            .unwrap();
+        downloads
+            .append(&DownloadAuditEvent::DownloadStarted {
+                id: 2,
+                at_unix_ms: boot - 1_500,
+                source: "docs/open.pdf".to_owned(),
+            })
+            .unwrap();
+        downloads
+            .append(&DownloadAuditEvent::DownloadStarted {
+                id: 3,
+                at_unix_ms: boot + 10,
+                source: "docs/current.pdf".to_owned(),
+            })
+            .unwrap();
+
+        let stored = load_stored_activity_history(Some(&uploads), Some(&downloads), boot);
+        assert!(stored.load_error.is_none());
+        let summary: Vec<(ActivityKind, &str, StoredActivityOutcome)> = stored
+            .records
+            .iter()
+            .map(|record| (record.kind, record.path.as_str(), record.outcome))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    ActivityKind::Download,
+                    "docs/old.pdf",
+                    StoredActivityOutcome::Completed
+                ),
+                (
+                    ActivityKind::Download,
+                    "docs/open.pdf",
+                    StoredActivityOutcome::Interrupted
+                ),
+                (
+                    ActivityKind::Upload,
+                    "backup/docs",
+                    StoredActivityOutcome::Completed
+                ),
+            ]
+        );
+        assert_eq!(stored.interrupted_count(), 1);
+
+        // A newer-format download audit is reported as a load error without
+        // hiding the upload history.
+        fs::write(downloads.path(), "{\"olyvo_downloads\":2}\n").unwrap();
+        let stored = load_stored_activity_history(Some(&uploads), Some(&downloads), boot);
+        assert!(
+            stored
+                .load_error
+                .as_deref()
+                .is_some_and(|error| error.contains("下载历史"))
+        );
+        assert_eq!(stored.records.len(), 1);
+        assert_eq!(stored.records[0].path, "backup/docs");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_audit_failure_notice_names_the_file_and_is_absent_when_clean() {
+        let snapshot = DownloadSnapshot {
+            id: 1,
+            name: "report.pdf".to_owned(),
+            state: DownloadState::Finished { bytes: Some(4) },
+            run_dir: std::path::PathBuf::new(),
+            path: std::path::PathBuf::new(),
+            bytes: Some(4),
+            copied_bytes: Some(4),
+            speed_bps: None,
+            cancelling: false,
+            elapsed_secs: 1,
+            started: Instant::now(),
+            audit_error: None,
+        };
+        assert_eq!(download_audit_notice(&snapshot), None);
+
+        let failed = DownloadSnapshot {
+            audit_error: Some(DOWNLOAD_AUDIT_ERROR.to_owned()),
+            ..snapshot
+        };
+        let notice = download_audit_notice(&failed).expect("audit failure is surfaced");
+        assert!(notice.contains(DOWNLOAD_AUDIT_ERROR));
+        assert!(notice.contains("report.pdf"));
+        assert!(
+            !notice.contains("/tmp/"),
+            "no local path leaks into the notice"
         );
     }
 }

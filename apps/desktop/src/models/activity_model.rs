@@ -517,6 +517,7 @@ mod tests {
             cancelling: false,
             elapsed_secs: 0,
             started: Instant::now(),
+            audit_error: None,
         }
     }
 
