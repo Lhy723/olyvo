@@ -27,13 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_TASKS: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Upper bound on files one drag-out gesture downloads at once. Each item is a
-/// separate rclone child, so a runaway Finder selection stays bounded; the
-/// gesture's pure splitter reports whatever it left out.
-pub(crate) const MAX_DRAG_OUT_FILES: usize = 16;
 
 pub(crate) type DownloadId = u64;
 
@@ -526,9 +520,8 @@ impl DownloadService {
 
     /// Starts one drag-out gesture's downloads in a single private run
     /// directory, so one revealable folder holds everything the gesture
-    /// produced. Names are de-conflicted and the batch is capped at
-    /// [`MAX_DRAG_OUT_FILES`]; a per-item start failure is reported, never
-    /// counted as a download.
+    /// produced. Names are de-conflicted and every requested plan starts; a
+    /// per-item start failure is reported, never counted as a download.
     pub(crate) fn start_batch(
         &mut self,
         plans: Vec<DownloadPlan>,
@@ -540,7 +533,7 @@ impl DownloadService {
             started: Vec::new(),
             failed: Vec::new(),
         };
-        for mut plan in plans.into_iter().take(MAX_DRAG_OUT_FILES) {
+        for mut plan in plans {
             plan.name = unique_local_name(&plan.name, &mut taken);
             let source = plan.source.clone();
             match self.start_in_run(&run_dir, plan) {
@@ -586,7 +579,6 @@ impl DownloadService {
             finished_at: None,
             speed: SpeedMeter::default(),
         });
-        self.prune();
 
         let command = DownloadCommand {
             executable: self.executable.clone(),
@@ -730,7 +722,6 @@ impl DownloadService {
                 report.changed = true;
             }
         }
-        self.prune();
         report
     }
 
@@ -744,18 +735,6 @@ impl DownloadService {
             .iter()
             .find(|record| record.snapshot.id == id)
             .map(|record| &record.snapshot)
-    }
-
-    fn prune(&mut self) {
-        while self.records.len() > MAX_TASKS
-            && let Some(index) = self
-                .records
-                .iter()
-                .position(|record| record.snapshot.state.is_terminal())
-        {
-            let removed = self.records.remove(index);
-            cleanup_empty_dir(&removed.snapshot.run_dir);
-        }
     }
 }
 
@@ -879,9 +858,9 @@ fn open_with_command(result: &DownloadResult, command: &str) -> Result<(), Downl
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadService, DownloadState, DragOutRun, DragOutUpdate, MAX_DRAG_OUT_FILES,
-        complete_drag_files, drag_out_plan, reveal_target, reveal_with_command,
-        select_cached_drag_files, summarize_drag_out, unique_local_name,
+        DownloadService, DownloadState, DragOutRun, DragOutUpdate, complete_drag_files,
+        drag_out_plan, reveal_target, reveal_with_command, select_cached_drag_files,
+        summarize_drag_out, unique_local_name,
     };
     use crate::models::download_model::{
         DownloadFailure, DownloadPlan, destination_in, safe_local_name,
@@ -1318,13 +1297,26 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_is_capped_at_the_drag_out_bound() {
+    fn a_batch_starts_every_requested_file() {
         let (mut service, base) = service("/bin/false");
-        let plans = (0..MAX_DRAG_OUT_FILES + 5)
+        let plans = (0..21)
             .map(|index| plan(&format!("f{index}.pdf")))
             .collect();
         let batch = service.start_batch(plans).unwrap();
-        assert_eq!(batch.started.len(), MAX_DRAG_OUT_FILES);
+        assert_eq!(batch.started.len(), 21);
+        assert!(batch.failed.is_empty());
+        assert_eq!(service.tasks().count(), 21);
+        drop(service);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn download_records_are_kept_for_the_whole_session() {
+        let (mut service, base) = service("/bin/false");
+        for index in 0..12 {
+            service.start(plan(&format!("f{index}.pdf"))).unwrap();
+        }
+        assert_eq!(service.tasks().count(), 12);
         drop(service);
         let _ = fs::remove_dir_all(&base);
     }

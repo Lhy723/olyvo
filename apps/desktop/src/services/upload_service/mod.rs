@@ -24,9 +24,8 @@
 use crate::{
     infra::async_signal::{NotifySender, SignalSender},
     models::upload_model::{
-        MAX_UPLOAD_DEPTH, MAX_UPLOAD_FILES, UploadApproval, UploadApprovalSummary, UploadCounts,
-        UploadDirectoryEntry, UploadFileEntry, UploadFileStatus, UploadJobId, UploadJobStatus,
-        UploadManifest, is_safe_relative_path,
+        UploadApproval, UploadApprovalSummary, UploadCounts, UploadDirectoryEntry, UploadFileEntry,
+        UploadFileStatus, UploadJobId, UploadJobStatus, UploadManifest, is_safe_relative_path,
     },
 };
 use olyvo_domain::{CloudEntry, CloudPath};
@@ -58,10 +57,6 @@ mod tests;
 pub(crate) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Budget for one read-only destination listing.
 pub(crate) const UPLOAD_LIST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Terminal job rows kept in memory.
-const MAX_TASKS: usize = 16;
-/// Approved jobs waiting behind the running one.
-const MAX_QUEUED: usize = 8;
 
 // ---------------------------------------------------------------- planning
 
@@ -71,8 +66,6 @@ pub(crate) enum UploadPlanError {
     Missing,
     NotDirectory,
     Unreadable,
-    TooManyFiles,
-    TooDeep,
     /// Nothing uploadable was found (all entries were empty dirs, symlinks…).
     Empty,
 }
@@ -83,10 +76,6 @@ impl UploadPlanError {
             Self::Missing => "找不到要上传的本地文件夹。请重新选择。",
             Self::NotDirectory => "选择的本地路径不是文件夹。请选择文件夹后重试。",
             Self::Unreadable => "无法读取本地文件夹。请检查磁盘权限后重试。",
-            Self::TooManyFiles => {
-                "文件夹中的文件太多，已停止扫描（没有上传任何文件）。请分多次上传。"
-            }
-            Self::TooDeep => "文件夹层级太深，已停止扫描（没有上传任何文件）。请分开上传子文件夹。",
             Self::Empty => "文件夹中没有任何可上传的文件。",
         }
     }
@@ -96,9 +85,9 @@ impl UploadPlanError {
 ///
 /// Runs on a background thread (filesystem I/O). Symlinks, special files and
 /// names that cannot be a remote path segment are counted in
-/// [`UploadManifest::skipped_entries`], never followed. The walk is bounded by
-/// [`MAX_UPLOAD_FILES`] and [`MAX_UPLOAD_DEPTH`]; hitting a bound aborts without
-/// a partial manifest.
+/// [`UploadManifest::skipped_entries`], never followed. Every other file and
+/// directory the OS returns is planned; no count or depth limit truncates the
+/// walk.
 pub(crate) fn plan_local_upload(local_root: &Path) -> Result<UploadManifest, UploadPlanError> {
     let metadata = fs::metadata(local_root).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => UploadPlanError::Missing,
@@ -108,7 +97,7 @@ pub(crate) fn plan_local_upload(local_root: &Path) -> Result<UploadManifest, Upl
         return Err(UploadPlanError::NotDirectory);
     }
     let mut manifest = UploadManifest::default();
-    walk_local_dir(local_root, "", 0, &mut manifest)?;
+    walk_local_dir(local_root, "", &mut manifest)?;
     if manifest.is_empty() {
         return Err(UploadPlanError::Empty);
     }
@@ -118,12 +107,8 @@ pub(crate) fn plan_local_upload(local_root: &Path) -> Result<UploadManifest, Upl
 fn walk_local_dir(
     dir: &Path,
     relative: &str,
-    depth: usize,
     manifest: &mut UploadManifest,
 ) -> Result<(), UploadPlanError> {
-    if depth > MAX_UPLOAD_DEPTH {
-        return Err(UploadPlanError::TooDeep);
-    }
     let read = fs::read_dir(dir).map_err(|_| UploadPlanError::Unreadable)?;
     let mut entries: Vec<fs::DirEntry> = Vec::new();
     for entry in read {
@@ -157,11 +142,8 @@ fn walk_local_dir(
         if file_type.is_symlink() {
             manifest.skipped_entries += 1;
         } else if file_type.is_dir() {
-            walk_local_dir(&entry.path(), &child_relative, depth + 1, manifest)?;
+            walk_local_dir(&entry.path(), &child_relative, manifest)?;
         } else if file_type.is_file() {
-            if manifest.files.len() >= MAX_UPLOAD_FILES {
-                return Err(UploadPlanError::TooManyFiles);
-            }
             let bytes = entry
                 .metadata()
                 .map_err(|_| UploadPlanError::Unreadable)?
@@ -400,7 +382,6 @@ pub(crate) struct UploadPollReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UploadStartError {
     NoAudit,
-    QueueFull,
     WorkerUnavailable,
 }
 
@@ -409,9 +390,6 @@ impl UploadStartError {
         match self {
             Self::NoAudit => {
                 "无法写入本地上传记录，本次没有上传任何文件。请检查数据目录权限后重试。"
-            }
-            Self::QueueFull => {
-                "排队的上传任务已达上限，本次没有上传任何文件。请等待或取消排队任务。"
             }
             Self::WorkerUnavailable => {
                 "无法启动后台上传线程。请重启应用后重试；本次没有上传任何文件。"
@@ -578,9 +556,6 @@ impl UploadService {
         let Some(audit) = self.audit.clone() else {
             return Err(UploadStartError::NoAudit);
         };
-        if self.queue.len() >= MAX_QUEUED {
-            return Err(UploadStartError::QueueFull);
-        }
         let id = self.next_job;
         self.next_job = self.next_job.wrapping_add(1);
         let approval = UploadApproval {
@@ -800,7 +775,6 @@ impl UploadService {
             // with the rest of the queue.
             let _ = self.start_next(now, audit);
         }
-        self.prune();
         report
     }
 
@@ -875,27 +849,6 @@ impl UploadService {
             }
         }
         Ok(())
-    }
-
-    fn prune(&mut self) {
-        let excess = self
-            .records
-            .iter()
-            .filter(|record| record.snapshot.is_terminal())
-            .count()
-            .saturating_sub(MAX_TASKS);
-        if excess == 0 {
-            return;
-        }
-        let mut removed = 0;
-        self.records.retain(|record| {
-            if removed < excess && record.snapshot.is_terminal() {
-                removed += 1;
-                false
-            } else {
-                true
-            }
-        });
     }
 }
 

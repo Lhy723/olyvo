@@ -426,6 +426,52 @@ fn approved_tasks_run_fifo_and_queued_cancel_costs_no_child() {
 }
 
 #[test]
+fn more_than_old_queue_and_task_limits_are_all_accepted_and_retained() {
+    let dir = temp_dir("many-tasks");
+    let mut service = service_with_journal(&dir);
+    let backend = FakeBackend::default();
+    backend.set_delay(Duration::from_millis(10));
+    let approve = |name: &str| {
+        backend.file(&format!("drive:{name}"), 5);
+        let request = TransferRequest {
+            source: cloud("drive:"),
+            destination: cloud("backup:"),
+            items: vec![file_root(name, Some(5))],
+        };
+        plan_with_backend(&backend, &request, &CancelToken::new())
+            .unwrap()
+            .approve()
+    };
+    let ids: Vec<TaskId> = (0..20)
+        .map(|index| {
+            let name = format!("f{index}.txt");
+            service.start(approve(&name), backend.clone()).unwrap()
+        })
+        .collect();
+    assert_eq!(service.tasks().count(), 20);
+    assert_eq!(service.task(ids[0]).unwrap().state, TaskState::Running);
+    let last = ids.last().copied().unwrap();
+    assert_eq!(service.task(last).unwrap().state, TaskState::Queued);
+    assert_eq!(
+        service.task(last).unwrap().queue_position,
+        Some(19),
+        "every approved transfer waits in FIFO order"
+    );
+
+    for expected in ids {
+        let finished = run_until_terminal(&mut service, Duration::from_secs(10));
+        assert_eq!(finished.id, expected);
+        assert_eq!(finished.state, TaskState::Completed);
+    }
+    assert_eq!(
+        service.tasks().count(),
+        20,
+        "all session tasks stay visible after they finish"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn next_approved_task_starts_only_after_the_running_task_finishes() {
     let dir = temp_dir("fifo-order");
     let mut service = service_with_journal(&dir);

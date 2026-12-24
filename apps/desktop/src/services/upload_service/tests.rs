@@ -325,6 +325,28 @@ fn planning_skips_symlinks_instead_of_following_them() {
 }
 
 #[test]
+fn planning_walks_deep_folders_without_a_depth_or_file_cap() {
+    let root = temp_dir("plan-deep");
+    let mut deep = root.clone();
+    for level in 0..40 {
+        deep.push(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("deep.txt"), b"x").unwrap();
+    for index in 0..40 {
+        fs::write(root.join(format!("f{index}.txt")), b"x").unwrap();
+    }
+    let manifest = plan_local_upload(&root).unwrap();
+    assert_eq!(manifest.files.len(), 41);
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|file| file.relative_path.ends_with("deep.txt"))
+    );
+}
+
+#[test]
 fn planning_refuses_missing_files_and_empty_folders() {
     let root = temp_dir("plan-errors");
     assert_eq!(
@@ -518,6 +540,42 @@ fn cancelling_a_queued_job_settles_rows_and_keeps_it_reapprovable() {
     let retried = wait_terminal(&mut service, retry);
     assert_eq!(retried.status, UploadJobStatus::Completed);
     assert_eq!(retried.counts.uploaded, 1);
+}
+
+#[test]
+fn more_than_old_queue_limit_standalone_approvals_all_start_in_order() {
+    let dir = temp_dir("many-queue");
+    let audit = Arc::new(UploadAudit::new(dir.join("uploads.jsonl")));
+    let fake = FakeBackend::with_audit(audit.path());
+    fake.block("one:backup/f0.txt");
+    let local = temp_dir("many-queue-local");
+    let names: Vec<String> = (0..12).map(|index| format!("f{index}.txt")).collect();
+    for name in &names {
+        fs::write(local.join(name), b"x").unwrap();
+    }
+    let mut service = UploadService::new(Arc::new(fake.clone()), Some(audit));
+    let mut ids = Vec::new();
+    for name in &names {
+        let approval = approval(&local, "one:backup", &[(name.as_str(), 1)], &[]);
+        ids.push(service.start(approval, Instant::now()).unwrap());
+    }
+    assert_eq!(service.jobs().count(), 12);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fake.uploads().is_empty() {
+        service.poll(Instant::now());
+        assert!(Instant::now() < deadline, "the first upload never started");
+        thread::sleep(Duration::from_millis(5));
+    }
+    for id in &ids {
+        if !service.job(*id).unwrap().is_terminal() {
+            service.cancel(*id, Instant::now());
+        }
+    }
+    for id in ids {
+        let snapshot = wait_terminal(&mut service, id);
+        assert!(snapshot.is_terminal());
+    }
+    assert_eq!(fake.uploads().len(), 1, "queued jobs wait for the first");
 }
 
 #[test]

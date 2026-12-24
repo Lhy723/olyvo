@@ -1,9 +1,8 @@
 //! Cached `TransfersView` (`views/transfers.rs`, Task 9 / spec §5.3.8).
 //!
 //! Displays three evidence sources in one newest-first timeline:
-//! 1. Current-session transfer runs (`TaskSnapshot`s owned by `TransferService`,
-//!    capped at 16 in memory) with live progress, `取消`, `重试`, and `查看回执`
-//!    opening `ReceiptSheet`.
+//! 1. Current-session transfer runs (`TaskSnapshot`s owned by `TransferService`)
+//!    with live progress, `取消`, `重试`, and `查看回执` opening `ReceiptSheet`.
 //! 2. In-memory upload/download session snapshots (`ActivityItem`s from
 //!    `UploadService` / `DownloadService`) with live speed/ETA honesty, inline
 //!    cancel and upload-only re-approved retry. They are never journal records.
@@ -56,9 +55,6 @@ use std::time::{Duration, Instant};
 pub(crate) mod transfers_tree;
 
 pub(crate) use crate::services::transfer_service::TransferHistory;
-
-/// Maximum historical journal rows rendered in `TransfersView`.
-const MAX_VISIBLE_RECORDS: usize = 60;
 
 pub(crate) type TransferCancelHandler = Rc<dyn Fn(TaskId, &mut App)>;
 pub(crate) type TransferPrioritizeHandler = Rc<dyn Fn(TaskId, &mut App)>;
@@ -885,9 +881,8 @@ pub(crate) fn retryable_timeline_count(items: &[UnifiedTransferItem<'_>]) -> usi
 ///
 /// The keyword is narrowed over in-memory fields only, so typing re-renders from
 /// data the view already holds. Upload/download activities stay separate
-/// `Activity` rows and are never folded into journal records. Journal rows are
-/// still capped at [`MAX_VISIBLE_RECORDS`] *after* they match, so a keyword
-/// never silently truncates the matches it found.
+/// `Activity` rows and are never folded into journal records. Every matching
+/// journal row is rendered without a count cap.
 pub(crate) fn merge_transfer_timeline<'a>(
     tasks: &'a [TaskSnapshot],
     activities: &'a [ActivityItem],
@@ -931,7 +926,6 @@ pub(crate) fn merge_transfer_timeline<'a>(
             out.push(item);
         }
     }
-    let mut journal_added = 0;
     for record in records.iter().rev() {
         if seen_run_ids.contains(record.id.as_str()) {
             continue;
@@ -947,10 +941,6 @@ pub(crate) fn merge_transfer_timeline<'a>(
         let item = UnifiedTransferItem::Journal(record);
         if include && matches_keyword(&item) {
             out.push(item);
-            journal_added += 1;
-            if journal_added >= MAX_VISIBLE_RECORDS {
-                break;
-            }
         }
     }
     let now = now_unix_secs();
@@ -2269,24 +2259,6 @@ impl Render for TransfersView {
                     section_rows.child(self.render_transfer_section(section, items, &palette, cx));
             }
             unified_card = unified_card.child(section_rows);
-            // The cap note only describes the unfiltered timeline: a keyword
-            // match list is already what the user asked for.
-            if self.filter == TransferFilter::All
-                && keyword.trim().is_empty()
-                && self.history.records.len() > MAX_VISIBLE_RECORDS
-            {
-                unified_card = unified_card.child(
-                    div()
-                        .text_xs()
-                        .font_features(tabular_figures())
-                        .text_color(palette.text_subtle)
-                        .child(SharedString::from(format!(
-                            "历史记录最多展示最近 {} 条，日志共 {} 条。",
-                            MAX_VISIBLE_RECORDS,
-                            self.history.records.len()
-                        ))),
-                );
-            }
         }
 
         if let Some(path) = &self.history.journal_path {
