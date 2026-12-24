@@ -348,6 +348,16 @@ pub(crate) fn poll_actions(report: PollReport) -> PollActions {
     }
 }
 
+/// Non-blocking notice for a finished download whose durable audit record
+/// could not be written. The download itself still succeeded; the message
+/// names the remote file and the fixed honest reason without raw errors.
+pub(crate) fn download_audit_notice(snapshot: &DownloadSnapshot) -> Option<String> {
+    snapshot
+        .audit_error
+        .as_ref()
+        .map(|error| format!("{error} · {}", snapshot.name))
+}
+
 /// Loads both durable upload and download audits off the UI thread.
 ///
 /// Records started at or after the process boot instant are dropped because
@@ -1018,6 +1028,9 @@ impl OlyvoApp {
             .flat_map(|run| run.ids())
             .collect();
         for task in &report.finished {
+            if let Some(notice) = download_audit_notice(task) {
+                self.push_toast_kind(ToastKind::Error, &notice, cx);
+            }
             if drag_out_ids.contains(&task.id) {
                 // One summary per gesture instead of one toast per file.
                 self.note_drag_out_finished(task.clone(), cx);
@@ -1841,14 +1854,18 @@ impl Render for OlyvoApp {
 mod tests {
     use super::shortcuts::tab_index_for_digit;
     use super::{
-        PollActions, compute_split_ratio, drag_out_skip_suffix, load_stored_activity_history,
-        needs_elapsed_ticker, poll_actions, retry_needs_directories, shows_workspace_header,
-        uncached_drag_out_files, upload_finished_notice, upload_refresh_targets,
+        PollActions, compute_split_ratio, download_audit_notice, drag_out_skip_suffix,
+        load_stored_activity_history, needs_elapsed_ticker, poll_actions, retry_needs_directories,
+        shows_workspace_header, uncached_drag_out_files, upload_finished_notice,
+        upload_refresh_targets,
     };
     use crate::models::activity_history::StoredActivityOutcome;
     use crate::models::activity_model::ActivityKind;
     use crate::models::upload_model::{UploadCounts, UploadJobStatus};
     use crate::services::download_audit::{DownloadAudit, DownloadAuditEvent, DownloadAuditStatus};
+    use crate::services::download_service::{
+        DOWNLOAD_AUDIT_ERROR, DownloadSnapshot, DownloadState,
+    };
     use crate::services::transfer_service::{
         PollReport, TaskSnapshot, TaskState, TransferCapabilities,
     };
@@ -2435,5 +2452,36 @@ mod tests {
         assert_eq!(stored.records[0].path, "backup/docs");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_audit_failure_notice_names_the_file_and_is_absent_when_clean() {
+        let snapshot = DownloadSnapshot {
+            id: 1,
+            name: "report.pdf".to_owned(),
+            state: DownloadState::Finished { bytes: Some(4) },
+            run_dir: std::path::PathBuf::new(),
+            path: std::path::PathBuf::new(),
+            bytes: Some(4),
+            copied_bytes: Some(4),
+            speed_bps: None,
+            cancelling: false,
+            elapsed_secs: 1,
+            started: Instant::now(),
+            audit_error: None,
+        };
+        assert_eq!(download_audit_notice(&snapshot), None);
+
+        let failed = DownloadSnapshot {
+            audit_error: Some(DOWNLOAD_AUDIT_ERROR.to_owned()),
+            ..snapshot
+        };
+        let notice = download_audit_notice(&failed).expect("audit failure is surfaced");
+        assert!(notice.contains(DOWNLOAD_AUDIT_ERROR));
+        assert!(notice.contains("report.pdf"));
+        assert!(
+            !notice.contains("/tmp/"),
+            "no local path leaks into the notice"
+        );
     }
 }

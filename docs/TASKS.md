@@ -26,7 +26,7 @@
 
 **Boundary:** durable upload/download records hold only destination-relative paths, remote-relative download sources, counts/statuses and timestamps — no local paths, sizes, durations, contents, credentials or provider output; durable rows are read-only and offer no cancel/retry/receipt/tree. Current-session rows remain `仅当前会话`. On-screen GUI behavior and real-account upload/download/transfer runs remain unverified.
 
-**Verification (2026-12-24 M98):** `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test --workspace` (**1342 passed / 2 ignored**; desktop **802 passed / 2 ignored** default features) and `cargo clippy -p olyvo-desktop --all-targets -- -D warnings` pass. No on-screen GUI observation is claimed.
+**Verification (2026-12-24 M98):** `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test --workspace` (**1469 passed / 4 ignored**; desktop **804 passed / 2 ignored** default features) and `cargo clippy -p olyvo-desktop --all-targets -- -D warnings` pass. No on-screen GUI observation is claimed.
 
 ## Stack refresh (2026-12-08)
 

@@ -1398,6 +1398,7 @@ fn download_session_percent_is_capped_while_active_and_indeterminate_without_tot
         cancelling: false,
         elapsed_secs: 4,
         started: Instant::now(),
+        audit_error: None,
     };
     let item = ActivityItem::from_download(&snapshot);
     assert_eq!(item.percent, Some(99.0), "active copy never claims 100%");

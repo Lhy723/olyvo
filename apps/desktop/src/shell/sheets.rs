@@ -252,6 +252,7 @@ impl OlyvoApp {
             cancelling: false,
             elapsed_secs: 0,
             started: Instant::now(),
+            audit_error: None,
         };
         let _ = download_sheet::open_download_sheet(snapshot, Rc::new(|_, _| {}), window, cx);
     }
