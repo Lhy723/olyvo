@@ -2,24 +2,26 @@
 //!
 //! The trigger is a compact icon-only button in the bottom `StatusBarView`
 //! ([`PillTriggerModel`]); clicking it opens a `380px` message/task list card
-//! anchored above the status bar:
+//! anchored above the status bar. Rows cover every unified
+//! [`crate::models::activity_model::ActivityItem`]: uploads, downloads and
+//! cloud-to-cloud transfers alike.
 //! - Hidden automatically when idle and there are no active, unseen, or
 //!   interrupted journal tasks (`should_show_pill`).
-//! - The trigger shows a spinner while a task runs, a state-colored icon
-//!   otherwise, and a numeric badge for interrupted or unseen task counts.
+//! - The trigger shows a spinner while any upload, download or transfer is
+//!   active (running or queued), a state-colored icon otherwise, and a numeric
+//!   badge for interrupted or unseen counts.
 //! - Expanded card entrance fades over `micro_transition()` (`135ms` ease-out),
 //!   collapsing to a single frame under Reduce Motion.
 //! - Surfacing startup `Interrupted` journal runs in amber on first paint so
 //!   crashed transfers are never hidden silently.
-//! - Progress bar caps at `99%` (`display_progress_percent`) while running,
-//!   verifying, or cancelling, returning `100` ONLY after terminal verified
-//!   completion.
-//! - Cancellation shows `"正在取消…"` until the adapter confirms the child
-//!   process has been killed and reaped (`TaskState::Cancelled` -> `"已取消"`).
+//! - A progress bar renders only when the model has a real percent (capped at
+//!   `99` while active); an indeterminate row never paints a filled bar.
+//! - Cancellation shows `"正在取消…"` and disables repeat cancel until the
+//!   service confirms the terminal `Cancelled` state.
 
 use crate::infra::settings::MotionPreference;
+use crate::models::activity_model::{ActivityItem, ActivityKey, ActivityKind, ActivityState};
 use crate::motion::{effective_reduce_motion, micro_transition};
-use crate::services::transfer_service::{TaskId, TaskSnapshot, TaskState};
 use crate::theme::palette::{DOCK_MAX_HEIGHT, Palette, tabular_figures};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TransitionState;
@@ -30,36 +32,37 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use olyvo_transfer::TransferPhase;
 use std::rc::Rc;
+use std::time::Duration;
 
 const EXPANDED_WIDTH: Pixels = px(380.);
 
 /// Side of the icon-only trigger button mounted in the `28px` status bar.
 pub(crate) const TRIGGER_SIZE: Pixels = px(24.);
 
-pub(crate) type PillCancelHandler = Rc<dyn Fn(TaskId, &mut App)>;
-pub(crate) type PillRetryTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut App)>;
-pub(crate) type PillOpenReceiptHandler = Rc<dyn Fn(TaskSnapshot, &mut Window, &mut App)>;
+pub(crate) type PillCancelHandler = Rc<dyn Fn(ActivityKey, &mut App)>;
+pub(crate) type PillRetryHandler = Rc<dyn Fn(ActivityKey, &mut Window, &mut App)>;
+pub(crate) type PillOpenReceiptHandler = Rc<dyn Fn(ActivityKey, &mut Window, &mut App)>;
 pub(crate) type PillOpenHistoryHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Determines whether the status-bar transfer trigger should be visible.
 ///
-/// Hidden when idle (`tasks` has no running runs and no unseen terminal runs)
-/// and either `interrupted_journal_count == 0` or `dismissed` is true for idle
-/// startup alerts. An active running task ALWAYS shows the trigger.
+/// Hidden when idle (`activities` has no active upload, download or transfer
+/// and no unseen terminal items) and either `interrupted_journal_count == 0` or
+/// `dismissed` is true for idle startup alerts. An active item ALWAYS shows
+/// the trigger.
 pub(crate) fn should_show_pill(
-    tasks: &[TaskSnapshot],
+    activities: &[ActivityItem],
     interrupted_journal_count: usize,
     dismissed: bool,
 ) -> bool {
-    if tasks.iter().any(TaskSnapshot::is_running) {
+    if activities.iter().any(ActivityItem::is_active) {
         return true;
     }
     if dismissed {
         return false;
     }
-    !tasks.is_empty() || interrupted_journal_count > 0
+    !activities.is_empty() || interrupted_journal_count > 0
 }
 
 /// Semantic color of the compact status-bar transfer trigger.
@@ -78,11 +81,12 @@ pub(crate) enum PillTriggerTone {
 /// idle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PillTriggerModel {
-    /// Show a spinner instead of the static icon.
+    /// Show a spinner instead of the static icon while any activity is active
+    /// (running or queued), across uploads, downloads and transfers.
     pub running: bool,
     pub tone: PillTriggerTone,
-    /// Numeric badge: interrupted startup runs, multiple running tasks, or
-    /// unseen terminal tasks.
+    /// Numeric badge: interrupted startup runs, multiple active activities, or
+    /// unseen terminal items.
     pub badge: Option<usize>,
     pub badge_tone: PillTriggerTone,
     /// Whether the message/task list popover is open.
@@ -97,20 +101,39 @@ pub(crate) fn toggled_expansion(expanded: bool) -> bool {
     !expanded
 }
 
+/// Whether a newly synced list should un-dismiss the pill: an active item
+/// appears, any new activity key appears, or the interrupted journal count
+/// grew.
+pub(crate) fn should_reset_dismissal(
+    previous: &[ActivityItem],
+    next: &[ActivityItem],
+    previous_interrupted: usize,
+    next_interrupted: usize,
+) -> bool {
+    let had_active = previous.iter().any(ActivityItem::is_active);
+    let has_active = next.iter().any(ActivityItem::is_active);
+    let has_new_activity = next
+        .iter()
+        .any(|item| previous.iter().all(|old| old.key != item.key));
+    (!had_active && has_active) || has_new_activity || next_interrupted > previous_interrupted
+}
+
 /// Builds the compact trigger snapshot from the same visibility rules as the
 /// expanded card. Returns `None` while the trigger must stay hidden.
 pub(crate) fn pill_trigger_model(
-    tasks: &[TaskSnapshot],
+    activities: &[ActivityItem],
     interrupted_journal_count: usize,
     dismissed: bool,
     expanded: bool,
 ) -> Option<PillTriggerModel> {
-    if !should_show_pill(tasks, interrupted_journal_count, dismissed) {
+    if !should_show_pill(activities, interrupted_journal_count, dismissed) {
         return None;
     }
-    let running_count = tasks.iter().filter(|task| task.is_running()).count();
-    let running = running_count > 0;
-    let has_failed = tasks.iter().any(|task| task.state == TaskState::Failed);
+    let active_count = activities.iter().filter(|item| item.is_active()).count();
+    let running = active_count > 0;
+    let has_failed = activities
+        .iter()
+        .any(|item| item.state == ActivityState::Failed);
     let tone = if running {
         PillTriggerTone::Accent
     } else if interrupted_journal_count > 0 {
@@ -122,10 +145,10 @@ pub(crate) fn pill_trigger_model(
     };
     let badge = if interrupted_journal_count > 0 {
         Some(interrupted_journal_count)
-    } else if running_count > 1 {
-        Some(running_count)
-    } else if !running && !tasks.is_empty() {
-        Some(tasks.len())
+    } else if active_count > 1 {
+        Some(active_count)
+    } else if !running && !activities.is_empty() {
+        Some(activities.len())
     } else {
         None
     };
@@ -134,18 +157,18 @@ pub(crate) fn pill_trigger_model(
     } else {
         tone
     };
-    let summary = summary_text_for(tasks, interrupted_journal_count);
-    // The badge is a separate signal from the running/last-task summary, so
+    let summary = summary_text_for(activities, interrupted_journal_count);
+    // The badge is a separate signal from the running/last-item summary, so
     // spell out what it counts whenever the summary does not already say it.
-    // Combined states (running + interrupted, multiple unseen terminal tasks)
+    // Combined states (active + interrupted, multiple unseen terminal items)
     // must name both the summary and the badge count to hover and screen
     // readers, not leave the badge unexplained.
     let badge_detail = if interrupted_journal_count > 0 {
         Some(format!("{interrupted_journal_count} 个上次中断任务待处理"))
-    } else if running_count > 1 {
-        Some(format!("{running_count} 个后台传输"))
-    } else if !running && !tasks.is_empty() {
-        Some(format!("{} 个任务", tasks.len()))
+    } else if active_count > 1 {
+        Some(format!("{active_count} 个后台传输"))
+    } else if !running && !activities.is_empty() {
+        Some(format!("{} 个任务", activities.len()))
     } else {
         None
     };
@@ -173,35 +196,44 @@ pub(crate) fn pill_trigger_model(
     })
 }
 
-fn summary_text_for(tasks: &[TaskSnapshot], interrupted_journal_count: usize) -> SharedString {
-    let running: Vec<&TaskSnapshot> = tasks.iter().filter(|t| t.is_running()).collect();
-    if let Some(first) = running.first() {
-        let chip = status_chip_label_for_task(first);
-        let pct = display_progress_percent(first)
-            .map(|p| format!(" {p}%"))
+fn summary_text_for(activities: &[ActivityItem], interrupted_journal_count: usize) -> SharedString {
+    let active: Vec<&ActivityItem> = activities.iter().filter(|item| item.is_active()).collect();
+    if let Some(first) = active.first() {
+        let chip = activity_chip_label(first);
+        let pct = activity_percent_label(first)
+            .map(|pct| format!(" {pct}"))
             .unwrap_or_default();
-        if running.len() > 1 {
-            return SharedString::from(format!("{chip}{pct} · 共 {} 个后台传输", running.len()));
+        // Live throughput of the first active item: the measured rate, and an
+        // ETA only when one was actually measured.
+        let live = if first.running {
+            crate::views::format::activity_speed_label(first)
+                .map(|speed| {
+                    let mut parts = vec![speed.to_string()];
+                    if let Some(eta) = crate::views::format::transfer_eta_label(first.eta_secs) {
+                        parts.push(eta.to_string());
+                    }
+                    format!(" · {}", parts.join(" · "))
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let quota = first
+            .bandwidth_label
+            .as_deref()
+            .map(|label| format!(" · {label}"))
+            .unwrap_or_default();
+        if active.len() > 1 {
+            return SharedString::from(format!(
+                "{} · {chip}{pct}{live} · 共 {} 个后台传输",
+                first.kind.label(),
+                active.len()
+            ));
         }
-        // Live throughput of the one running task: the measured rate, and an
-        // ETA only when rclone estimated one. With several running tasks the
-        // numbers are omitted, because they would belong to an unnamed one.
-        let live = first
-            .progress
-            .map(|progress| {
-                let mut parts = vec![
-                    crate::views::format::transfer_speed_label(progress.speed_bps).to_string(),
-                ];
-                if let Some(eta) = crate::views::format::transfer_eta_label(progress.eta_secs) {
-                    parts.push(eta.to_string());
-                }
-                format!(" · {}", parts.join(" · "))
-            })
-            .unwrap_or_default();
         return SharedString::from(format!(
-            "{chip}{pct}{live} · {} · {}",
-            first.progress_label(),
-            first.bandwidth_label()
+            "{} · {chip}{pct}{live}{quota} · {}",
+            first.kind.label(),
+            first.title
         ));
     }
 
@@ -209,87 +241,99 @@ fn summary_text_for(tasks: &[TaskSnapshot], interrupted_journal_count: usize) ->
         return SharedString::from(format!("{interrupted_journal_count} 个上次中断任务待处理"));
     }
 
-    if let Some(latest) = tasks.last() {
+    if let Some(latest) = activities.first() {
+        let pct = activity_percent_label(latest)
+            .map(|pct| format!(" {pct}"))
+            .unwrap_or_default();
         return SharedString::from(format!(
-            "{} · {}",
-            status_chip_label_for_task(latest),
-            latest.progress_label()
+            "{} · {}{pct} · {}",
+            latest.kind.label(),
+            activity_chip_label(latest),
+            latest.title
         ));
     }
 
     SharedString::from("传输空闲")
 }
 
-/// Computes an honest integer percentage `[0, 100]` for a task's progress bar.
-///
-/// Honesty rule (spec §5.3.8):
-/// - While running, verifying, or cancelling, percentage is strictly capped at
-///   `99` even if item counts or copied bytes equal 100%, so the UI never
-///   claims completion before verification settles.
-/// - Returns `Some(100)` ONLY on `TaskState::Completed` when the run finished
-///   all items cleanly.
-/// - Incomplete failed/cancelled runs return their actual unfinished fraction
-///   capped at `99` (never `100`).
-pub(crate) fn display_progress_percent(task: &TaskSnapshot) -> Option<u8> {
-    if task.cancelling && task.is_running() {
-        return raw_progress_percent(task).map(|p| p.min(99));
-    }
-    match task.state {
-        TaskState::Queued => None,
-        TaskState::Running => raw_progress_percent(task).map(|p| p.min(99)),
-        TaskState::Completed => {
-            if task.failed == 0 && task.pending == 0 {
-                Some(100)
-            } else {
-                raw_progress_percent(task).map(|p| p.min(99))
-            }
-        }
-        TaskState::Failed | TaskState::Cancelled => raw_progress_percent(task).map(|p| p.min(99)),
+/// Maps an activity's state and explicit `cancelling` flag to the status chip
+/// label. An active item with `cancelling == true` ALWAYS renders
+/// `"正在取消…"` until the service confirms the terminal `Cancelled` state.
+pub(crate) fn activity_chip_label(item: &ActivityItem) -> &'static str {
+    if item.is_active() && item.cancelling {
+        "正在取消…"
+    } else {
+        item.state.label()
     }
 }
 
-fn raw_progress_percent(task: &TaskSnapshot) -> Option<u8> {
-    if let (Some(copied), Some(total)) = (task.bytes_copied, task.bytes_total)
-        && total > 0
-    {
-        let pct = ((copied as u128 * 100) / total as u128).min(100) as u8;
-        return Some(pct);
-    }
-    let total_items = task.total();
-    if total_items > 0 {
-        let pct = ((task.done() as u128 * 100) / total_items as u128).min(100) as u8;
-        return Some(pct);
-    }
-    None
+/// Honest integer percent label, present only when the model has a real
+/// fraction.
+pub(crate) fn activity_percent_label(item: &ActivityItem) -> Option<String> {
+    item.percent
+        .map(|percent| format!("{}%", percent.clamp(0.0, 100.0).round() as u32))
 }
 
-/// Maps `TaskState` and the explicit `cancelling` flag to the status chip label.
-/// `TaskState::Running` with `cancelling == true` ALWAYS renders `"正在取消…"`
-/// until child kill+reap confirms `TaskState::Cancelled` -> `"已取消"`.
-pub(crate) fn status_chip_label_for_task(task: &TaskSnapshot) -> &'static str {
-    if task.is_running() && task.cancelling {
-        return "正在取消…";
+/// `source → destination`, falling back to whichever side is present and then
+/// the stable title.
+pub(crate) fn activity_route_label(item: &ActivityItem) -> String {
+    match (
+        item.source.trim().is_empty(),
+        item.destination.trim().is_empty(),
+    ) {
+        (false, false) => format!("{} → {}", item.source, item.destination),
+        (false, true) => item.source.clone(),
+        (true, false) => item.destination.clone(),
+        (true, true) => item.title.clone(),
     }
-    if task.is_running() && task.phase == Some(TransferPhase::Verifying) {
-        return "校验中…";
-    }
-    status_chip_label(task.state)
 }
 
-/// Maps a [`TaskState`] directly to its status chip label.
-pub(crate) fn status_chip_label(state: TaskState) -> &'static str {
-    match state {
-        TaskState::Queued => "排队中",
-        TaskState::Running => "进行中",
-        TaskState::Completed => "已完成",
-        TaskState::Failed => "未完成",
-        TaskState::Cancelled => "已取消",
+/// Kind glyph for one unified activity row.
+pub(crate) fn activity_kind_icon(kind: ActivityKind) -> IconName {
+    match kind {
+        ActivityKind::Upload => IconName::Upload,
+        ActivityKind::Download => IconName::Download,
+        ActivityKind::Transfer => IconName::ArrowLeftRight,
+    }
+}
+
+/// Fraction `[0, 1]` for the row progress bar; `None` when the row is
+/// indeterminate (no fake filled bar).
+pub(crate) fn activity_bar_fraction(item: &ActivityItem) -> Option<f32> {
+    item.percent
+        .map(|percent| percent.clamp(0.0, 100.0) / 100.0)
+}
+
+/// Per-row animation is allowed only while the item is active and Reduce
+/// Motion is off; Reduce Motion keeps a static kind icon.
+pub(crate) fn activity_row_animates(item: &ActivityItem, reduce_motion: bool) -> bool {
+    item.is_active() && !reduce_motion
+}
+
+/// Which row actions an activity offers, derived from its model flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivityRowActions {
+    Active { cancel_enabled: bool },
+    Terminal { retry: bool, receipt: bool },
+}
+
+pub(crate) fn activity_row_actions(item: &ActivityItem) -> ActivityRowActions {
+    if item.is_active() {
+        return ActivityRowActions::Active {
+            cancel_enabled: item.can_cancel,
+        };
+    }
+    ActivityRowActions::Terminal {
+        retry: item.can_retry,
+        // Receipts exist only for terminal cloud-to-cloud transfers; uploads
+        // and downloads never offer one.
+        receipt: item.kind == ActivityKind::Transfer && item.state.is_terminal(),
     }
 }
 
 /// Status-bar transfer trigger state and its anchored `380px` task-list popover.
 pub(crate) struct TransferPillView {
-    tasks: Vec<TaskSnapshot>,
+    activities: Vec<ActivityItem>,
     interrupted_journal_count: usize,
     expanded: bool,
     dismissed: bool,
@@ -300,7 +344,7 @@ pub(crate) struct TransferPillView {
     /// `micro_transition` (immediately under Reduce Motion) and collapse cleanly.
     expand_transition: TransitionState<f32>,
     on_cancel: PillCancelHandler,
-    on_retry_task: PillRetryTaskHandler,
+    on_retry: PillRetryHandler,
     on_open_receipt: PillOpenReceiptHandler,
     on_open_history: PillOpenHistoryHandler,
 }
@@ -308,19 +352,19 @@ pub(crate) struct TransferPillView {
 impl TransferPillView {
     pub(crate) fn new(
         on_cancel: PillCancelHandler,
-        on_retry_task: PillRetryTaskHandler,
+        on_retry: PillRetryHandler,
         on_open_receipt: PillOpenReceiptHandler,
         on_open_history: PillOpenHistoryHandler,
     ) -> Self {
         Self {
-            tasks: Vec::new(),
+            activities: Vec::new(),
             interrupted_journal_count: 0,
             expanded: false,
             dismissed: false,
             motion_pref: MotionPreference::System,
             expand_transition: TransitionState::default(),
             on_cancel,
-            on_retry_task,
+            on_retry,
             on_open_receipt,
             on_open_history,
         }
@@ -331,30 +375,34 @@ impl TransferPillView {
         cx.notify();
     }
 
-    /// Synchronizes latest task snapshots and startup interrupted journal count.
-    /// Automatically un-dismisses when a new active task starts or a new
-    /// interrupted run appears.
+    /// Synchronizes the latest unified activity rows and startup interrupted
+    /// journal count. Automatically un-dismisses when an active item appears,
+    /// a new activity key appears, or a new interrupted run appears.
     pub(crate) fn sync(
         &mut self,
-        tasks: Vec<TaskSnapshot>,
+        activities: Vec<ActivityItem>,
         interrupted_journal_count: usize,
         cx: &mut Context<Self>,
     ) {
-        let had_active = self.tasks.iter().any(TaskSnapshot::is_running);
-        let has_active = tasks.iter().any(TaskSnapshot::is_running);
-        if (!had_active && has_active)
-            || tasks.len() > self.tasks.len()
-            || interrupted_journal_count > self.interrupted_journal_count
-        {
+        if should_reset_dismissal(
+            &self.activities,
+            &activities,
+            self.interrupted_journal_count,
+            interrupted_journal_count,
+        ) {
             self.dismissed = false;
         }
-        self.tasks = tasks;
+        self.activities = activities;
         self.interrupted_journal_count = interrupted_journal_count;
         cx.notify();
     }
 
     pub(crate) fn is_visible(&self) -> bool {
-        should_show_pill(&self.tasks, self.interrupted_journal_count, self.dismissed)
+        should_show_pill(
+            &self.activities,
+            self.interrupted_journal_count,
+            self.dismissed,
+        )
     }
 
     pub(crate) fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
@@ -375,22 +423,22 @@ impl TransferPillView {
     /// Snapshot for the compact status-bar trigger, `None` when hidden.
     pub(crate) fn trigger_model(&self) -> Option<PillTriggerModel> {
         pill_trigger_model(
-            &self.tasks,
+            &self.activities,
             self.interrupted_journal_count,
             self.dismissed,
             self.expanded,
         )
     }
 
-    fn render_progress_bar(&self, task: &TaskSnapshot, palette: &Palette) -> Option<Div> {
-        let pct = display_progress_percent(task)?;
-        let bar_color = match task.state {
-            TaskState::Queued => palette.amber,
-            TaskState::Running if task.cancelling => palette.amber,
-            TaskState::Running => palette.accent,
-            TaskState::Completed => palette.success,
-            TaskState::Failed => palette.danger,
-            TaskState::Cancelled => palette.amber,
+    fn render_progress_bar(&self, item: &ActivityItem, palette: &Palette) -> Option<Div> {
+        let fraction = activity_bar_fraction(item)?;
+        let bar_color = match item.state {
+            ActivityState::Queued => palette.amber,
+            ActivityState::Running if item.cancelling => palette.amber,
+            ActivityState::Running => palette.accent,
+            ActivityState::Completed => palette.success,
+            ActivityState::Failed => palette.danger,
+            ActivityState::Cancelled => palette.amber,
         };
         Some(
             div()
@@ -402,85 +450,137 @@ impl TransferPillView {
                 .child(
                     div()
                         .h_full()
-                        .w(relative(f32::from(pct) / 100.0))
+                        .w(relative(fraction))
                         .rounded_full()
                         .bg(bar_color),
                 ),
         )
     }
 
-    fn render_task_card_row(&self, task: &TaskSnapshot, cx: &mut Context<Self>) -> Div {
+    fn render_activity_row(
+        &self,
+        item: &ActivityItem,
+        reduce_motion: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let palette = Palette::current(cx);
         let theme = cx.theme();
-        let chip = status_chip_label_for_task(task);
-        let chip_color = if task.is_running() && task.cancelling {
+        let chip = activity_chip_label(item);
+        let chip_color = if item.is_active() && item.cancelling {
             palette.amber
         } else {
-            match task.state {
-                TaskState::Queued => palette.amber,
-                TaskState::Running => palette.accent_text,
-                TaskState::Completed => palette.success,
-                TaskState::Failed => palette.danger,
-                TaskState::Cancelled => palette.amber,
+            match item.state {
+                ActivityState::Queued => palette.amber,
+                ActivityState::Running => palette.accent_text,
+                ActivityState::Completed => palette.success,
+                ActivityState::Failed => palette.danger,
+                ActivityState::Cancelled => palette.amber,
             }
         };
-        let id = task.id;
-        let pct_label = display_progress_percent(task)
-            .map(|p| format!("{p}%"))
-            .unwrap_or_default();
+        let icon_color = if activity_row_animates(item, reduce_motion) {
+            palette.accent_text
+        } else {
+            palette.text_muted
+        };
+        let kind_icon = Icon::new(activity_kind_icon(item.kind))
+            .xsmall()
+            .text_color(icon_color);
+        let icon_element: AnyElement = if activity_row_animates(item, reduce_motion) {
+            div()
+                .flex_shrink_0()
+                .child(kind_icon)
+                .with_animation(
+                    SharedString::from(format!("pill-activity-active-{}", item.key.label())),
+                    Animation::new(Duration::from_millis(1100)).repeat_synced(),
+                    |element, delta| {
+                        let wave = (delta * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                        element.opacity(0.4 + 0.6 * wave)
+                    },
+                )
+                .into_any_element()
+        } else {
+            div().flex_shrink_0().child(kind_icon).into_any_element()
+        };
 
+        let key = item.key.clone();
         let mut actions = h_flex().flex_shrink_0().items_center().gap_1();
-        if task.is_running() || task.is_queued() {
-            let mut cancel_btn = Button::new(SharedString::from(format!("pill-cancel-{id}")))
-                .danger()
-                .xsmall()
-                .icon(IconName::X)
-                .label(if task.cancelling {
+        match activity_row_actions(item) {
+            ActivityRowActions::Active { cancel_enabled } => {
+                let label = if item.is_active() && item.cancelling {
                     "正在取消…"
-                } else if task.is_queued() {
+                } else if item.state == ActivityState::Queued {
                     "取消排队"
                 } else {
                     "取消"
-                })
-                .accessibility_label(if task.cancelling {
-                    format!("正在取消传输 {id}")
-                } else if task.is_queued() {
-                    format!("取消排队任务 {id}")
+                };
+                let accessibility = if item.is_active() && item.cancelling {
+                    format!("正在取消{} {}", key.kind.label(), key.id)
+                } else if item.state == ActivityState::Queued {
+                    format!("取消排队{}任务 {}", key.kind.label(), key.id)
                 } else {
-                    format!("取消传输 {id}")
-                })
-                .disabled(task.cancelling);
-            if !task.cancelling {
-                cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _, cx| {
-                    (this.on_cancel)(id, cx);
-                }));
-            }
-            actions = actions.child(cancel_btn);
-        } else {
-            if task.retry_affordance() {
-                actions = actions.child(
-                    Button::new(SharedString::from(format!("pill-retry-{id}")))
-                        .ghost()
+                    format!("取消{} {}", key.kind.label(), key.id)
+                };
+                let mut cancel_btn =
+                    Button::new(SharedString::from(format!("pill-cancel-{}", key.label())))
+                        .danger()
                         .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .label("重试")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            (this.on_retry_task)(id, window, cx);
-                        })),
-                );
+                        .icon(IconName::X)
+                        .label(label)
+                        .accessibility_label(accessibility)
+                        .disabled(!cancel_enabled);
+                if cancel_enabled {
+                    let cancel_key = key.clone();
+                    cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _, cx| {
+                        (this.on_cancel)(cancel_key.clone(), cx);
+                    }));
+                }
+                actions = actions.child(cancel_btn);
             }
-            let receipt_snapshot = task.clone();
-            actions = actions.child(
-                Button::new(SharedString::from(format!("pill-receipt-{id}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::File)
-                    .label("回执")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        (this.on_open_receipt)(receipt_snapshot.clone(), window, cx);
-                    })),
-            );
+            ActivityRowActions::Terminal { retry, receipt } => {
+                if retry {
+                    let retry_key = key.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("pill-retry-{}", key.label())))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label("重试")
+                            .accessibility_label(format!("重试{}任务 {}", key.kind.label(), key.id))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                (this.on_retry)(retry_key.clone(), window, cx);
+                            })),
+                    );
+                }
+                if receipt {
+                    let receipt_key = key.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("pill-receipt-{}", key.label())))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::File)
+                            .label("回执")
+                            .accessibility_label(format!("查看{}回执", key.kind.label()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                (this.on_open_receipt)(receipt_key.clone(), window, cx);
+                            })),
+                    );
+                }
+            }
         }
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(bytes) = crate::views::format::activity_bytes_label(item) {
+            meta_parts.push(bytes.to_string());
+        }
+        meta_parts.push(format!("{}s", item.elapsed_secs));
+        if let Some(speed) = crate::views::format::activity_speed_label(item) {
+            meta_parts.push(speed.to_string());
+        }
+        if let Some(eta) = crate::views::format::transfer_eta_label(item.eta_secs) {
+            meta_parts.push(eta.to_string());
+        }
+        let meta = meta_parts.join(" · ");
+        let pct_label = activity_percent_label(item);
 
         let mut row = v_flex()
             .w_full()
@@ -497,6 +597,15 @@ impl TransferPillView {
                     .min_w_0()
                     .items_center()
                     .gap_2()
+                    .child(icon_element)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text)
+                            .child(item.kind.label()),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
@@ -513,10 +622,7 @@ impl TransferPillView {
                             .font_family(theme.mono_font_family.clone())
                             .text_xs()
                             .text_color(palette.text)
-                            .child(SharedString::from(format!(
-                                "{} → {}",
-                                task.source, task.destination
-                            ))),
+                            .child(SharedString::from(activity_route_label(item))),
                     )
                     .child(actions),
             )
@@ -529,45 +635,24 @@ impl TransferPillView {
                     .text_xs()
                     .font_features(tabular_figures())
                     .text_color(palette.text_muted)
-                    .child(SharedString::from(format!(
-                        "{} · {} · {}s · {}",
-                        task.progress_label(),
-                        task.bytes_label(),
-                        task.elapsed_secs,
-                        task.bandwidth_label()
-                    )))
-                    .when(!pct_label.is_empty(), |this| {
-                        this.child(SharedString::from(pct_label))
-                    }),
+                    .child(SharedString::from(meta))
+                    .when_some(pct_label, |this, pct| this.child(SharedString::from(pct))),
             );
 
-        if task.is_running()
-            && let Some(progress) = task.progress
-        {
-            // One compact line from numbers the copy child actually printed.
-            // Tabular figures keep the widths stable while they tick; the text
-            // itself is the accessible name, matching the dismiss/cancel buttons
-            // that carry an explicit label because they are interactive.
-            row = row.child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_xs()
-                    .font_features(tabular_figures())
-                    .text_color(palette.text_muted)
-                    .child(crate::views::format::transfer_progress_label(&progress)),
-            );
-        }
-
-        if let Some(bar) = self.render_progress_bar(task, &palette) {
+        if let Some(bar) = self.render_progress_bar(item, &palette) {
             row = row.child(bar);
         }
         row
     }
 
-    fn render_expanded_card(&self, expansion: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_expanded_card(
+        &self,
+        expansion: f32,
+        reduce_motion: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = Palette::current(cx);
-        let has_running = self.tasks.iter().any(TaskSnapshot::is_running);
+        let has_active = self.activities.iter().any(ActivityItem::is_active);
 
         let card = v_flex()
             .id("transfer-pill-expanded")
@@ -619,7 +704,7 @@ impl TransferPillView {
                                         (this.on_open_history)(window, cx);
                                     })),
                             )
-                            .when(!has_running, |this| {
+                            .when(!has_active, |this| {
                                 this.child(
                                     Button::new("pill-dismiss")
                                         .ghost()
@@ -727,8 +812,8 @@ impl TransferPillView {
             );
         }
 
-        for task in self.tasks.iter().rev() {
-            body = body.child(self.render_task_card_row(task, cx));
+        for item in self.activities.iter() {
+            body = body.child(self.render_activity_row(item, reduce_motion, cx));
         }
 
         card.child(body)
@@ -758,7 +843,8 @@ impl Render for TransferPillView {
             return div().id("transfer-pill-hidden").into_any_element();
         }
 
-        self.render_expanded_card(expansion, cx).into_any_element()
+        self.render_expanded_card(expansion, reduce_motion, cx)
+            .into_any_element()
     }
 }
 
@@ -766,45 +852,58 @@ impl Render for TransferPillView {
 mod tests {
     // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
     use super::{
-        PillTriggerTone, display_progress_percent, pill_trigger_model, should_show_pill,
-        status_chip_label, status_chip_label_for_task, toggled_expansion,
+        ActivityRowActions, PillTriggerTone, activity_bar_fraction, activity_chip_label,
+        activity_kind_icon, activity_percent_label, activity_route_label, activity_row_actions,
+        activity_row_animates, pill_trigger_model, should_reset_dismissal, should_show_pill,
+        toggled_expansion,
     };
-    use crate::services::transfer_service::{TaskSnapshot, TaskState, TransferCapabilities};
-    use olyvo_domain::{CloudPath, VerificationLevel};
-    use olyvo_transfer::TransferPhase;
+    use crate::models::activity_model::{ActivityItem, ActivityKey, ActivityKind, ActivityState};
+    use gpui_kit::assets::IconName;
+    use std::time::Instant;
 
-    fn sample_task(state: TaskState) -> TaskSnapshot {
-        TaskSnapshot {
-            id: 1,
-            run_id: "run-1".to_owned(),
-            source: CloudPath::parse("drive:docs").unwrap(),
-            destination: CloudPath::parse("backup:docs").unwrap(),
+    fn item(kind: ActivityKind, state: ActivityState, id: u64) -> ActivityItem {
+        ActivityItem {
+            key: ActivityKey::new(kind, id),
+            kind,
             state,
-            queue_position: None,
-            phase: Some(TransferPhase::Copying),
-            files_total: 10,
-            dirs_total: 0,
-            copied: 10,
-            skipped: 0,
-            failed: 0,
-            pending: 0,
-            bytes_total: Some(1_000),
-            bytes_copied: Some(1_000),
-            progress: None,
-            current_item: None,
+            source: "drive:docs/report.pdf".to_owned(),
+            destination: "backup:docs/report.pdf".to_owned(),
+            title: "report.pdf".to_owned(),
+            percent: match state {
+                ActivityState::Queued => Some(0.0),
+                ActivityState::Running => Some(42.0),
+                ActivityState::Completed => Some(100.0),
+                ActivityState::Failed | ActivityState::Cancelled => Some(99.0),
+            },
+            bytes_done: Some(1_000),
+            bytes_total: Some(2_000),
+            speed_bps: match state {
+                ActivityState::Running => Some(1_048_576),
+                _ => None,
+            },
+            eta_secs: None,
+            bandwidth_label: (kind == ActivityKind::Transfer && state == ActivityState::Running)
+                .then(|| "不限速".to_owned()),
+            elapsed_secs: 3,
             cancelling: false,
-            elapsed_secs: 4,
-            started: std::time::Instant::now(),
-            issues: Vec::new(),
-            journal_error: None,
-            checkpoint_failures: 0,
-            verification: VerificationLevel::Size,
-            capabilities: TransferCapabilities::default(),
-            bandwidth_limit: crate::infra::settings::TransferBandwidthLimit::Unlimited,
-            roots: Vec::new(),
-            receipt: None,
-            cancel_reap_ms: None,
+            running: state == ActivityState::Running,
+            can_cancel: matches!(state, ActivityState::Queued | ActivityState::Running),
+            can_retry: matches!(state, ActivityState::Failed | ActivityState::Cancelled)
+                && kind != ActivityKind::Download,
+            started_at: Instant::now(),
         }
+    }
+
+    fn transfer(state: ActivityState, id: u64) -> ActivityItem {
+        item(ActivityKind::Transfer, state, id)
+    }
+
+    fn upload(state: ActivityState, id: u64) -> ActivityItem {
+        item(ActivityKind::Upload, state, id)
+    }
+
+    fn download(state: ActivityState, id: u64) -> ActivityItem {
+        item(ActivityKind::Download, state, id)
     }
 
     #[test]
@@ -817,38 +916,54 @@ mod tests {
         assert!(!should_show_pill(&[], 2, true));
 
         // Unseen completed run shows until dismissed.
-        let completed = sample_task(TaskState::Completed);
+        let completed = transfer(ActivityState::Completed, 1);
         assert!(should_show_pill(std::slice::from_ref(&completed), 0, false));
         assert!(!should_show_pill(&[completed], 0, true));
 
-        // Running tasks always keep the pill visible even if dismissed earlier.
-        let running = sample_task(TaskState::Running);
-        assert!(should_show_pill(&[running], 0, true));
+        // Any active activity (running or queued) keeps the pill visible even
+        // if dismissed earlier, across all three kinds.
+        for active in [
+            transfer(ActivityState::Running, 1),
+            transfer(ActivityState::Queued, 2),
+            upload(ActivityState::Running, 3),
+            upload(ActivityState::Queued, 4),
+            download(ActivityState::Running, 5),
+        ] {
+            assert!(
+                should_show_pill(std::slice::from_ref(&active), 0, true),
+                "{:?} must keep the trigger visible",
+                active.key
+            );
+        }
     }
 
     #[test]
-    fn progress_caps_at_99_percent_before_verification_completes() {
-        let mut running_full_bytes = sample_task(TaskState::Running);
-        running_full_bytes.phase = Some(TransferPhase::Copying);
-        assert_eq!(display_progress_percent(&running_full_bytes), Some(99));
+    fn progress_bar_requires_a_real_percent_and_caps_to_the_range() {
+        let mut indeterminate = transfer(ActivityState::Running, 1);
+        indeterminate.percent = None;
+        assert_eq!(activity_bar_fraction(&indeterminate), None);
+        assert_eq!(activity_percent_label(&indeterminate), None);
 
-        running_full_bytes.phase = Some(TransferPhase::Verifying);
-        assert_eq!(display_progress_percent(&running_full_bytes), Some(99));
+        let mut running = transfer(ActivityState::Running, 2);
+        running.percent = Some(42.0);
+        assert_eq!(activity_bar_fraction(&running), Some(0.42));
+        assert_eq!(activity_percent_label(&running).as_deref(), Some("42%"));
 
-        running_full_bytes.cancelling = true;
-        assert_eq!(display_progress_percent(&running_full_bytes), Some(99));
+        // Active percentages are capped in the model at 99; 100 is reserved
+        // for a verified terminal completion and the bar clamps overflow.
+        let mut capped = transfer(ActivityState::Running, 3);
+        capped.percent = Some(99.0);
+        assert_eq!(activity_bar_fraction(&capped), Some(0.99));
+        capped.percent = Some(100.0);
+        assert_eq!(activity_bar_fraction(&capped), Some(1.0));
+        capped.percent = Some(150.0);
+        assert_eq!(activity_bar_fraction(&capped), Some(1.0));
+        capped.percent = Some(-5.0);
+        assert_eq!(activity_bar_fraction(&capped), Some(0.0));
 
-        let mut failed_full_bytes = sample_task(TaskState::Failed);
-        failed_full_bytes.phase = None;
-        assert_eq!(display_progress_percent(&failed_full_bytes), Some(99));
-
-        let mut completed_with_pending = sample_task(TaskState::Completed);
-        completed_with_pending.pending = 1;
-        assert_eq!(display_progress_percent(&completed_with_pending), Some(99));
-
-        let mut verified_completed = sample_task(TaskState::Completed);
-        verified_completed.phase = None;
-        assert_eq!(display_progress_percent(&verified_completed), Some(100));
+        let completed = transfer(ActivityState::Completed, 4);
+        assert_eq!(completed.percent, Some(100.0));
+        assert_eq!(activity_bar_fraction(&completed), Some(1.0));
     }
 
     #[test]
@@ -857,9 +972,9 @@ mod tests {
         assert!(pill_trigger_model(&[], 0, true, false).is_none());
         assert!(pill_trigger_model(&[], 2, true, false).is_none());
         assert!(pill_trigger_model(&[], 2, false, false).is_some());
-        let completed = sample_task(TaskState::Completed);
+        let completed = transfer(ActivityState::Completed, 1);
         assert!(pill_trigger_model(std::slice::from_ref(&completed), 0, true, false).is_none());
-        let running = sample_task(TaskState::Running);
+        let running = transfer(ActivityState::Running, 2);
         assert!(pill_trigger_model(&[running], 0, true, false).is_some());
     }
 
@@ -877,45 +992,90 @@ mod tests {
     }
 
     #[test]
-    fn trigger_shows_spinner_for_running_and_counts_multiple_runs() {
-        let single = pill_trigger_model(&[sample_task(TaskState::Running)], 0, false, false)
+    fn trigger_shows_spinner_for_running_and_queued_across_all_kinds() {
+        let running = pill_trigger_model(&[transfer(ActivityState::Running, 1)], 0, false, false)
             .expect("running trigger");
-        assert!(single.running);
-        assert_eq!(single.tone, PillTriggerTone::Accent);
-        assert_eq!(single.badge, None);
-        assert!(single.tooltip.contains("进行中"));
+        assert!(running.running);
+        assert_eq!(running.tone, PillTriggerTone::Accent);
+        assert_eq!(running.badge, None);
+        assert!(running.tooltip.contains("云间传输"));
+        assert!(running.tooltip.contains("进行中"));
+        assert!(running.tooltip.contains("1.0 MB/s"));
+        assert!(running.tooltip.contains("report.pdf"));
 
-        let mut second = sample_task(TaskState::Running);
-        second.id = 2;
-        let multiple =
-            pill_trigger_model(&[sample_task(TaskState::Running), second], 0, false, false)
-                .expect("multi-running trigger");
+        let queued_upload =
+            pill_trigger_model(&[upload(ActivityState::Queued, 2)], 0, false, false)
+                .expect("queued upload trigger");
+        assert!(
+            queued_upload.running,
+            "a queued upload must keep the spinner animation active"
+        );
+        assert_eq!(queued_upload.tone, PillTriggerTone::Accent);
+        assert_eq!(queued_upload.badge, None);
+        assert!(queued_upload.tooltip.contains("上传"));
+        assert!(queued_upload.tooltip.contains("排队中"));
+
+        let running_download =
+            pill_trigger_model(&[download(ActivityState::Running, 3)], 0, false, false)
+                .expect("running download trigger");
+        assert!(running_download.running);
+        assert_eq!(running_download.tone, PillTriggerTone::Accent);
+        assert!(running_download.tooltip.contains("下载"));
+        assert!(running_download.tooltip.contains("进行中"));
+
+        let multiple = pill_trigger_model(
+            &[
+                upload(ActivityState::Running, 4),
+                download(ActivityState::Running, 5),
+            ],
+            0,
+            false,
+            false,
+        )
+        .expect("multi-kind trigger");
         assert!(multiple.running);
         assert_eq!(multiple.badge, Some(2));
+        assert_eq!(multiple.badge_tone, PillTriggerTone::Accent);
+        assert!(multiple.tooltip.contains("上传"));
         assert!(multiple.tooltip.contains("共 2 个后台传输"));
+        assert!(multiple.accessibility_label.contains("2 个后台传输"));
+
+        let terminal = pill_trigger_model(
+            &[
+                transfer(ActivityState::Completed, 6),
+                upload(ActivityState::Completed, 7),
+            ],
+            0,
+            false,
+            false,
+        )
+        .expect("terminal-only trigger");
+        assert!(!terminal.running);
     }
 
     #[test]
     fn trigger_distinguishes_failed_and_completed_unseen_tasks() {
-        let failed = pill_trigger_model(&[sample_task(TaskState::Failed)], 0, false, false)
+        let failed = pill_trigger_model(&[upload(ActivityState::Failed, 1)], 0, false, false)
             .expect("failed trigger");
         assert_eq!(failed.tone, PillTriggerTone::Danger);
         assert_eq!(failed.badge, Some(1));
         assert!(failed.tooltip.contains("未完成"));
+        assert!(failed.tooltip.contains("上传"));
 
-        let completed = pill_trigger_model(&[sample_task(TaskState::Completed)], 0, false, false)
-            .expect("completed trigger");
+        let completed =
+            pill_trigger_model(&[download(ActivityState::Completed, 2)], 0, false, false)
+                .expect("completed trigger");
         assert_eq!(completed.tone, PillTriggerTone::Success);
         assert_eq!(completed.badge, Some(1));
         assert!(completed.tooltip.contains("已完成"));
+        assert!(completed.tooltip.contains("下载"));
         assert!(completed.tooltip.contains("1 个任务"));
         assert!(completed.accessibility_label.contains("1 个任务"));
     }
 
     #[test]
     fn trigger_names_interrupted_badge_alongside_running_summary() {
-        let running = sample_task(TaskState::Running);
-        let model = pill_trigger_model(&[running], 2, false, false)
+        let model = pill_trigger_model(&[transfer(ActivityState::Running, 1)], 2, false, false)
             .expect("running plus interrupted trigger");
         assert!(model.running);
         assert_eq!(model.tone, PillTriggerTone::Accent);
@@ -929,16 +1089,19 @@ mod tests {
 
     #[test]
     fn trigger_names_the_unseen_task_count_for_multiple_terminal_tasks() {
-        let mut first = sample_task(TaskState::Failed);
-        first.id = 1;
-        let mut second = sample_task(TaskState::Completed);
-        second.id = 2;
-        let mut third = sample_task(TaskState::Completed);
-        third.id = 3;
-        let model = pill_trigger_model(&[first, second, third], 0, false, false)
-            .expect("multiple terminal trigger");
+        let model = pill_trigger_model(
+            &[
+                transfer(ActivityState::Failed, 1),
+                upload(ActivityState::Completed, 2),
+                download(ActivityState::Completed, 3),
+            ],
+            0,
+            false,
+            false,
+        )
+        .expect("multiple terminal trigger");
         assert_eq!(model.badge, Some(3));
-        assert!(model.tooltip.contains("已完成"));
+        assert!(model.tooltip.contains("未完成"));
         assert!(model.tooltip.contains("3 个任务"));
         assert!(model.accessibility_label.contains("3 个任务"));
     }
@@ -969,16 +1132,187 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_state_never_claims_cancelled_before_reap() {
-        let mut task = sample_task(TaskState::Running);
-        task.cancelling = true;
-        assert_eq!(status_chip_label_for_task(&task), "正在取消…");
-        assert_ne!(status_chip_label_for_task(&task), "已取消");
+    fn cancelling_state_never_claims_cancelled_before_confirmation() {
+        let mut cancelling = upload(ActivityState::Running, 7);
+        cancelling.cancelling = true;
+        cancelling.can_cancel = false;
+        assert_eq!(activity_chip_label(&cancelling), "正在取消…");
+        assert_ne!(activity_chip_label(&cancelling), "已取消");
+        assert_eq!(
+            activity_row_actions(&cancelling),
+            ActivityRowActions::Active {
+                cancel_enabled: false
+            },
+            "repeat cancel is disabled while the cancellation is pending"
+        );
 
-        task.state = TaskState::Cancelled;
-        task.cancelling = false;
-        task.phase = None;
-        assert_eq!(status_chip_label_for_task(&task), "已取消");
-        assert_eq!(status_chip_label(TaskState::Cancelled), "已取消");
+        let mut cancelled = download(ActivityState::Cancelled, 8);
+        cancelled.cancelling = false;
+        assert_eq!(activity_chip_label(&cancelled), "已取消");
+        assert_eq!(
+            activity_chip_label(&transfer(ActivityState::Cancelled, 9)),
+            "已取消"
+        );
+    }
+
+    #[test]
+    fn dismissal_resets_only_for_active_new_or_interrupted_activity() {
+        let completed = transfer(ActivityState::Completed, 1);
+        let active = transfer(ActivityState::Running, 1);
+        let new_upload = upload(ActivityState::Completed, 2);
+
+        assert!(!should_reset_dismissal(
+            std::slice::from_ref(&completed),
+            std::slice::from_ref(&completed),
+            0,
+            0
+        ));
+        assert!(should_reset_dismissal(
+            std::slice::from_ref(&completed),
+            std::slice::from_ref(&active),
+            0,
+            0
+        ));
+        assert!(should_reset_dismissal(
+            std::slice::from_ref(&completed),
+            &[new_upload],
+            0,
+            0
+        ));
+        assert!(should_reset_dismissal(
+            std::slice::from_ref(&active),
+            std::slice::from_ref(&active),
+            0,
+            1
+        ));
+        assert!(!should_reset_dismissal(
+            std::slice::from_ref(&active),
+            std::slice::from_ref(&active),
+            0,
+            0
+        ));
+    }
+
+    #[test]
+    fn row_animation_is_gated_by_active_state_and_reduce_motion() {
+        let running = transfer(ActivityState::Running, 1);
+        let queued = upload(ActivityState::Queued, 2);
+        let completed = transfer(ActivityState::Completed, 3);
+        let failed = download(ActivityState::Failed, 4);
+
+        assert!(activity_row_animates(&running, false));
+        assert!(activity_row_animates(&queued, false));
+        assert!(!activity_row_animates(&completed, false));
+        assert!(!activity_row_animates(&failed, false));
+
+        // Reduce Motion renders a static icon even for active rows.
+        assert!(!activity_row_animates(&running, true));
+        assert!(!activity_row_animates(&queued, true));
+    }
+
+    #[test]
+    fn row_actions_route_actions_by_kind_and_state() {
+        assert_eq!(
+            activity_row_actions(&transfer(ActivityState::Running, 1)),
+            ActivityRowActions::Active {
+                cancel_enabled: true
+            }
+        );
+        assert_eq!(
+            activity_row_actions(&upload(ActivityState::Queued, 2)),
+            ActivityRowActions::Active {
+                cancel_enabled: true
+            }
+        );
+        assert_eq!(
+            activity_row_actions(&download(ActivityState::Running, 3)),
+            ActivityRowActions::Active {
+                cancel_enabled: true
+            }
+        );
+
+        let mut cancelling = upload(ActivityState::Running, 4);
+        cancelling.cancelling = true;
+        cancelling.can_cancel = false;
+        assert_eq!(
+            activity_row_actions(&cancelling),
+            ActivityRowActions::Active {
+                cancel_enabled: false
+            }
+        );
+
+        // Retry belongs to failed/cancelled uploads and transfers; downloads
+        // never offer retry, and only terminal transfers offer a receipt.
+        assert_eq!(
+            activity_row_actions(&upload(ActivityState::Failed, 5)),
+            ActivityRowActions::Terminal {
+                retry: true,
+                receipt: false
+            }
+        );
+        assert_eq!(
+            activity_row_actions(&transfer(ActivityState::Failed, 6)),
+            ActivityRowActions::Terminal {
+                retry: true,
+                receipt: true
+            }
+        );
+        assert_eq!(
+            activity_row_actions(&transfer(ActivityState::Completed, 7)),
+            ActivityRowActions::Terminal {
+                retry: false,
+                receipt: true
+            }
+        );
+        assert_eq!(
+            activity_row_actions(&download(ActivityState::Failed, 8)),
+            ActivityRowActions::Terminal {
+                retry: false,
+                receipt: false
+            }
+        );
+        assert_eq!(
+            activity_row_actions(&upload(ActivityState::Completed, 9)),
+            ActivityRowActions::Terminal {
+                retry: false,
+                receipt: false
+            }
+        );
+    }
+
+    #[test]
+    fn row_labels_cover_kinds_routes_and_missing_fields() {
+        assert_eq!(activity_kind_icon(ActivityKind::Upload), IconName::Upload);
+        assert_eq!(
+            activity_kind_icon(ActivityKind::Download),
+            IconName::Download
+        );
+        assert_eq!(
+            activity_kind_icon(ActivityKind::Transfer),
+            IconName::ArrowLeftRight
+        );
+
+        let transfer_item = transfer(ActivityState::Running, 1);
+        assert_eq!(
+            activity_route_label(&transfer_item),
+            "drive:docs/report.pdf → backup:docs/report.pdf"
+        );
+
+        let mut title_only = upload(ActivityState::Running, 2);
+        title_only.source.clear();
+        title_only.destination.clear();
+        assert_eq!(activity_route_label(&title_only), "report.pdf");
+
+        let mut source_only = download(ActivityState::Running, 3);
+        source_only.destination.clear();
+        assert_eq!(activity_route_label(&source_only), "drive:docs/report.pdf");
+
+        let mut dest_only = download(ActivityState::Running, 4);
+        dest_only.source.clear();
+        assert_eq!(activity_route_label(&dest_only), "backup:docs/report.pdf");
+
+        // Display title falls back to source for all kinds already tested in
+        // the activity model; here the row route never renders empty arrows.
+        assert!(!activity_route_label(&dest_only).contains('→'));
     }
 }

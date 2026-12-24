@@ -1,5 +1,6 @@
 //! Formatting helpers for file sizes, timestamps, and entry kinds.
 
+use crate::models::activity_model::ActivityItem;
 use crate::services::transfer_service::TaskProgress;
 use crate::theme::Palette;
 use gpui_kit::SharedString;
@@ -82,19 +83,35 @@ pub(crate) fn transfer_bytes_label(progress: &TaskProgress) -> SharedString {
     ))
 }
 
-/// One compact live line: `12.4 MB / 50.2 MB · 4.2 MB/s · 剩余约 9s`.
+/// Honest live-speed label for one unified activity row.
 ///
-/// Every segment comes from a number the copy child printed; a missing rate or
-/// ETA degrades to `计算中` or is omitted, never invented.
-pub(crate) fn transfer_progress_label(progress: &TaskProgress) -> SharedString {
-    let mut parts = vec![
-        transfer_bytes_label(progress).to_string(),
-        transfer_speed_label(progress.speed_bps).to_string(),
-    ];
-    if let Some(eta) = transfer_eta_label(progress.eta_secs) {
-        parts.push(eta.to_string());
+/// - `Some(0)` is a measured stall -> `"0 B/s"`, distinct from "not measured".
+/// - `Some(n)` -> `"4.2 MB/s"`.
+/// - `None` while the item is running -> `"计算中"`.
+/// - `None` once terminal/idle -> `None` (no live rate to show).
+pub(crate) fn activity_speed_label(item: &ActivityItem) -> Option<SharedString> {
+    match item.speed_bps {
+        Some(0) => Some(SharedString::from("0 B/s")),
+        Some(rate) => Some(transfer_speed_label(rate)),
+        None if item.running => Some(SharedString::from("计算中")),
+        None => None,
     }
-    SharedString::from(parts.join(" · "))
+}
+
+/// `12.4 MB / 50.2 MB` for one unified activity row, or the single known side.
+///
+/// A missing total never becomes a denominator and an unknown transferred
+/// amount is omitted instead of being reported as zero bytes.
+pub(crate) fn activity_bytes_label(item: &ActivityItem) -> Option<SharedString> {
+    let done = item.bytes_done?;
+    match item.bytes_total.filter(|total| *total > 0) {
+        Some(total) => Some(SharedString::from(format!(
+            "{} / {}",
+            human_bytes(done),
+            human_bytes(total)
+        ))),
+        None => Some(human_bytes(done)),
+    }
 }
 
 /// `2026-11-09T15:52:48.388554290+08:00` -> `2026-11-09 15:52`
@@ -248,5 +265,77 @@ mod tests {
         // fraction must not claim completion before verification.
         let full = progress(4_000_000, 4_000_000, 1_000_000, Some(0));
         assert_eq!(full.progress_fraction, Some(0.99));
+    }
+
+    fn activity_item(
+        running: bool,
+        speed_bps: Option<u64>,
+        bytes_done: Option<u64>,
+        bytes_total: Option<u64>,
+    ) -> ActivityItem {
+        use crate::models::activity_model::{ActivityKey, ActivityKind, ActivityState};
+        ActivityItem {
+            key: ActivityKey::new(ActivityKind::Transfer, 1),
+            kind: ActivityKind::Transfer,
+            state: if running {
+                ActivityState::Running
+            } else {
+                ActivityState::Completed
+            },
+            source: "drive:a.txt".to_owned(),
+            destination: "backup:a.txt".to_owned(),
+            title: "a.txt".to_owned(),
+            percent: None,
+            bytes_done,
+            bytes_total,
+            speed_bps,
+            eta_secs: None,
+            bandwidth_label: None,
+            elapsed_secs: 1,
+            cancelling: false,
+            running,
+            can_cancel: running,
+            can_retry: false,
+            started_at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn activity_speed_distinguishes_unmeasured_stall_and_measured_rate() {
+        let unmeasured = activity_item(true, None, None, None);
+        assert_eq!(
+            activity_speed_label(&unmeasured).unwrap().as_ref(),
+            "计算中"
+        );
+
+        let stall = activity_item(true, Some(0), None, None);
+        assert_eq!(activity_speed_label(&stall).unwrap().as_ref(), "0 B/s");
+
+        let measured = activity_item(true, Some(4_404_019), None, None);
+        assert_eq!(
+            activity_speed_label(&measured).unwrap().as_ref(),
+            "4.2 MB/s"
+        );
+
+        let terminal = activity_item(false, None, Some(10), Some(10));
+        assert!(activity_speed_label(&terminal).is_none());
+    }
+
+    #[test]
+    fn activity_bytes_label_only_shows_present_sides() {
+        let both = activity_item(true, Some(1), Some(1_024), Some(2_048));
+        assert_eq!(
+            activity_bytes_label(&both).unwrap().as_ref(),
+            "1.0 KB / 2.0 KB"
+        );
+
+        let done_only = activity_item(true, Some(1), Some(512), None);
+        assert_eq!(activity_bytes_label(&done_only).unwrap().as_ref(), "512 B");
+
+        let zero_total = activity_item(true, Some(1), Some(512), Some(0));
+        assert_eq!(activity_bytes_label(&zero_total).unwrap().as_ref(), "512 B");
+
+        let unknown = activity_item(true, Some(1), None, Some(1_024));
+        assert!(activity_bytes_label(&unknown).is_none());
     }
 }

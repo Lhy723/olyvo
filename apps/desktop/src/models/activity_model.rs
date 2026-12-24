@@ -123,6 +123,9 @@ pub(crate) struct ActivityItem {
     pub(crate) speed_bps: Option<u64>,
     /// Only where the provider actually measured one; never estimated here.
     pub(crate) eta_secs: Option<u64>,
+    /// Transfer bandwidth-limit label (`不限速` / `已限速 …`), absent for
+    /// uploads and downloads.
+    pub(crate) bandwidth_label: Option<String>,
     pub(crate) elapsed_secs: u64,
     pub(crate) cancelling: bool,
     /// True only while the item is actively transferring (`Running`).
@@ -149,6 +152,7 @@ impl fmt::Debug for ActivityItem {
             .field("bytes_total", &self.bytes_total)
             .field("speed_bps", &self.speed_bps)
             .field("eta_secs", &self.eta_secs)
+            .field("bandwidth_label", &self.bandwidth_label)
             .field("elapsed_secs", &self.elapsed_secs)
             .field("cancelling", &self.cancelling)
             .field("running", &self.running)
@@ -201,6 +205,7 @@ impl ActivityItem {
             bytes_total,
             speed_bps,
             eta_secs,
+            bandwidth_label: Some(snapshot.bandwidth_label()),
             elapsed_secs: snapshot.elapsed_secs,
             cancelling,
             running: state == ActivityState::Running,
@@ -238,6 +243,7 @@ impl ActivityItem {
             bytes_total: Some(snapshot.bytes_total),
             speed_bps,
             eta_secs: None,
+            bandwidth_label: None,
             elapsed_secs: snapshot.elapsed_secs,
             cancelling,
             running: state == ActivityState::Running,
@@ -270,6 +276,7 @@ impl ActivityItem {
             bytes_total: snapshot.bytes,
             speed_bps,
             eta_secs: None,
+            bandwidth_label: None,
             elapsed_secs: snapshot.elapsed_secs,
             cancelling,
             running: state == ActivityState::Running,
@@ -413,11 +420,18 @@ pub(crate) fn any_running(items: &[ActivityItem]) -> bool {
     items.iter().any(|item| item.running)
 }
 
+/// True when any visible item is active — running or queued. This is the
+/// unified trigger condition: the status-bar spinner shows for every active
+/// upload, download or transfer.
+pub(crate) fn any_active(items: &[ActivityItem]) -> bool {
+    items.iter().any(ActivityItem::is_active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivityItem, ActivityKey, ActivityKind, ActivityState, any_running, sort_newest_first,
-        unified_activity,
+        ActivityItem, ActivityKey, ActivityKind, ActivityState, any_active, any_running,
+        sort_newest_first, unified_activity,
     };
     use crate::infra::settings::TransferBandwidthLimit;
     use crate::models::download_model::DownloadFailure;
@@ -824,6 +838,27 @@ mod tests {
         assert!(!any_running(&idle));
         idle.clear();
         assert!(!any_running(&idle));
+    }
+
+    #[test]
+    fn any_active_counts_queued_and_running_across_all_kinds() {
+        let queued_upload = unified_activity(&[], &[upload(30, UploadJobStatus::Queued)], &[]);
+        assert!(any_active(&queued_upload));
+        assert!(
+            !any_running(&queued_upload),
+            "a queued upload is active for the spinner but not running"
+        );
+
+        let mixed = unified_activity(
+            &[],
+            &[upload(31, UploadJobStatus::Queued)],
+            &[download(32, DownloadState::Copying)],
+        );
+        assert!(any_active(&mixed));
+        assert!(any_running(&mixed));
+
+        let terminal = unified_activity(&[], &[upload(33, UploadJobStatus::Completed)], &[]);
+        assert!(!any_active(&terminal));
     }
 
     #[test]

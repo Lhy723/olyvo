@@ -497,10 +497,41 @@ impl OlyvoApp {
                     });
                 })
             };
+            // Pill handlers route by unified ActivityKey (kind + id). The
+            // cancel callback runs inside a child-view listener that still
+            // holds the pill entity borrowed, so it defers one turn before the
+            // shell cancels and re-syncs the same entity.
+            let cancel_activity: PillCancelHandler = {
+                let this = weak_app.clone();
+                Rc::new(move |key: ActivityKey, cx: &mut App| {
+                    let this = this.clone();
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            app.cancel_activity(&key, cx);
+                        });
+                    });
+                })
+            };
+            let retry_activity: PillRetryHandler = {
+                let this = weak_app.clone();
+                Rc::new(move |key: ActivityKey, window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |app, cx| {
+                        app.retry_activity(&key, window, cx);
+                    });
+                })
+            };
+            let open_activity_receipt: PillOpenReceiptHandler = {
+                let this = weak_app.clone();
+                Rc::new(move |key: ActivityKey, window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |app, cx| {
+                        app.open_activity_receipt(&key, window, cx);
+                    });
+                })
+            };
             TransferPillView::new(
-                make_cancel(),
-                make_retry_task(),
-                make_open_receipt(),
+                cancel_activity,
+                retry_activity,
+                open_activity_receipt,
                 open_history,
             )
         });
