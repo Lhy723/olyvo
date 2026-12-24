@@ -248,6 +248,7 @@ impl OlyvoApp {
             path: std::path::PathBuf::new(),
             bytes: None,
             copied_bytes: None,
+            speed_bps: None,
             cancelling: false,
             elapsed_secs: 0,
             started: Instant::now(),

@@ -323,6 +323,11 @@ pub(crate) struct UploadJobSnapshot {
     pub counts: UploadCounts,
     pub bytes_total: u64,
     pub bytes_uploaded: u64,
+    /// Measured byte rate from successive `poll(now)` byte observations:
+    /// `None` until two real observations span a positive interval and once
+    /// the job is terminal; `Some(0)` is a measured stall. Never derived from
+    /// the manifest total.
+    pub speed_bps: Option<u64>,
     pub dirs_total: usize,
     pub dirs_created: usize,
     pub dirs_failed: usize,
@@ -474,6 +479,41 @@ struct UploadRecord {
     approval: UploadApproval,
     cancel: CancelToken,
     file_index: HashMap<String, usize>,
+    speed: SpeedMeter,
+    /// True once a real worker progress event reported bytes for this job.
+    /// A queued job's initial zero is not an observation.
+    progress_observed: bool,
+}
+
+/// Per-record byte-rate sampler over successive `poll(now)` observations.
+///
+/// Only real observed byte counts are compared; the manifest total is never a
+/// sample. The first observation is a baseline, and a zero delta over a
+/// positive interval is a measured zero (stalled).
+#[derive(Debug, Clone, Copy, Default)]
+struct SpeedMeter {
+    last: Option<(Instant, u64)>,
+}
+
+impl SpeedMeter {
+    fn clear(&mut self) {
+        self.last = None;
+    }
+
+    fn sample(&mut self, bytes: u64, now: Instant) -> Option<u64> {
+        let Some((at, previous)) = self.last else {
+            self.last = Some((now, bytes));
+            return None;
+        };
+        if now <= at {
+            return None;
+        }
+        let elapsed_ns = now.duration_since(at).as_nanos();
+        let delta = u128::from(bytes.saturating_sub(previous));
+        let rate = (delta.saturating_mul(1_000_000_000) / elapsed_ns).min(u128::from(u64::MAX));
+        self.last = Some((now, bytes));
+        Some(rate as u64)
+    }
 }
 
 struct QueuedUpload {
@@ -559,6 +599,8 @@ impl UploadService {
                 .collect(),
             approval: approval.clone(),
             cancel: cancel.clone(),
+            speed: SpeedMeter::default(),
+            progress_observed: false,
         };
         self.records.push(record);
         self.queue.push_back(QueuedUpload {
@@ -586,6 +628,9 @@ impl UploadService {
             record.snapshot.finished_at = Some(now);
             record.snapshot.cancelling = false;
             record.snapshot.current = None;
+            record.snapshot.speed_bps = None;
+            record.speed.clear();
+            record.progress_observed = false;
             // Nothing ran, so every file is untouched: settle the rows instead
             // of leaving `Pending` under a cancelled job. The rows stay
             // retryable through a fresh approval.
@@ -691,6 +736,7 @@ impl UploadService {
                     if let Some(record) = self.record_mut(job) {
                         record.snapshot.current = Some(current);
                         record.snapshot.bytes_uploaded = bytes_uploaded;
+                        record.progress_observed = true;
                     }
                 }
                 UploadEvent::Finished {
@@ -712,6 +758,9 @@ impl UploadService {
                         record.snapshot.current = None;
                         record.snapshot.cancelling = false;
                         record.snapshot.finished_at = Some(now);
+                        record.snapshot.speed_bps = None;
+                        record.speed.clear();
+                        record.progress_observed = false;
                         report.finished.push(record.snapshot.clone());
                     }
                     if self.running == Some(job) {
@@ -727,6 +776,22 @@ impl UploadService {
                 .as_secs();
             if record.snapshot.elapsed_secs != elapsed {
                 record.snapshot.elapsed_secs = elapsed;
+                report.changed = true;
+            }
+            if record.snapshot.is_terminal() {
+                record.speed.clear();
+                record.progress_observed = false;
+                if record.snapshot.speed_bps.take().is_some() {
+                    report.changed = true;
+                }
+                continue;
+            }
+            if record.snapshot.status == UploadJobStatus::Running
+                && record.progress_observed
+                && let Some(rate) = record.speed.sample(record.snapshot.bytes_uploaded, now)
+                && record.snapshot.speed_bps != Some(rate)
+            {
+                record.snapshot.speed_bps = Some(rate);
                 report.changed = true;
             }
         }
@@ -801,6 +866,9 @@ impl UploadService {
                         record.snapshot.audit_error =
                             Some(UploadStartError::WorkerUnavailable.message().to_owned());
                         record.snapshot.finished_at = Some(now);
+                        record.snapshot.speed_bps = None;
+                        record.speed.clear();
+                        record.progress_observed = false;
                     }
                     return Err(UploadStartError::WorkerUnavailable);
                 }
@@ -840,6 +908,7 @@ fn snapshot_for(approval: &UploadApproval, now: Instant) -> UploadJobSnapshot {
         counts: approval.manifest.counts(),
         bytes_total: approval.manifest.total_bytes,
         bytes_uploaded: 0,
+        speed_bps: None,
         dirs_total: approval.manifest.directories.len(),
         dirs_created: 0,
         dirs_failed: 0,
@@ -1206,4 +1275,164 @@ fn run_job(
         );
     }
     finish(&run, status, audit_error, &sender);
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::{
+        SpeedMeter, UploadBackend, UploadBackendError, UploadEvent, UploadFileOutcome,
+        UploadRecord, UploadService, snapshot_for,
+    };
+    use crate::models::upload_model::{
+        UploadApproval, UploadCounts, UploadFileEntry, UploadJobStatus, UploadManifest,
+    };
+    use olyvo_domain::{CloudEntry, CloudPath};
+    use olyvo_transfer::CancelToken;
+    use std::{
+        collections::HashMap,
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    struct NoopBackend;
+
+    impl UploadBackend for NoopBackend {
+        fn upload_file(
+            &self,
+            _local: &Path,
+            _destination: &CloudPath,
+            _cancel: &CancelToken,
+            _on_progress: &mut dyn FnMut(u64),
+        ) -> Result<UploadFileOutcome, UploadBackendError> {
+            Err(UploadBackendError::Failed)
+        }
+
+        fn create_directory(
+            &self,
+            _destination: &CloudPath,
+            _cancel: &CancelToken,
+        ) -> Result<(), UploadBackendError> {
+            Err(UploadBackendError::Failed)
+        }
+
+        fn list_directory(
+            &self,
+            _path: &CloudPath,
+            _cancel: &CancelToken,
+        ) -> Result<Vec<CloudEntry>, UploadBackendError> {
+            Err(UploadBackendError::Failed)
+        }
+    }
+
+    fn approval() -> UploadApproval {
+        UploadApproval {
+            job_id: 11,
+            local_root: PathBuf::from("/tmp/olyvo-upload-speed"),
+            destination_root: CloudPath::parse("one:backup").unwrap(),
+            manifest: UploadManifest {
+                files: vec![UploadFileEntry {
+                    relative_path: "a.txt".to_owned(),
+                    bytes: 400,
+                }],
+                directories: Vec::new(),
+                total_bytes: 400,
+                skipped_entries: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn upload_speed_bps_is_sampled_from_successive_poll_observations_only() {
+        let mut service = UploadService::new(Arc::new(NoopBackend), None);
+        let approval = approval();
+        let t0 = Instant::now();
+        let mut snapshot = snapshot_for(&approval, t0);
+        snapshot.status = UploadJobStatus::Running;
+        let id = snapshot.id;
+        service.records.push(UploadRecord {
+            snapshot,
+            approval,
+            cancel: CancelToken::new(),
+            file_index: HashMap::from([("a.txt".to_owned(), 0)]),
+            speed: SpeedMeter::default(),
+            progress_observed: false,
+        });
+
+        // The manifest total is not an observation: no rate before progress.
+        service.poll(t0 + Duration::from_secs(3));
+        assert_eq!(service.job(id).unwrap().speed_bps, None);
+
+        // The first real progress event is only a baseline.
+        service
+            .sender
+            .send(UploadEvent::Progress {
+                job: id,
+                current: "a.txt".to_owned(),
+                bytes_uploaded: 100,
+            })
+            .unwrap();
+        let report = service.poll(t0 + Duration::from_secs(4));
+        assert_eq!(service.job(id).unwrap().speed_bps, None);
+        assert!(report.changed);
+
+        // 300 new bytes over 1.5s = 200 B/s.
+        service
+            .sender
+            .send(UploadEvent::Progress {
+                job: id,
+                current: "a.txt".to_owned(),
+                bytes_uploaded: 400,
+            })
+            .unwrap();
+        service.poll(t0 + Duration::from_millis(5_500));
+        assert_eq!(service.job(id).unwrap().speed_bps, Some(200));
+
+        // No new bytes over the next 2s is a measured zero, not unknown.
+        service.poll(t0 + Duration::from_millis(7_500));
+        assert_eq!(service.job(id).unwrap().speed_bps, Some(0));
+
+        // Terminal completion clears the live rate in the finished snapshot.
+        service
+            .sender
+            .send(UploadEvent::Finished {
+                job: id,
+                status: UploadJobStatus::Completed,
+                counts: UploadCounts {
+                    uploaded: 1,
+                    ..UploadCounts::default()
+                },
+                bytes_uploaded: 400,
+                dirs_created: 0,
+                dirs_failed: 0,
+                audit_error: None,
+            })
+            .unwrap();
+        let report = service.poll(t0 + Duration::from_secs(8));
+        let settled = report.finished.last().unwrap();
+        assert_eq!(settled.status, UploadJobStatus::Completed);
+        assert_eq!(settled.speed_bps, None);
+        assert_eq!(service.job(id).unwrap().speed_bps, None);
+    }
+
+    #[test]
+    fn queued_upload_never_samples_a_rate() {
+        let mut service = UploadService::new(Arc::new(NoopBackend), None);
+        let approval = approval();
+        let t0 = Instant::now();
+        let snapshot = snapshot_for(&approval, t0);
+        let id = snapshot.id;
+        assert_eq!(snapshot.status, UploadJobStatus::Queued);
+        assert_eq!(snapshot.speed_bps, None);
+        service.records.push(UploadRecord {
+            snapshot,
+            approval,
+            cancel: CancelToken::new(),
+            file_index: HashMap::from([("a.txt".to_owned(), 0)]),
+            speed: SpeedMeter::default(),
+            progress_observed: false,
+        });
+        service.poll(t0 + Duration::from_secs(5));
+        assert_eq!(service.job(id).unwrap().speed_bps, None);
+    }
 }
