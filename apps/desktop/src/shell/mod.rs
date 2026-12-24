@@ -262,6 +262,26 @@ pub(crate) fn upload_refresh_targets(snapshot: &UploadJobSnapshot) -> Vec<CloudP
     targets
 }
 
+/// Whether a retry must re-include the original planned empty folders. Any
+/// folder the earlier attempt did not create (failed, or left unattempted by
+/// a cancellation before/during `mkdir`) is still pending, and `mkdir` is
+/// idempotent, so re-including already-created folders is harmless. Checking
+/// only `dirs_failed > 0` would silently drop folders cancelled before `mkdir`.
+pub(crate) fn retry_needs_directories(snapshot: &UploadJobSnapshot) -> bool {
+    snapshot.dirs_created < snapshot.dirs_total
+}
+
+/// Evicts stored upload approvals whose job record no longer exists in
+/// `UploadService` (for example after its terminal-record cap pruned them), so
+/// the shell does not retain manifests for unreachable jobs all session.
+pub(crate) fn retain_live_upload_approvals(
+    approvals: &mut HashMap<UploadJobId, UploadApproval>,
+    live: impl IntoIterator<Item = UploadJobId>,
+) {
+    let live: HashSet<UploadJobId> = live.into_iter().collect();
+    approvals.retain(|id, _| live.contains(id));
+}
+
 /// The Settings page owns its full height and provides its own scrolling
 /// heading, so the 44px workspace top bar is omitted on that route only.
 pub(crate) fn shows_workspace_header(view: WorkspaceView) -> bool {
@@ -917,6 +937,7 @@ impl OlyvoApp {
 
     fn poll_uploads(&mut self, cx: &mut Context<Self>) {
         let report = self.uploads.poll(Instant::now());
+        self.prune_upload_approvals();
         let mut refresh_destinations: Vec<CloudPath> = Vec::new();
         for snapshot in &report.finished {
             let notice = upload_finished_notice(snapshot);
@@ -933,6 +954,15 @@ impl OlyvoApp {
         if report.changed {
             cx.notify();
         }
+    }
+
+    /// Drops stored approvals whose service record was pruned, keeping the map
+    /// bounded with the live/retained job set instead of growing all session.
+    fn prune_upload_approvals(&mut self) {
+        retain_live_upload_approvals(
+            &mut self.upload_approvals,
+            self.uploads.jobs().map(|job| job.id),
+        );
     }
 
     /// Invalidates cached listings for every destination an upload changed and
@@ -1160,7 +1190,8 @@ impl OlyvoApp {
             return;
         };
         let retryable = snapshot.retryable_files();
-        let Some(reapproved) = retry_approval(&original, retryable, snapshot.dirs_failed > 0)
+        let Some(reapproved) =
+            retry_approval(&original, retryable, retry_needs_directories(&snapshot))
         else {
             self.push_toast_kind(ToastKind::Error, "原任务没有失败或取消的文件。", cx);
             return;
@@ -1703,10 +1734,10 @@ mod tests {
     use super::shortcuts::tab_index_for_digit;
     use super::{
         PollActions, cap_missing_files, compute_split_ratio, drag_out_skip_suffix,
-        needs_elapsed_ticker, poll_actions, shows_workspace_header, upload_finished_notice,
-        upload_refresh_targets,
+        needs_elapsed_ticker, poll_actions, retain_live_upload_approvals, retry_needs_directories,
+        shows_workspace_header, upload_finished_notice, upload_refresh_targets,
     };
-    use crate::models::upload_model::{UploadCounts, UploadJobStatus};
+    use crate::models::upload_model::{UploadApproval, UploadCounts, UploadJobStatus};
     use crate::services::transfer_service::{
         PollReport, TaskSnapshot, TaskState, TransferCapabilities,
     };
@@ -1715,6 +1746,7 @@ mod tests {
     use crate::theme::MIN_PANE_WIDTH;
     use crate::views::toast::ToastKind;
     use olyvo_domain::{CloudPath, VerificationLevel};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::Instant;
 
@@ -2026,6 +2058,118 @@ mod tests {
             .map(|path| path.to_string())
             .collect();
         assert_eq!(targets, vec!["drive:"]);
+    }
+
+    #[test]
+    fn retry_reincludes_directories_not_created_by_a_cancelled_run() {
+        // Cancelled before `mkdir`: nothing failed, nothing was created, and
+        // every planned empty folder is still pending, so the retry must keep
+        // the original directory plan.
+        let cancelled_before_mkdir = upload_snapshot(
+            UploadJobStatus::Cancelled,
+            UploadCounts {
+                uploaded: 0,
+                cancelled: 1,
+                ..UploadCounts::default()
+            },
+            2,
+            0,
+            0,
+            None,
+            "drive:backup/photos",
+        );
+        assert!(retry_needs_directories(&cancelled_before_mkdir));
+
+        // Cancelled during `mkdir`: one folder was created by the reaped
+        // worker, the other never was; re-including both is idempotent.
+        let cancelled_during_mkdir = upload_snapshot(
+            UploadJobStatus::Cancelled,
+            UploadCounts {
+                uploaded: 1,
+                cancelled: 1,
+                ..UploadCounts::default()
+            },
+            2,
+            1,
+            0,
+            None,
+            "drive:backup/photos",
+        );
+        assert!(retry_needs_directories(&cancelled_during_mkdir));
+
+        let failed_dir = upload_snapshot(
+            UploadJobStatus::CompletedWithIssues,
+            UploadCounts {
+                uploaded: 1,
+                failed: 1,
+                ..UploadCounts::default()
+            },
+            2,
+            1,
+            1,
+            None,
+            "drive:backup/photos",
+        );
+        assert!(retry_needs_directories(&failed_dir));
+
+        // Every planned folder really was created; the retry only needs files.
+        let all_created = upload_snapshot(
+            UploadJobStatus::CompletedWithIssues,
+            UploadCounts {
+                uploaded: 1,
+                failed: 1,
+                ..UploadCounts::default()
+            },
+            2,
+            2,
+            0,
+            None,
+            "drive:backup/photos",
+        );
+        assert!(!retry_needs_directories(&all_created));
+
+        let no_dirs = upload_snapshot(
+            UploadJobStatus::CompletedWithIssues,
+            UploadCounts {
+                failed: 1,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            None,
+            "drive:backup",
+        );
+        assert!(!retry_needs_directories(&no_dirs));
+    }
+
+    #[test]
+    fn stored_approvals_are_evicted_when_the_service_prunes_jobs() {
+        let approval = |job_id| UploadApproval {
+            job_id,
+            local_root: PathBuf::from("/tmp/local"),
+            destination_root: CloudPath::parse("drive:backup").unwrap(),
+            manifest: Default::default(),
+        };
+        let mut approvals: HashMap<u64, UploadApproval> = HashMap::new();
+        for id in 1..=5 {
+            approvals.insert(id, approval(id));
+        }
+        retain_live_upload_approvals(&mut approvals, [3, 4, 5, 9]);
+        assert_eq!(
+            approvals.keys().copied().collect::<Vec<_>>().len(),
+            3,
+            "only terminal approvals still held by the service survive"
+        );
+        for id in [3, 4, 5] {
+            assert!(approvals.contains_key(&id), "approval {id} must stay");
+        }
+        for id in [1, 2] {
+            assert!(!approvals.contains_key(&id), "pruned approval {id} must go");
+        }
+
+        retain_live_upload_approvals(&mut approvals, std::iter::empty());
+        assert!(approvals.is_empty());
     }
 
     #[test]

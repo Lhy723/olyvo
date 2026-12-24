@@ -518,13 +518,12 @@ fn render_drafts(drafts: &[UploadDraft], palette: &Palette, cx: &App) -> AnyElem
         .children(
             drafts
                 .iter()
-                .enumerate()
-                .map(|(index, draft)| render_draft_row(index, draft, palette, cx)),
+                .map(|draft| render_draft_row(draft, palette, cx)),
         )
         .into_any_element()
 }
 
-fn render_draft_row(index: usize, draft: &UploadDraft, palette: &Palette, cx: &App) -> AnyElement {
+fn render_draft_row(draft: &UploadDraft, palette: &Palette, cx: &App) -> AnyElement {
     let mono = cx.theme().mono_font_family.clone();
     let summary = draft.summary();
     let destination = upload_display_destination(draft);
@@ -535,8 +534,14 @@ fn render_draft_row(index: usize, draft: &UploadDraft, palette: &Palette, cx: &A
         format_bytes(summary.total_bytes),
         summary.skipped_entries,
     );
+    let row_id = SharedString::from(format!(
+        "upload-sheet-draft-{}-{}-{}",
+        draft.approval.local_root.to_string_lossy(),
+        draft.display_name,
+        draft.approval.destination_root
+    ));
     h_flex()
-        .id(SharedString::from(format!("upload-sheet-draft-{index}")))
+        .id(row_id)
         .w_full()
         .min_w_0()
         .items_center()
@@ -913,6 +918,7 @@ mod tests {
         assert_eq!(totals.directories, 1);
         assert_eq!(totals.total_bytes, 9);
         assert_eq!(totals.skipped_entries, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -934,6 +940,7 @@ mod tests {
             UploadDraftTotals::from_drafts(&plan.drafts).skipped_entries,
             1
         );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -1008,6 +1015,7 @@ mod tests {
             UploadDraftTotals::from_drafts(&plan.drafts),
             UploadDraftTotals::default()
         );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1031,6 +1039,7 @@ mod tests {
                 skipped_entries: 0,
             }
         );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1043,5 +1052,6 @@ mod tests {
         assert_eq!(plan.drafts.len(), 1);
         assert!(plan.rejected.is_empty());
         assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+        let _ = fs::remove_dir_all(&root);
     }
 }

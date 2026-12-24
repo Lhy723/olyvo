@@ -328,9 +328,11 @@ impl UploadDraftTotals {
 /// Builds the narrowed re-approval a retry requires.
 ///
 /// The new manifest covers only the failed/cancelled files of the earlier job
-/// and keeps the original roots. Original planned empty directories are only
-/// re-included when the earlier attempt failed at least one of them, because
-/// `mkdir` is idempotent. Returns `None` when there is nothing to retry.
+/// and keeps the original roots. Planned empty directories are re-included
+/// whenever the earlier attempt did not create all of them (failed, or
+/// cancelled before/during `mkdir`); `mkdir` is idempotent, so re-including
+/// already-created folders is harmless. Returns `None` when there is nothing
+/// to retry.
 pub(crate) fn retry_approval(
     original: &UploadApproval,
     retryable_files: Vec<UploadFileEntry>,
@@ -574,6 +576,22 @@ mod tests {
             with_dirs.manifest.directories,
             original.manifest.directories
         );
+
+        // A job cancelled before or during `mkdir` has `dirs_failed == 0` and
+        // `dirs_created < dirs_total`; the caller still passes
+        // `include_directories = true` so no planned empty folder is dropped.
+        let cancelled_before_mkdir = retry_approval(&original, files.clone(), true).unwrap();
+        assert_eq!(
+            cancelled_before_mkdir.manifest.directories,
+            original.manifest.directories
+        );
+        assert_eq!(
+            cancelled_before_mkdir.manifest.directories[0].relative_path,
+            "empty"
+        );
+        assert_eq!(cancelled_before_mkdir.manifest.directories.len(), 1);
+        assert_eq!(cancelled_before_mkdir.manifest.files, files);
+        assert_eq!(cancelled_before_mkdir.manifest.total_bytes, 7);
 
         assert!(retry_approval(&original, Vec::new(), true).is_none());
     }
