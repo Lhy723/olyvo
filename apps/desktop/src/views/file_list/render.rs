@@ -487,7 +487,7 @@ impl Render for FileListView {
                             .gap_0p5()
                             .child(div().truncate().text_sm().text_color(p.accent_text).child(
                                 SharedString::from(format!(
-                                    "松开后待上传确认：{} 个文件 → {target}",
+                                    "松开后待上传确认：{} 个项目 → {target}",
                                     self.external_drop_count
                                 )),
                             ))
@@ -495,7 +495,7 @@ impl Render for FileListView {
                                 div()
                                     .text_xs()
                                     .text_color(p.text_muted)
-                                    .child("上传服务接入中，松开不会立即开始上传"),
+                                    .child("松开后打开确认窗口，确认前不会上传；同名文件将跳过"),
                             ),
                     )
             });
