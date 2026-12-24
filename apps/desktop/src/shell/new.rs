@@ -473,6 +473,30 @@ impl OlyvoApp {
             )
         };
 
+        let activity_cancel_for_transfers: ActivityCancelHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |key: ActivityKey, cx: &mut App| {
+                // Like the pill, the click listener still borrows
+                // `TransfersView`, and cancelling calls `sync_transfer_views`
+                // (or `sync_active_counts_and_ticker`) on that same entity.
+                // Defer one turn so the view borrow is released first.
+                let this = this.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        app.cancel_activity(&key, cx);
+                    });
+                });
+            })
+        };
+        let activity_retry_for_transfers: ActivityRetryHandler = {
+            let this = weak_app.clone();
+            Rc::new(move |key: ActivityKey, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |app, cx| {
+                    app.retry_activity(&key, window, cx);
+                });
+            })
+        };
+
         let transfers_view = cx.new(|cx| {
             TransfersView::new(
                 TransferHandlers {
@@ -482,6 +506,8 @@ impl OlyvoApp {
                     retry_failed_task: make_retry_failed_task(),
                     open_receipt: make_open_receipt(),
                     retry_record: retry_record_for_transfers,
+                    cancel_activity: activity_cancel_for_transfers,
+                    retry_activity: activity_retry_for_transfers,
                 },
                 window,
                 cx,

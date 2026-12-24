@@ -1,22 +1,28 @@
 // Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
-// Explicit imports only: GPUI's `test` macro must never shadow `#[test]`.
 use super::{
-    TransferDay, TransferFilter, TransferHistory, TransferSection, UnifiedTransferItem,
-    active_progress_fraction, active_row_animates, counts_label, group_transfer_sections,
+    ActivityProgress, ActivityRowActions, TransferDay, TransferFilter, TransferHistory,
+    TransferSection, UnifiedTransferItem, active_progress_fraction, active_row_animates,
+    activity_kind_presentation, activity_live_presentation, activity_progress,
+    activity_row_actions, counts_label, group_transfer_sections, journal_record_retryable,
     live_speed_presentation, merge_transfer_timeline, paths_label, progress_segments,
-    record_age_label, record_state_label, retry_preview_items, section_for_item, transfer_day,
-    transfer_item_matches,
+    record_age_label, record_state_label, retry_preview_items, retryable_timeline_count,
+    section_for_item, transfer_day, transfer_item_matches, transfer_search_text,
 };
+use crate::models::activity_model::{ActivityItem, ActivityKey, ActivityKind, ActivityState};
+use crate::services::download_service::{DownloadSnapshot, DownloadState};
 use crate::services::transfer_service::{
     TaskProgress, TaskSnapshot, TaskState, TransferCapabilities,
 };
+use crate::views::transfer_pill::activity_chip_label;
 use crate::views::transfers_insights::{TransferInsights, fold_transfer_insights};
 use gpui_kit::SharedString;
+use gpui_kit::assets::IconName;
 use olyvo_domain::{
     CloudPath, CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState, FailureCause,
     HashCapability, JournalEvent, ReceiptState, TransferFile, TransferManifest, TransferReceipt,
     TransferState, fold_journal,
 };
+use std::time::Instant;
 
 fn record_with(
     state: TransferState,
@@ -218,13 +224,18 @@ fn merge_transfer_timeline_deduplicates_session_runs_from_journal_history() {
 
     let tasks = [live_task];
     let records = [r1, r2];
-    let all = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "");
+    let all = merge_transfer_timeline(&tasks, &[], &records, TransferFilter::All, "");
     assert_eq!(all.len(), 2);
     assert!(matches!(all[0], UnifiedTransferItem::Session(_)));
     assert!(matches!(all[1], UnifiedTransferItem::Journal(rec) if rec.id == "run-old-failed"));
 
-    let failed_only =
-        merge_transfer_timeline(&tasks, &records, TransferFilter::FailedOrInterrupted, "");
+    let failed_only = merge_transfer_timeline(
+        &tasks,
+        &[],
+        &records,
+        TransferFilter::FailedOrInterrupted,
+        "",
+    );
     assert_eq!(failed_only.len(), 1);
     assert!(matches!(
         failed_only[0],
@@ -283,33 +294,40 @@ fn keyword_filter_narrows_by_source_destination_and_status() {
         vec!["docs/broken.txt".to_owned()],
     )];
 
-    let by_source = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "财务");
+    let by_source = merge_transfer_timeline(&tasks, &[], &records, TransferFilter::All, "财务");
     assert_eq!(by_source.len(), 1);
     assert!(matches!(by_source[0], UnifiedTransferItem::Session(task) if task.run_id == "run-a"));
 
-    let by_destination = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "共享盘");
+    let by_destination =
+        merge_transfer_timeline(&tasks, &[], &records, TransferFilter::All, "共享盘");
     assert_eq!(by_destination.len(), 1);
     assert!(
         matches!(by_destination[0], UnifiedTransferItem::Session(task) if task.run_id == "run-b")
     );
 
-    let by_status = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "已完成");
+    let by_status = merge_transfer_timeline(&tasks, &[], &records, TransferFilter::All, "已完成");
     assert_eq!(by_status.len(), 1);
     assert!(matches!(by_status[0], UnifiedTransferItem::Session(task) if task.run_id == "run-a"));
 
-    let failed = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "未完成");
+    let failed = merge_transfer_timeline(&tasks, &[], &records, TransferFilter::All, "未完成");
     assert_eq!(failed.len(), 1);
     assert!(matches!(failed[0], UnifiedTransferItem::Journal(_)));
 
-    let verification_issue =
-        merge_transfer_timeline(&tasks, &records, TransferFilter::All, "docs/broken.txt");
+    let verification_issue = merge_transfer_timeline(
+        &tasks,
+        &[],
+        &records,
+        TransferFilter::All,
+        "docs/broken.txt",
+    );
     assert_eq!(verification_issue.len(), 1);
 
-    let none = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "不存在的关键词");
+    let none =
+        merge_transfer_timeline(&tasks, &[], &records, TransferFilter::All, "不存在的关键词");
     assert!(none.is_empty());
 
     // Whitespace-only keywords never hide anything.
-    let all = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "   ");
+    let all = merge_transfer_timeline(&tasks, &[], &records, TransferFilter::All, "   ");
     assert_eq!(all.len(), 3);
 
     // The row-level predicate agrees with the merged timeline.
@@ -362,7 +380,7 @@ fn keyword_filter_matches_the_typed_failure_cause_of_a_session_run() {
 
     let tasks = [task];
     for keyword in ["网络中断", "network", "连接存储服务"] {
-        let matches = merge_transfer_timeline(&tasks, &[], TransferFilter::All, keyword);
+        let matches = merge_transfer_timeline(&tasks, &[], &[], TransferFilter::All, keyword);
         assert_eq!(
             matches.len(),
             1,
@@ -370,7 +388,7 @@ fn keyword_filter_matches_the_typed_failure_cause_of_a_session_run() {
         );
     }
     // A cause that never happened is not matched.
-    let no_match = merge_transfer_timeline(&tasks, &[], TransferFilter::All, "目标空间不足");
+    let no_match = merge_transfer_timeline(&tasks, &[], &[], TransferFilter::All, "目标空间不足");
     assert!(no_match.is_empty());
 }
 
@@ -380,15 +398,20 @@ fn keyword_filter_combines_with_the_status_filter_without_io() {
         session_task("run-a", "drive:财务", "backup:归档", TaskState::Completed),
         session_task("run-b", "drive:财务", "backup:归档", TaskState::Running),
     ];
-    let keyword_all = merge_transfer_timeline(&tasks, &[], TransferFilter::All, "财务");
+    let keyword_all = merge_transfer_timeline(&tasks, &[], &[], TransferFilter::All, "财务");
     assert_eq!(keyword_all.len(), 2);
-    let keyword_active = merge_transfer_timeline(&tasks, &[], TransferFilter::Active, "财务");
+    let keyword_active = merge_transfer_timeline(&tasks, &[], &[], TransferFilter::Active, "财务");
     assert_eq!(keyword_active.len(), 1);
     assert!(
         matches!(keyword_active[0], UnifiedTransferItem::Session(task) if task.run_id == "run-b")
     );
-    let keyword_conflict =
-        merge_transfer_timeline(&tasks, &[], TransferFilter::FailedOrInterrupted, "财务");
+    let keyword_conflict = merge_transfer_timeline(
+        &tasks,
+        &[],
+        &[],
+        TransferFilter::FailedOrInterrupted,
+        "财务",
+    );
     assert!(keyword_conflict.is_empty());
 }
 
@@ -500,7 +523,7 @@ fn insights_fold_mixed_completed_interrupted_cancelled_and_failed_runs() {
     assert_eq!(insights.pending_or_failed, 2);
     assert_eq!(
         insights.summary_label(),
-        "累计运行 4 次 · 已确认文件 4 · 跳过同名 2 · 待处理/失败 2"
+        "仅云间传输累计运行 4 次 · 已确认文件 4 · 跳过同名 2（不含上传/下载） · 云间传输待处理/失败 2"
     );
     assert!(insights.has_unfinished_items());
 }
@@ -595,12 +618,12 @@ fn insights_start_empty_without_evidence() {
     assert_eq!(insights, TransferInsights::default());
     assert_eq!(
         insights.headline_label(),
-        "累计运行 0 次 · 已确认文件 0 · 跳过同名 0"
+        "仅云间传输累计运行 0 次 · 已确认文件 0 · 跳过同名 0（不含上传/下载）"
     );
-    assert_eq!(insights.problems_label(), "待处理/失败 0");
+    assert_eq!(insights.problems_label(), "云间传输待处理/失败 0");
     assert_eq!(
         insights.summary_label(),
-        "累计运行 0 次 · 已确认文件 0 · 跳过同名 0 · 待处理/失败 0"
+        "仅云间传输累计运行 0 次 · 已确认文件 0 · 跳过同名 0（不含上传/下载） · 云间传输待处理/失败 0"
     );
     assert!(!insights.has_unfinished_items());
 }
@@ -618,17 +641,18 @@ fn insights_problem_count_matches_the_failure_filter_it_opens() {
     // Clicking the problem count narrows the timeline to exactly the run that
     // still needs attention.
     let problem_rows =
-        merge_transfer_timeline(&tasks, &[], TransferFilter::FailedOrInterrupted, "");
+        merge_transfer_timeline(&tasks, &[], &[], TransferFilter::FailedOrInterrupted, "");
     assert_eq!(problem_rows.len(), 1);
     assert!(
         matches!(problem_rows[0], UnifiedTransferItem::Session(task) if task.run_id == "run-bad")
     );
 }
 
-fn item_run_id<'a>(item: &UnifiedTransferItem<'a>) -> &'a str {
+fn item_run_id(item: &UnifiedTransferItem<'_>) -> String {
     match item {
-        UnifiedTransferItem::Session(task) => task.run_id.as_str(),
-        UnifiedTransferItem::Journal(record) => record.id.as_str(),
+        UnifiedTransferItem::Session(task) => task.run_id.clone(),
+        UnifiedTransferItem::Activity(activity) => activity.key.label(),
+        UnifiedTransferItem::Journal(record) => record.id.clone(),
     }
 }
 
@@ -689,7 +713,7 @@ fn default_sections_group_live_and_journal_rows_by_outcome() {
         cancelled_record,
         interrupted_record,
     ];
-    let timeline = merge_transfer_timeline(&tasks, &records, TransferFilter::All, "");
+    let timeline = merge_transfer_timeline(&tasks, &[], &records, TransferFilter::All, "");
     let sections = group_transfer_sections(timeline);
 
     assert_eq!(sections.count(TransferSection::Ongoing), 3);
@@ -697,23 +721,23 @@ fn default_sections_group_live_and_journal_rows_by_outcome() {
     assert_eq!(sections.count(TransferSection::FailedOrInterrupted), 5);
     assert_eq!(sections.total(), 10);
 
-    let ongoing: Vec<&str> = sections.ongoing.iter().map(item_run_id).collect();
-    assert!(ongoing.contains(&"run-queued"));
-    assert!(ongoing.contains(&"run-running"));
-    assert!(ongoing.contains(&"run-cancelling"));
-    let completed: Vec<&str> = sections.completed.iter().map(item_run_id).collect();
-    assert!(completed.contains(&"run-live-completed"));
-    assert!(completed.contains(&"rec-completed"));
-    let failed: Vec<&str> = sections
+    let ongoing: Vec<String> = sections.ongoing.iter().map(item_run_id).collect();
+    assert!(ongoing.iter().any(|id| id == "run-queued"));
+    assert!(ongoing.iter().any(|id| id == "run-running"));
+    assert!(ongoing.iter().any(|id| id == "run-cancelling"));
+    let completed: Vec<String> = sections.completed.iter().map(item_run_id).collect();
+    assert!(completed.iter().any(|id| id == "run-live-completed"));
+    assert!(completed.iter().any(|id| id == "rec-completed"));
+    let failed: Vec<String> = sections
         .failed_or_interrupted
         .iter()
         .map(item_run_id)
         .collect();
-    assert!(failed.contains(&"run-live-failed"));
-    assert!(failed.contains(&"run-live-cancelled"));
-    assert!(failed.contains(&"rec-failed"));
-    assert!(failed.contains(&"rec-cancelled"));
-    assert!(failed.contains(&"rec-interrupted"));
+    assert!(failed.iter().any(|id| id == "run-live-failed"));
+    assert!(failed.iter().any(|id| id == "run-live-cancelled"));
+    assert!(failed.iter().any(|id| id == "rec-failed"));
+    assert!(failed.iter().any(|id| id == "rec-cancelled"));
+    assert!(failed.iter().any(|id| id == "rec-interrupted"));
 
     assert_eq!(TransferSection::Ongoing.label(), "进行中");
     assert_eq!(TransferSection::Completed.label(), "已完成");
@@ -735,13 +759,13 @@ fn section_helpers_agree_with_the_merged_filtered_timeline() {
     let done = session_task("run-d", "drive:财务", "backup:归档", TaskState::Completed);
     let tasks = [queued, running, done];
 
-    let active = merge_transfer_timeline(&tasks, &[], TransferFilter::Active, "");
+    let active = merge_transfer_timeline(&tasks, &[], &[], TransferFilter::Active, "");
     assert_eq!(active.len(), 2, "queued and running both count as active");
     let active_sections = group_transfer_sections(active);
     assert_eq!(active_sections.count(TransferSection::Ongoing), 2);
     assert_eq!(active_sections.count(TransferSection::Completed), 0);
 
-    let keyword = merge_transfer_timeline(&tasks, &[], TransferFilter::All, "归档");
+    let keyword = merge_transfer_timeline(&tasks, &[], &[], TransferFilter::All, "归档");
     let keyword_sections = group_transfer_sections(keyword);
     assert_eq!(keyword_sections.total(), 1);
     assert_eq!(keyword_sections.count(TransferSection::Completed), 1);
@@ -864,4 +888,732 @@ fn active_rows_animate_only_while_active_and_motion_is_allowed() {
     assert!(!active_row_animates(&failed, false));
     assert!(!active_row_animates(&running, true));
     assert!(!active_row_animates(&queued, true));
+}
+
+fn activity_item(
+    kind: ActivityKind,
+    id: u64,
+    state: ActivityState,
+    source: &str,
+    destination: &str,
+) -> ActivityItem {
+    let title = destination
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(source)
+        .to_owned();
+    ActivityItem {
+        key: ActivityKey::new(kind, id),
+        kind,
+        state,
+        source: source.to_owned(),
+        destination: destination.to_owned(),
+        title,
+        percent: match state {
+            ActivityState::Queued => Some(0.0),
+            ActivityState::Running => Some(42.0),
+            ActivityState::Completed => Some(100.0),
+            ActivityState::Failed | ActivityState::Cancelled => Some(99.0),
+        },
+        bytes_done: Some(1_024),
+        bytes_total: Some(2_048),
+        speed_bps: match state {
+            ActivityState::Running => Some(1_048_576),
+            _ => None,
+        },
+        eta_secs: None,
+        bandwidth_label: None,
+        elapsed_secs: 3,
+        cancelling: false,
+        running: state == ActivityState::Running,
+        can_cancel: matches!(state, ActivityState::Queued | ActivityState::Running),
+        can_retry: matches!(state, ActivityState::Failed | ActivityState::Cancelled)
+            && kind == ActivityKind::Upload,
+        started_at: Instant::now(),
+    }
+}
+
+fn item_key_label(item: &UnifiedTransferItem<'_>) -> String {
+    match item {
+        UnifiedTransferItem::Session(task) => format!("transfer-{}", task.id),
+        UnifiedTransferItem::Activity(activity) => activity.key.label(),
+        UnifiedTransferItem::Journal(record) => format!("journal-{}", record.id),
+    }
+}
+
+#[test]
+fn upload_and_download_activities_group_into_default_sections() {
+    let activities = [
+        activity_item(
+            ActivityKind::Upload,
+            1,
+            ActivityState::Queued,
+            "/Users/me/docs",
+            "one:backup/docs",
+        ),
+        activity_item(
+            ActivityKind::Upload,
+            2,
+            ActivityState::Running,
+            "/Users/me/photos",
+            "one:backup/photos",
+        ),
+        activity_item(
+            ActivityKind::Upload,
+            3,
+            ActivityState::Completed,
+            "/Users/me/a",
+            "one:backup/a",
+        ),
+        activity_item(
+            ActivityKind::Upload,
+            4,
+            ActivityState::Failed,
+            "/Users/me/b",
+            "one:backup/b",
+        ),
+        activity_item(
+            ActivityKind::Upload,
+            5,
+            ActivityState::Cancelled,
+            "/Users/me/c",
+            "one:backup/c",
+        ),
+        activity_item(
+            ActivityKind::Download,
+            6,
+            ActivityState::Running,
+            "report.pdf",
+            "/tmp/olyvo-download/report.pdf",
+        ),
+        activity_item(
+            ActivityKind::Download,
+            7,
+            ActivityState::Completed,
+            "sheet.xlsx",
+            "/tmp/olyvo-download/sheet.xlsx",
+        ),
+        activity_item(
+            ActivityKind::Download,
+            8,
+            ActivityState::Failed,
+            "bad.bin",
+            "/tmp/olyvo-download/bad.bin",
+        ),
+        activity_item(
+            ActivityKind::Download,
+            9,
+            ActivityState::Cancelled,
+            "stop.bin",
+            "/tmp/olyvo-download/stop.bin",
+        ),
+    ];
+    let transfer = session_task("run-live", "drive:docs", "backup:docs", TaskState::Running);
+    let mut failed_record =
+        record_with(TransferState::Failed, &[CopyItemStatus::Failed], Vec::new());
+    failed_record.id = "rec-failed".to_owned();
+    let tasks = [transfer];
+    let records = [failed_record];
+
+    let timeline = merge_transfer_timeline(&tasks, &activities, &records, TransferFilter::All, "");
+    assert_eq!(timeline.len(), 11);
+    let sections = group_transfer_sections(timeline);
+    assert_eq!(sections.count(TransferSection::Ongoing), 4);
+    assert_eq!(sections.count(TransferSection::Completed), 2);
+    assert_eq!(sections.count(TransferSection::FailedOrInterrupted), 5);
+    assert_eq!(sections.total(), 11);
+
+    let ongoing: Vec<String> = sections.ongoing.iter().map(item_key_label).collect();
+    for key in ["upload-1", "upload-2", "download-6", "transfer-7"] {
+        assert!(
+            ongoing.contains(&key.to_owned()),
+            "{key} missing from {ongoing:?}"
+        );
+    }
+    let completed: Vec<String> = sections.completed.iter().map(item_key_label).collect();
+    for key in ["upload-3", "download-7"] {
+        assert!(
+            completed.contains(&key.to_owned()),
+            "{key} missing from {completed:?}"
+        );
+    }
+    let failed: Vec<String> = sections
+        .failed_or_interrupted
+        .iter()
+        .map(item_key_label)
+        .collect();
+    for key in [
+        "upload-4",
+        "upload-5",
+        "download-8",
+        "download-9",
+        "journal-rec-failed",
+    ] {
+        assert!(
+            failed.contains(&key.to_owned()),
+            "{key} missing from {failed:?}"
+        );
+    }
+
+    assert_eq!(
+        activity_kind_presentation(ActivityKind::Upload),
+        (IconName::Upload, "上传")
+    );
+    assert_eq!(
+        activity_kind_presentation(ActivityKind::Download),
+        (IconName::Download, "下载")
+    );
+    assert_eq!(
+        activity_kind_presentation(ActivityKind::Transfer),
+        (IconName::ArrowLeftRight, "云间传输")
+    );
+
+    assert_eq!(TransferFilter::All.label(), "全部");
+    assert_eq!(TransferFilter::Active.label(), "进行中");
+    assert_eq!(TransferFilter::FailedOrInterrupted.label(), "失败·中断");
+    assert!(TransferSection::Ongoing.empty_label().contains("上传"));
+    assert!(TransferSection::Ongoing.empty_label().contains("下载"));
+    assert!(TransferSection::Completed.empty_label().contains("上传"));
+    assert!(
+        TransferSection::FailedOrInterrupted
+            .empty_label()
+            .contains("取消")
+    );
+}
+
+#[test]
+fn filters_include_upload_and_download_activities() {
+    let activities = [
+        activity_item(
+            ActivityKind::Upload,
+            10,
+            ActivityState::Running,
+            "/Users/me/live",
+            "one:backup/live",
+        ),
+        activity_item(
+            ActivityKind::Download,
+            11,
+            ActivityState::Running,
+            "live.pdf",
+            "/tmp/live.pdf",
+        ),
+        activity_item(
+            ActivityKind::Upload,
+            12,
+            ActivityState::Failed,
+            "/Users/me/fail",
+            "one:backup/fail",
+        ),
+        activity_item(
+            ActivityKind::Download,
+            13,
+            ActivityState::Completed,
+            "done.pdf",
+            "/tmp/done.pdf",
+        ),
+        activity_item(
+            ActivityKind::Upload,
+            14,
+            ActivityState::Queued,
+            "/Users/me/queue",
+            "one:backup/queue",
+        ),
+    ];
+    let running = session_task("run-running", "drive:a", "backup:a", TaskState::Running);
+    let done = session_task("run-done", "drive:b", "backup:b", TaskState::Completed);
+    let tasks = [running, done];
+    let mut failed_record =
+        record_with(TransferState::Failed, &[CopyItemStatus::Failed], Vec::new());
+    failed_record.id = "rec-failed".to_owned();
+    let records = [failed_record];
+
+    let all = merge_transfer_timeline(&tasks, &activities, &records, TransferFilter::All, "");
+    assert_eq!(all.len(), 8);
+
+    let active = merge_transfer_timeline(&tasks, &activities, &records, TransferFilter::Active, "");
+    let active_keys: Vec<String> = active.iter().map(item_key_label).collect();
+    for key in ["upload-10", "upload-14", "download-11", "transfer-7"] {
+        assert!(
+            active_keys.contains(&key.to_owned()),
+            "{key} missing from {active_keys:?}"
+        );
+    }
+    assert!(!active_keys.iter().any(|key| {
+        matches!(
+            key.as_str(),
+            "upload-12" | "download-13" | "journal-rec-failed"
+        )
+    }));
+
+    let failed = merge_transfer_timeline(
+        &tasks,
+        &activities,
+        &records,
+        TransferFilter::FailedOrInterrupted,
+        "",
+    );
+    let failed_keys: Vec<String> = failed.iter().map(item_key_label).collect();
+    for key in ["upload-12", "journal-rec-failed"] {
+        assert!(
+            failed_keys.contains(&key.to_owned()),
+            "{key} missing from {failed_keys:?}"
+        );
+    }
+    assert!(!failed_keys.contains(&"download-13".to_owned()));
+    assert!(!failed_keys.contains(&"upload-10".to_owned()));
+}
+
+#[test]
+fn keyword_search_matches_upload_and_download_activities_without_volatile_fields() {
+    let mut cancelling_upload = activity_item(
+        ActivityKind::Upload,
+        20,
+        ActivityState::Running,
+        "/Users/me/财务",
+        "one:归档/财务",
+    );
+    cancelling_upload.cancelling = true;
+    let download = activity_item(
+        ActivityKind::Download,
+        21,
+        ActivityState::Running,
+        "报告.pdf",
+        "/tmp/olyvo-download/报告.pdf",
+    );
+    let transfer = session_task(
+        "run-live",
+        "drive:设计稿",
+        "backup:设计稿",
+        TaskState::Running,
+    );
+    let tasks = [transfer];
+    let activities = [cancelling_upload, download];
+
+    let all = merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::All, "");
+    assert_eq!(all.len(), 3);
+
+    let by_kind = merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::All, "上传");
+    assert_eq!(by_kind.len(), 1);
+    assert!(matches!(
+        by_kind[0],
+        UnifiedTransferItem::Activity(item)
+            if item.key == ActivityKey::new(ActivityKind::Upload, 20)
+    ));
+
+    let by_download =
+        merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::All, "下载");
+    assert_eq!(by_download.len(), 1);
+    assert!(matches!(
+        by_download[0],
+        UnifiedTransferItem::Activity(item)
+            if item.key == ActivityKey::new(ActivityKind::Download, 21)
+    ));
+
+    let by_title =
+        merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::All, "报告.pdf");
+    assert_eq!(by_title.len(), 1);
+    let by_source = merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::All, "财务");
+    assert_eq!(by_source.len(), 1);
+    let by_cancelling =
+        merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::All, "正在取消");
+    assert_eq!(by_cancelling.len(), 1);
+    assert!(matches!(
+        by_cancelling[0],
+        UnifiedTransferItem::Activity(item) if item.cancelling
+    ));
+    let by_transfer =
+        merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::All, "设计稿");
+    assert_eq!(by_transfer.len(), 1);
+    assert!(matches!(by_transfer[0], UnifiedTransferItem::Session(_)));
+    let by_transfer_kind =
+        merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::All, "云间传输");
+    assert_eq!(by_transfer_kind.len(), 1);
+
+    let combined =
+        merge_transfer_timeline(&tasks, &activities, &[], TransferFilter::Active, "报告");
+    assert_eq!(combined.len(), 1);
+    let conflict = merge_transfer_timeline(
+        &tasks,
+        &activities,
+        &[],
+        TransferFilter::FailedOrInterrupted,
+        "报告",
+    );
+    assert!(conflict.is_empty());
+
+    // Search is pure snapshot text: live speed and elapsed time never leak in.
+    let activity_text = transfer_search_text(&UnifiedTransferItem::Activity(&activities[1]));
+    assert!(!activity_text.contains("mb/s"), "{activity_text}");
+    assert!(!activity_text.contains("已用"), "{activity_text}");
+    assert!(activity_text.contains("下载"));
+    assert!(activity_text.contains("进行中"));
+}
+
+#[test]
+fn activity_live_speed_and_progress_stay_honest_and_respect_reduce_motion() {
+    let mut running = activity_item(
+        ActivityKind::Upload,
+        30,
+        ActivityState::Running,
+        "/Users/me/docs",
+        "one:backup/docs",
+    );
+    running.speed_bps = None;
+    running.percent = Some(42.0);
+    let unmeasured = activity_live_presentation(&running, false);
+    assert_eq!(unmeasured.bytes.as_deref(), Some("1.0 KB / 2.0 KB"));
+    assert_eq!(unmeasured.speed.as_deref(), Some("计算中"));
+    assert_eq!(unmeasured.eta, None);
+    assert!(!unmeasured.measured_speed);
+    assert!(!unmeasured.animate_speed);
+    assert!(unmeasured.animate_row);
+    assert_eq!(
+        activity_progress(&running),
+        ActivityProgress::Determinate(0.42)
+    );
+
+    running.speed_bps = Some(0);
+    let stall = activity_live_presentation(&running, false);
+    assert_eq!(stall.speed.as_deref(), Some("0 B/s"));
+    assert!(stall.measured_speed);
+    assert!(
+        !stall.animate_speed,
+        "a measured stall is not animated as throughput"
+    );
+    assert!(stall.animate_row);
+
+    running.speed_bps = Some(1_048_576);
+    let measured = activity_live_presentation(&running, false);
+    assert_eq!(measured.speed.as_deref(), Some("1.0 MB/s"));
+    assert!(measured.measured_speed);
+    assert!(measured.animate_speed);
+    assert!(measured.animate_row);
+
+    let reduced = activity_live_presentation(&running, true);
+    assert_eq!(reduced.bytes.as_deref(), Some("1.0 KB / 2.0 KB"));
+    assert_eq!(reduced.speed.as_deref(), Some("1.0 MB/s"));
+    assert!(reduced.measured_speed);
+    assert!(!reduced.animate_speed);
+    assert!(!reduced.animate_row);
+
+    let mut with_eta = running.clone();
+    with_eta.eta_secs = Some(9);
+    assert_eq!(
+        activity_live_presentation(&with_eta, false).eta.as_deref(),
+        Some("剩余约 9s")
+    );
+    with_eta.eta_secs = None;
+    assert_eq!(activity_live_presentation(&with_eta, false).eta, None);
+
+    let completed = activity_item(
+        ActivityKind::Upload,
+        31,
+        ActivityState::Completed,
+        "/Users/me/docs",
+        "one:backup/docs",
+    );
+    let terminal = activity_live_presentation(&completed, false);
+    assert_eq!(terminal.speed, None);
+    assert_eq!(terminal.bytes.as_deref(), Some("1.0 KB / 2.0 KB"));
+    assert!(!terminal.animate_row);
+    assert_eq!(
+        activity_progress(&completed),
+        ActivityProgress::Determinate(1.0)
+    );
+    // Even a stale rate on a terminal row never reads as live speed.
+    let mut stale_terminal = completed.clone();
+    stale_terminal.speed_bps = Some(999);
+    let stale = activity_live_presentation(&stale_terminal, false);
+    assert_eq!(stale.speed, None);
+    assert!(!stale.measured_speed);
+    assert!(!stale.animate_speed);
+
+    // Unknown progress stays indeterminate while active and paints no bar once
+    // terminal; overflow clamps instead of exceeding a full bar.
+    let mut indeterminate = running.clone();
+    indeterminate.percent = None;
+    assert_eq!(
+        activity_progress(&indeterminate),
+        ActivityProgress::Indeterminate
+    );
+    let mut queued = activity_item(
+        ActivityKind::Upload,
+        32,
+        ActivityState::Queued,
+        "/Users/me/q",
+        "one:backup/q",
+    );
+    queued.percent = None;
+    assert_eq!(activity_progress(&queued), ActivityProgress::Indeterminate);
+    let mut terminal_unknown = completed.clone();
+    terminal_unknown.percent = None;
+    assert_eq!(activity_progress(&terminal_unknown), ActivityProgress::None);
+    let mut nan = running.clone();
+    nan.percent = Some(f32::NAN);
+    assert_eq!(activity_progress(&nan), ActivityProgress::Indeterminate);
+    let mut over = running.clone();
+    over.percent = Some(150.0);
+    assert_eq!(activity_progress(&over), ActivityProgress::Determinate(1.0));
+}
+
+#[test]
+fn download_session_percent_is_capped_while_active_and_indeterminate_without_total() {
+    let snapshot = DownloadSnapshot {
+        id: 40,
+        name: "report.pdf".to_owned(),
+        state: DownloadState::Copying,
+        run_dir: std::path::PathBuf::from("/tmp/olyvo-download"),
+        path: std::path::PathBuf::from("/tmp/olyvo-download/report.pdf"),
+        bytes: Some(2_048),
+        copied_bytes: Some(2_048),
+        speed_bps: Some(0),
+        cancelling: false,
+        elapsed_secs: 4,
+        started: Instant::now(),
+    };
+    let item = ActivityItem::from_download(&snapshot);
+    assert_eq!(item.percent, Some(99.0), "active copy never claims 100%");
+    assert_eq!(
+        activity_progress(&item),
+        ActivityProgress::Determinate(0.99)
+    );
+    let live = activity_live_presentation(&item, false);
+    assert_eq!(live.speed.as_deref(), Some("0 B/s"));
+    assert!(live.measured_speed);
+    assert!(live.animate_row);
+
+    let mut unknown = snapshot.clone();
+    unknown.bytes = Some(0);
+    let unknown_item = ActivityItem::from_download(&unknown);
+    assert_eq!(unknown_item.percent, None);
+    assert_eq!(
+        activity_progress(&unknown_item),
+        ActivityProgress::Indeterminate
+    );
+    assert_eq!(
+        activity_live_presentation(&unknown_item, false)
+            .bytes
+            .as_deref(),
+        Some("2.0 KB"),
+        "an unknown total omits the denominator but keeps the observed bytes"
+    );
+}
+
+#[test]
+fn activity_row_actions_cancel_and_retry_are_honest_per_kind() {
+    let mut running_upload = activity_item(
+        ActivityKind::Upload,
+        50,
+        ActivityState::Running,
+        "/Users/me/docs",
+        "one:backup/docs",
+    );
+    assert_eq!(
+        activity_row_actions(&running_upload),
+        ActivityRowActions {
+            show_cancel: true,
+            cancel_enabled: true,
+            retry: false,
+            receipt: false,
+            tree: false,
+        }
+    );
+    assert_eq!(activity_chip_label(&running_upload), "进行中");
+
+    running_upload.cancelling = true;
+    running_upload.can_cancel = false;
+    let cancelling_actions = activity_row_actions(&running_upload);
+    assert!(cancelling_actions.show_cancel);
+    assert!(!cancelling_actions.cancel_enabled);
+    assert!(!cancelling_actions.retry);
+    assert_eq!(activity_chip_label(&running_upload), "正在取消…");
+    assert_ne!(
+        activity_chip_label(&running_upload),
+        ActivityState::Cancelled.label(),
+        "cancelling is a request, never a terminal claim"
+    );
+
+    let running_download = activity_item(
+        ActivityKind::Download,
+        51,
+        ActivityState::Running,
+        "report.pdf",
+        "/tmp/olyvo-download/report.pdf",
+    );
+    let download_actions = activity_row_actions(&running_download);
+    assert!(download_actions.show_cancel);
+    assert!(download_actions.cancel_enabled);
+    assert!(!download_actions.retry);
+    assert!(!download_actions.receipt);
+    assert!(!download_actions.tree);
+
+    let failed_upload = activity_item(
+        ActivityKind::Upload,
+        52,
+        ActivityState::Failed,
+        "/Users/me/fail",
+        "one:backup/fail",
+    );
+    assert!(failed_upload.can_retry);
+    let retry_upload = activity_row_actions(&failed_upload);
+    assert!(!retry_upload.show_cancel);
+    assert!(retry_upload.retry);
+    assert!(!retry_upload.receipt);
+    assert!(!retry_upload.tree);
+
+    let mut non_retryable_upload = failed_upload.clone();
+    non_retryable_upload.can_retry = false;
+    assert!(!activity_row_actions(&non_retryable_upload).retry);
+
+    let cancelled_upload = activity_item(
+        ActivityKind::Upload,
+        53,
+        ActivityState::Cancelled,
+        "/Users/me/stop",
+        "one:backup/stop",
+    );
+    assert!(cancelled_upload.can_retry);
+    assert_eq!(activity_chip_label(&cancelled_upload), "已取消");
+    assert!(activity_row_actions(&cancelled_upload).retry);
+
+    let mut failed_download = activity_item(
+        ActivityKind::Download,
+        54,
+        ActivityState::Failed,
+        "bad.bin",
+        "/tmp/bad.bin",
+    );
+    // Even if a stale flag were set, downloads never retry.
+    failed_download.can_retry = true;
+    let download_terminal = activity_row_actions(&failed_download);
+    assert!(!download_terminal.show_cancel);
+    assert!(!download_terminal.retry);
+    assert!(!download_terminal.receipt);
+    assert!(!download_terminal.tree);
+    assert_eq!(activity_chip_label(&failed_download), "未完成");
+
+    let completed_download = activity_item(
+        ActivityKind::Download,
+        55,
+        ActivityState::Completed,
+        "ok.bin",
+        "/tmp/ok.bin",
+    );
+    let done_actions = activity_row_actions(&completed_download);
+    assert!(!done_actions.show_cancel);
+    assert!(!done_actions.retry);
+    assert!(!done_actions.receipt);
+    assert!(!done_actions.tree);
+}
+
+#[test]
+fn session_activities_never_merge_into_journal_records_and_count_retries() {
+    let mut resumable = record_with(TransferState::Failed, &[CopyItemStatus::Failed], Vec::new());
+    resumable.id = "rec-resumable".to_owned();
+    let mut rename = resumable.clone();
+    rename.id = "rename-1".to_owned();
+    let mut edit = resumable.clone();
+    edit.id = "edit-1".to_owned();
+    let mut completed = record_with(
+        TransferState::Completed,
+        &[CopyItemStatus::Copied],
+        Vec::new(),
+    );
+    completed.id = "rec-completed".to_owned();
+    let records = [resumable, rename, edit, completed];
+
+    let retry_upload = activity_item(
+        ActivityKind::Upload,
+        60,
+        ActivityState::Failed,
+        "/Users/me/a",
+        "one:backup/a",
+    );
+    let cancelled_upload = activity_item(
+        ActivityKind::Upload,
+        61,
+        ActivityState::Cancelled,
+        "/Users/me/b",
+        "one:backup/b",
+    );
+    let mut retryable_download = activity_item(
+        ActivityKind::Download,
+        62,
+        ActivityState::Failed,
+        "c.bin",
+        "/tmp/c.bin",
+    );
+    retryable_download.can_retry = true;
+    let running_upload = activity_item(
+        ActivityKind::Upload,
+        63,
+        ActivityState::Running,
+        "/Users/me/d",
+        "one:backup/d",
+    );
+    let activities = [
+        retry_upload,
+        cancelled_upload,
+        retryable_download,
+        running_upload,
+    ];
+    let tasks = [session_task(
+        "run-live",
+        "drive:x",
+        "backup:x",
+        TaskState::Running,
+    )];
+
+    let timeline = merge_transfer_timeline(&tasks, &activities, &records, TransferFilter::All, "");
+    assert_eq!(timeline.len(), 9);
+
+    let journal_ids: Vec<&str> = timeline
+        .iter()
+        .filter_map(|item| match item {
+            UnifiedTransferItem::Journal(record) => Some(record.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        journal_ids.len(),
+        records.len(),
+        "every journal record stays a journal row"
+    );
+    assert!(
+        journal_ids
+            .iter()
+            .all(|id| !id.starts_with("upload-") && !id.starts_with("download-"))
+    );
+
+    let activity_keys: Vec<String> = timeline
+        .iter()
+        .filter_map(|item| match item {
+            UnifiedTransferItem::Activity(activity) => Some(activity.key.label()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(activity_keys.len(), activities.len());
+    assert!(
+        journal_ids
+            .iter()
+            .all(|id| !activity_keys.iter().any(|key| key == id))
+    );
+    assert_eq!(
+        timeline
+            .iter()
+            .filter(|item| matches!(item, UnifiedTransferItem::Session(_)))
+            .count(),
+        1,
+        "live transfers stay Session rows and are not duplicated as activities"
+    );
+
+    assert!(journal_record_retryable(&records[0]));
+    assert!(!journal_record_retryable(&records[1]));
+    assert!(!journal_record_retryable(&records[2]));
+    assert!(!journal_record_retryable(&records[3]));
+    // Two re-approvable uploads + one resumable journal record; the download
+    // flag and running upload never count.
+    assert_eq!(retryable_timeline_count(&timeline), 3);
 }

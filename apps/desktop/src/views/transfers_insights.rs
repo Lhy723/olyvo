@@ -30,18 +30,21 @@ pub(crate) struct TransferInsights {
 }
 
 impl TransferInsights {
-    /// `累计运行 N 次 · 已确认文件 X · 跳过同名 Y`, i.e. the line without the
-    /// problem count that the bar turns into a button.
+    /// `云间传输累计运行 N 次 · 已确认文件 X · 跳过同名 Y`, i.e. the line without
+    /// the problem count that the bar turns into a button. The label states its
+    /// scope: in-memory upload/download session rows are excluded from these
+    /// totals and are never presented as journal evidence.
     pub(crate) fn headline_label(&self) -> String {
         format!(
-            "累计运行 {} 次 · 已确认文件 {} · 跳过同名 {}",
+            "仅云间传输累计运行 {} 次 · 已确认文件 {} · 跳过同名 {}（不含上传/下载）",
             self.runs, self.confirmed_files, self.skipped_same_name
         )
     }
 
-    /// `待处理/失败 Z`: the count clicking the bar narrows the timeline to.
+    /// `云间传输待处理/失败 Z`: the count clicking the bar narrows the
+    /// timeline to. Scoped to transfers/journal for the same reason.
     pub(crate) fn problems_label(&self) -> String {
-        format!("待处理/失败 {}", self.pending_or_failed)
+        format!("云间传输待处理/失败 {}", self.pending_or_failed)
     }
 
     /// Full one-line summary: the bar renders [`Self::headline_label`] plus a
