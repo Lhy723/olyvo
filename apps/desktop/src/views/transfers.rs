@@ -1,10 +1,13 @@
 //! Cached `TransfersView` (`views/transfers.rs`, Task 9 / spec §5.3.8).
 //!
-//! Displays BOTH:
-//! 1. Current-session runs (`TaskSnapshot`s owned by `TransferService`, capped at
-//!    16 in memory) with live progress, `取消`, `重试`, and `查看回执` opening
-//!    `ReceiptSheet`.
-//! 2. Durable past-session records loaded from `transfers.jsonl`
+//! Displays three evidence sources in one newest-first timeline:
+//! 1. Current-session transfer runs (`TaskSnapshot`s owned by `TransferService`,
+//!    capped at 16 in memory) with live progress, `取消`, `重试`, and `查看回执`
+//!    opening `ReceiptSheet`.
+//! 2. In-memory upload/download session snapshots (`ActivityItem`s from
+//!    `UploadService` / `DownloadService`) with live speed/ETA honesty, inline
+//!    cancel and upload-only re-approved retry. They are never journal records.
+//! 3. Durable past-session records loaded from `transfers.jsonl`
 //!    (`TransferHistory`), honestly presenting summary status, counts,
 //!    verification/issue paths, and `重试` reopening `CopySheet` — never
 //!    claiming in-memory per-file receipts for historical journal lines.
@@ -14,6 +17,7 @@ use self::transfers_tree::{
     journal_tree_signature, session_task_tree, session_tree_signature, toggle_tree_node,
     visible_tree_rows,
 };
+use crate::models::activity_model::{ActivityItem, ActivityKey, ActivityKind, ActivityState};
 use crate::models::feedback::{cause_explanation, cause_label, receipt_failure, summary_label};
 use crate::services::transfer_service::{
     TaskId, TaskItemsSnapshot, TaskProgress, TaskSnapshot, TaskState,
@@ -23,7 +27,13 @@ use crate::views::components::{
     BadgeTone, outlined_section_card, record_card, record_row_card, status_badge,
     status_badge_with_icon,
 };
-use crate::views::format::{transfer_bytes_label, transfer_eta_label, transfer_speed_label};
+use crate::views::format::{
+    activity_bytes_label, activity_speed_label, transfer_bytes_label, transfer_eta_label,
+    transfer_speed_label,
+};
+use crate::views::transfer_pill::{
+    activity_chip_label, activity_kind_icon, activity_route_label, activity_row_animates,
+};
 use crate::views::transfers_insights::{TransferInsights, fold_transfer_insights};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -40,7 +50,7 @@ use olyvo_domain::{CopyItemStatus, CopyPreviewItem, CopyRecord, CopyRecordState,
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[path = "transfers_tree.rs"]
 pub(crate) mod transfers_tree;
@@ -56,6 +66,8 @@ pub(crate) type TransferRetryTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut A
 pub(crate) type TransferRetryFailedTaskHandler = Rc<dyn Fn(TaskId, &mut Window, &mut App)>;
 pub(crate) type TransferOpenReceiptHandler = Rc<dyn Fn(TaskSnapshot, &mut Window, &mut App)>;
 pub(crate) type TransferRetryRecordHandler = Rc<dyn Fn(CopyRecord, &mut Window, &mut App)>;
+pub(crate) type ActivityCancelHandler = Rc<dyn Fn(ActivityKey, &mut App)>;
+pub(crate) type ActivityRetryHandler = Rc<dyn Fn(ActivityKey, &mut Window, &mut App)>;
 
 /// Formats `"source → destination"` for a durable journal record.
 pub(crate) fn paths_label(record: &CopyRecord) -> SharedString {
@@ -179,7 +191,7 @@ impl TransferFilter {
         match self {
             Self::All => "全部",
             Self::Active => "进行中",
-            Self::FailedOrInterrupted => "失败 / 中断",
+            Self::FailedOrInterrupted => "失败·中断",
         }
     }
 }
@@ -205,15 +217,17 @@ impl TransferSection {
 
     pub(crate) const fn empty_label(self) -> &'static str {
         match self {
-            Self::Ongoing => "暂无进行中的传输",
-            Self::Completed => "暂无已完成的传输",
-            Self::FailedOrInterrupted => "暂无失败或中断的记录",
+            Self::Ongoing => "暂无进行中的上传、下载或传输",
+            Self::Completed => "暂无已完成的上传、下载或传输",
+            Self::FailedOrInterrupted => "暂无失败、取消或中断的记录",
         }
     }
 }
 
 pub(crate) enum UnifiedTransferItem<'a> {
     Session(&'a TaskSnapshot),
+    /// In-memory upload/download session row. Never a durable journal record.
+    Activity(&'a ActivityItem),
     Journal(&'a CopyRecord),
 }
 
@@ -224,6 +238,15 @@ pub(crate) fn section_for_item(item: &UnifiedTransferItem<'_>) -> TransferSectio
             if task.is_running() || task.is_queued() {
                 TransferSection::Ongoing
             } else if task.state == TaskState::Completed {
+                TransferSection::Completed
+            } else {
+                TransferSection::FailedOrInterrupted
+            }
+        }
+        UnifiedTransferItem::Activity(activity) => {
+            if activity.is_active() {
+                TransferSection::Ongoing
+            } else if activity.state == ActivityState::Completed {
                 TransferSection::Completed
             } else {
                 TransferSection::FailedOrInterrupted
@@ -341,6 +364,143 @@ pub(crate) fn active_row_animates(task: &TaskSnapshot, reduce_motion: bool) -> b
     (task.is_running() || task.is_queued()) && !reduce_motion
 }
 
+/// Kind glyph and Chinese label for one unified activity row.
+pub(crate) fn activity_kind_presentation(kind: ActivityKind) -> (IconName, &'static str) {
+    (activity_kind_icon(kind), kind.label())
+}
+
+/// Icon, WCAG-compliant palette color, and Chinese state chip label for an
+/// in-memory upload/download activity. An active cancelling item always reads
+/// `正在取消…` and never `已取消` before the service confirms the terminal state.
+pub(crate) fn activity_state_presentation(
+    item: &ActivityItem,
+    palette: &Palette,
+) -> (IconName, Hsla, &'static str) {
+    let label = activity_chip_label(item);
+    if item.is_active() && item.cancelling {
+        return (IconName::CircleDashed, palette.amber, label);
+    }
+    match item.state {
+        ActivityState::Queued => (IconName::Clock, palette.amber, label),
+        ActivityState::Running => (IconName::CircleDashed, palette.accent_text, label),
+        ActivityState::Completed => (IconName::CircleCheck, palette.success, label),
+        ActivityState::Failed => (IconName::CircleX, palette.danger, label),
+        ActivityState::Cancelled => (IconName::CircleMinus, palette.amber, label),
+    }
+}
+
+/// Progress-bar contract for one activity row: a real measured fraction, an
+/// indeterminate active state, or no bar once terminal without a percent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ActivityProgress {
+    Determinate(f32),
+    Indeterminate,
+    None,
+}
+
+/// Maps an activity's honest `percent` into what the row may paint.
+///
+/// A non-finite value is treated as unknown (indeterminate while active, no bar
+/// when terminal) so it can never become a NaN width. No percent is invented
+/// for a terminal row that never measured one.
+pub(crate) fn activity_progress(item: &ActivityItem) -> ActivityProgress {
+    match item.percent {
+        Some(percent) if percent.is_finite() => {
+            ActivityProgress::Determinate(percent.clamp(0.0, 100.0) / 100.0)
+        }
+        Some(_) if item.is_active() => ActivityProgress::Indeterminate,
+        Some(_) => ActivityProgress::None,
+        None if item.is_active() => ActivityProgress::Indeterminate,
+        None => ActivityProgress::None,
+    }
+}
+
+/// Honest bytes/speed/ETA text and animation flags for one activity row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActivityLivePresentation {
+    pub(crate) bytes: Option<String>,
+    pub(crate) speed: Option<String>,
+    pub(crate) eta: Option<String>,
+    /// True when the service measured a rate, including `Some(0)` stall.
+    pub(crate) measured_speed: bool,
+    pub(crate) animate_speed: bool,
+    pub(crate) animate_row: bool,
+}
+
+/// Formats an upload/download row from measured values only: `None` while
+/// running reads `计算中`, `Some(0)` reads `0 B/s`, and terminal rows omit the
+/// speed line. Motion is gated by Reduce Motion.
+pub(crate) fn activity_live_presentation(
+    item: &ActivityItem,
+    reduce_motion: bool,
+) -> ActivityLivePresentation {
+    let running = item.running;
+    ActivityLivePresentation {
+        bytes: activity_bytes_label(item).map(|label| label.to_string()),
+        speed: if running {
+            activity_speed_label(item).map(|label| label.to_string())
+        } else {
+            None
+        },
+        eta: transfer_eta_label(item.eta_secs).map(|label| label.to_string()),
+        measured_speed: running && item.speed_bps.is_some(),
+        animate_speed: running
+            && matches!(item.speed_bps, Some(rate) if rate > 0)
+            && !reduce_motion,
+        animate_row: activity_row_animates(item, reduce_motion),
+    }
+}
+
+/// Which inline actions one upload/download session row offers.
+///
+/// Uploads and downloads never expose a receipt or folder tree in this view:
+/// they are in-memory session snapshots, not durable journal entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActivityRowActions {
+    pub(crate) show_cancel: bool,
+    pub(crate) cancel_enabled: bool,
+    pub(crate) retry: bool,
+    pub(crate) receipt: bool,
+    pub(crate) tree: bool,
+}
+
+/// Action visibility derived from the activity flags. Retry is shown only for
+/// a terminal upload whose remaining failed/cancelled files may be re-approved;
+/// downloads never retry.
+pub(crate) fn activity_row_actions(item: &ActivityItem) -> ActivityRowActions {
+    if item.is_active() {
+        ActivityRowActions {
+            show_cancel: true,
+            cancel_enabled: item.can_cancel,
+            retry: false,
+            receipt: false,
+            tree: false,
+        }
+    } else {
+        ActivityRowActions {
+            show_cancel: false,
+            cancel_enabled: false,
+            retry: item.kind == ActivityKind::Upload && item.can_retry,
+            receipt: false,
+            tree: false,
+        }
+    }
+}
+
+/// Palette color of the activity row's percent/indeterminate track.
+pub(crate) fn activity_bar_color(item: &ActivityItem, palette: &Palette) -> Hsla {
+    if item.is_active() && item.cancelling {
+        return palette.amber;
+    }
+    match item.state {
+        ActivityState::Queued => palette.amber,
+        ActivityState::Running => palette.accent,
+        ActivityState::Completed => palette.success,
+        ActivityState::Failed => palette.danger,
+        ActivityState::Cancelled => palette.amber,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransferDay {
     Today,
@@ -386,6 +546,8 @@ pub(crate) fn transfer_search_text(item: &UnifiedTransferItem<'_>) -> String {
     let mut haystack = String::new();
     match item {
         UnifiedTransferItem::Session(task) => {
+            haystack.push_str(ActivityKind::Transfer.label());
+            haystack.push(' ');
             haystack.push_str(&task.source.to_string());
             haystack.push(' ');
             haystack.push_str(&task.destination.to_string());
@@ -404,7 +566,22 @@ pub(crate) fn transfer_search_text(item: &UnifiedTransferItem<'_>) -> String {
                 haystack.push_str(cause_explanation(cause));
             }
         }
+        UnifiedTransferItem::Activity(activity) => {
+            haystack.push_str(&activity.source);
+            haystack.push(' ');
+            haystack.push_str(&activity.destination);
+            haystack.push(' ');
+            haystack.push_str(&activity.title);
+            haystack.push(' ');
+            haystack.push_str(activity.kind.label());
+            haystack.push(' ');
+            haystack.push_str(activity_chip_label(activity));
+            haystack.push(' ');
+            haystack.push_str(activity.state.label());
+        }
         UnifiedTransferItem::Journal(record) => {
+            haystack.push_str(ActivityKind::Transfer.label());
+            haystack.push(' ');
             haystack.push_str(&record.source.to_string());
             haystack.push(' ');
             haystack.push_str(&record.destination.to_string());
@@ -435,9 +612,17 @@ pub(crate) fn transfer_item_matches(item: &UnifiedTransferItem<'_>, keyword: &st
 }
 
 impl UnifiedTransferItem<'_> {
-    fn started_at(&self, now: u64) -> u64 {
+    fn started_at(&self, now_unix: u64, now_instant: Instant) -> u64 {
         match self {
-            Self::Session(task) => now.saturating_sub(task.elapsed_secs),
+            Self::Session(task) => now_unix.saturating_sub(task.elapsed_secs),
+            Self::Activity(activity) => {
+                // Activity snapshots carry their real start instant; terminal
+                // rows therefore keep a stable day header as `now` advances.
+                let age = now_instant
+                    .saturating_duration_since(activity.started_at)
+                    .as_secs();
+                now_unix.saturating_sub(age)
+            }
             Self::Journal(record) => record.started_at,
         }
     }
@@ -445,6 +630,9 @@ impl UnifiedTransferItem<'_> {
     fn progress_counts(&self) -> (usize, usize, usize) {
         match self {
             Self::Session(task) => (task.copied, task.skipped, task.failed),
+            // Activity rows render their own percent/indeterminate track from
+            // `ActivityItem::percent`; they never claim per-file counts here.
+            Self::Activity(_) => (0, 0, 0),
             Self::Journal(record) => {
                 let (_, skipped, failed, _) = record.counts();
                 let copied = record
@@ -548,15 +736,19 @@ fn flow_track(
     }
 }
 
-/// Animated progress bar for a live task; never claims 100% while active.
-fn active_progress_track(task: &TaskSnapshot, palette: &Palette, reduce_motion: bool) -> Div {
-    let animate = active_row_animates(task, reduce_motion);
-    let color = if task.cancelling || task.is_queued() {
-        palette.amber
-    } else {
-        palette.accent
-    };
-    match active_progress_fraction(task) {
+/// Progress track shared by live transfer runs and unified activity rows.
+///
+/// A `Some(fraction)` paints only the real measured fraction (callers cap
+/// active values at 0.99). `None` paints an indeterminate flow track that
+/// never encodes a percentage. Motion is gated by the caller's `animate` flag.
+fn progress_track(
+    fraction: Option<f32>,
+    color: Hsla,
+    palette: &Palette,
+    id_base: String,
+    animate: bool,
+) -> Div {
+    match fraction {
         Some(fraction) => {
             let track = div()
                 .relative()
@@ -582,7 +774,7 @@ fn active_progress_track(task: &TaskSnapshot, palette: &Palette, reduce_motion: 
                         .rounded_full()
                         .bg(palette.text.opacity(0.35))
                         .with_animation(
-                            SharedString::from(format!("transfers-active-sheen-{}", task.id)),
+                            SharedString::from(format!("{id_base}-sheen")),
                             Animation::new(Duration::from_millis(1200)).repeat_synced(),
                             |element, delta| element.left(relative(delta * 0.78)),
                         ),
@@ -593,13 +785,58 @@ fn active_progress_track(task: &TaskSnapshot, palette: &Palette, reduce_motion: 
         }
         None => flow_track(
             color,
-            SharedString::from(format!("transfers-active-indeterminate-{}", task.id)),
+            SharedString::from(format!("{id_base}-indeterminate")),
             animate,
             1300,
             0.34,
             px(4.),
         )
         .bg(color.opacity(0.16)),
+    }
+}
+
+/// Animated progress bar for a live task; never claims 100% while active.
+fn active_progress_track(task: &TaskSnapshot, palette: &Palette, reduce_motion: bool) -> Div {
+    let animate = active_row_animates(task, reduce_motion);
+    let color = if task.cancelling || task.is_queued() {
+        palette.amber
+    } else {
+        palette.accent
+    };
+    progress_track(
+        active_progress_fraction(task),
+        color,
+        palette,
+        format!("transfers-active-{}", task.id),
+        animate,
+    )
+}
+
+/// Progress track for an upload/download activity row.
+///
+/// Paints a real percent when the model measured one, an indeterminate flow
+/// track while active without a percent, and nothing for a terminal row whose
+/// percent stayed unknown.
+fn activity_progress_track(
+    item: &ActivityItem,
+    palette: &Palette,
+    reduce_motion: bool,
+) -> Option<Div> {
+    let animate = activity_row_animates(item, reduce_motion);
+    let color = activity_bar_color(item, palette);
+    let id_base = format!("transfers-activity-progress-{}", item.key.label());
+    match activity_progress(item) {
+        ActivityProgress::Determinate(fraction) => Some(progress_track(
+            Some(fraction),
+            color,
+            palette,
+            id_base,
+            animate,
+        )),
+        ActivityProgress::Indeterminate => {
+            Some(progress_track(None, color, palette, id_base, animate))
+        }
+        ActivityProgress::None => None,
     }
 }
 
@@ -624,15 +861,36 @@ fn tree_state_badge(
     status_badge_with_icon(icon, label, tone, cx)
 }
 
-/// Merges live session runs and durable journal records into one newest-first
-/// timeline, keeping only rows that satisfy `filter` and `keyword`.
+/// Whether a durable journal row shows a retry affordance.
+pub(crate) fn journal_record_retryable(record: &CopyRecord) -> bool {
+    record.is_resumable() && !record.id.starts_with("rename-") && !record.id.starts_with("edit-")
+}
+
+/// Counts timeline rows that expose a retry action (transfers, journal records
+/// and re-approvable uploads; downloads never retry).
+pub(crate) fn retryable_timeline_count(items: &[UnifiedTransferItem<'_>]) -> usize {
+    items
+        .iter()
+        .filter(|item| match item {
+            UnifiedTransferItem::Session(task) => task.retry_affordance(),
+            UnifiedTransferItem::Activity(activity) => activity_row_actions(activity).retry,
+            UnifiedTransferItem::Journal(record) => journal_record_retryable(record),
+        })
+        .count()
+}
+
+/// Merges live transfer runs, in-memory upload/download activities and durable
+/// journal records into one newest-first timeline, keeping only rows that
+/// satisfy `filter` and `keyword`.
 ///
 /// The keyword is narrowed over in-memory fields only, so typing re-renders from
-/// data the view already holds. Journal rows are still capped at
-/// [`MAX_VISIBLE_RECORDS`] *after* they match, so a keyword never silently
-/// truncates the matches it found.
+/// data the view already holds. Upload/download activities stay separate
+/// `Activity` rows and are never folded into journal records. Journal rows are
+/// still capped at [`MAX_VISIBLE_RECORDS`] *after* they match, so a keyword
+/// never silently truncates the matches it found.
 pub(crate) fn merge_transfer_timeline<'a>(
     tasks: &'a [TaskSnapshot],
+    activities: &'a [ActivityItem],
     records: &'a [CopyRecord],
     filter: TransferFilter,
     keyword: &str,
@@ -653,6 +911,22 @@ pub(crate) fn merge_transfer_timeline<'a>(
             }
         };
         let item = UnifiedTransferItem::Session(task);
+        if include && matches_keyword(&item) {
+            out.push(item);
+        }
+    }
+    for activity in activities {
+        let include = match filter {
+            TransferFilter::All => true,
+            TransferFilter::Active => activity.is_active(),
+            TransferFilter::FailedOrInterrupted => {
+                matches!(
+                    activity.state,
+                    ActivityState::Failed | ActivityState::Cancelled
+                )
+            }
+        };
+        let item = UnifiedTransferItem::Activity(activity);
         if include && matches_keyword(&item) {
             out.push(item);
         }
@@ -680,7 +954,8 @@ pub(crate) fn merge_transfer_timeline<'a>(
         }
     }
     let now = now_unix_secs();
-    out.sort_by_key(|item| std::cmp::Reverse(item.started_at(now)));
+    let now_instant = Instant::now();
+    out.sort_by_key(|item| std::cmp::Reverse(item.started_at(now, now_instant)));
     out
 }
 
@@ -692,12 +967,17 @@ pub(crate) struct TransferHandlers {
     pub(crate) retry_failed_task: TransferRetryFailedTaskHandler,
     pub(crate) open_receipt: TransferOpenReceiptHandler,
     pub(crate) retry_record: TransferRetryRecordHandler,
+    pub(crate) cancel_activity: ActivityCancelHandler,
+    pub(crate) retry_activity: ActivityRetryHandler,
 }
 
 /// Cached workspace view combining live session transfer runs and durable
 /// `transfers.jsonl` history, grouped into 进行中 / 已完成 / 失败·中断 sections.
 pub(crate) struct TransfersView {
     tasks: Vec<TaskSnapshot>,
+    /// In-memory upload/download session rows fed by the shell. Session-only:
+    /// never persisted or merged into journal records.
+    activities: Vec<ActivityItem>,
     history: TransferHistory,
     /// Versioned per-item evidence for live session tasks, keyed by task id.
     task_items: HashMap<TaskId, TaskItemsSnapshot>,
@@ -734,6 +1014,7 @@ impl TransfersView {
         );
         Self {
             tasks: Vec::new(),
+            activities: Vec::new(),
             history: TransferHistory::default(),
             task_items: HashMap::new(),
             expanded_tree: HashSet::new(),
@@ -746,13 +1027,14 @@ impl TransfersView {
         }
     }
 
-    /// Replaces the displayed in-session task snapshots, per-item evidence and
-    /// durable journal history, notifying GPUI to re-render only this cached
-    /// view. Folder-tree expansion state is intentionally preserved across
-    /// polls.
+    /// Replaces the displayed in-session transfer snapshots, upload/download
+    /// session activities, per-item evidence and durable journal history,
+    /// notifying GPUI to re-render only this cached view. Folder-tree expansion
+    /// state is intentionally preserved across polls.
     pub(crate) fn set_snapshots(
         &mut self,
         tasks: Vec<TaskSnapshot>,
+        activities: Vec<ActivityItem>,
         history: TransferHistory,
         task_items: HashMap<TaskId, TaskItemsSnapshot>,
         cx: &mut Context<Self>,
@@ -775,6 +1057,7 @@ impl TransfersView {
             }
         });
         self.tasks = tasks;
+        self.activities = activities;
         self.history = history;
         self.task_items = task_items;
         cx.notify();
@@ -794,14 +1077,17 @@ impl TransfersView {
             .label(insights.problems_label())
             .tooltip(if insights.has_unfinished_items() {
                 format!(
-                    "{}；点击只看失败 / 中断 / 取消的记录",
+                    "{}；只统计云间传输与本地日志，不含上传/下载会话；点击只看失败·中断筛选",
                     insights.summary_label()
                 )
             } else {
-                format!("{}；当前没有待处理或失败的对象", insights.summary_label())
+                format!(
+                    "{}；只统计云间传输与本地日志，不含上传/下载会话；当前没有待处理或失败的对象",
+                    insights.summary_label()
+                )
             })
             .accessibility_label(format!(
-                "{}，切换到失败 / 中断筛选",
+                "{}，切换到失败·中断筛选",
                 insights.problems_label()
             ))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1116,25 +1402,38 @@ impl TransfersView {
             );
         } else {
             let now = now_unix_secs();
+            let now_instant = Instant::now();
             let mut last_day = None;
             for item in items {
-                let day = transfer_day(item.started_at(now), now);
+                let day = transfer_day(item.started_at(now, now_instant), now);
                 if last_day != Some(day) {
                     body = body.child(transfer_day_header(day, palette));
                     last_day = Some(day);
                 }
                 let row = match item {
                     UnifiedTransferItem::Session(task) => self.render_session_task(task, cx),
+                    UnifiedTransferItem::Activity(activity) => {
+                        self.render_activity_row(activity, palette, cx)
+                    }
                     UnifiedTransferItem::Journal(record) => self.render_journal_record(record, cx),
                 };
-                let active = matches!(
-                    item,
-                    UnifiedTransferItem::Session(task)
-                        if task.is_running() || task.is_queued()
+                // Activity rows paint their own percent/indeterminate track;
+                // transfer session rows paint theirs only while active.
+                let renders_own_progress = matches!(item, UnifiedTransferItem::Activity(_))
+                    || matches!(
+                        item,
+                        UnifiedTransferItem::Session(task)
+                            if task.is_running() || task.is_queued()
+                    );
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(row)
+                        .when(!renders_own_progress, |this| {
+                            this.child(transfer_ratio_bar(item, palette))
+                        }),
                 );
-                body = body.child(v_flex().w_full().gap_1().child(row).when(!active, |this| {
-                    this.child(transfer_ratio_bar(item, palette))
-                }));
             }
         }
         v_flex()
@@ -1160,6 +1459,210 @@ impl TransfersView {
             .child(body)
     }
 
+    fn render_activity_row(
+        &self,
+        item: &ActivityItem,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mono_font_family = cx.theme().mono_font_family.clone();
+        let reduce_motion = cx.reduce_motion();
+        let live = activity_live_presentation(item, reduce_motion);
+        let (state_icon, color, state_label) = activity_state_presentation(item, palette);
+        let (kind_icon, kind_label) = activity_kind_presentation(item.kind);
+        let actions = activity_row_actions(item);
+        let key = item.key.clone();
+        let key_label = key.label();
+        let route = activity_route_label(item);
+
+        let kind_group = pulse_wrapper(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .child(Icon::new(kind_icon).xsmall().text_color(palette.text_muted))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .child(kind_label),
+                ),
+            SharedString::from(format!("transfers-activity-kind-pulse-{key_label}")),
+            1200,
+            live.animate_row,
+        );
+
+        let mut header = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(kind_group)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(state_icon).xsmall().text_color(color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(color)
+                            .child(state_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(mono_font_family)
+                    .text_xs()
+                    .text_color(palette.text)
+                    .child(SharedString::from(route)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(palette.text_muted)
+                    .child(SharedString::from(format!("已用 {}s", item.elapsed_secs))),
+            );
+
+        if actions.show_cancel {
+            let cancel_label = if item.cancelling {
+                "正在取消…"
+            } else if item.state == ActivityState::Queued {
+                "取消排队"
+            } else {
+                "取消"
+            };
+            let accessibility = if item.cancelling {
+                format!("正在取消{kind_label} {}", key.id)
+            } else if item.state == ActivityState::Queued {
+                format!("取消排队{kind_label} {}", key.id)
+            } else {
+                format!("取消{kind_label} {}", key.id)
+            };
+            let mut cancel_btn = Button::new(SharedString::from(format!(
+                "transfers-activity-cancel-{key_label}"
+            )))
+            .danger()
+            .xsmall()
+            .icon(IconName::X)
+            .label(cancel_label)
+            .disabled(!actions.cancel_enabled)
+            .tooltip(if item.state == ActivityState::Queued {
+                "取消排队，不会启动子进程"
+            } else {
+                "终止任务并等待后台进程退出回收后才确认已取消"
+            })
+            .accessibility_label(accessibility);
+            if actions.cancel_enabled {
+                let cancel_key = key.clone();
+                cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _, cx| {
+                    (this.handlers.cancel_activity)(cancel_key.clone(), cx);
+                }));
+            }
+            header = header.child(cancel_btn);
+        }
+        if actions.retry {
+            let retry_key = key.clone();
+            header = header.child(
+                Button::new(SharedString::from(format!(
+                    "transfers-activity-retry-{key_label}"
+                )))
+                .xsmall()
+                .icon(IconName::RefreshCw)
+                .label("重试")
+                .tooltip("重新打开上传审批，只重试失败或取消的文件（不自动覆盖）")
+                .accessibility_label(format!("重试{kind_label}任务 {}", key.id))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    (this.handlers.retry_activity)(retry_key.clone(), window, cx);
+                })),
+            );
+        }
+
+        let mut meta = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .font_features(tabular_figures())
+            .text_color(palette.text_muted);
+        let mut has_meta = false;
+        if let Some(bytes) = &live.bytes {
+            meta = meta.child(SharedString::from(bytes.clone()));
+            has_meta = true;
+        }
+        if let Some(speed) = &live.speed {
+            if has_meta {
+                meta = meta.child("·");
+            }
+            let speed_color = match item.speed_bps {
+                Some(0) => palette.amber,
+                Some(_) => palette.accent_text,
+                None => palette.text_muted,
+            };
+            let speed_element = div()
+                .text_xs()
+                .font_features(tabular_figures())
+                .text_color(speed_color)
+                .child(SharedString::from(speed.clone()));
+            meta = meta.child(if live.animate_speed {
+                speed_element
+                    .with_animation(
+                        SharedString::from(format!("transfers-activity-speed-pulse-{key_label}")),
+                        Animation::new(Duration::from_millis(900)).repeat_synced(),
+                        |element, delta| {
+                            let wave = (delta * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                            element.opacity(0.62 + 0.38 * wave)
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                speed_element.into_any_element()
+            });
+            has_meta = true;
+        }
+        if let Some(eta) = &live.eta {
+            if has_meta {
+                meta = meta.child("·");
+            }
+            meta = meta.child(SharedString::from(eta.clone()));
+            has_meta = true;
+        }
+        if has_meta {
+            meta = meta.child("·");
+        }
+        meta = meta.child(
+            div()
+                .flex_shrink_0()
+                .text_color(palette.text_subtle)
+                .child("仅当前会话"),
+        );
+
+        let mut row = record_card(palette, px(12.), px(6.))
+            .min_w_0()
+            .child(header)
+            .child(meta);
+        if let Some(track) = activity_progress_track(item, palette, reduce_motion) {
+            row = row.child(track);
+        }
+        row.child(
+            div()
+                .w_full()
+                .truncate()
+                .text_xs()
+                .text_color(palette.text_subtle)
+                .child("会话内快照，不并入持久化传输日志。"),
+        )
+    }
+
     fn render_session_task(&self, task: &TaskSnapshot, cx: &mut Context<Self>) -> Div {
         let palette = Palette::current(cx);
         let mono_font_family = cx.theme().mono_font_family.clone();
@@ -1168,24 +1671,42 @@ impl TransfersView {
         let reduce_motion = cx.reduce_motion();
         let animate_active = active_row_animates(task, reduce_motion);
 
+        let (kind_icon, kind_label) = activity_kind_presentation(ActivityKind::Transfer);
         let mut header = h_flex()
             .w_full()
             .min_w_0()
             .items_center()
             .gap_2()
             .child(pulse_wrapper(
-                div().child(Icon::new(icon).small().text_color(color)),
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(kind_icon).xsmall().text_color(palette.text_muted))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .child(kind_label),
+                    ),
                 SharedString::from(format!("transfers-state-pulse-{id}")),
                 1200,
                 animate_active,
             ))
             .child(
-                div()
+                h_flex()
                     .flex_shrink_0()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(color)
-                    .child(state_label),
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(color)
+                            .child(state_label),
+                    ),
             )
             .child(
                 div()
@@ -1442,84 +1963,94 @@ impl TransfersView {
         let (icon, color, state_label) = record_state_presentation(record.state, &palette);
         let retry_record = record.clone();
 
-        let mut row =
-            record_card(&palette, px(12.), px(6.))
-                .min_w_0()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(Icon::new(icon).small().text_color(color))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(color)
-                                .child(state_label),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono_font_family.clone())
-                                .text_xs()
-                                .text_color(palette.text)
-                                .child(paths_label(record)),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_features(tabular_figures())
-                                .text_color(palette.text_muted)
-                                .child(SharedString::from(record_age_label(record))),
-                        )
-                        .when(
-                            record.is_resumable()
-                                && !record.id.starts_with("rename-")
-                                && !record.id.starts_with("edit-"),
-                            |this| {
-                                this.child(
-                                    Button::new(SharedString::from(format!(
-                                        "transfers-record-retry-{}",
-                                        record.id
-                                    )))
+        let mut row = record_card(&palette, px(12.), px(6.))
+            .min_w_0()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::ArrowLeftRight)
                                     .xsmall()
-                                    .icon(IconName::RefreshCw)
-                                    .label("重试")
-                                    .tooltip("重新打开复制确认弹窗，只复制未完成项目")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        (this.handlers.retry_record)(
-                                            retry_record.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                )
-                            },
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .text_xs()
-                        .font_features(tabular_figures())
-                        .text_color(palette.text_muted)
-                        .child(SharedString::from(counts_label(record)))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_subtle)
-                                .child("日志摘要"),
-                        ),
-                );
+                                    .text_color(palette.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text_muted)
+                                    .child(ActivityKind::Transfer.label()),
+                            ),
+                    )
+                    .child(Icon::new(icon).xsmall().text_color(color))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(color)
+                            .child(state_label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font_family.clone())
+                            .text_xs()
+                            .text_color(palette.text)
+                            .child(paths_label(record)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_features(tabular_figures())
+                            .text_color(palette.text_muted)
+                            .child(SharedString::from(record_age_label(record))),
+                    )
+                    .when(journal_record_retryable(record), |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!(
+                                "transfers-record-retry-{}",
+                                record.id
+                            )))
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label("重试")
+                            .tooltip("重新打开复制确认弹窗，只复制未完成项目")
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    (this.handlers.retry_record)(retry_record.clone(), window, cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .font_features(tabular_figures())
+                    .text_color(palette.text_muted)
+                    .child(SharedString::from(counts_label(record)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_subtle)
+                            .child("日志摘要"),
+                    ),
+            );
 
         if !record.verification_issues.is_empty() {
             row = row.child(
@@ -1552,15 +2083,30 @@ impl Render for TransfersView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(cx);
         let mono_font_family = cx.theme().mono_font_family.clone();
-        let active_count = self.tasks.iter().filter(|t| t.is_running()).count();
+        let active_count = self
+            .tasks
+            .iter()
+            .filter(|task| task.is_running() || task.is_queued())
+            .count()
+            + self
+                .activities
+                .iter()
+                .filter(|item| item.is_active())
+                .count();
         let interrupted_count = self.history.interrupted_count();
-        let resumable_count = self.history.resumable_count();
         let keyword = self.keyword.clone();
-        let timeline =
-            merge_transfer_timeline(&self.tasks, &self.history.records, self.filter, &keyword);
+        let timeline = merge_transfer_timeline(
+            &self.tasks,
+            &self.activities,
+            &self.history.records,
+            self.filter,
+            &keyword,
+        );
         let timeline_len = timeline.len();
-        // V9-3B: cumulative summary of every run this view already holds. Folded
-        // here, from memory only, so the bar never adds a journal or backend read.
+        let retryable_count = retryable_timeline_count(&timeline);
+        // V9-3B: cumulative summary of every transfer/journal run this view
+        // already holds. Folded here from memory only; uploads/downloads are
+        // session snapshots and are deliberately excluded from these totals.
         let insights = fold_transfer_insights(&self.tasks, &self.history.records);
         let insights_bar = (insights.runs > 0).then(|| self.render_insights_bar(&insights, cx));
 
@@ -1644,8 +2190,8 @@ impl Render for TransfersView {
                                 .text_xs()
                                 .font_features(tabular_figures())
                                 .text_color(palette.text_muted)
-                                .child(SharedString::from(if resumable_count > 0 {
-                                    format!("共 {} 条 · {} 条可重试", timeline_len, resumable_count)
+                                .child(SharedString::from(if retryable_count > 0 {
+                                    format!("共 {} 条 · {} 条可重试", timeline_len, retryable_count)
                                 } else {
                                     format!("共 {} 条", timeline_len)
                                 })),
@@ -1683,17 +2229,17 @@ impl Render for TransfersView {
             let (empty_title, empty_body) = if keyword.trim().is_empty() {
                 match self.filter {
                     TransferFilter::All => (
-                        "暂无传输任务或历史记录",
+                        "暂无上传、下载或传输记录",
                         SharedString::from(
-                            "批准复制后，后台任务实时进度与持久化日志（transfers.jsonl）都会汇总在这里。",
+                            "批准复制、上传或下载后，后台任务与持久化日志（transfers.jsonl）都会汇总在这里；上传/下载仅显示当前会话。",
                         ),
                     ),
                     TransferFilter::Active => (
-                        "当前没有进行中的传输",
+                        "当前没有进行中的上传、下载或传输",
                         SharedString::from("所有已完成或历史传输可通过切换到「全部」查看。"),
                     ),
                     TransferFilter::FailedOrInterrupted => (
-                        "没有失败或中断的任务",
+                        "没有失败、取消或中断的任务",
                         SharedString::from("当前会话与本地日志中没有任何未完成的异常记录。"),
                     ),
                 }
@@ -1701,9 +2247,9 @@ impl Render for TransfersView {
                 // Naming the keyword, not silently showing an empty list, so the
                 // user knows the timeline is filtered rather than empty.
                 (
-                    "没有匹配的传输记录",
+                    "没有匹配的上传、下载或传输记录",
                     SharedString::from(format!(
-                        "来源、目标、状态或失败原因都不含「{}」；清空关键词即可恢复完整时间线。",
+                        "来源、目标、类型、状态或失败原因都不含「{}」；清空关键词即可恢复完整时间线。",
                         keyword.trim()
                     )),
                 )
@@ -1782,12 +2328,9 @@ impl Render for TransfersView {
                                     .text_color(palette.text)
                                     .child("传输与历史"),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child("只复制不覆盖、不删除；重试需重新确认。"),
-                            ),
+                            .child(div().text_xs().text_color(palette.text_muted).child(
+                                "只复制不覆盖、不删除；上传/下载为会话内记录，重试需重新确认。",
+                            )),
                     )
                     .when_some(insights_bar, |this, bar| this.child(bar))
                     .child(unified_card),

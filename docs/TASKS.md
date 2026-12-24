@@ -4,6 +4,19 @@
 >
 > Status: reset 2026-11-15 (direction B, ADR-0007); wave status refreshed 2026-11-16 after O5/M31, W4E/M33 and U3-recent/M32 merged on main `df031aa`; 2026-11-17 adds the owner-approved ADR-0012 app-owned-config design and records the three completed S7a/S7b/S7c merges that implemented it (M44 `d036278`, M45 `28ce8cc`, M46 `82482d6`). The historical T00–T05b record at the bottom describes what was built before this reset; it is not the current plan.
 
+## Unified activity surface (2026-12-24, M93–M96)
+
+| Mission | Status | Evidence / boundary |
+| --- | --- | --- |
+| M93 — unified activity model & live speed sampling | DONE (merged on main, `f6e434a`/`a56c059`) | `models/activity_model.rs` derives `ActivityItem` over transfer/upload/download snapshots with stable keys, real start-instant ordering, active percent capped at 99, measured `speed_bps` on upload/download snapshots and redacted `Debug`. Unit tests cover ordering stability, terminal percent, measured stall and key stability. GUI unobserved. |
+| M94 — upload approval sheet and drag-to-upload | DONE (merged on main, `675294e`/`aab5d68`) | `UploadService` wired into `OlyvoApp` (`jobs`, `cancel_upload`, `open_upload_retry`, `upload_approvals`); `UploadSheet` approval, drag-in upload path and retry via fresh narrowed approval. Service/desktop tests pass; real-account GUI unobserved. |
+| M95 — unified bottom activity dock | DONE in code and unit tests | Bottom transfer pill consumes `ActivityItem` for uploads/downloads/transfers: spinner while active, per-kind actions (`cancel_activity`, `retry_activity`, `open_activity_receipt`), honest speed labels (`计算中`, `0 B/s`, measured rates), Reduce Motion gating. No on-screen animation/click observation claimed. |
+| M96 — unified transfer-history page | DONE in code and unit tests | Sidebar `TransfersView` shows upload/download session activities alongside transfer runs and durable `transfers.jsonl` rows in `进行中 / 已完成 / 失败·中断`, including filters, keyword search, counts, cancelling state (`正在取消…`), upload-only re-approved retry, download no-retry/no-receipt/no-tree, honest speed/progress and `仅当前会话` labels; session rows never merge into journal records; insights bar explicitly scoped to transfers/journal (`仅云间传输 … 不含上传/下载`). GUI unobserved. |
+
+**Boundary:** uploads/downloads are in-memory session snapshots (UploadService ≤16 terminal jobs, DownloadService ≤8 tasks), not durable journal records; ADR-0019 records the unified activity decision. On-screen GUI behavior and real-account upload/download/transfer runs remain unverified.
+
+**Verification (2026-12-24):** `python3 scripts/check_scaffold.py`, `cargo fmt --all -- --check`, `cargo test -p olyvo-desktop` (**779 passed / 2 ignored** default features; 772 before M96) and `cargo clippy -p olyvo-desktop --all-targets -- -D warnings` pass. No on-screen GUI observation is claimed.
+
 ## Stack refresh (2026-12-08)
 
 Owner-requested upgrade to the latest published stack; only `apps/desktop/src/main.rs` needed source changes.

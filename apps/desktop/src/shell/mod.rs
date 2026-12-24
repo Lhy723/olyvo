@@ -78,8 +78,8 @@ use crate::views::transfer_pill::{
     PillCancelHandler, PillOpenReceiptHandler, PillRetryHandler, TransferPillView,
 };
 use crate::views::transfers::{
-    TransferHandlers, TransferHistory, TransferRetryRecordHandler, TransfersView,
-    retry_preview_items,
+    ActivityCancelHandler, ActivityRetryHandler, TransferHandlers, TransferHistory,
+    TransferRetryRecordHandler, TransfersView, retry_preview_items,
 };
 use crate::views::window_drag::WindowDragHandle;
 use gpui_kit::assets::IconName;
@@ -765,6 +765,11 @@ impl OlyvoApp {
         let upload_jobs: Vec<UploadJobSnapshot> = self.uploads.jobs().cloned().collect();
         let download_tasks: Vec<DownloadSnapshot> = self.downloads.tasks().cloned().collect();
         let activities = unified_activity(&tasks, &upload_jobs, &download_tasks);
+        let session_activities: Vec<_> = activities
+            .iter()
+            .filter(|item| item.kind != ActivityKind::Transfer)
+            .cloned()
+            .collect();
         let transfer_busy = tasks
             .iter()
             .any(|task| task.is_running() || task.is_queued());
@@ -776,7 +781,13 @@ impl OlyvoApp {
         let history_for_home = self.history.clone();
         let task_items = self.service.item_snapshots();
         self.transfers_view.update(cx, |view, cx| {
-            view.set_snapshots(tasks.clone(), self.history.clone(), task_items, cx);
+            view.set_snapshots(
+                tasks.clone(),
+                session_activities,
+                self.history.clone(),
+                task_items,
+                cx,
+            );
         });
         self.transfer_pill.update(cx, |view, cx| {
             view.sync(activities, interrupted_count, cx);
