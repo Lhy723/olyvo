@@ -278,6 +278,28 @@ fn session_task(run_id: &str, source: &str, destination: &str, state: TaskState)
 }
 
 #[test]
+fn merge_transfer_timeline_keeps_every_journal_record() {
+    let records: Vec<_> = (0..70)
+        .map(|index| {
+            let mut record = record_with(
+                TransferState::Completed,
+                &[CopyItemStatus::Copied],
+                Vec::new(),
+            );
+            record.id = format!("rec-{index}");
+            record
+        })
+        .collect();
+    let timeline = merge_transfer_timeline(&[], &[], &records, TransferFilter::All, "");
+    assert_eq!(timeline.len(), records.len());
+    assert!(
+        timeline
+            .iter()
+            .all(|item| matches!(item, UnifiedTransferItem::Journal(_)))
+    );
+}
+
+#[test]
 fn keyword_filter_narrows_by_source_destination_and_status() {
     let tasks = [
         session_task(

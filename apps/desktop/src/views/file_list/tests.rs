@@ -5,8 +5,8 @@
 
 // Explicit imports only: avoid shadowing `#[test]` with GPUI's macro.
 use super::drop::{
-    CloudDragPayload, DropRejection, LocalDragFile, MAX_DROPPED_PATHS, drag_out_requests,
-    drop_acceptance, normalize_dropped_paths, normalize_local_drag_files, selected_drag_items,
+    CloudDragPayload, DropRejection, LocalDragFile, drag_out_requests, drop_acceptance,
+    normalize_dropped_paths, normalize_local_drag_files, selected_drag_items,
 };
 use super::list_view::{list_divider_aria_label, list_divider_key_step, list_divider_tooltip};
 use super::{
@@ -203,17 +203,20 @@ fn dropped_paths_keep_first_seen_order_and_skip_relative_entries() {
 }
 
 #[test]
-fn dropped_paths_are_capped_at_the_bound() {
-    let many: Vec<PathBuf> = (0..MAX_DROPPED_PATHS + 20)
+fn dropped_paths_keep_every_absolute_unique_entry() {
+    let many: Vec<PathBuf> = (0..84)
         .map(|ix| PathBuf::from(format!("/Users/me/f{ix}.txt")))
         .collect();
     let normalized = normalize_dropped_paths(many.clone());
-    assert_eq!(normalized.len(), MAX_DROPPED_PATHS);
+    assert_eq!(normalized.len(), many.len());
     assert_eq!(normalized[0], many[0]);
-    assert_eq!(
-        normalized[MAX_DROPPED_PATHS - 1],
-        many[MAX_DROPPED_PATHS - 1]
-    );
+    assert_eq!(normalized[many.len() - 1], many[many.len() - 1]);
+
+    let dragged: Vec<LocalDragFile> = many
+        .iter()
+        .map(|path| local_file(path.to_string_lossy().as_ref(), false))
+        .collect();
+    assert_eq!(normalize_local_drag_files(dragged).len(), many.len());
 }
 
 #[test]
@@ -271,20 +274,19 @@ fn drag_payload_reports_paths_and_count() {
 }
 
 #[test]
-fn drag_out_requests_split_files_from_dirs_and_cap_the_batch() {
+fn drag_out_requests_split_files_from_dirs_without_capping() {
     let a = CloudPath::parse("drive:a.txt").unwrap();
     let b = CloudPath::parse("drive:b.txt").unwrap();
     let items = vec![
         (a.clone(), false),
         (CloudPath::parse("drive:folder").unwrap(), true),
         (a.clone(), false),
-        (b, false),
+        (b.clone(), false),
     ];
-    let requests = drag_out_requests(&items, 1);
-    assert_eq!(requests.files, vec![a]);
+    let requests = drag_out_requests(&items);
+    assert_eq!(requests.files, vec![a, b]);
     assert_eq!(requests.skipped_dirs, 1);
-    assert_eq!(requests.skipped_over_limit, 1);
-    assert_eq!(drag_out_requests(&[], 4), Default::default());
+    assert_eq!(drag_out_requests(&[]), Default::default());
 }
 
 #[test]

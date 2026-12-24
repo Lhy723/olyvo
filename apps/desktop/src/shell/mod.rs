@@ -30,8 +30,8 @@ use crate::motion::{
     overlay_transition,
 };
 use crate::services::download_service::{
-    DownloadId, DownloadService, DownloadSnapshot, DownloadState, DragOutRun, MAX_DRAG_OUT_FILES,
-    drag_out_plan, reveal_in_finder, reveal_target,
+    DownloadId, DownloadService, DownloadSnapshot, DownloadState, DragOutRun, drag_out_plan,
+    reveal_in_finder, reveal_target,
 };
 use crate::services::thumbnail_service::ThumbnailStore;
 use crate::services::transfer_service::{
@@ -121,35 +121,22 @@ pub(crate) fn needs_elapsed_ticker(
     transfers_active || downloads_active || uploads_active
 }
 
-/// Uncached files in request order, capped, plus how many exceeded the cap.
-/// Cached files are filtered first, so they never consume a download slot.
-fn cap_missing_files(
+/// Uncached files in request order. Already-cached files are filtered out so
+/// they never start a duplicate download; every uncached file is kept.
+fn uncached_drag_out_files(
     files: &[CloudPath],
     is_cached: impl Fn(&CloudPath) -> bool,
-    max: usize,
-) -> (Vec<CloudPath>, usize) {
-    let mut missing: Vec<CloudPath> = files
+) -> Vec<CloudPath> {
+    files
         .iter()
         .filter(|path| !is_cached(path))
         .cloned()
-        .collect();
-    let over_limit = missing.len().saturating_sub(max);
-    missing.truncate(max);
-    (missing, over_limit)
+        .collect()
 }
 
 /// What a drag-out toast leaves out, named only when it really happened.
-fn drag_out_skip_suffix(skipped_dirs: usize, over_limit: usize) -> Option<String> {
-    let mut parts = Vec::new();
-    if skipped_dirs > 0 {
-        parts.push(format!("{skipped_dirs} 个文件夹"));
-    }
-    if over_limit > 0 {
-        parts.push(format!(
-            "超出 {MAX_DRAG_OUT_FILES} 项上限的 {over_limit} 项"
-        ));
-    }
-    (!parts.is_empty()).then(|| format!("（已跳过：{}）", parts.join("、")))
+fn drag_out_skip_suffix(skipped_dirs: usize) -> Option<String> {
+    (skipped_dirs > 0).then(|| format!("（已跳过：{skipped_dirs} 个文件夹）"))
 }
 
 /// One settled upload job's factual outcome for a toast.
@@ -272,17 +259,6 @@ pub(crate) fn upload_refresh_targets(snapshot: &UploadJobSnapshot) -> Vec<CloudP
 /// only `dirs_failed > 0` would silently drop folders cancelled before `mkdir`.
 pub(crate) fn retry_needs_directories(snapshot: &UploadJobSnapshot) -> bool {
     snapshot.dirs_created < snapshot.dirs_total
-}
-
-/// Evicts stored upload approvals whose job record no longer exists in
-/// `UploadService` (for example after its terminal-record cap pruned them), so
-/// the shell does not retain manifests for unreachable jobs all session.
-pub(crate) fn retain_live_upload_approvals(
-    approvals: &mut HashMap<UploadJobId, UploadApproval>,
-    live: impl IntoIterator<Item = UploadJobId>,
-) {
-    let live: HashSet<UploadJobId> = live.into_iter().collect();
-    approvals.retain(|id, _| live.contains(id));
 }
 
 /// The Settings page owns its full height and provides its own scrolling
@@ -506,28 +482,23 @@ impl OlyvoApp {
     }
 
     /// Dragging rows out with nothing local yet: download the selected files
-    /// into one private run directory. Only files are copied, the batch is
-    /// capped after already-local files are filtered out, and the toast
-    /// describes what was actually started and left out.
+    /// into one private run directory. Only files are copied, every uncached
+    /// file is requested, and the toast describes what was actually started
+    /// and which dragged folders were left out.
     pub(super) fn begin_drag_out_download(
         &mut self,
         items: Vec<(CloudPath, bool)>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Split first without a cap, then drop cached files, and only then
-        // apply the cap: a cached file must never consume a download slot and
-        // hide an uncached item behind the limit.
-        let requests = crate::views::file_list::drag_out_requests(&items, usize::MAX);
-        let (missing, over_limit) = {
+        let requests = crate::views::file_list::drag_out_requests(&items);
+        let missing = {
             let cache = self.drag_out_cache.borrow();
-            cap_missing_files(
-                &requests.files,
-                |path| cache.get(path).is_some_and(|local| local.is_file()),
-                MAX_DRAG_OUT_FILES,
-            )
+            uncached_drag_out_files(&requests.files, |path| {
+                cache.get(path).is_some_and(|local| local.is_file())
+            })
         };
-        let suffix = drag_out_skip_suffix(requests.skipped_dirs, over_limit).unwrap_or_default();
+        let suffix = drag_out_skip_suffix(requests.skipped_dirs).unwrap_or_default();
         let plans: Vec<DownloadPlan> = missing
             .iter()
             .filter_map(|path| drag_out_plan(path.clone()))
@@ -1024,7 +995,6 @@ impl OlyvoApp {
 
     fn poll_uploads(&mut self, cx: &mut Context<Self>) {
         let report = self.uploads.poll(Instant::now());
-        self.prune_upload_approvals();
         let mut refresh_destinations: Vec<CloudPath> = Vec::new();
         for snapshot in &report.finished {
             let notice = upload_finished_notice(snapshot);
@@ -1041,15 +1011,6 @@ impl OlyvoApp {
         if report.changed {
             cx.notify();
         }
-    }
-
-    /// Drops stored approvals whose service record was pruned, keeping the map
-    /// bounded with the live/retained job set instead of growing all session.
-    fn prune_upload_approvals(&mut self) {
-        retain_live_upload_approvals(
-            &mut self.upload_approvals,
-            self.uploads.jobs().map(|job| job.id),
-        );
     }
 
     /// Invalidates cached listings for every destination an upload changed and
@@ -1185,9 +1146,6 @@ impl OlyvoApp {
                 return Err(SharedString::from(error.message()));
             }
             let reason = match error {
-                UploadStartError::QueueFull => {
-                    "排队的上传任务已达上限，请等待或取消排队任务后重新拖入其余项目"
-                }
                 UploadStartError::NoAudit => UploadStartError::NoAudit.message(),
                 UploadStartError::WorkerUnavailable => {
                     UploadStartError::WorkerUnavailable.message()
@@ -1818,11 +1776,11 @@ impl Render for OlyvoApp {
 mod tests {
     use super::shortcuts::tab_index_for_digit;
     use super::{
-        PollActions, cap_missing_files, compute_split_ratio, drag_out_skip_suffix,
-        needs_elapsed_ticker, poll_actions, retain_live_upload_approvals, retry_needs_directories,
-        shows_workspace_header, upload_finished_notice, upload_refresh_targets,
+        PollActions, compute_split_ratio, drag_out_skip_suffix, needs_elapsed_ticker, poll_actions,
+        retry_needs_directories, shows_workspace_header, uncached_drag_out_files,
+        upload_finished_notice, upload_refresh_targets,
     };
-    use crate::models::upload_model::{UploadApproval, UploadCounts, UploadJobStatus};
+    use crate::models::upload_model::{UploadCounts, UploadJobStatus};
     use crate::services::transfer_service::{
         PollReport, TaskSnapshot, TaskState, TransferCapabilities,
     };
@@ -1831,7 +1789,6 @@ mod tests {
     use crate::theme::MIN_PANE_WIDTH;
     use crate::views::toast::ToastKind;
     use olyvo_domain::{CloudPath, VerificationLevel};
-    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::Instant;
 
@@ -1882,35 +1839,25 @@ mod tests {
     }
 
     #[test]
-    fn cached_files_do_not_consume_the_drag_out_cap() {
+    fn cached_files_are_filtered_without_dropping_uncached_items() {
         let files: Vec<CloudPath> = (0..17)
             .map(|index| CloudPath::parse(&format!("drive:f{index}.txt")).unwrap())
             .collect();
-        // 16 cached plus one uncached: the uncached file must still be scheduled.
+        // 16 cached plus one uncached: the uncached file is still scheduled.
         let cached: std::collections::HashSet<CloudPath> = files[..16].iter().cloned().collect();
-        let (missing, over_limit) = cap_missing_files(&files, |path| cached.contains(path), 16);
+        let missing = uncached_drag_out_files(&files, |path| cached.contains(path));
         assert_eq!(missing, vec![files[16].clone()]);
-        assert_eq!(over_limit, 0);
-        // Uncached items beyond the cap are counted, not silently dropped.
-        let (missing, over_limit) = cap_missing_files(&files, |_| false, 16);
-        assert_eq!(missing.len(), 16);
-        assert_eq!(over_limit, 1);
+        // Every uncached item is kept in request order.
+        let missing = uncached_drag_out_files(&files, |_| false);
+        assert_eq!(missing, files);
     }
 
     #[test]
-    fn drag_out_skip_suffix_names_only_real_skips() {
-        assert_eq!(drag_out_skip_suffix(0, 0), None);
+    fn drag_out_skip_suffix_names_only_skipped_folders() {
+        assert_eq!(drag_out_skip_suffix(0), None);
         assert_eq!(
-            drag_out_skip_suffix(2, 0).as_deref(),
+            drag_out_skip_suffix(2).as_deref(),
             Some("（已跳过：2 个文件夹）")
-        );
-        assert_eq!(
-            drag_out_skip_suffix(0, 3).as_deref(),
-            Some("（已跳过：超出 16 项上限的 3 项）")
-        );
-        assert_eq!(
-            drag_out_skip_suffix(1, 2).as_deref(),
-            Some("（已跳过：1 个文件夹、超出 16 项上限的 2 项）")
         );
     }
 
@@ -2227,35 +2174,6 @@ mod tests {
             "drive:backup",
         );
         assert!(!retry_needs_directories(&no_dirs));
-    }
-
-    #[test]
-    fn stored_approvals_are_evicted_when_the_service_prunes_jobs() {
-        let approval = |job_id| UploadApproval {
-            job_id,
-            local_root: PathBuf::from("/tmp/local"),
-            destination_root: CloudPath::parse("drive:backup").unwrap(),
-            manifest: Default::default(),
-        };
-        let mut approvals: HashMap<u64, UploadApproval> = HashMap::new();
-        for id in 1..=5 {
-            approvals.insert(id, approval(id));
-        }
-        retain_live_upload_approvals(&mut approvals, [3, 4, 5, 9]);
-        assert_eq!(
-            approvals.keys().copied().collect::<Vec<_>>().len(),
-            3,
-            "only terminal approvals still held by the service survive"
-        );
-        for id in [3, 4, 5] {
-            assert!(approvals.contains_key(&id), "approval {id} must stay");
-        }
-        for id in [1, 2] {
-            assert!(!approvals.contains_key(&id), "pruned approval {id} must go");
-        }
-
-        retain_live_upload_approvals(&mut approvals, std::iter::empty());
-        assert!(approvals.is_empty());
     }
 
     #[test]

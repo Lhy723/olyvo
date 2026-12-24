@@ -7,10 +7,6 @@
 
 use super::*;
 
-/// Upper bound on paths handed to the upload stub or offered to the platform
-/// from one gesture, so a runaway Finder selection cannot queue unbounded work.
-pub(crate) const MAX_DROPPED_PATHS: usize = 64;
-
 /// Why an external drop was refused before it reached the upload stub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DropRejection {
@@ -49,14 +45,11 @@ pub(crate) fn drop_acceptance(
 }
 
 /// Normalizes the paths the platform handed us: drops empty and relative
-/// entries, de-duplicates while keeping first-seen order, and caps the batch.
+/// entries and de-duplicates while keeping first-seen order.
 pub(crate) fn normalize_dropped_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for path in paths {
-        if out.len() >= MAX_DROPPED_PATHS {
-            break;
-        }
         if path.as_os_str().is_empty() || !path.is_absolute() {
             continue;
         }
@@ -94,17 +87,14 @@ pub(crate) fn selected_drag_items(
         .collect()
 }
 
-/// Normalizes what the shell provider resolved: only absolute, de-duplicated,
-/// capped entries survive.
+/// Normalizes what the shell provider resolved: only absolute, de-duplicated
+/// entries survive, in first-seen order.
 pub(crate) fn normalize_local_drag_files(
     files: impl IntoIterator<Item = LocalDragFile>,
 ) -> Vec<LocalDragFile> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for file in files {
-        if out.len() >= MAX_DROPPED_PATHS {
-            break;
-        }
         if file.path.as_os_str().is_empty() || !file.path.is_absolute() {
             continue;
         }
@@ -115,17 +105,16 @@ pub(crate) fn normalize_local_drag_files(
     out
 }
 
-/// What a drag-out gesture can download: files in request order, plus why
-/// other dragged rows were left out. Directories are never downloaded as a
-/// file, and the cap bounds how many rclone children one gesture starts.
+/// What a drag-out gesture can download: files in request order, plus how
+/// many dragged directories were left out. Directories are never downloaded
+/// as a file; every dragged file is requested with no cap.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DragOutRequests {
     pub files: Vec<CloudPath>,
     pub skipped_dirs: usize,
-    pub skipped_over_limit: usize,
 }
 
-pub(crate) fn drag_out_requests(items: &[(CloudPath, bool)], max_files: usize) -> DragOutRequests {
+pub(crate) fn drag_out_requests(items: &[(CloudPath, bool)]) -> DragOutRequests {
     let mut seen = HashSet::new();
     let mut requests = DragOutRequests::default();
     for (path, is_dir) in items {
@@ -134,10 +123,6 @@ pub(crate) fn drag_out_requests(items: &[(CloudPath, bool)], max_files: usize) -
             continue;
         }
         if !seen.insert(path.clone()) {
-            continue;
-        }
-        if requests.files.len() >= max_files {
-            requests.skipped_over_limit += 1;
             continue;
         }
         requests.files.push(path.clone());

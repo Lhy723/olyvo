@@ -16,12 +16,6 @@ use std::path::PathBuf;
 /// Identifier of one queued or finished upload job, unique per app session.
 pub(crate) type UploadJobId = u64;
 
-/// Largest number of files one upload manifest may hold.
-pub(crate) const MAX_UPLOAD_FILES: usize = 10_000;
-
-/// Deepest directory nesting the planner follows below the selected folder.
-pub(crate) const MAX_UPLOAD_DEPTH: usize = 32;
-
 /// One regular local file, relative to the selected local root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UploadFileEntry {
@@ -365,9 +359,9 @@ pub(crate) fn retry_approval(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_UPLOAD_FILES, UploadApproval, UploadCounts, UploadDirectoryEntry, UploadDraft,
-        UploadDraftTotals, UploadFileEntry, UploadFileStatus, UploadJobStatus, UploadManifest,
-        is_safe_relative_path, is_safe_upload_name, retry_approval, single_file_manifest,
+        UploadApproval, UploadCounts, UploadDirectoryEntry, UploadDraft, UploadDraftTotals,
+        UploadFileEntry, UploadFileStatus, UploadJobStatus, UploadManifest, is_safe_relative_path,
+        is_safe_upload_name, retry_approval, single_file_manifest,
     };
     use olyvo_domain::CloudPath;
     use std::path::PathBuf;
@@ -457,14 +451,13 @@ mod tests {
     }
 
     #[test]
-    fn manifest_lookup_and_cap_are_consistent() {
+    fn manifest_lookup_is_consistent() {
         let manifest = manifest();
         assert!(manifest.file("sub/b.txt").is_some());
         assert!(manifest.directory("empty").is_some());
         assert!(manifest.file("missing").is_none());
         assert!(!manifest.is_empty());
         assert!(UploadManifest::default().is_empty());
-        assert!(MAX_UPLOAD_FILES >= manifest.files.len());
     }
 
     #[test]

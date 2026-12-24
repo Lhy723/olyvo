@@ -70,11 +70,6 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 20–40 s, so planning gets more headroom than interactive browsing.
 pub(crate) const PLAN_LIST_TIMEOUT: Duration = Duration::from_secs(75);
 
-/// Task rows kept in the dock. Older terminal rows fall off first.
-const MAX_TASKS: usize = 16;
-/// Approved work waiting behind the single running transfer.
-const MAX_QUEUED_TASKS: usize = 8;
-
 /// UI-neutral capability snapshot consumed by preview, dock and receipt text.
 /// Every field is copied only from an explicit probe result; a failed probe
 /// keeps the conservative defaults and shows no capability as supported.
@@ -690,7 +685,6 @@ impl TaskSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartFailure {
     NoJournal,
-    QueueFull,
     WorkerUnavailable,
 }
 
@@ -699,9 +693,6 @@ impl StartFailure {
         match self {
             Self::NoJournal => {
                 "无法定位本地数据目录，复制不可用：没有本地记录就不会写入云端。请检查 HOME 环境变量后重启应用。"
-            }
-            Self::QueueFull => {
-                "排队任务已达到 8 个上限，本次没有写入任何云端文件。请等待现有任务完成或取消排队任务。"
             }
             Self::WorkerUnavailable => {
                 "无法启动后台复制线程。请重启应用后重试；本次没有写入任何云端文件。"
@@ -840,9 +831,6 @@ impl TransferService {
             return Err(StartFailure::NoJournal);
         };
         self.start_next_queued(Instant::now());
-        if self.queue.len() >= MAX_QUEUED_TASKS {
-            return Err(StartFailure::QueueFull);
-        }
         let id = self.next_task;
         self.next_task = self.next_task.wrapping_add(1);
         // Read the probed capability before the backend moves to the worker
@@ -980,7 +968,6 @@ impl TransferService {
                 report.changed = true;
             }
         }
-        self.prune();
         report
     }
 
@@ -1096,19 +1083,6 @@ impl TransferService {
             }
             self.refresh_queue_positions();
             return;
-        }
-    }
-
-    fn prune(&mut self) {
-        while self.tasks.len() > MAX_TASKS {
-            let Some(index) = self
-                .tasks
-                .iter()
-                .position(|record| record.snapshot.state.is_terminal())
-            else {
-                break;
-            };
-            self.tasks.remove(index);
         }
     }
 }
