@@ -4,6 +4,8 @@
 pub(crate) mod account_gateway;
 pub(crate) mod catalog;
 #[allow(dead_code)]
+pub(crate) mod download_audit;
+#[allow(dead_code)]
 pub(crate) mod download_service;
 #[allow(dead_code)]
 pub(crate) mod onboarding_service;

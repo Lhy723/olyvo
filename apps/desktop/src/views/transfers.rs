@@ -10,11 +10,17 @@
 //!    (`TransferHistory`), honestly presenting summary status, counts,
 //!    verification/issue paths, and `重试` reopening `CopySheet` — never
 //!    claiming in-memory per-file receipts for historical journal lines.
+//! 4. Durable upload/download history reconstructed from `uploads.jsonl` /
+//!    `downloads.jsonl` (`StoredActivityHistory`), rendered as read-only
+//!    `历史记录` rows (no cancel/retry/receipt, no invented bytes or duration).
 
 use self::transfers_tree::{
     TransferTree, TreeCache, TreeEntryKind, TreeItemState, VisibleTreeRow, journal_record_tree,
     journal_tree_signature, session_task_tree, session_tree_signature, toggle_tree_node,
     visible_tree_rows,
+};
+use crate::models::activity_history::{
+    StoredActivityHistory, StoredActivityOutcome, StoredActivityRecord,
 };
 use crate::models::activity_model::{ActivityItem, ActivityKey, ActivityKind, ActivityState};
 use crate::models::feedback::{cause_explanation, cause_label, receipt_failure, summary_label};
@@ -225,6 +231,9 @@ pub(crate) enum UnifiedTransferItem<'a> {
     /// In-memory upload/download session row. Never a durable journal record.
     Activity(&'a ActivityItem),
     Journal(&'a CopyRecord),
+    /// Durable upload/download audit record from an earlier session. Read-only
+    /// ledger evidence; never merged into `transfers.jsonl` rows.
+    Stored(&'a StoredActivityRecord),
 }
 
 /// One timeline row's default section, derived only from its recorded state.
@@ -254,6 +263,13 @@ pub(crate) fn section_for_item(item: &UnifiedTransferItem<'_>) -> TransferSectio
                 TransferSection::FailedOrInterrupted
             }
         },
+        UnifiedTransferItem::Stored(record) => {
+            if record.outcome.is_completed() {
+                TransferSection::Completed
+            } else {
+                TransferSection::FailedOrInterrupted
+            }
+        }
     }
 }
 
@@ -382,6 +398,24 @@ pub(crate) fn activity_state_presentation(
         ActivityState::Completed => (IconName::CircleCheck, palette.success, label),
         ActivityState::Failed => (IconName::CircleX, palette.danger, label),
         ActivityState::Cancelled => (IconName::CircleMinus, palette.amber, label),
+    }
+}
+
+/// Icon, WCAG-compliant palette color, and Chinese label for a durable
+/// upload/download ledger row.
+pub(crate) fn stored_activity_state_presentation(
+    outcome: StoredActivityOutcome,
+    palette: &Palette,
+) -> (IconName, Hsla, &'static str) {
+    match outcome {
+        StoredActivityOutcome::Completed => {
+            (IconName::CircleCheck, palette.success, outcome.label())
+        }
+        StoredActivityOutcome::Failed => (IconName::CircleX, palette.danger, outcome.label()),
+        StoredActivityOutcome::Cancelled => (IconName::CircleMinus, palette.amber, outcome.label()),
+        StoredActivityOutcome::Interrupted => {
+            (IconName::CircleDashed, palette.amber, outcome.label())
+        }
     }
 }
 
@@ -590,6 +624,9 @@ pub(crate) fn transfer_search_text(item: &UnifiedTransferItem<'_>) -> String {
                 haystack.push_str(issue);
             }
         }
+        UnifiedTransferItem::Stored(record) => {
+            haystack.push_str(&record.search_text());
+        }
     }
     haystack.to_lowercase()
 }
@@ -620,6 +657,7 @@ impl UnifiedTransferItem<'_> {
                 now_unix.saturating_sub(age)
             }
             Self::Journal(record) => record.started_at,
+            Self::Stored(record) => record.started_at_unix_secs(),
         }
     }
 
@@ -629,6 +667,8 @@ impl UnifiedTransferItem<'_> {
             // Activity rows render their own percent/indeterminate track from
             // `ActivityItem::percent`; they never claim per-file counts here.
             Self::Activity(_) => (0, 0, 0),
+            // Durable upload/download ledger rows paint no progress track.
+            Self::Stored(_) => (0, 0, 0),
             Self::Journal(record) => {
                 let (_, skipped, failed, _) = record.counts();
                 let copied = record
@@ -871,6 +911,8 @@ pub(crate) fn retryable_timeline_count(items: &[UnifiedTransferItem<'_>]) -> usi
             UnifiedTransferItem::Session(task) => task.retry_affordance(),
             UnifiedTransferItem::Activity(activity) => activity_row_actions(activity).retry,
             UnifiedTransferItem::Journal(record) => journal_record_retryable(record),
+            // Durable upload/download ledger rows have no re-approval binding.
+            UnifiedTransferItem::Stored(_) => false,
         })
         .count()
 }
@@ -883,10 +925,29 @@ pub(crate) fn retryable_timeline_count(items: &[UnifiedTransferItem<'_>]) -> usi
 /// data the view already holds. Upload/download activities stay separate
 /// `Activity` rows and are never folded into journal records. Every matching
 /// journal row is rendered without a count cap.
+///
+/// Durable upload/download rows (`stored`) are appended as separate read-only
+/// `Stored` rows, filtered by the same keyword/status rules and never merged
+/// into journal records.
+#[cfg(test)]
 pub(crate) fn merge_transfer_timeline<'a>(
     tasks: &'a [TaskSnapshot],
     activities: &'a [ActivityItem],
     records: &'a [CopyRecord],
+    filter: TransferFilter,
+    keyword: &str,
+) -> Vec<UnifiedTransferItem<'a>> {
+    merge_transfer_timeline_with_stored(tasks, activities, records, &[], filter, keyword)
+}
+
+/// Merges live session runs, in-memory upload/download activities, durable
+/// `transfers.jsonl` records and durable upload/download audit records into
+/// one newest-first timeline. `stored` is expected oldest first.
+pub(crate) fn merge_transfer_timeline_with_stored<'a>(
+    tasks: &'a [TaskSnapshot],
+    activities: &'a [ActivityItem],
+    records: &'a [CopyRecord],
+    stored: &'a [StoredActivityRecord],
     filter: TransferFilter,
     keyword: &str,
 ) -> Vec<UnifiedTransferItem<'a>> {
@@ -943,6 +1004,17 @@ pub(crate) fn merge_transfer_timeline<'a>(
             out.push(item);
         }
     }
+    for record in stored.iter().rev() {
+        let include = match filter {
+            TransferFilter::All => true,
+            TransferFilter::Active => false,
+            TransferFilter::FailedOrInterrupted => record.outcome.is_failed_or_interrupted(),
+        };
+        let item = UnifiedTransferItem::Stored(record);
+        if include && matches_keyword(&item) {
+            out.push(item);
+        }
+    }
     let now = now_unix_secs();
     let now_instant = Instant::now();
     out.sort_by_key(|item| std::cmp::Reverse(item.started_at(now, now_instant)));
@@ -969,6 +1041,9 @@ pub(crate) struct TransfersView {
     /// never persisted or merged into journal records.
     activities: Vec<ActivityItem>,
     history: TransferHistory,
+    /// Durable upload/download history from `uploads.jsonl`/`downloads.jsonl`
+    /// for earlier sessions. Rendered as read-only `历史记录` rows.
+    stored_history: StoredActivityHistory,
     /// Versioned per-item evidence for live session tasks, keyed by task id.
     task_items: HashMap<TaskId, TaskItemsSnapshot>,
     /// Expanded folder-tree nodes, keyed stably by task/record id and path.
@@ -1006,6 +1081,7 @@ impl TransfersView {
             tasks: Vec::new(),
             activities: Vec::new(),
             history: TransferHistory::default(),
+            stored_history: StoredActivityHistory::default(),
             task_items: HashMap::new(),
             expanded_tree: HashSet::new(),
             tree_cache: RefCell::new(TreeCache::default()),
@@ -1026,6 +1102,7 @@ impl TransfersView {
         tasks: Vec<TaskSnapshot>,
         activities: Vec<ActivityItem>,
         history: TransferHistory,
+        stored_history: StoredActivityHistory,
         task_items: HashMap<TaskId, TaskItemsSnapshot>,
         cx: &mut Context<Self>,
     ) {
@@ -1049,6 +1126,7 @@ impl TransfersView {
         self.tasks = tasks;
         self.activities = activities;
         self.history = history;
+        self.stored_history = stored_history;
         self.task_items = task_items;
         cx.notify();
     }
@@ -1067,12 +1145,12 @@ impl TransfersView {
             .label(insights.problems_label())
             .tooltip(if insights.has_unfinished_items() {
                 format!(
-                    "{}；只统计云间传输与本地日志，不含上传/下载会话；点击只看失败·中断筛选",
+                    "{}；只统计云间传输与本地传输日志，不含上传/下载记录；点击只看失败·中断筛选",
                     insights.summary_label()
                 )
             } else {
                 format!(
-                    "{}；只统计云间传输与本地日志，不含上传/下载会话；当前没有待处理或失败的对象",
+                    "{}；只统计云间传输与本地传输日志，不含上传/下载记录；当前没有待处理或失败的对象",
                     insights.summary_label()
                 )
             })
@@ -1406,15 +1484,21 @@ impl TransfersView {
                         self.render_activity_row(activity, palette, cx)
                     }
                     UnifiedTransferItem::Journal(record) => self.render_journal_record(record, cx),
+                    UnifiedTransferItem::Stored(record) => {
+                        self.render_stored_activity_row(record, palette, cx)
+                    }
                 };
                 // Activity rows paint their own percent/indeterminate track;
-                // transfer session rows paint theirs only while active.
-                let renders_own_progress = matches!(item, UnifiedTransferItem::Activity(_))
-                    || matches!(
-                        item,
-                        UnifiedTransferItem::Session(task)
-                            if task.is_running() || task.is_queued()
-                    );
+                // durable ledger rows paint no track at all; transfer session
+                // rows paint theirs only while active.
+                let renders_own_progress = matches!(
+                    item,
+                    UnifiedTransferItem::Activity(_) | UnifiedTransferItem::Stored(_)
+                ) || matches!(
+                    item,
+                    UnifiedTransferItem::Session(task)
+                        if task.is_running() || task.is_queued()
+                );
                 body = body.child(
                     v_flex()
                         .w_full()
@@ -1651,6 +1735,100 @@ impl TransfersView {
                 .text_color(palette.text_subtle)
                 .child("会话内快照，不并入持久化传输日志。"),
         )
+    }
+
+    /// Read-only durable upload/download ledger row. No cancel, retry or
+    /// receipt action, no progress track, and no invented bytes or duration.
+    fn render_stored_activity_row(
+        &self,
+        record: &StoredActivityRecord,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mono_font_family = cx.theme().mono_font_family.clone();
+        let (state_icon, color, state_label) =
+            stored_activity_state_presentation(record.outcome, palette);
+        let kind_icon = activity_kind_icon(record.kind);
+        let kind_label = record.kind.label();
+        let route = record.route_label();
+
+        let header = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(kind_icon).xsmall().text_color(palette.text_muted))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .child(kind_label),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(state_icon).xsmall().text_color(color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(color)
+                            .child(state_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(mono_font_family)
+                    .text_xs()
+                    .text_color(palette.text)
+                    .child(SharedString::from(route)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(palette.text_subtle)
+                    .child("历史记录"),
+            );
+
+        let meta = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .font_features(tabular_figures())
+            .text_color(palette.text_muted);
+        let meta = if let Some(counts) = record.upload_counts_label() {
+            meta.child(SharedString::from(counts))
+        } else {
+            meta.child("远端文件 · 大小、耗时与本地路径未记录")
+        };
+
+        record_card(palette, px(12.), px(6.))
+            .min_w_0()
+            .child(header)
+            .child(meta)
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette.text_subtle)
+                    .child(record.history_note()),
+            )
     }
 
     fn render_session_task(&self, task: &TaskSnapshot, cx: &mut Context<Self>) -> Div {
@@ -2083,20 +2261,22 @@ impl Render for TransfersView {
                 .iter()
                 .filter(|item| item.is_active())
                 .count();
-        let interrupted_count = self.history.interrupted_count();
+        let interrupted_count =
+            self.history.interrupted_count() + self.stored_history.interrupted_count();
         let keyword = self.keyword.clone();
-        let timeline = merge_transfer_timeline(
+        let timeline = merge_transfer_timeline_with_stored(
             &self.tasks,
             &self.activities,
             &self.history.records,
+            &self.stored_history.records,
             self.filter,
             &keyword,
         );
         let timeline_len = timeline.len();
         let retryable_count = retryable_timeline_count(&timeline);
         // V9-3B: cumulative summary of every transfer/journal run this view
-        // already holds. Folded here from memory only; uploads/downloads are
-        // session snapshots and are deliberately excluded from these totals.
+        // already holds. Folded here from memory only; uploads/downloads
+        // (session and durable history) are deliberately excluded.
         let insights = fold_transfer_insights(&self.tasks, &self.history.records);
         let insights_bar = (insights.runs > 0).then(|| self.render_insights_bar(&insights, cx));
 
@@ -2198,13 +2378,24 @@ impl Render for TransfersView {
                 .title("无法读取本地传输记录"),
             );
         }
-        if self.history.skipped_lines > 0 || self.history.ignored_events > 0 {
+        if let Some(error) = &self.stored_history.load_error {
+            unified_card = unified_card.child(
+                Alert::error(
+                    "transfers-stored-history-load-error",
+                    SharedString::from(error.clone()),
+                )
+                .title("无法读取本地上传/下载历史"),
+            );
+        }
+        let corrupt_lines = self.history.skipped_lines + self.stored_history.skipped_lines;
+        let ignored_events = self.history.ignored_events + self.stored_history.unknown_events;
+        if corrupt_lines > 0 || ignored_events > 0 {
             let mut details = Vec::new();
-            if self.history.skipped_lines > 0 {
-                details.push(format!("{} 行无法解析", self.history.skipped_lines));
+            if corrupt_lines > 0 {
+                details.push(format!("{corrupt_lines} 行无法解析"));
             }
-            if self.history.ignored_events > 0 {
-                details.push(format!("{} 条事件校验未通过", self.history.ignored_events));
+            if ignored_events > 0 {
+                details.push(format!("{ignored_events} 条事件无法识别或校验未通过"));
             }
             unified_card = unified_card.child(
                 Alert::warning(
@@ -2221,7 +2412,7 @@ impl Render for TransfersView {
                     TransferFilter::All => (
                         "暂无上传、下载或传输记录",
                         SharedString::from(
-                            "批准复制、上传或下载后，后台任务与持久化日志（transfers.jsonl）都会汇总在这里；上传/下载仅显示当前会话。",
+                            "批准复制、上传或下载后，后台任务、当前会话（仅当前会话）与持久化日志（transfers.jsonl / uploads.jsonl / downloads.jsonl）都会汇总在这里；上传/下载历史仅显示本次启动之前的记录。",
                         ),
                     ),
                     TransferFilter::Active => (
@@ -2301,7 +2492,7 @@ impl Render for TransfersView {
                                     .child("传输与历史"),
                             )
                             .child(div().text_xs().text_color(palette.text_muted).child(
-                                "只复制不覆盖、不删除；上传/下载为会话内记录，重试需重新确认。",
+                                "只复制不覆盖、不删除；上传/下载会话标注「仅当前会话」，持久化历史标注「历史记录」且只读，重试需重新确认。",
                             )),
                     )
                     .when_some(insights_bar, |this, bar| this.child(bar))

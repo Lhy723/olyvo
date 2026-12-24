@@ -16,6 +16,7 @@ impl OlyvoApp {
     /// `main.rs`, which sits at the crate root — above this module — so a
     /// `pub(super)` (visible in `shell`) constructor is unreachable (E0624).
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, prefs: UiPrefs) -> Self {
+        let boot_unix_ms = crate::models::activity_history::boot_wall_clock_ms();
         let settings_started = std::time::Instant::now();
         let app_settings = settings::load_app_settings();
         diagnostics::add_settings_load_ms(settings_started.elapsed());
@@ -80,7 +81,10 @@ impl OlyvoApp {
         let journal_started = std::time::Instant::now();
         let service = TransferService::open_default_with_signal(transfer_tx);
         diagnostics::record_journal_fold_ms(journal_started.elapsed());
-        let downloads = DownloadService::new_with_signal(download_tx);
+        let downloads = match crate::services::download_audit::DownloadAudit::open_default() {
+            Some(audit) => DownloadService::new_audited_with_signal(download_tx, Arc::new(audit)),
+            None => DownloadService::new_with_signal(download_tx),
+        };
         let uploads = UploadService::open_default();
         uploads.set_notifier(upload_tx);
 
@@ -1012,6 +1016,8 @@ impl OlyvoApp {
             drag_out_cache,
             drag_out_runs: Vec::new(),
             history: TransferHistory::default(),
+            stored_history: StoredActivityHistory::default(),
+            boot_unix_ms,
             history_generation: 0,
             theme_pref,
             row_density,
