@@ -5,9 +5,10 @@
 //! `WorkspaceHeaderView`, ArcMD Split-Card Dual Pane with hover pill splitter,
 //! `RecentView`, `TransfersView`, `AddCloudView`, `SettingsView`), the optional
 //! `InspectorView`, `TransferPillView`, `CommandSearchOverlay`, modal sheets
-//! (`HelpSheet`, `CopySheet`, `ReceiptSheet`, `DownloadSheet`), signal-driven
-//! background service wakeups, conditional 1s elapsed ticker, native window
-//! activation/appearance observation, and clean preference persistence.
+//! (`HelpSheet`, `CopySheet`, `ReceiptSheet`, `DownloadSheet`, `UploadSheet`),
+//! signal-driven background service wakeups (transfers, downloads, uploads,
+//! catalog), conditional 1s elapsed ticker, native window activation/appearance
+//! observation, and clean preference persistence.
 
 use crate::infra::async_signal::AsyncSignal;
 use crate::infra::rclone_backend::RcloneBackend;
@@ -20,6 +21,9 @@ use crate::infra::settings::{
 use crate::infra::workspaces::Workspace;
 use crate::models::backend_config_model::ConfigCommand;
 use crate::models::download_model::{DownloadFailure, DownloadPlan, download_from_selection};
+use crate::models::upload_model::{
+    UploadApproval, UploadCounts, UploadJobId, UploadJobStatus, retry_approval,
+};
 use crate::motion::{
     OVERLAY_MS, effective_duration_ms, effective_reduce_motion, effective_spring,
     overlay_transition,
@@ -34,6 +38,7 @@ use crate::services::transfer_service::{
     TransferService,
 };
 use crate::services::update_service::UpdateService;
+use crate::services::upload_service::{UploadJobSnapshot, UploadService, UploadStartError};
 use crate::session::{
     ActiveSheet, Command, Connection, FileComparePair, FocusMovement, PaneId, PaneLayout, Route,
     SortColumn, TransferSnapshot, WorkspaceView,
@@ -64,6 +69,7 @@ use crate::views::sheets::help_sheet::HelpSheet;
 use crate::views::sheets::preview_sheet;
 use crate::views::sheets::receipt_sheet::{self, ReceiptExportHandler, RetryHandler};
 use crate::views::sheets::rename_sheet;
+use crate::views::sheets::upload_sheet::{self, ConfirmUploadHandler, UploadConfirmation};
 use crate::views::sidebar::SidebarView;
 use crate::views::status_bar::{STATUS_BAR_HEIGHT, StatusBarView};
 use crate::views::toast::{ToastActionHandler, ToastHost, ToastKind};
@@ -102,10 +108,14 @@ mod workspaces;
 const PANE_GAP_PX: f32 = 10.0;
 const CANVAS_PADDING_PX: f32 = 8.0;
 const ELAPSED_TICK_INTERVAL: Duration = Duration::from_secs(1);
-/// True only while at least one transfer or download task is actively running.
-/// When false, no periodic elapsed timer is kept alive on the window.
-pub(crate) fn needs_elapsed_ticker(transfers_active: bool, downloads_active: bool) -> bool {
-    transfers_active || downloads_active
+/// True only while at least one transfer, download or upload task is actively
+/// running. When false, no periodic elapsed timer is kept alive on the window.
+pub(crate) fn needs_elapsed_ticker(
+    transfers_active: bool,
+    downloads_active: bool,
+    uploads_active: bool,
+) -> bool {
+    transfers_active || downloads_active || uploads_active
 }
 
 /// Uncached files in request order, capped, plus how many exceeded the cap.
@@ -137,6 +147,119 @@ fn drag_out_skip_suffix(skipped_dirs: usize, over_limit: usize) -> Option<String
         ));
     }
     (!parts.is_empty()).then(|| format!("（已跳过：{}）", parts.join("、")))
+}
+
+/// One settled upload job's factual outcome for a toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UploadFinishedNotice {
+    pub kind: ToastKind,
+    pub text: String,
+}
+
+/// Honest, factual summary of what an upload job actually did. Never counts
+/// skipped, failed or unattempted files as uploaded.
+pub(crate) fn upload_outcome_summary(
+    counts: UploadCounts,
+    dirs_total: usize,
+    dirs_created: usize,
+    dirs_failed: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if counts.uploaded > 0 {
+        parts.push(format!("已上传并确认 {} 个文件", counts.uploaded));
+    }
+    if counts.skipped > 0 {
+        parts.push(format!("跳过同名 {} 个", counts.skipped));
+    }
+    if counts.failed > 0 {
+        parts.push(format!("失败 {} 个", counts.failed));
+    }
+    if counts.cancelled > 0 {
+        parts.push(format!("未上传 {} 个", counts.cancelled));
+    }
+    if dirs_created > 0 {
+        parts.push(format!("创建空文件夹 {} 个", dirs_created));
+    }
+    if dirs_failed > 0 {
+        parts.push(format!("空文件夹失败 {} 个", dirs_failed));
+    }
+    let dirs_untried = dirs_total.saturating_sub(dirs_created + dirs_failed);
+    if dirs_untried > 0 {
+        parts.push(format!("未创建空文件夹 {} 个", dirs_untried));
+    }
+    if counts.pending > 0 {
+        parts.push(format!("仍有 {} 个未处理", counts.pending));
+    }
+    if parts.is_empty() {
+        "没有文件被写入".to_owned()
+    } else {
+        parts.join("、")
+    }
+}
+
+/// Toast for a settled upload job: completion, partial result, failure or
+/// audit error. An audit error always wins so a missing local record is never
+/// hidden behind a cheerful completion toast.
+pub(crate) fn upload_finished_notice(snapshot: &UploadJobSnapshot) -> UploadFinishedNotice {
+    let outcome = upload_outcome_summary(
+        snapshot.counts,
+        snapshot.dirs_total,
+        snapshot.dirs_created,
+        snapshot.dirs_failed,
+    );
+    if let Some(audit_error) = &snapshot.audit_error {
+        let text = if outcome == "没有文件被写入" {
+            audit_error.clone()
+        } else {
+            format!("{audit_error}（{outcome}）")
+        };
+        return UploadFinishedNotice {
+            kind: ToastKind::Error,
+            text,
+        };
+    }
+    match snapshot.status {
+        UploadJobStatus::Completed => UploadFinishedNotice {
+            kind: ToastKind::Success,
+            text: if snapshot.counts.uploaded > 0 {
+                format!("上传完成 · {outcome}")
+            } else {
+                format!("上传结束 · {outcome}（未上传新文件）")
+            },
+        },
+        UploadJobStatus::CompletedWithIssues => UploadFinishedNotice {
+            kind: ToastKind::Error,
+            text: format!("上传部分完成 · {outcome}；未完成的项目不会自动重试"),
+        },
+        UploadJobStatus::Failed => UploadFinishedNotice {
+            kind: ToastKind::Error,
+            text: format!("上传未完成 · {outcome}；未上传的文件保持原样，不会自动重试"),
+        },
+        UploadJobStatus::Cancelled => UploadFinishedNotice {
+            kind: ToastKind::Error,
+            text: format!("上传已取消 · {outcome}；未完成的项目不会自动重试"),
+        },
+        UploadJobStatus::Queued | UploadJobStatus::Running => UploadFinishedNotice {
+            kind: ToastKind::Success,
+            text: format!("上传状态更新 · {outcome}"),
+        },
+    }
+}
+
+/// Destinations whose listing changed when files or planned folders landed.
+/// A skipped-only or failed-only job changes nothing remotely.
+pub(crate) fn upload_refresh_targets(snapshot: &UploadJobSnapshot) -> Vec<CloudPath> {
+    if snapshot.counts.uploaded == 0 && snapshot.dirs_created == 0 {
+        return Vec::new();
+    }
+    let mut targets = vec![snapshot.destination_root.clone()];
+    if !snapshot.destination_root.is_root() {
+        let parent = snapshot.destination_root.parent();
+        if !targets.contains(&parent) {
+            targets.push(parent);
+        }
+    }
+    targets
 }
 
 /// The Settings page owns its full height and provides its own scrolling
@@ -247,6 +370,10 @@ pub(crate) struct OlyvoApp {
     file_compare_sheet: Option<Entity<FileCompareSheet>>,
     service: TransferService,
     downloads: DownloadService,
+    uploads: UploadService,
+    /// Approvals behind upload jobs, keyed by job id, so a failed/cancelled
+    /// job can be retried only through a fresh narrowed approval.
+    upload_approvals: HashMap<UploadJobId, UploadApproval>,
     active_download_dirs: Arc<Mutex<BTreeSet<PathBuf>>>,
     download_sheet: Option<(DownloadId, DownloadSheetHandle)>,
     /// Remote files downloaded during this run, keyed to the local path a
@@ -644,14 +771,18 @@ impl OlyvoApp {
         }
         let transfers_active = self.service.active_count();
         let downloads_active = self.downloads.tasks().filter(|t| t.is_running()).count();
-        let total_active = transfers_active + downloads_active;
+        let uploads_active = self.uploads.active_count();
+        let total_active = transfers_active + downloads_active + uploads_active;
         self.sidebar.update(cx, |sb, cx| {
             sb.set_active_tasks_count(total_active, cx);
         });
         self.sync_transfer_views(cx);
 
-        if needs_elapsed_ticker(transfers_active > 0, downloads_active > 0)
-            && !self.elapsed_ticker_running
+        if needs_elapsed_ticker(
+            transfers_active > 0,
+            downloads_active > 0,
+            uploads_active > 0,
+        ) && !self.elapsed_ticker_running
         {
             self.elapsed_ticker_running = true;
             cx.spawn(async move |this, cx| {
@@ -660,9 +791,11 @@ impl OlyvoApp {
                     let keep_going = this.update(cx, |app, cx| {
                         app.poll_transfers(cx);
                         app.poll_downloads(cx);
+                        app.poll_uploads(cx);
                         let active_tx = app.service.active_count() > 0;
                         let active_dl = app.downloads.tasks().any(|t| t.is_running());
-                        if !needs_elapsed_ticker(active_tx, active_dl) {
+                        let active_up = app.uploads.active_count() > 0;
+                        if !needs_elapsed_ticker(active_tx, active_dl, active_up) {
                             app.elapsed_ticker_running = false;
                             false
                         } else {
@@ -780,6 +913,268 @@ impl OlyvoApp {
         if report.changed {
             cx.notify();
         }
+    }
+
+    fn poll_uploads(&mut self, cx: &mut Context<Self>) {
+        let report = self.uploads.poll(Instant::now());
+        let mut refresh_destinations: Vec<CloudPath> = Vec::new();
+        for snapshot in &report.finished {
+            let notice = upload_finished_notice(snapshot);
+            self.push_toast_kind(notice.kind, &notice.text, cx);
+            for destination in upload_refresh_targets(snapshot) {
+                if !refresh_destinations.contains(&destination) {
+                    refresh_destinations.push(destination);
+                }
+            }
+        }
+        self.refresh_upload_destinations(&refresh_destinations, cx);
+        self.sync_active_counts_and_ticker(cx);
+        self.reclaim_unfocused_if_idle(cx);
+        if report.changed {
+            cx.notify();
+        }
+    }
+
+    /// Invalidates cached listings for every destination an upload changed and
+    /// refreshes any pane currently showing that destination or its parent.
+    fn refresh_upload_destinations(&mut self, destinations: &[CloudPath], cx: &mut Context<Self>) {
+        if destinations.is_empty() {
+            return;
+        }
+        self.store.update(cx, |store, cx| {
+            for destination in destinations {
+                store.invalidate_listing_cache_path(destination);
+                if !destination.is_root() {
+                    store.invalidate_listing_cache_path(&destination.parent());
+                }
+            }
+            let mut refresh_panes: Vec<PaneId> = Vec::new();
+            for pane in PaneId::ALL {
+                let Some(location) = store.state().pane(pane).location().cloned() else {
+                    continue;
+                };
+                let changed = destinations.iter().any(|destination| {
+                    *destination == location
+                        || (!destination.is_root() && destination.parent() == location)
+                });
+                if changed && !refresh_panes.contains(&pane) {
+                    refresh_panes.push(pane);
+                }
+            }
+            for pane in refresh_panes {
+                store.dispatch(Command::Refresh { pane }, cx);
+            }
+        });
+    }
+
+    /// Opens the upload approval sheet for Finder files/folders dropped on a
+    /// browse pane. Only a pane with a real remote `CloudPath` can receive an
+    /// upload; an empty drop is rejected with an honest toast and no writes.
+    pub(crate) fn open_upload_sheet_for_pane_drop(
+        &mut self,
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let destination = self.store.read(cx).state().pane(pane).location().cloned();
+        let Some(destination) = destination else {
+            self.push_toast_kind(
+                ToastKind::Error,
+                "未打开云端目录，已忽略拖入的项目；没有写入任何文件",
+                cx,
+            );
+            return;
+        };
+        if paths.is_empty() {
+            self.push_toast_kind(
+                ToastKind::Error,
+                "拖入的内容里没有可上传的本地文件或文件夹",
+                cx,
+            );
+            return;
+        }
+        let audit_available = self.uploads.audit_available();
+        let on_confirm = self.upload_confirm_handler(cx);
+        upload_sheet::open_upload_sheet_for_drop(
+            destination,
+            paths,
+            audit_available,
+            on_confirm,
+            window,
+            cx,
+        );
+    }
+
+    fn upload_confirm_handler(&self, cx: &Context<Self>) -> ConfirmUploadHandler {
+        let this = cx.entity().downgrade();
+        Rc::new(
+            move |confirmation: UploadConfirmation,
+                  _window: &mut Window,
+                  cx: &mut App|
+                  -> Result<(), SharedString> {
+                let Some(app) = this.upgrade() else {
+                    return Err(SharedString::from("窗口正在关闭，未开始上传。"));
+                };
+                app.update(cx, |app, cx| match confirmation {
+                    UploadConfirmation::New(approvals) => app.start_upload_approvals(approvals, cx),
+                    UploadConfirmation::Retry { job_id, reapproved } => {
+                        app.retry_upload(job_id, reapproved, cx)
+                    }
+                })
+            },
+        )
+    }
+
+    /// Queues every approved draft as its own upload job. Nothing starts
+    /// before the sheet calls this. If the service refuses partway through,
+    /// jobs already queued stay honest and a toast reports the split; when
+    /// nothing could start the typed refusal returns to keep the sheet open.
+    pub(crate) fn start_upload_approvals(
+        &mut self,
+        approvals: Vec<UploadApproval>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        if approvals.is_empty() {
+            return Err(SharedString::from("没有可上传的项目。"));
+        }
+        if !self.uploads.audit_available() {
+            return Err(SharedString::from(UploadStartError::NoAudit.message()));
+        }
+        let now = Instant::now();
+        let total = approvals.len();
+        let mut started = 0usize;
+        let mut first_error: Option<UploadStartError> = None;
+        for approval in approvals {
+            match self.uploads.start(approval.clone(), now) {
+                Ok(id) => {
+                    started += 1;
+                    self.upload_approvals.insert(
+                        id,
+                        UploadApproval {
+                            job_id: id,
+                            ..approval
+                        },
+                    );
+                }
+                Err(error) => {
+                    first_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            if started == 0 {
+                return Err(SharedString::from(error.message()));
+            }
+            let reason = match error {
+                UploadStartError::QueueFull => {
+                    "排队的上传任务已达上限，请等待或取消排队任务后重新拖入其余项目"
+                }
+                UploadStartError::NoAudit => UploadStartError::NoAudit.message(),
+                UploadStartError::WorkerUnavailable => {
+                    UploadStartError::WorkerUnavailable.message()
+                }
+            };
+            self.push_toast_kind(
+                ToastKind::Error,
+                &format!(
+                    "已开始 {started}/{total} 个上传；其余 {} 个没有开始：{reason}",
+                    total - started
+                ),
+                cx,
+            );
+        }
+        self.sync_active_counts_and_ticker(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Retries an earlier job only with a fresh, narrowed approval produced
+    /// by reopening `UploadSheet`; `UploadService::retry` re-validates it.
+    pub(crate) fn retry_upload(
+        &mut self,
+        job_id: UploadJobId,
+        reapproved: UploadApproval,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        let stored = reapproved.clone();
+        match self.uploads.retry(job_id, reapproved, Instant::now()) {
+            Ok(new_id) => {
+                self.upload_approvals.insert(
+                    new_id,
+                    UploadApproval {
+                        job_id: new_id,
+                        ..stored
+                    },
+                );
+                self.sync_active_counts_and_ticker(cx);
+                cx.notify();
+                Ok(())
+            }
+            Err(error) => Err(SharedString::from(error.message())),
+        }
+    }
+
+    /// Requests cancellation of an active upload. A queued job is cancelled at
+    /// once; a running job reports `Cancelled` only after its worker stopped
+    /// and reaped the child.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_upload(&mut self, job_id: UploadJobId, cx: &mut Context<Self>) -> bool {
+        let cancelled = self.uploads.cancel(job_id, Instant::now());
+        if cancelled {
+            self.sync_active_counts_and_ticker(cx);
+            cx.notify();
+        }
+        cancelled
+    }
+
+    /// Reopens the approval sheet for a failed/cancelled upload with a fresh
+    /// approval restricted to the retryable files. Nothing is retried until
+    /// the user confirms the narrowed list again.
+    #[allow(dead_code)]
+    pub(crate) fn open_upload_retry(
+        &mut self,
+        job_id: UploadJobId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.uploads.job(job_id).cloned() else {
+            self.push_toast_kind(ToastKind::Error, "找不到这条上传记录。", cx);
+            return;
+        };
+        if !snapshot.can_retry() {
+            self.push_toast_kind(
+                ToastKind::Error,
+                "这条上传记录没有可重试的项目，或任务仍在进行中。",
+                cx,
+            );
+            return;
+        }
+        let Some(original) = self.upload_approvals.get(&job_id).cloned() else {
+            self.push_toast_kind(
+                ToastKind::Error,
+                "找不到原始上传批准，无法重试；请重新拖入文件。",
+                cx,
+            );
+            return;
+        };
+        let retryable = snapshot.retryable_files();
+        let Some(reapproved) = retry_approval(&original, retryable, snapshot.dirs_failed > 0)
+        else {
+            self.push_toast_kind(ToastKind::Error, "原任务没有失败或取消的文件。", cx);
+            return;
+        };
+        let audit_available = self.uploads.audit_available();
+        let on_confirm = self.upload_confirm_handler(cx);
+        upload_sheet::open_upload_retry_sheet(
+            job_id,
+            reapproved,
+            audit_available,
+            on_confirm,
+            window,
+            cx,
+        );
     }
 
     fn poll_catalog(&mut self, cx: &mut Context<Self>) {
@@ -1308,14 +1703,51 @@ mod tests {
     use super::shortcuts::tab_index_for_digit;
     use super::{
         PollActions, cap_missing_files, compute_split_ratio, drag_out_skip_suffix,
-        needs_elapsed_ticker, poll_actions, shows_workspace_header,
+        needs_elapsed_ticker, poll_actions, shows_workspace_header, upload_finished_notice,
+        upload_refresh_targets,
     };
+    use crate::models::upload_model::{UploadCounts, UploadJobStatus};
     use crate::services::transfer_service::{
         PollReport, TaskSnapshot, TaskState, TransferCapabilities,
     };
+    use crate::services::upload_service::UploadJobSnapshot;
     use crate::session::WorkspaceView;
     use crate::theme::MIN_PANE_WIDTH;
+    use crate::views::toast::ToastKind;
     use olyvo_domain::{CloudPath, VerificationLevel};
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_snapshot(
+        status: UploadJobStatus,
+        counts: UploadCounts,
+        dirs_total: usize,
+        dirs_created: usize,
+        dirs_failed: usize,
+        audit_error: Option<&str>,
+        destination: &str,
+    ) -> UploadJobSnapshot {
+        UploadJobSnapshot {
+            id: 1,
+            local_root: PathBuf::from("/tmp/local"),
+            destination_root: CloudPath::parse(destination).unwrap(),
+            status,
+            counts,
+            bytes_total: 10,
+            bytes_uploaded: counts.uploaded as u64 * 5,
+            dirs_total,
+            dirs_created,
+            dirs_failed,
+            current: None,
+            cancelling: false,
+            audit_error: audit_error.map(str::to_owned),
+            files: Vec::new(),
+            started: Instant::now(),
+            finished_at: Some(Instant::now()),
+            elapsed_secs: 1,
+        }
+    }
 
     #[test]
     fn workspace_header_is_hidden_only_on_settings_route() {
@@ -1366,10 +1798,234 @@ mod tests {
 
     #[test]
     fn idle_elapsed_timer_is_disabled_when_no_active_tasks() {
-        assert!(!needs_elapsed_ticker(false, false));
-        assert!(needs_elapsed_ticker(true, false));
-        assert!(needs_elapsed_ticker(false, true));
-        assert!(needs_elapsed_ticker(true, true));
+        assert!(!needs_elapsed_ticker(false, false, false));
+        assert!(needs_elapsed_ticker(true, false, false));
+        assert!(needs_elapsed_ticker(false, true, false));
+        assert!(needs_elapsed_ticker(false, false, true));
+        assert!(needs_elapsed_ticker(true, true, true));
+    }
+
+    #[test]
+    fn upload_completion_toast_reports_only_real_outcomes() {
+        let uploaded = upload_snapshot(
+            UploadJobStatus::Completed,
+            UploadCounts {
+                uploaded: 2,
+                skipped: 1,
+                ..UploadCounts::default()
+            },
+            1,
+            1,
+            0,
+            None,
+            "drive:backup/photos",
+        );
+        let notice = upload_finished_notice(&uploaded);
+        assert_eq!(notice.kind, ToastKind::Success);
+        assert!(notice.text.contains("上传完成"), "{}", notice.text);
+        assert!(
+            notice.text.contains("已上传并确认 2 个文件"),
+            "{}",
+            notice.text
+        );
+        assert!(notice.text.contains("跳过同名 1 个"), "{}", notice.text);
+        assert!(notice.text.contains("创建空文件夹 1 个"), "{}", notice.text);
+        assert!(!notice.text.contains("失败"), "{}", notice.text);
+
+        let skipped_only = upload_snapshot(
+            UploadJobStatus::Completed,
+            UploadCounts {
+                skipped: 2,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            None,
+            "drive:backup",
+        );
+        let notice = upload_finished_notice(&skipped_only);
+        assert_eq!(notice.kind, ToastKind::Success);
+        assert!(notice.text.contains("未上传新文件"), "{}", notice.text);
+        assert!(notice.text.contains("跳过同名 2 个"), "{}", notice.text);
+        assert!(!notice.text.contains("已上传并确认"), "{}", notice.text);
+    }
+
+    #[test]
+    fn upload_partial_failure_and_cancel_toasts_never_claim_completion() {
+        let partial = upload_snapshot(
+            UploadJobStatus::CompletedWithIssues,
+            UploadCounts {
+                uploaded: 1,
+                failed: 1,
+                ..UploadCounts::default()
+            },
+            2,
+            1,
+            1,
+            None,
+            "drive:backup",
+        );
+        let notice = upload_finished_notice(&partial);
+        assert_eq!(notice.kind, ToastKind::Error);
+        assert!(notice.text.contains("上传部分完成"), "{}", notice.text);
+        assert!(notice.text.contains("失败 1 个"), "{}", notice.text);
+        assert!(notice.text.contains("空文件夹失败 1 个"), "{}", notice.text);
+        assert!(notice.text.contains("不会自动重试"), "{}", notice.text);
+        assert!(!notice.text.contains("上传完成 ·"), "{}", notice.text);
+
+        let cancelled = upload_snapshot(
+            UploadJobStatus::Cancelled,
+            UploadCounts {
+                uploaded: 1,
+                cancelled: 1,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            None,
+            "drive:backup",
+        );
+        let notice = upload_finished_notice(&cancelled);
+        assert_eq!(notice.kind, ToastKind::Error);
+        assert!(notice.text.contains("上传已取消"), "{}", notice.text);
+        assert!(
+            notice.text.contains("已上传并确认 1 个文件"),
+            "{}",
+            notice.text
+        );
+        assert!(notice.text.contains("未上传 1 个"), "{}", notice.text);
+
+        let audit_refused = upload_snapshot(
+            UploadJobStatus::Failed,
+            UploadCounts {
+                pending: 2,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            Some("无法写入本地上传记录，未上传任何文件。"),
+            "drive:backup",
+        );
+        let notice = upload_finished_notice(&audit_refused);
+        assert_eq!(notice.kind, ToastKind::Error);
+        assert!(
+            notice
+                .text
+                .starts_with("无法写入本地上传记录，未上传任何文件。"),
+            "{}",
+            notice.text
+        );
+        assert!(notice.text.contains("仍有 2 个未处理"), "{}", notice.text);
+
+        let audit_final = upload_snapshot(
+            UploadJobStatus::Completed,
+            UploadCounts {
+                uploaded: 2,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            Some("上传已结束，但最终上传记录没有写入。"),
+            "drive:backup",
+        );
+        let notice = upload_finished_notice(&audit_final);
+        assert_eq!(notice.kind, ToastKind::Error);
+        assert!(
+            notice.text.contains("最终上传记录没有写入"),
+            "{}",
+            notice.text
+        );
+        assert!(
+            notice.text.contains("已上传并确认 2 个文件"),
+            "{}",
+            notice.text
+        );
+    }
+
+    #[test]
+    fn upload_refresh_targets_cover_destination_and_parent_only_when_files_land() {
+        let landed = upload_snapshot(
+            UploadJobStatus::Completed,
+            UploadCounts {
+                uploaded: 1,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            None,
+            "drive:backup/photos",
+        );
+        let targets: Vec<String> = upload_refresh_targets(&landed)
+            .into_iter()
+            .map(|path| path.to_string())
+            .collect();
+        assert_eq!(targets, vec!["drive:backup/photos", "drive:backup"]);
+
+        let skipped_only = upload_snapshot(
+            UploadJobStatus::Completed,
+            UploadCounts {
+                skipped: 2,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            None,
+            "drive:backup",
+        );
+        assert!(upload_refresh_targets(&skipped_only).is_empty());
+
+        let failed_only = upload_snapshot(
+            UploadJobStatus::CompletedWithIssues,
+            UploadCounts {
+                failed: 1,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            None,
+            "drive:backup",
+        );
+        assert!(upload_refresh_targets(&failed_only).is_empty());
+
+        let dirs_only = upload_snapshot(
+            UploadJobStatus::Completed,
+            UploadCounts::default(),
+            1,
+            1,
+            0,
+            None,
+            "drive:backup/empty",
+        );
+        let targets: Vec<String> = upload_refresh_targets(&dirs_only)
+            .into_iter()
+            .map(|path| path.to_string())
+            .collect();
+        assert_eq!(targets, vec!["drive:backup/empty", "drive:backup"]);
+
+        let root = upload_snapshot(
+            UploadJobStatus::Completed,
+            UploadCounts {
+                uploaded: 1,
+                ..UploadCounts::default()
+            },
+            0,
+            0,
+            0,
+            None,
+            "drive:",
+        );
+        let targets: Vec<String> = upload_refresh_targets(&root)
+            .into_iter()
+            .map(|path| path.to_string())
+            .collect();
+        assert_eq!(targets, vec!["drive:"]);
     }
 
     #[test]

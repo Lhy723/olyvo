@@ -263,11 +263,109 @@ pub(crate) fn is_safe_relative_path(path: &str) -> bool {
             .any(|segment| segment.is_empty() || matches!(segment, "." | ".."))
 }
 
+/// A single dropped name usable as both a remote path segment and a one-file
+/// manifest entry. Separate from [`is_safe_relative_path`] because a dropped
+/// file contributes exactly one component, never a path.
+pub(crate) fn is_safe_upload_name(name: &str) -> bool {
+    is_safe_relative_path(name) && !name.contains('/')
+}
+
+/// Manifest for one dropped regular file: a single entry with its byte size.
+/// Returns `None` when the name cannot be mapped safely to a remote path.
+pub(crate) fn single_file_manifest(name: &str, bytes: u64) -> Option<UploadManifest> {
+    is_safe_upload_name(name).then(|| UploadManifest {
+        files: vec![UploadFileEntry {
+            relative_path: name.to_owned(),
+            bytes,
+        }],
+        directories: Vec::new(),
+        total_bytes: bytes,
+        skipped_entries: 0,
+    })
+}
+
+/// One dropped local root planned into a reviewable approval draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UploadDraft {
+    /// Final path component shown in the approval sheet.
+    pub display_name: String,
+    /// True for a dropped folder; false for a single regular file.
+    pub is_dir: bool,
+    pub approval: UploadApproval,
+}
+
+impl UploadDraft {
+    pub(crate) fn summary(&self) -> UploadApprovalSummary {
+        self.approval.summary()
+    }
+}
+
+/// Totals across every planned draft of one drop or retry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UploadDraftTotals {
+    pub items: usize,
+    pub files: usize,
+    pub directories: usize,
+    pub total_bytes: u64,
+    pub skipped_entries: usize,
+}
+
+impl UploadDraftTotals {
+    pub(crate) fn from_drafts(drafts: &[UploadDraft]) -> Self {
+        let mut totals = Self::default();
+        for draft in drafts {
+            let summary = draft.approval.summary();
+            totals.items += 1;
+            totals.files += summary.files;
+            totals.directories += summary.directories;
+            totals.total_bytes = totals.total_bytes.saturating_add(summary.total_bytes);
+            totals.skipped_entries += summary.skipped_entries;
+        }
+        totals
+    }
+}
+
+/// Builds the narrowed re-approval a retry requires.
+///
+/// The new manifest covers only the failed/cancelled files of the earlier job
+/// and keeps the original roots. Original planned empty directories are only
+/// re-included when the earlier attempt failed at least one of them, because
+/// `mkdir` is idempotent. Returns `None` when there is nothing to retry.
+pub(crate) fn retry_approval(
+    original: &UploadApproval,
+    retryable_files: Vec<UploadFileEntry>,
+    include_directories: bool,
+) -> Option<UploadApproval> {
+    if retryable_files.is_empty() {
+        return None;
+    }
+    let total_bytes = retryable_files
+        .iter()
+        .fold(0_u64, |acc, file| acc.saturating_add(file.bytes));
+    let directories = if include_directories {
+        original.manifest.directories.clone()
+    } else {
+        Vec::new()
+    };
+    Some(UploadApproval {
+        job_id: original.job_id,
+        local_root: original.local_root.clone(),
+        destination_root: original.destination_root.clone(),
+        manifest: UploadManifest {
+            files: retryable_files,
+            directories,
+            total_bytes,
+            skipped_entries: 0,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_UPLOAD_FILES, UploadApproval, UploadCounts, UploadDirectoryEntry, UploadFileEntry,
-        UploadFileStatus, UploadJobStatus, UploadManifest, is_safe_relative_path,
+        MAX_UPLOAD_FILES, UploadApproval, UploadCounts, UploadDirectoryEntry, UploadDraft,
+        UploadDraftTotals, UploadFileEntry, UploadFileStatus, UploadJobStatus, UploadManifest,
+        is_safe_relative_path, is_safe_upload_name, retry_approval, single_file_manifest,
     };
     use olyvo_domain::CloudPath;
     use std::path::PathBuf;
@@ -397,5 +495,86 @@ mod tests {
         assert_eq!(summary.directories, 1);
         assert_eq!(summary.total_bytes, 7);
         assert_eq!(summary.skipped_entries, 1);
+    }
+
+    #[test]
+    fn single_file_manifest_accepts_one_safe_component_only() {
+        let manifest = single_file_manifest("report 2026.pdf", 42).unwrap();
+        assert_eq!(manifest.files.len(), 1);
+        assert_eq!(manifest.files[0].relative_path, "report 2026.pdf");
+        assert_eq!(manifest.files[0].bytes, 42);
+        assert_eq!(manifest.total_bytes, 42);
+        assert!(manifest.directories.is_empty());
+        assert_eq!(manifest.skipped_entries, 0);
+
+        for name in ["", "a/b", ".", "..", "a\\b", "bad\nname", "./a"] {
+            assert!(!is_safe_upload_name(name), "{name:?}");
+            assert!(single_file_manifest(name, 1).is_none(), "{name:?}");
+        }
+        assert!(is_safe_upload_name("空 格.txt"));
+        assert!(is_safe_upload_name("a+b@c"));
+    }
+
+    #[test]
+    fn draft_totals_aggregate_files_directories_bytes_and_skips() {
+        let folder = UploadDraft {
+            display_name: "photos".to_owned(),
+            is_dir: true,
+            approval: approval(),
+        };
+        let mut single = approval();
+        single.destination_root = CloudPath::parse("one:backup/docs").unwrap();
+        single.manifest = single_file_manifest("note.txt", 11).unwrap();
+        let file = UploadDraft {
+            display_name: "note.txt".to_owned(),
+            is_dir: false,
+            approval: single,
+        };
+        let totals = UploadDraftTotals::from_drafts(&[folder, file]);
+        assert_eq!(
+            totals,
+            UploadDraftTotals {
+                items: 2,
+                files: 3,
+                directories: 1,
+                total_bytes: 18,
+                skipped_entries: 1,
+            }
+        );
+        assert_eq!(
+            UploadDraftTotals::from_drafts(&[]),
+            UploadDraftTotals::default()
+        );
+    }
+
+    #[test]
+    fn retry_approval_keeps_only_retryable_files_and_original_roots() {
+        let original = approval();
+        let files = vec![
+            UploadFileEntry {
+                relative_path: "a.txt".to_owned(),
+                bytes: 3,
+            },
+            UploadFileEntry {
+                relative_path: "sub/b.txt".to_owned(),
+                bytes: 4,
+            },
+        ];
+        let narrowed = retry_approval(&original, files.clone(), false).unwrap();
+        assert_eq!(narrowed.job_id, original.job_id);
+        assert_eq!(narrowed.local_root, original.local_root);
+        assert_eq!(narrowed.destination_root, original.destination_root);
+        assert_eq!(narrowed.manifest.files, files);
+        assert_eq!(narrowed.manifest.total_bytes, 7);
+        assert!(narrowed.manifest.directories.is_empty());
+        assert_eq!(narrowed.manifest.skipped_entries, 0);
+
+        let with_dirs = retry_approval(&original, files.clone(), true).unwrap();
+        assert_eq!(
+            with_dirs.manifest.directories,
+            original.manifest.directories
+        );
+
+        assert!(retry_approval(&original, Vec::new(), true).is_none());
     }
 }

@@ -1,11 +1,12 @@
 //! `OlyvoApp` construction (`OlyvoApp::new`).
 //!
 //! Opens the `SessionStore` from `UiPrefs` (restoring the persisted tab
-//! snapshot), starts `TransferService` / `DownloadService` with their wakeup
-//! signals, builds every child view entity and the callbacks that route back
-//! into the shell, then wires the store/appearance/bounds/quit subscriptions
-//! and the transfer/download/catalog pollers. Finishes by handing keyboard
-//! focus to the active pane so global shortcuts work on a fresh window.
+//! snapshot), starts `TransferService` / `DownloadService` / `UploadService`
+//! with their wakeup signals, builds every child view entity and the callbacks
+//! that route back into the shell, then wires the store/appearance/bounds/quit
+//! subscriptions and the transfer/download/upload/catalog pollers. Finishes by
+//! handing keyboard focus to the active pane so global shortcuts work on a
+//! fresh window.
 
 use super::*;
 use crate::infra::diagnostics;
@@ -72,6 +73,7 @@ impl OlyvoApp {
 
         let (transfer_tx, mut transfer_rx) = AsyncSignal::pair();
         let (download_tx, mut download_rx) = AsyncSignal::pair();
+        let (upload_tx, mut upload_rx) = AsyncSignal::pair();
         let (catalog_tx, mut catalog_rx) = AsyncSignal::pair();
         store.read(cx).set_catalog_notifier(catalog_tx);
 
@@ -79,6 +81,8 @@ impl OlyvoApp {
         let service = TransferService::open_default_with_signal(transfer_tx);
         diagnostics::record_journal_fold_ms(journal_started.elapsed());
         let downloads = DownloadService::new_with_signal(download_tx);
+        let uploads = UploadService::open_default();
+        uploads.set_notifier(upload_tx);
 
         let sidebar = cx.new(|cx| SidebarView::new(store.clone(), cx));
         // Pinned folders live in the shell, which owns the persisted store; the
@@ -219,21 +223,14 @@ impl OlyvoApp {
                 });
             })
         };
-        // The upload service is not merged yet: an accepted Finder drop lands
-        // in an honest pending stub instead of pretending to upload.
+        // A Finder drop on a remote pane opens the upload approval sheet;
+        // planning is read-only and nothing uploads until the user confirms.
         let make_external_drop = || -> ExternalDropHandler {
             let this = weak_app.clone();
-            Rc::new(move |paths, pane, _window, cx| {
+            Rc::new(move |paths, pane, window, cx| {
                 let _ = this.update(cx, |app, cx| {
                     app.dispatch(Command::SetActivePane(pane), cx);
-                    app.push_toast_kind(
-                        ToastKind::Error,
-                        &format!(
-                            "待上传确认：已接收 {} 个本地路径，未开始上传（上传服务尚未接入）",
-                            paths.len()
-                        ),
-                        cx,
-                    );
+                    app.open_upload_sheet_for_pane_drop(pane, paths, window, cx);
                 });
             })
         };
@@ -908,6 +905,14 @@ impl OlyvoApp {
                 }
             }
         });
+        let upload_task = cx.spawn(async move |this, cx| {
+            loop {
+                upload_rx.notified().await;
+                if this.update(cx, |app, cx| app.poll_uploads(cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let catalog_task = cx.spawn(async move |this, cx| {
             loop {
                 catalog_rx.notified().await;
@@ -943,6 +948,8 @@ impl OlyvoApp {
             file_compare_sheet: None,
             service,
             downloads,
+            uploads,
+            upload_approvals: HashMap::new(),
             active_download_dirs,
             download_sheet: None,
             drag_out_cache,
@@ -996,7 +1003,7 @@ impl OlyvoApp {
                 bounds_sub,
                 quit_sub,
             ],
-            _async_tasks: vec![transfer_task, download_task, catalog_task],
+            _async_tasks: vec![transfer_task, download_task, upload_task, catalog_task],
         };
         app.load_saved_searches(cx);
         app.load_workspaces(cx);

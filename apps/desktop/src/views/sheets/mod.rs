@@ -9,3 +9,4 @@ pub(crate) mod preview_sheet;
 pub(crate) mod receipt_sheet;
 pub(crate) mod rename_sheet;
 pub(crate) mod sidebar_rename_sheet;
+pub(crate) mod upload_sheet;
